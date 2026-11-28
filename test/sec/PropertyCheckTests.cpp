@@ -6,6 +6,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <map>
@@ -20,6 +21,7 @@
 #include "NLLibrary.h"
 #include "NLUniverse.h"
 #include "SNLDesign.h"
+#include "SNLInstance.h"
 #include "SNLSVConstructor.h"
 #include "SNLUtils.h"
 #include "Tree2BoolExpr.h"
@@ -491,6 +493,215 @@ module top(input logic clk, input logic en,
 endmodule
 )sv";
 
+const char* kOperandForms = R"sv(
+// More operand forms over free inputs, then forms the translator turns down.
+module top(input logic clk, input logic en,
+           input logic [3:0] a, input logic [3:0] b,
+           input logic signed [3:0] s, input logic [1:0] sh, output logic q);
+  typedef logic [3:0] nibble_t;
+  logic [5000:0] big;
+  assign big = {5001{1'b0}};
+  always_ff @(posedge clk) q <= en;
+
+  default clocking cb @(posedge clk); endclocking
+
+  y_plus:      assert property ((+a) == a);
+  y_nand:      assert property ((~&a) == !(&a));
+  y_or_red:    assert property ((|a) == (a != 4'd0));
+  y_nor:       assert property ((~|a) == (a == 4'd0));
+  y_xnor_red:  assert property ((~^a) == !(^a));
+  y_implies:   assert property ((en -> q) == (!en || q));
+  y_equiv:     assert property ((en <-> q) == (en == q));
+  y_or:        assert property ((a | b) == ~(~a & ~b));
+  y_xnor:      assert property ((a ~^ b) == ~(a ^ b));
+  y_greater:   assert property ((a > b) == (b < a));
+  y_down:      assert property (a[3 -: 2] == a[3:2]);
+  y_same_arms: assert property ((en ? a : a) == a);
+  y_typical:   assert property ((a + (1:2:3)) == (a + 4'd2));  // the typical value is used
+  y_cast:      assert property (8'(s) == {{4{s[3]}}, s});      // a cast extends by its operand's sign
+  y_narrow:    assert property (a[en] == (en ? a[1] : a[0]));  // an index that cannot reach every bit
+  y_zero_rep:  assert property ({a, {0{1'b0}}} == a);          // zero copies contribute nothing
+  y_history:   assert property ($rose(en) |-> !$past(en));     // one history bit, read twice
+  // Not translated.
+  n_var_part:  assert property (a[sh +: 2] == a[sh +: 2]);
+  n_gated:     assert property ($past(a, 1, en) == a);
+  n_far:       assert property ($past(a, 5000) == a);
+  n_own_clock: assert property ($rose(en, @(posedge clk)) || !en);
+  n_function:  assert property (($countbits(a, 1'b0) + $countones(a)) == 4);
+  n_unknown:   assert property (a != 4'b1x00);
+  n_wide:      assert property (!(|big));
+  n_index:     assert property (a[5] || !a[5]);
+  n_part:      assert property (a[6:5] == a[6:5]);
+  n_pattern:   assert property ((a matches 4'd3 ? en : q) || !q || !en);
+  n_form:      assert property (nibble_t'{a[3], a[2], a[1], a[0]} == a);
+  n_bare_call: assert property ($time >= 0);
+endmodule
+)sv";
+
+const char* kTemporalForms = R"sv(
+// A kick starts a pulse that stays high for two cycles.
+module top(input logic clk, input logic rst, input logic kick, input logic [1:0] v,
+           output logic p);
+  logic [1:0] n;
+  always_ff @(posedge clk) begin
+    if (rst) n <= 2'd0;
+    else if (n != 2'd0) n <= n - 2'd1;
+    else if (kick) n <= 2'd2;
+  end
+  assign p = (n != 2'd0);
+  wire fire = (n == 2'd0) && kick;
+
+  default clocking cb @(posedge clk); endclocking
+  default disable iff (rst);
+
+  sequence two_high;
+    p ##1 p;
+  endsequence
+  property after(start);
+    start |=> two_high;
+  endproperty
+  property with_local(start);
+    logic t;
+    (start, t = v[0]) |=> (p || t);
+  endproperty
+  property again(x);
+    x and nexttime again(x);
+  endproperty
+  sequence kept;
+    logic t;
+    (fire, t = v[0]) ##1 (p || t);
+  endsequence
+
+  // A named sequence or property is read through to its body.
+  t_named:      assert property (after(fire));                         // true
+  t_weak:       assert property (fire |=> weak(p ##1 p));              // true
+  t_seq_or:     assert property ((fire ##1 p) or (fire ##2 p) |-> p);  // true
+  for (genvar k = 0; k < 2; k++) begin : g
+    t_bit:      assert property (v[k] || !v[k]);                       // true, once per bit
+  end
+  // Outside the supported subset, each for its own reason.
+  u_named_seq:  assert property (fire |=> two_high ##1 !p);
+  u_group:      assert property (fire |=> (p ##1 p)[*1] ##1 !p);
+  u_local:      assert property (with_local(fire));
+  u_seq_local:  assert property (fire |-> kept);
+  u_recursive:  assert property (again(p));
+  u_snext:      assert property (fire |-> s_nexttime p);
+  u_salways:    assert property (fire |-> s_always [1:2] p);
+  u_eventually: assert property (fire |-> eventually [1:2] p);
+  u_or:         assert property ((fire |=> p) or (fire |=> !p));
+  u_intersect:  assert property ((fire ##2 p) intersect (fire ##1 p ##1 p) |-> p);
+  u_throughout: assert property (fire |=> p throughout (p ##1 p));
+  u_within:     assert property (fire |=> (p ##1 p) within (p ##1 p));
+  u_iff:        assert property ((fire |=> p) iff (fire |=> p));
+  u_suntil:     assert property (fire |=> p s_until_with !p);
+  u_implies:    assert property ((fire |=> p) implies (fire |=> p));
+  u_follow:     assert property (fire #-# p);
+  u_follow_n:   assert property (fire #=# p);
+  u_first:      assert property (first_match(fire ##[1:2] p) |-> p);
+  u_strong:     assert property (fire |=> strong(p ##1 p));
+  u_accept:     assert property (accept_on (rst) fire |=> p);
+  u_reject:     assert property (sync_reject_on (rst) fire |=> p);
+  u_case:       assert property (case (v) 2'd0: p; default: !p; endcase);
+  u_nonconsec:  assert property (fire ##1 p[=2] |-> p);
+  // Clocking events other than one edge of the design clock.
+  u_two_clocks: assert property (fire |=> @(posedge clk) p);
+  u_iff_clock:  assert property (@(posedge clk iff kick) n != 2'd3);
+  u_any_edge:   assert property (@(clk) n != 2'd3);
+  u_or_events:  assert property (@(posedge clk or posedge rst) n != 2'd3);
+  u_wide_clock: assert property (@(posedge v) n != 2'd3);
+  u_gated:      assert property (@(posedge (clk & kick)) n != 2'd3);
+  u_input_clock: assert property (@(posedge kick) n != 2'd3);
+endmodule
+)sv";
+
+const char* kStateless = R"sv(
+// Without a register, whatever signal a property names as its clock ticks every step.
+module top(input logic clk, input logic a, output logic y);
+  assign y = !a;
+  k_rise: assert property (@(posedge clk) y != a);   // true
+  k_fall: assert property (@(negedge clk) y != a);   // falling edge
+  k_none: assert property (y != a);                  // clock missing
+endmodule
+)sv";
+
+const char* kTwoClocks = R"sv(
+module top(input logic clk, input logic tick, input logic d,
+           output logic q, output logic r);
+  always_ff @(posedge clk) q <= d;
+  always_ff @(posedge tick) r <= d;
+  d_one: assert property (@(posedge clk) q || !q);
+endmodule
+)sv";
+
+const char* kNames = R"sv(
+module leaf(input logic clk, input logic a, output logic q);
+  always_ff @(posedge clk) q <= a;
+  assert property (@(posedge clk) a |=> q); assert property (@(posedge clk) !a |=> !q);
+endmodule
+module top(input logic clk, input logic x, output logic y);
+  leaf \u/v (.clk, .a(x), .q(y));
+endmodule
+)sv";
+
+const char* kDeepInduction = R"sv(
+// Counts 0, 1, 2, 0, ... The values above 2 are never reached, but from them
+// the counter climbs to 63, so a short induction proves nothing.
+module top(input logic clk, input logic rst, output logic [5:0] c);
+  always_ff @(posedge clk) begin
+    if (rst) c <= 6'd0;
+    else if (c == 6'd2) c <= 6'd0;
+    else c <= c + 6'd1;
+  end
+  default clocking cb @(posedge clk); endclocking
+  default disable iff (rst);
+  n_top: assert property (c != 6'd63);
+endmodule
+)sv";
+
+const char* kAssumedHistory = R"sv(
+module top(input logic clk, input logic rst, input logic d, output logic q);
+  always_ff @(posedge clk) q <= rst ? 1'b0 : d;
+  default clocking cb @(posedge clk); endclocking
+  default disable iff (rst);
+  m_hold: assume property ($past(d) |-> d);           // once high, d stays high
+  a_stay: assert property (q |=> q);                  // true only under m_hold
+  m_often: assume property (s_eventually d);          // d is high again and again
+  l_rise: assert property (q |=> s_eventually d);     // true: the same event is awaited twice
+endmodule
+)sv";
+
+const char* kHollow = R"sv(
+// w comes out of a module without contents.
+module hollow(input logic a, output logic y);
+endmodule
+module top(input logic clk, input logic a, output logic q);
+  logic w;
+  hollow u_h(.a(a), .y(w));
+  always_ff @(posedge clk) q <= a;
+  a_copy: assert property (@(posedge clk) a |=> q);   // true
+  a_open: assert property (@(posedge clk) w || !w);   // reads the hollow module
+endmodule
+)sv";
+
+const char* kFloating = R"sv(
+module top(input logic clk, input logic a, output logic q);
+  logic floating;
+  always_ff @(posedge clk) q <= a;
+  a_float: assert property (@(posedge clk) floating || !floating);
+endmodule
+)sv";
+
+const char* kReadLoop = R"sv(
+// The array is read at the address that this very read returns.
+module top(input logic clk, input logic we, input logic [1:0] wsel,
+           input logic [1:0] wval, output logic [1:0] rval);
+  logic [1:0] store [3:0];
+  always_ff @(posedge clk) if (we) store[wsel] <= wval;
+  assign rval = store[rval];
+  a_any: assert property (@(posedge clk) we || !we);
+endmodule
+)sv";
+
 }  // namespace
 
 class PropertyExpressionTests : public ::testing::Test {
@@ -682,6 +893,97 @@ TEST_F(PropertyExpressionTests, ReportsWhatItCannotCompile) {
   EXPECT_FALSE(unsupportedReason("(frobnicate (leaf 0))", 1).empty());
 }
 
+TEST_F(PropertyExpressionTests, SequencesUnderWeakOrAndIf) {
+  // a |-> weak(##1 b): b is due one step after a.
+  EXPECT_EQ("0010", violations("(implies (leaf 0) (weak (concat (1 1 (leaf 1)))))",
+                               {"1100", "0100"}));
+  // weak(a ##1 b) |-> a.
+  EXPECT_EQ("0010",
+            violations("(implies (weak (concat (0 0 (leaf 0)) (1 1 (leaf 1)))) (leaf 0))",
+                       {"1100", "0110"}));
+  // ((##1 a) or b) |-> a: either sequence starts the check.
+  EXPECT_EQ("0010", violations("(implies (or (concat (1 1 (leaf 0))) (leaf 1)) (leaf 0))",
+                               {"1000", "1010"}));
+  // if (a) (a |=> b) else b.
+  const char* conditional = "(if (leaf 0) (implies_next (leaf 0) (leaf 1)) (leaf 1))";
+  EXPECT_EQ("0101", violations(conditional, {"1010", "0000"}));
+  EXPECT_EQ("0000", violations(conditional, {"1010", "0101"}));
+  // strong and weak of a Boolean are the Boolean.
+  EXPECT_EQ("0100", violations("(implies (leaf 0) (strong (leaf 1)))", {"1100", "1011"}));
+
+  // A cover accepts the same sequence forms.
+  auto compiled = compile("(weak (concat (0 0 (leaf 0)) (1 1 (leaf 1))))", 2, true);
+  ASSERT_TRUE(compiled.supported()) << compiled.unsupportedReason;
+  EXPECT_EQ("0110", simulate(compiled, {"1100", "0110"}));
+  compiled = compile("(or (concat (1 1 (leaf 0))) (leaf 1))", 2, true);
+  ASSERT_TRUE(compiled.supported()) << compiled.unsupportedReason;
+  EXPECT_EQ("0101", simulate(compiled, {"1100", "0001"}));
+
+  // An antecedent that is never true is compiled without a monitor bit.
+  size_t nextVar = kMonitorVarBase;
+  PropertyCompiler compiler({BoolExpr::createFalse(), BoolExpr::Var(kLeafVarBase)},
+                            [&nextVar]() { return nextVar++; });
+  compiled = compiler.compileViolation(parsePropertyTerm("(implies_next (leaf 0) (leaf 1))"));
+  EXPECT_TRUE(compiled.supported());
+  EXPECT_EQ(0u, compiled.monitor.size());
+  EXPECT_EQ(BoolExpr::createFalse(), compiled.signal);
+}
+
+TEST_F(PropertyExpressionTests, RefusesMalformedAndUnsupportedTerms) {
+  struct Case {
+    const char* term;
+    const char* reason;
+    bool cover = false;
+  };
+  const Case cases[] = {
+      // Delays that are not numbers in range.
+      {"(implies (concat ((leaf 0) 1 (leaf 0))) (leaf 1))", ": concat delay"},
+      {"(implies (concat (x 1 (leaf 0))) (leaf 1))", ": concat delay"},
+      {"(implies (concat (2000000 2000000 (leaf 0))) (leaf 1))", ": concat delay"},
+      {"(implies (concat (2 1 (leaf 0))) (leaf 1))", ": concat delay"},
+      {"(implies (leaf 0) (concat (x 1 (leaf 1)) (1 1 (leaf 0))))", ": concat delay"},
+      {"(implies (concat (0 5000 (leaf 0))) (leaf 1))", "delay window wider"},
+      // Lists of the wrong shape.
+      {"(implies (concat x) (leaf 1))", ": concat element"},
+      {"(implies (leaf 0) (concat x (1 1 (leaf 1))))", ": concat element"},
+      {"(concat x)", ": concat element", true},
+      {"(implies (strong (leaf 0) (leaf 1)) (leaf 0))", ": strong"},
+      {"(implies (leaf 0) (weak (leaf 1) (leaf 0)))", ": weak"},
+      {"(implies (or (concat (1 1 (leaf 0)))) (leaf 0))", ": or"},
+      {"(implies (repeat consecutive 1 2) (leaf 0))", ": repeat"},
+      {"(implies (repeat consecutive x 2 (leaf 0)) (leaf 1))", ": repeat range"},
+      {"(implies (leaf 0) (repeat consecutive x 2 (leaf 1)))", ": repeat range"},
+      {"(implies (leaf 0))", ": implies"},
+      {"(if (leaf 0))", ": if"},
+      {"(if (implies_next (leaf 0) (leaf 1)) (leaf 0))", ": if condition"},
+      // Operators and operands outside the supported subset.
+      {"((leaf 0) (leaf 1))", "operator `?`"},
+      {"x", "operator `?`"},
+      {"(not x)", "negation"},
+      {"(implies ((leaf 0)) (leaf 1))", "`?` is not supported as a sequence"},
+      {"(implies (frobnicate (leaf 0)) (leaf 1))",
+       "`frobnicate` is not supported as a sequence"},
+      {"(implies (leaf 0) (weak (frobnicate (leaf 1))))",
+       "`frobnicate` is not supported in a consequent"},
+      {"(implies (repeat consecutive 2 2 (concat (1 1 (leaf 0)))) (leaf 1))",
+       "not a Boolean"},
+      {"(implies (repeat consecutive 5000 5000 (leaf 0)) (leaf 1))",
+       "repetition count above"},
+      {"(implies (repeat goto 1 $ (leaf 0)) (leaf 1))", "unbounded goto"},
+      {"(implies (repeat nonconsecutive 1 1 (leaf 0)) (leaf 1))", "nonconsecutive"},
+      {"(implies (leaf 0) (repeat consecutive 0 0 (leaf 1)))", "this repetition count"},
+      {"(implies (leaf 0) (repeat consecutive 1 2 (leaf 1)))", "repetition range"},
+      {"(implies (leaf 0) (repeat goto 1 1 (leaf 1)))", "this sequence form"},
+      {"(nexttime 1 2 (leaf 0))", "nexttime with a range"},
+      {"(always 1 2 (leaf 0))", "always with a range"},
+  };
+  for (const auto& entry : cases) {
+    const auto reason = unsupportedReason(entry.term, 2, entry.cover);
+    EXPECT_NE(std::string::npos, reason.find(entry.reason))
+        << entry.term << ": " << reason;
+  }
+}
+
 class PropertyCheckTests : public ::testing::Test {
  protected:
   void TearDown() override {
@@ -693,11 +995,8 @@ class PropertyCheckTests : public ::testing::Test {
     BoolExprCache::destroy();
   }
 
-  // Loads the SystemVerilog text with its assertions kept and checks them.
-  std::map<std::string, Outcome> check(const std::string& text,
-                                       const SecResetSpec& reset,
-                                       SecEngine engine = SecEngine::Pdr,
-                                       std::string* error = nullptr) {
+  // Loads the SystemVerilog text with its assertions kept.
+  SNLDesign* load(const std::string& text, bool keepASTLink = true) {
     TearDown();
     const auto* info = ::testing::UnitTest::GetInstance()->current_test_info();
     const auto path = std::filesystem::temp_directory_path() /
@@ -714,7 +1013,7 @@ class PropertyCheckTests : public ::testing::Test {
     SNLSVConstructor constructor(library);
     SNLSVConstructor::ConstructOptions options;
     options.preserveAssertions = true;
-    options.keepASTLink = true;
+    options.keepASTLink = keepASTLink;
     options.diagnosticsReportPath.reset();
     try {
       constructor.construct(path, options);
@@ -726,10 +1025,18 @@ class PropertyCheckTests : public ::testing::Test {
     auto* top = SNLUtils::findTop(library);
     EXPECT_NE(top, nullptr);
     db->setTopDesign(top);
+    return top;
+  }
 
-    PropertyCheckStrategy strategy(top, makeSvaPropertyTranslator(),
+  // Loads the text and checks its assertions.
+  std::map<std::string, Outcome> check(const std::string& text,
+                                       const SecResetSpec& reset,
+                                       SecEngine engine = SecEngine::Pdr,
+                                       std::string* error = nullptr,
+                                       size_t maxK = 32) {
+    PropertyCheckStrategy strategy(load(text), makeSvaPropertyTranslator(),
                                    Config::SolverType::KISSAT, engine, reset);
-    const auto result = strategy.run(32);
+    const auto result = strategy.run(maxK);
     if (error != nullptr) {
       *error = result.error;
     } else {
@@ -754,6 +1061,26 @@ class PropertyCheckTests : public ::testing::Test {
       EXPECT_STREQ(propertyStatusName(status),
                    propertyStatusName(found->second.status))
           << name << ": " << found->second.detail;
+    }
+  }
+
+  // Every property named in `refused` is unsupported for the given reason;
+  // all the others are proved.
+  static void expectProvedExcept(const std::map<std::string, Outcome>& outcomes,
+                                 const std::map<std::string, std::string>& refused) {
+    for (const auto& [name, reason] : refused) {
+      EXPECT_EQ(1u, outcomes.count(name)) << name;
+    }
+    for (const auto& [name, outcome] : outcomes) {
+      const auto reason = refused.find(name);
+      if (reason == refused.end()) {
+        EXPECT_STREQ("proved", propertyStatusName(outcome.status))
+            << name << ": " << outcome.detail;
+        continue;
+      }
+      EXPECT_STREQ("unsupported", propertyStatusName(outcome.status)) << name;
+      EXPECT_NE(std::string::npos, outcome.detail.find(reason->second))
+          << name << ": " << outcome.detail;
     }
   }
 
@@ -1074,4 +1401,155 @@ TEST_F(PropertyCheckTests, ReportsDesignLevelProblems) {
                    SecResetSpec{}, SecEngine::Pdr, &error);
   EXPECT_TRUE(outcomes.empty());
   EXPECT_TRUE(error.empty()) << error;
+}
+
+TEST_F(PropertyCheckTests, MoreOperandFormsAndTheirLimits) {
+  const auto outcomes = check(kOperandForms, SecResetSpec{});
+  EXPECT_EQ(29u, outcomes.size());
+  expectProvedExcept(outcomes, {{"n_var_part", "variable bound"},
+                                {"n_gated", "gating expression"},
+                                {"n_far", "number of ticks"},
+                                {"n_own_clock", "its own clock"},
+                                {"n_function", "$countbits"},
+                                {"n_unknown", "unknown bits"},
+                                {"n_wide", "unsupported width"},
+                                {"n_index", "index outside its vector"},
+                                {"n_part", "part select outside its vector"},
+                                {"n_pattern", "pattern"},
+                                {"n_form", "expression form"},
+                                {"n_bare_call", "without an argument"}});
+}
+
+TEST_F(PropertyCheckTests, TemporalFormsAndClockingEvents) {
+  const auto outcomes = check(kTemporalForms, resetBy("rst", true, 1));
+  EXPECT_EQ(35u, outcomes.size());
+  expectProvedExcept(outcomes, {{"u_named_seq", "not supported in a consequent"},
+                                {"u_group", "not supported in a consequent"},
+                                {"u_local", "local variables"},
+                                {"u_seq_local", "local variables"},
+                                {"u_recursive", "recursive property"},
+                                {"u_snext", "`s_nexttime`"},
+                                {"u_salways", "`s_always`"},
+                                {"u_eventually", "`eventually`"},
+                                {"u_or", "disjunction of properties"},
+                                {"u_intersect", "`intersect`"},
+                                {"u_throughout", "`throughout`"},
+                                {"u_within", "`within`"},
+                                {"u_iff", "Boolean operands only"},
+                                {"u_suntil", "`s_until_with`"},
+                                {"u_implies", "Boolean operands only"},
+                                {"u_follow", "`followed_by`"},
+                                {"u_follow_n", "`followed_by_next`"},
+                                {"u_first", "`first_match`"},
+                                {"u_strong", "`strong`"},
+                                {"u_accept", "`accept_on`"},
+                                {"u_reject", "`sync_reject_on`"},
+                                {"u_case", "case property"},
+                                {"u_nonconsec", "nonconsecutive"},
+                                {"u_two_clocks", "more than one clocking event"},
+                                {"u_iff_clock", "iff condition"},
+                                {"u_any_edge", "not one posedge or negedge"},
+                                {"u_or_events", "not one posedge or negedge"},
+                                {"u_wide_clock", "not a single bit"},
+                                {"u_gated", "not a plain clock signal"},
+                                {"u_input_clock", "not the clock of the design state"}});
+}
+
+TEST_F(PropertyCheckTests, ClockOfAPropertyMustBeTheDesignClock) {
+  expectProvedExcept(check(kStateless, SecResetSpec{}),
+                     {{"k_fall", "falling clock edge"}, {"k_none", "no clocking event"}});
+  expectProvedExcept(check(kTwoClocks, SecResetSpec{}),
+                     {{"d_one", "another clock domain"}});
+}
+
+TEST_F(PropertyCheckTests, NamesOfUnlabelledAndNestedProperties) {
+  // Two assertions without a label on one line get distinct names.
+  expectStatuses(check(kNames, SecResetSpec{}),
+                 {{"u/v/assert_line4", kProved}, {"u/v/assert_line4_1", kProved}});
+
+  // Properties below an instance without a name cannot be addressed.
+  auto* top = load(kNames);
+  SNLInstance* nested = nullptr;
+  for (auto* instance : top->getInstances()) {
+    nested = instance;
+  }
+  ASSERT_NE(nullptr, nested);
+  nested->setName(NLName());
+  const auto result = PropertyCheckStrategy(top, makeSvaPropertyTranslator()).run(8);
+  ASSERT_EQ(1u, result.properties.size());
+  EXPECT_EQ(kUnsupported, result.properties[0].status);
+  EXPECT_EQ("<unnamed instance of leaf>", result.properties[0].name);
+  EXPECT_NE(std::string::npos, result.properties[0].detail.find("cannot be addressed"));
+}
+
+TEST_F(PropertyCheckTests, ReportsWhatTheStrategyCannotUse) {
+  EXPECT_EQ("no top design",
+            PropertyCheckStrategy(nullptr, makeSvaPropertyTranslator()).run(8).error);
+
+  // Without a translator every property is unsupported.
+  auto result = PropertyCheckStrategy(load(kCounter), PropertyTranslator{}).run(8);
+  EXPECT_EQ(7u, result.count(kUnsupported));
+  EXPECT_NE(std::string::npos, result.properties.at(0).detail.find("no translator"));
+
+  // So is a property whose translation the compiler cannot read.
+  const auto translator = makeSvaPropertyTranslator();
+  result = PropertyCheckStrategy(load(kCounter),
+                                 [&](const PropertyTranslationRequest& request) {
+                                   auto translated = translator(request);
+                                   translated.expression = "(leaf";
+                                   return translated;
+                                 })
+               .run(8);
+  EXPECT_EQ(7u, result.count(kUnsupported));
+  EXPECT_NE(std::string::npos,
+            result.properties.at(0).detail.find("malformed property expression"));
+
+  // The translator needs the parsed assertions the frontend can keep.
+  result = PropertyCheckStrategy(load(kCounter, false), translator).run(8);
+  EXPECT_EQ(7u, result.count(kUnsupported));
+  EXPECT_NE(std::string::npos, result.properties.at(0).detail.find("keepASTLink"));
+
+  // A property that reads logic the model does not have is unsupported alone.
+  expectProvedExcept(check(kHollow, SecResetSpec{}), {{"a_open", "is not modelled"}});
+
+  // A design the sequential model cannot represent stops the whole check.
+  std::string error;
+  EXPECT_EQ(0u, check(kReadLoop, SecResetSpec{}, SecEngine::Pdr, &error).size());
+  EXPECT_NE(std::string::npos, error.find("Combinational loop")) << error;
+  EXPECT_EQ(0u, check(kFloating, SecResetSpec{}, SecEngine::Pdr, &error).size());
+  EXPECT_NE(std::string::npos, error.find("exactly one driver")) << error;
+}
+
+TEST_F(PropertyCheckTests, ShortInductionLeavesADeepPropertyOpen) {
+  const auto reset = resetBy("rst", true, 1);
+  const auto open = check(kDeepInduction, reset, SecEngine::KInduction, nullptr, 4);
+  EXPECT_STREQ("inconclusive", propertyStatusName(open.at("n_top").status));
+  EXPECT_NE(std::string::npos, open.at("n_top").detail.find("max_k"));
+  EXPECT_EQ(kProved, check(kDeepInduction, reset).at("n_top").status);
+}
+
+TEST_F(PropertyCheckTests, AssumptionsWithHistoryAndSharedEvents) {
+  expectStatuses(check(kAssumedHistory, resetBy("rst", true, 1)),
+                 {{"m_hold", kAssumed},
+                  {"a_stay", kProved},
+                  {"m_often", kAssumed},
+                  {"l_rise", kProved}});
+
+  // Reset ports without a reset window are not driven.
+  const auto free = check(kCounter, resetBy("rst", true, 0));
+  EXPECT_EQ(kFailed, free.at("a_range").status);
+  EXPECT_EQ(0u, free.at("a_range").bound);
+}
+
+TEST_F(PropertyCheckTests, DiagnosticOutputNamesEveryCompiledProperty) {
+  ::setenv("KEPLER_FPV_DIAG", "1", 1);
+  ::testing::internal::CaptureStderr();
+  const auto outcomes = check(kAssumptions, resetBy("rst", true, 1));
+  const std::string diagnostics = ::testing::internal::GetCapturedStderr();
+  ::unsetenv("KEPLER_FPV_DIAG");
+  EXPECT_EQ(7u, outcomes.size());
+  EXPECT_NE(std::string::npos, diagnostics.find("FPV diag: property=m_small kind=assume"))
+      << diagnostics;
+  EXPECT_NE(std::string::npos, diagnostics.find("FPV diag: property=c_nine kind=cover"))
+      << diagnostics;
 }
