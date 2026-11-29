@@ -22,3 +22,8 @@ from <https://github.com/xtofalex/TR-1um_C4004_Clone2Build> at commit
 
 The reset `rst` is held for three cycles. The memory clock is
 `~clk & rst_n & sram_ce_en`, so the memory must hold during reset.
+
+The `rtl_01_vs_03_bug_step8.yaml` case also writes
+`regress-output/c4004_rtl_01_vs_03_bug_step8.cex.json` when a difference is
+found. Its candidate `items` can be passed to naja-schematic's `--diagnosis`;
+see [counterexample reports](../../docs/cex-report.md) for replay and ID checks.

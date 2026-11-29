@@ -27,6 +27,8 @@ cc_binary(
     name = "kepler-formal",
     srcs = [
         "KeplerFormal.cpp",
+        "CExReport.cpp",
+        "CExReport.h",
         "CppDriver.cpp",
         "Btor2ExportConfig.cpp",
         "Btor2ExportConfig.h",
@@ -50,6 +52,7 @@ cc_binary(
     deps = [
         ":kepler_version",
         "//src/config:kepler_config",
+        "//src/clauses:kepler_clauses",
         "//src/sec:kepler_sec",
         "//src/scope:scope_extraction",
         "//src/strategies:formal_strategies",

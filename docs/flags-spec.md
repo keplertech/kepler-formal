@@ -48,6 +48,7 @@ SAT solver finished: UNSAT in <s> s
 | `--signal-correspondence-step <n>` | Clock cycles one induction step of the binary signal correspondence runs spans; registers are compared every `n` cycles, outputs every cycle. Defaults to `1`; SEC only. |
 | `--sec-reset-cycles <n>` | Hold user-listed reset ports active for `n` SEC cycles; SEC only. |
 | `--sec-reset-port <name=0\|1>` | Add a top-level reset port asserted value. Repeat for multiple reset ports; SEC only. |
+| `--cex-report <file>` | Write a [JSON counterexample report](cex-report.md) on SEC or LEC differences only. |
 | `--dump-btor2 <file>` | Write the prepared SEC equivalence obligation as BTOR2 before solving; SEC only. See [BTOR2 export](btor2-export.md). |
 | `--dump-only` | Stop after successful BTOR2 export; requires `--dump-btor2`. Exit code `0` indicates export success, without a proof verdict. |
 | `--allow-boundary-mismatch` | Allow LEC to continue when top-level inputs or sequential-element outputs do not match by name. Without this flag, a mismatch stops the run before SAT solving. LEC only. |
@@ -93,6 +94,7 @@ SAT solver finished: UNSAT in <s> s
 | `signal_correspondence` | bool | Try outputs the register relations leave open by signal correspondence. Defaults to `true`. |
 | `signal_correspondence_step` | integer | Clock cycles one induction step of the binary signal correspondence runs spans. Defaults to `1`. |
 | `sec_reset` | map | Optional SEC reset bootstrap. See [sec-reset-bootstrap.md](sec-reset-bootstrap.md). |
+| `cex_report` | string | Non-empty [JSON counterexample](cex-report.md) destination; no file is written for other verdicts. |
 | `btor2_export` | bool | Enable SEC BTOR2 export before solving. Defaults to `false`. |
 | `btor2_export_path` | string | Non-empty BTOR2 output path. Defaults to `miter.btor2` when enabled; requires `btor2_export: true`. |
 | `dump_only` | bool | Stop after BTOR2 export without running a proof engine. Defaults to `false`; requires `btor2_export: true`. |

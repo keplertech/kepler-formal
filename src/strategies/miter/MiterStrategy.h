@@ -1,11 +1,14 @@
 // Copyright 2024-2026 keplertech.io
 // SPDX-License-Identifier: Apache-2.0
 
-#include <vector>
-#include "BoolExpr.h"
-#include "DNL.h"
 #include <tbb/concurrent_vector.h>
+
+#include <optional>
+#include <vector>
+
+#include "BoolExpr.h"
 #include "BuildPrimaryOutputClauses.h"
+#include "DNL.h"
 
 #pragma once
 
@@ -19,6 +22,22 @@ namespace KEPLER_FORMAL {
 
 class MiterStrategy {
  public:
+  struct Counterexample {
+    struct Mismatch {
+      std::string signal;
+      bool reference;
+      bool candidate;
+    };
+    std::vector<std::pair<std::string, bool>> inputs;
+    std::vector<Mismatch> mismatches;
+  };
+  const std::optional<Counterexample>& getCounterexample() const {
+    return counterexample_;
+  }
+  void setCollectCounterexample(bool enabled) {
+    collectCounterexample_ = enabled;
+  }
+
   struct CompactSnapshot {
     std::vector<BuildPrimaryOutputClauses::PathKey> inputs;
     std::vector<BuildPrimaryOutputClauses::PathKey> boundaryInputs;
@@ -85,6 +104,8 @@ class MiterStrategy {
   bool dumpPoCnf_ = false;
   std::string dumpPoCnfPath_;
   bool allowBoundaryMismatch_ = false;
+  bool collectCounterexample_ = false;
+  std::optional<Counterexample> counterexample_;
 };
 
 }  // namespace KEPLER_FORMAL

@@ -194,6 +194,7 @@ build/src/bin/kepler-formal -v sec \
 | `--version`, `-V` | Print Kepler Formal and Naja versions and build Git hashes, then exit. |
 | `--config <file>`, `-c <file>` | Load a YAML config. Config mode cannot be combined with other CLI options. |
 | `--verification <lec\|sec>`, `-v <lec\|sec>` | Select combinational LEC or sequential SEC. Defaults to `lec`. |
+| `--cex-report <file>` | Write a JSON counterexample report after an SEC or LEC difference. See [report format](docs/cex-report.md). |
 | `--dump-btor2 <file>` | Export the prepared SEC equivalence problem as BTOR2 before solving. |
 | `--dump-only` | Stop after BTOR2 export without a proof verdict; requires `--dump-btor2`. |
 | `--allow-boundary-mismatch` | Allow LEC to continue when top-level inputs or sequential-element outputs do not match by name. By default, such a mismatch stops the run before SAT solving. |
@@ -232,6 +233,7 @@ build/src/bin/kepler-formal --config <file.yaml>
 | `format` | string | `verilog`, `v`, `naja_if`, `systemverilog`, `sv`, `sv2v`, `vhdl`, `vhd`, `python`, or `py`, for both designs. If omitted, each design uses its own format. |
 | `design1_format`, `design2_format` | string | Format of each design when `format` is omitted: `verilog` (the default), `systemverilog`, `vhdl`, `python` or `naja_if`. Not valid together with `format`. |
 | `verification` | string | `lec` or `sec`. Defaults to `lec`. |
+| `cex_report` | string | JSON counterexample destination; written only after a difference. |
 | `btor2_export` | bool | Enable BTOR2 export before solving; SEC only. Defaults to `false`. |
 | `btor2_export_path` | string | BTOR2 destination; defaults to `miter.btor2` when enabled. Requires `btor2_export: true`. |
 | `dump_only` | bool | Stop after export without solving. Defaults to `false`; requires `btor2_export: true`. |

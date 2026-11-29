@@ -1,20 +1,10 @@
 // Copyright 2024-2026 keplertech.io
 // SPDX-License-Identifier: Apache-2.0
 
-#include <chrono>
 #include "MiterStrategy.h"
-#include "BoolExpr.h"
-#include "BuildPrimaryOutputClauses.h"
-#include "NLUniverse.h"
-#include "SNLDesignModeling.h"
-#include "SNLLogicCloud.h"
-#include "DnlLifetime.h"
-#include "BoolExprCnfWriter.h"
-
-#include "core/Solver.h"
-#include "simp/SimpSolver.h"
 
 #include <algorithm>
+#include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
@@ -27,6 +17,17 @@
 #include <string>
 #include <system_error>
 #include <unordered_map>
+
+#include "BoolExpr.h"
+#include "BoolExprCnfWriter.h"
+#include "BuildPrimaryOutputClauses.h"
+#include "DnlLifetime.h"
+#include "NLUniverse.h"
+#include "SNLDesignModeling.h"
+#include "SNLLogicCloud.h"
+#include "SNLPath.h"
+#include "core/Solver.h"
+#include "simp/SimpSolver.h"
 #ifdef _WIN32
 #include <process.h>
 #else
@@ -923,6 +924,7 @@ bool MiterStrategy::run(bool compact) {
     throw std::invalid_argument("Compact miter mode cannot delete borrowed Python designs");
   }
 #endif
+  counterexample_.reset();
   NLUniverse* univ = NLUniverse::get();
   // normalize inputs and outputs
   std::vector<naja::DNL::DNLID> inputs0sort;
@@ -1142,6 +1144,50 @@ bool MiterStrategy::run(bool compact) {
         if (unSupportedVar) {
           logger->warn("buildMiter skipping output index {} due to unsupported variable", i);
           continue;
+        }
+        if (collectCounterexample_ && !counterexample_) {
+          Counterexample witness;
+          std::unordered_map<size_t, bool> values;
+          for (const auto& [name, index] : singleVarName2idx) {
+            if (!name.empty() && name[0] == 'x') {
+              values.emplace(std::stoull(name.substr(1)),
+                             singleSolver.getLiteralValue(index + 2));
+            }
+          }
+          destroyDnl();
+          univ->setTopDesign(top0_);
+          auto* dnl = naja::DNL::get();
+          const auto signalName = [&](naja::DNL::DNLID id) {
+            const auto& term = dnl->getDNLTerminalFromID(id);
+            std::string name;
+            for (const auto& part :
+                 term.getDNLInstance().getPath().getPathNames())
+              name += part.getString() + ".";
+            return name + term.getSnlBitTerm()->getName().getString() + "[" +
+                   std::to_string(term.getSnlBitTerm()->getBit()) + "]";
+          };
+          for (auto id : PIs0) {
+            const auto symbol = builder0_.getTermDNLID2VarID().at(id);
+            // Complete inputs outside this cone deterministically with zero.
+            witness.inputs.emplace_back(signalName(id), values[symbol]);
+          }
+          // All mismatches below belong to this one SAT assignment; individual
+          // output queries can otherwise have different, incompatible models.
+          for (size_t output = 0; output < POs0.size(); ++output) {
+            bool covered = true;
+            for (auto* expr : {POs0[output], POs1[output]}) {
+              for (auto symbol : expr->getSupportVars()) {
+                if (symbol >= 2 && !values.contains(symbol)) covered = false;
+              }
+            }
+            if (!covered) continue;
+            const bool left = POs0[output]->evaluate(values);
+            const bool right = POs1[output]->evaluate(values);
+            if (left != right)
+              witness.mismatches.push_back(
+                  {signalName(outputs0[output]), left, right});
+          }
+          counterexample_ = std::move(witness);
         }
         failedPOs_.emplace_back(i);
         logger->info("Found difference for PO: {}", i);

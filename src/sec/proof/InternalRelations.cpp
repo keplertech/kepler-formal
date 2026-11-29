@@ -1574,6 +1574,13 @@ void mergeProvedStateRelations(KInductionProblem& problem, bool diagnostics) {
       rewrite(expr);
     }
   }
+  for (auto* outputs :
+       {&problem.dualRailObservedOutputs0, &problem.dualRailObservedOutputs1}) {
+    for (auto& output : *outputs) {
+      rewrite(output.mayBeOne);
+      rewrite(output.mayBeZero);
+    }
+  }
   rewrite(problem.property);
   rewrite(problem.bad);
   rewrite(problem.inductionProperty);
