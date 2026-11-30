@@ -1,10 +1,21 @@
 // Copyright 2024-2026 keplertech.io
 // SPDX-License-Identifier: Apache-2.0
 
+#include <chrono>
 #include "MiterStrategy.h"
+#include "BoolExpr.h"
+#include "BuildPrimaryOutputClauses.h"
+#include "NLUniverse.h"
+#include "SNLDesignModeling.h"
+#include "SNLLogicCloud.h"
+#include "SNLPath.h"
+#include "DnlLifetime.h"
+#include "BoolExprCnfWriter.h"
+
+#include "core/Solver.h"
+#include "simp/SimpSolver.h"
 
 #include <algorithm>
-#include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
@@ -17,17 +28,6 @@
 #include <string>
 #include <system_error>
 #include <unordered_map>
-
-#include "BoolExpr.h"
-#include "BoolExprCnfWriter.h"
-#include "BuildPrimaryOutputClauses.h"
-#include "DnlLifetime.h"
-#include "NLUniverse.h"
-#include "SNLDesignModeling.h"
-#include "SNLLogicCloud.h"
-#include "SNLPath.h"
-#include "core/Solver.h"
-#include "simp/SimpSolver.h"
 #ifdef _WIN32
 #include <process.h>
 #else

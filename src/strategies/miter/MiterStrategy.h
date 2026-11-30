@@ -1,14 +1,12 @@
 // Copyright 2024-2026 keplertech.io
 // SPDX-License-Identifier: Apache-2.0
 
-#include <tbb/concurrent_vector.h>
-
-#include <optional>
 #include <vector>
-
+#include <optional>
 #include "BoolExpr.h"
-#include "BuildPrimaryOutputClauses.h"
 #include "DNL.h"
+#include <tbb/concurrent_vector.h>
+#include "BuildPrimaryOutputClauses.h"
 
 #pragma once
 

@@ -1076,7 +1076,8 @@ OutputCoverageSelection selectCoveredObservedOutputs(
 }
 
 SequentialEquivalenceResult makeSecResult(
-    SequentialEquivalenceStatus status, size_t bound,
+    SequentialEquivalenceStatus status,
+    size_t bound,
     // LCOV_EXCL_START
     std::string reason,
     // LCOV_EXCL_STOP
@@ -2141,9 +2142,12 @@ void recordDualRailResidualCounterexample(
   KInductionResult witnessResult{
       KInductionStatus::Different, witness.badFrame, std::move(witness)};
   proofState.terminalResult = makeSecResult(
-      SequentialEquivalenceStatus::Different, witnessResult.bound,
+      SequentialEquivalenceStatus::Different,
+      witnessResult.bound,
       formatCounterexampleWitness(witnessResult, model0, model1, top0, top1),
-      outputCoverage, extractedBoundaryReports, witnessResult.witness);
+      outputCoverage,
+      extractedBoundaryReports,
+      witnessResult.witness);
 }
 
 void proveDualRailResidualOutputSet(
@@ -2211,10 +2215,10 @@ void proveDualRailResidualOutputSet(
             baseCheck.witness};  // LCOV_EXCL_LINE
         proofState.terminalResult = makeSecResult(  // LCOV_EXCL_LINE
             SequentialEquivalenceStatus::Different,
-            witnessResult.bound,                             // LCOV_EXCL_LINE
-            formatCounterexampleWitness(                     // LCOV_EXCL_LINE
+            witnessResult.bound,  // LCOV_EXCL_LINE
+            formatCounterexampleWitness(  // LCOV_EXCL_LINE
                 witnessResult, model0, model1, top0, top1),  // LCOV_EXCL_LINE
-            outputCoverage,                                  // LCOV_EXCL_LINE
+            outputCoverage,  // LCOV_EXCL_LINE
             extractedBoundaryReports,
             witnessResult.witness);  // LCOV_EXCL_LINE
         return;
@@ -2237,13 +2241,12 @@ void proveDualRailResidualOutputSet(
     if (result.status == KInductionStatus::Different) {
       proofState.terminalResult = makeSecResult(  // LCOV_EXCL_LINE
           SequentialEquivalenceStatus::Different,
-          result.bound,               // LCOV_EXCL_LINE
+          result.bound,  // LCOV_EXCL_LINE
           result.witness.has_value()  // LCOV_EXCL_LINE
-              ? formatCounterexampleWitness(result, model0, model1, top0,
-                                            top1)  // LCOV_EXCL_LINE
+              ? formatCounterexampleWitness(result, model0, model1, top0, top1)  // LCOV_EXCL_LINE
               : "Classic k-induction found a counterexample at k = " +  // LCOV_EXCL_LINE
                     std::to_string(result.bound),  // LCOV_EXCL_LINE
-          outputCoverage,                          // LCOV_EXCL_LINE
+          outputCoverage,  // LCOV_EXCL_LINE
           extractedBoundaryReports,
           result.witness);  // LCOV_EXCL_LINE
       return;  // LCOV_EXCL_LINE
@@ -3602,9 +3605,13 @@ SequentialEquivalenceResult runPdrSecEngine(
                       witnessResult, model0, model1, top0, top1)
                 : "Exact PDR found a defined-value counterexample at k = " +  // LCOV_EXCL_LINE
                       std::to_string(pdrResult.bound);  // LCOV_EXCL_LINE
-        return makeSecResult(SequentialEquivalenceStatus::Different,
-                             pdrResult.bound, reason, outputCoverage,
-                             extractedBoundaryReports, witnessResult.witness);
+        return makeSecResult(
+            SequentialEquivalenceStatus::Different,
+            pdrResult.bound,
+            reason,
+            outputCoverage,
+            extractedBoundaryReports,
+            witnessResult.witness);
       }
       case PDRStatus::Inconclusive:
       default:
@@ -3721,16 +3728,16 @@ SequentialEquivalenceResult runKInductionSecEngine(
           outputCoverage,
           extractedBoundaryReports);
     case KInductionStatus::Different:
-      return makeSecResult(SequentialEquivalenceStatus::Different, result.bound,
-                           result.witness.has_value()
-                               ? formatCounterexampleWitness(result, model0,
-                                                             model1, top0, top1)
-                               : "Classic k-induction found a counterexample "
-                                 "at k = " +  // LCOV_EXCL_LINE
-                                     std::to_string(
-                                         result.bound),  // LCOV_EXCL_LINE
-                           outputCoverage, extractedBoundaryReports,
-                           result.witness);
+      return makeSecResult(
+          SequentialEquivalenceStatus::Different,
+          result.bound,
+          result.witness.has_value()
+              ? formatCounterexampleWitness(result, model0, model1, top0, top1)
+              : "Classic k-induction found a counterexample at k = " +  // LCOV_EXCL_LINE
+                    std::to_string(result.bound),  // LCOV_EXCL_LINE
+          outputCoverage,
+          extractedBoundaryReports,
+          result.witness);
     case KInductionStatus::Inconclusive:  // LCOV_EXCL_LINE
     default:
       // Honor the selected SEC engine.  KI must not silently invoke PDR as a
@@ -3860,13 +3867,12 @@ SequentialEquivalenceResult runImcSecEngine(
           KInductionStatus::Different, result.bound, result.witness};  // LCOV_EXCL_LINE
       return makeSecResult(  // LCOV_EXCL_LINE
           SequentialEquivalenceStatus::Different,
-          result.bound,               // LCOV_EXCL_LINE
+          result.bound,  // LCOV_EXCL_LINE
           result.witness.has_value()  // LCOV_EXCL_LINE
-              ? formatCounterexampleWitness(witnessResult, model0, model1, top0,
-                                            top1)       // LCOV_EXCL_LINE
+              ? formatCounterexampleWitness(witnessResult, model0, model1, top0, top1)  // LCOV_EXCL_LINE
               : "IMC found a counterexample at k = " +  // LCOV_EXCL_LINE
-                    std::to_string(result.bound),       // LCOV_EXCL_LINE
-          outputCoverage,                               // LCOV_EXCL_LINE
+                    std::to_string(result.bound),  // LCOV_EXCL_LINE
+          outputCoverage,  // LCOV_EXCL_LINE
           extractedBoundaryReports,
           witnessResult.witness);  // LCOV_EXCL_LINE
     }  // LCOV_EXCL_LINE
@@ -4333,14 +4339,25 @@ SequentialEquivalenceResult SequentialEquivalenceStrategy::runExtractedModels(
     const KInductionResult mismatch{
         KInductionStatus::Different, 0, std::move(witness)};
     return completeResult(makeSecResult(
-        SequentialEquivalenceStatus::Different, 0,
+        SequentialEquivalenceStatus::Different,
+        0,
         formatCounterexampleWitness(mismatch, model0, model1, top0_, top1_),
-        aligned.outputCoverage, extractedBoundaryReports, mismatch.witness));
+        aligned.outputCoverage,
+        extractedBoundaryReports,
+        mismatch.witness));
   }
 
   return completeResult(runSelectedSecEngine(
-      secEngine_, proofProblem, maxK, solverType_, model0, model1, top0_, top1_,
-      aligned.outputCoverage, extractedBoundaryReports));
+      secEngine_,
+      proofProblem,
+      maxK,
+      solverType_,
+      model0,
+      model1,
+      top0_,
+      top1_,
+      aligned.outputCoverage,
+      extractedBoundaryReports));
 }
 
 }  // namespace KEPLER_FORMAL::SEC
