@@ -127,6 +127,9 @@ class BuildPrimaryOutputClauses {  // LCOV_EXCL_LINE
     return inputsMap_;
   }
   std::vector<PathKey> getLecBoundaryInputs() const;
+  // With Config::getIgnoreUnconnectedPorts(): true for a top-level input or
+  // inout port whose net reaches no cell pin and no other port.
+  static bool isIgnoredUnconnectedTopPort(naja::DNL::DNLID termID);
   const std::unordered_map<PathKey, naja::DNL::DNLID, KeyHash>&
   getOutputsMap() const {
     return outputsMap_;

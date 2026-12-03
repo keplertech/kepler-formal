@@ -79,13 +79,13 @@ static void print_usage(const char* prog) {
       "(without a format flag; default verilog) "
       "--design1 <file...> --design2 "
       "<file...> [--verilog_design1_top <name>] [--verilog_design2_top <name>] [--vhdl_design1_top <name>] [--vhdl_design2_top <name>] [--python_design1_top <name>] [--python_design2_top <name>] [--liberty <library-file>...] [-v <lec|sec>] [-k <max-k>] [--sec-engine <k_induction|imc|pdr>] [--sec-encoding <binary|dual_rail_steady>] [--learn-internal-relations <true|false>] [--allow-x-equality-in-internal-relations <true|false>] [--binary-relation-round <true|false>] [--signal-correspondence <true|false>] [--signal-correspondence-step <n>] [--sec-reset-cycles <n>] [--sec-reset-port <name=0|1>...] "
-      "[--allow-boundary-mismatch] [--compact] "
+      "[--allow-boundary-mismatch] [--ignore-unconnected-ports <true|false>] [--compact] "
       "[--set-as-boundary <design1-path> <design2-path>]... "
       "[--report-skipped-pos] [--latch-abstraction <true|false>] [--data-latch-model <true|false>] | "
       "-systemverilog/-sv [--sv_design1_flist <file>] [--sv_design1_top <name>] "
       "[--sv_design2_flist <file>] [--sv_design2_top <name>] [--sv_single_unit] [-v <lec|sec>] [-k <max-k>] [--sec-engine <k_induction|imc|pdr>] [--sec-encoding <binary|dual_rail_steady>] [--learn-internal-relations <true|false>] [--allow-x-equality-in-internal-relations <true|false>] [--binary-relation-round <true|false>] [--signal-correspondence <true|false>] [--signal-correspondence-step <n>] [--sec-reset-cycles <n>] [--sec-reset-port <name=0|1>...] "
       "[--design1 <file...>] [--design2 <file...>] "
-      "[--allow-boundary-mismatch] [--compact] "
+      "[--allow-boundary-mismatch] [--ignore-unconnected-ports <true|false>] [--compact] "
       "[--set-as-boundary <design1-path> <design2-path>]... "
       "[--report-skipped-pos] [--latch-abstraction <true|false>] [--data-latch-model <true|false>] "
       "[--dump-btor2 <file>] [--dump-only] (BTOR2 export requires SEC)",
@@ -516,6 +516,7 @@ static bool validateConfigKeys(const YAML::Node& cfg) {
       "btor2_export_path",
       "dump_only",
       "allow-boundary-mismatch",
+      "ignore_unconnected_ports",
       "set_as_boundary",
       "input_paths",
       "liberty_files",
@@ -1409,6 +1410,7 @@ static int KeplerFormalMainImpl(
   bool dumpPoCnf = false;
   bool compactMode = false;
   bool allowBoundaryMismatch = false;
+  bool ignoreUnconnectedPorts = false;
   bool reportSkippedPOs = false;
   bool latchAbstraction = true;
   bool dataLatchModel = true;
@@ -1701,6 +1703,12 @@ static int KeplerFormalMainImpl(
           allowBoundaryMismatch = cfg["allow-boundary-mismatch"].as<bool>();
         }
 
+        // ignore_unconnected_ports (default false)
+        if (cfg["ignore_unconnected_ports"] &&
+            cfg["ignore_unconnected_ports"].IsScalar()) {
+          ignoreUnconnectedPorts = cfg["ignore_unconnected_ports"].as<bool>();
+        }
+
         // report_skipped_pos
         if (cfg["report_skipped_pos"] && cfg["report_skipped_pos"].IsScalar()) {
           // LCOV_EXCL_START
@@ -1925,13 +1933,16 @@ static int KeplerFormalMainImpl(
         parseStart += 2;
         continue;
       }
-      if (arg == "--latch-abstraction" || arg == "--data-latch-model") {
+      if (arg == "--latch-abstraction" || arg == "--data-latch-model" ||
+          arg == "--ignore-unconnected-ports") {
         if (parseStart + 1 >= argc) {
           SPDLOG_CRITICAL("Missing boolean value after {}", arg);
           return EXIT_FAILURE;
         }
         bool& value =
-            arg == "--latch-abstraction" ? latchAbstraction : dataLatchModel;
+            arg == "--latch-abstraction" ? latchAbstraction
+            : arg == "--data-latch-model" ? dataLatchModel
+            : ignoreUnconnectedPorts;
         std::string error;
         if (!parseBooleanToken(argv[parseStart + 1], arg, value, error)) {
           SPDLOG_CRITICAL("{}", error);
@@ -2170,13 +2181,16 @@ static int KeplerFormalMainImpl(
         ++i;
         continue;
       }
-      if (arg == "--latch-abstraction" || arg == "--data-latch-model") {
+      if (arg == "--latch-abstraction" || arg == "--data-latch-model" ||
+          arg == "--ignore-unconnected-ports") {
         if (i + 1 >= argc) {
           SPDLOG_CRITICAL("Missing boolean value after {}", arg);
           return EXIT_FAILURE;
         }
         bool& value =
-            arg == "--latch-abstraction" ? latchAbstraction : dataLatchModel;
+            arg == "--latch-abstraction" ? latchAbstraction
+            : arg == "--data-latch-model" ? dataLatchModel
+            : ignoreUnconnectedPorts;
         std::string error;
         if (!parseBooleanToken(argv[i + 1], arg, value, error)) {
           SPDLOG_CRITICAL("{}", error);
@@ -2743,6 +2757,7 @@ static int KeplerFormalMainImpl(
   KEPLER_FORMAL::Config::setReportSkippedPOs(reportSkippedPOs);
   KEPLER_FORMAL::Config::setSecLatchAbstraction(latchAbstraction);
   KEPLER_FORMAL::Config::setSecDataLatchModel(dataLatchModel);
+  KEPLER_FORMAL::Config::setIgnoreUnconnectedPorts(ignoreUnconnectedPorts);
   const char* solverName =
       solverType == KEPLER_FORMAL::Config::SolverType::KISSAT
           ? "KISSAT"
@@ -3927,6 +3942,8 @@ int runKeplerFormal(int argc, char** argv, RunResult& result,
   const bool previousReportSkippedPOs = Config::getReportSkippedPOs();
   const bool previousLatchAbstraction = Config::getSecLatchAbstraction();
   const bool previousDataLatchModel = Config::getSecDataLatchModel();
+  const bool previousIgnoreUnconnectedPorts =
+      Config::getIgnoreUnconnectedPorts();
   const auto previousDefaultLogger = spdlog::default_logger();
   const auto previousNamedLogger = spdlog::get("kepler_formal_main_logger");
   const auto previousMiterLogger = spdlog::get("miter_logger");
@@ -3937,6 +3954,7 @@ int runKeplerFormal(int argc, char** argv, RunResult& result,
     bool reportSkippedPOs;
     bool latchAbstraction;
     bool dataLatchModel;
+    bool ignoreUnconnectedPorts;
     std::shared_ptr<spdlog::logger> defaultLogger;
     std::shared_ptr<spdlog::logger> namedLogger;
     std::shared_ptr<spdlog::logger> miterLogger;
@@ -3947,6 +3965,7 @@ int runKeplerFormal(int argc, char** argv, RunResult& result,
       Config::setReportSkippedPOs(reportSkippedPOs);
       Config::setSecLatchAbstraction(latchAbstraction);
       Config::setSecDataLatchModel(dataLatchModel);
+      Config::setIgnoreUnconnectedPorts(ignoreUnconnectedPorts);
       const auto restoreNamedLogger = [](
                                           const char* name,
                                           const std::shared_ptr<spdlog::logger>&
@@ -3968,6 +3987,7 @@ int runKeplerFormal(int argc, char** argv, RunResult& result,
       previousReportSkippedPOs,
       previousLatchAbstraction,
       previousDataLatchModel,
+      previousIgnoreUnconnectedPorts,
       previousDefaultLogger,
       previousNamedLogger,
       previousMiterLogger,
@@ -3977,6 +3997,7 @@ int runKeplerFormal(int argc, char** argv, RunResult& result,
   Config::setReportSkippedPOs(false);
   Config::setSecLatchAbstraction(true);
   Config::setSecDataLatchModel(true);
+  Config::setIgnoreUnconnectedPorts(false);
   const int rc = runKeplerFormalWorkflow(argc, argv, result, primitiveLoader);
   result.exitCode = rc;
   if (rc != EXIT_SUCCESS && result.status == RunStatus::Error &&

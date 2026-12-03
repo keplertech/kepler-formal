@@ -7182,6 +7182,80 @@ TEST_F(KeplerFormalCliTests, LecBoundaryCheckEnabledByDefault) {
   std::filesystem::remove_all(fixture.tmpDir);
 }
 
+TEST_F(KeplerFormalCliTests, IgnoreUnconnectedPortsLeavesDanglingTopPortsOut) {
+  // Design 2 adds two top-level ports that connect to nothing.
+  const auto fixture = createDesignFixture(
+      "v",
+      "module top(input a, output y);\n"
+      "  assign y = a;\n"
+      "endmodule\n",
+      "module top(a, y, VDD, VSS);\n"
+      "  input a;\n"
+      "  output y;\n"
+      "  input VDD;\n"
+      "  inout VSS;\n"
+      "  assign y = a;\n"
+      "endmodule\n");
+  const std::string design0 = fixture.design0Path.string();
+  const std::string design1 = fixture.design1Path.string();
+
+  // Off by default: the ports of both designs must match by name.
+  EXPECT_EQ(runWithArgs({"kepler-formal", "-verilog", design0, design1}),
+            EXIT_FAILURE);
+  EXPECT_EQ(runWithArgs({"kepler-formal", "-v", "sec", "-verilog", design0,
+                         design1, "--ignore-unconnected-ports", "false"}),
+            EXIT_FAILURE);
+
+  // On: accepted before and after the input format, in LEC and SEC.
+  EXPECT_EQ(runWithArgs({"kepler-formal", "--ignore-unconnected-ports", "true",
+                         "-verilog", design0, design1}),
+            EXIT_SUCCESS);
+  EXPECT_EQ(runWithArgs({"kepler-formal", "-v", "sec", "-verilog", design0,
+                         design1, "--ignore-unconnected-ports", "1"}),
+            kSecProvedExitCode);
+
+  // The YAML key does the same, and the ignored ports are logged.
+  const auto logPath = fixture.tmpDir / "ignored_ports.log";
+  const auto cfgPath = writeTempConfig(
+      "format: verilog\n"
+      "verification: sec\n"
+      "ignore_unconnected_ports: true\n"
+      "input_paths:\n"
+      "  - " + design0 + "\n"
+      "  - " + design1 + "\n"
+      "log_file: " + logPath.string() + "\n");
+  EXPECT_EQ(runWithConfigFile(cfgPath), kSecProvedExitCode);
+  EXPECT_NE(readFileContents(logPath).find(
+                "Ignoring unconnected top-level ports: VDD, VSS"),
+            std::string::npos);
+
+  // A port that drives logic is never ignored.
+  const auto usedPortPath = fixture.tmpDir / "used_port.v";
+  std::ofstream(usedPortPath)
+      << "module top(input a, input b, output y, output w);\n"
+         "  assign y = a;\n"
+         "  assign w = b;\n"
+         "endmodule\n";
+  for (const auto* mode : {"lec", "sec"}) {
+    EXPECT_EQ(runWithArgs({"kepler-formal", "-v", mode,
+                           "--ignore-unconnected-ports", "true", "-verilog",
+                           design0, usedPortPath.string()}),
+              EXIT_FAILURE)
+        << mode;
+  }
+
+  // A missing or malformed value is rejected.
+  EXPECT_EQ(runWithArgs({"kepler-formal", "-verilog", design0, design1,
+                         "--ignore-unconnected-ports"}),
+            EXIT_FAILURE);
+  EXPECT_EQ(runWithArgs({"kepler-formal", "--ignore-unconnected-ports", "maybe",
+                         "-verilog", design0, design1}),
+            EXIT_FAILURE);
+
+  std::filesystem::remove(cfgPath);
+  std::filesystem::remove_all(fixture.tmpDir);
+}
+
 TEST_F(KeplerFormalCliTests, CliMissingVerificationBeforeFormatFails) {
   EXPECT_EQ(runWithArgs({"kepler-formal", "-v"}), EXIT_FAILURE);
 }

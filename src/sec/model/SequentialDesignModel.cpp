@@ -2627,6 +2627,9 @@ void collectTopInterfaceTerms(ExtractContext& ctx, SequentialDesignModel& model)
       ctx.topInputKeys.insert(key);
       continue;
     }
+    if (BuildPrimaryOutputClauses::isIgnoredUnconnectedTopPort(termID)) {
+      continue;
+    }
     ctx.topOutputKeys.insert(key);
     ctx.topOutputKeyByTerm.emplace(termID, key);
     ctx.allObservedOutputs.insert(key);
