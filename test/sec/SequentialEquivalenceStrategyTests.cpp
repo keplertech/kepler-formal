@@ -56,6 +56,7 @@
 #include "kinduction/InductionStepSolver.h"
 #include "model/SecNetlistChecks.h"
 #include "model/SequentialDesignModel.h"
+#include "model/StatefulCellDecomposition.h"
 #include "proof/TransitionExprResolver.h"
 #include "BuildPrimaryOutputClauses.h"
 #include "Tree2BoolExpr.h"
@@ -4799,6 +4800,69 @@ SNLDesign* createClockGateLatchDffTop(
   return top;
 }
 
+// Integrated clock gate primitive ICG_AND, as a Liberty statetable describes
+// it: a latch open while CK is low samples E, and GCK is CK AND the latched
+// enable, so the output reads both the state and an input.
+SNLDesign* createIntegratedClockGateModel(NLLibrary* library) {
+  using Operator = SNLDesignModeling::BooleanExpression::Operator;
+  auto* model =
+      SNLDesign::create(library, SNLDesign::Type::Primitive, NLName("ICG_AND"));
+  auto* clock =
+      SNLScalarTerm::create(model, SNLTerm::Direction::Input, NLName("CK"));
+  auto* enable =
+      SNLScalarTerm::create(model, SNLTerm::Direction::Input, NLName("E"));
+  auto* gated =
+      SNLScalarTerm::create(model, SNLTerm::Direction::Output, NLName("GCK"));
+  SNLDesignModeling::addInputsToClockArcs({enable}, clock);
+  SNLDesignModeling::addClockToOutputsArcs(clock, {gated});
+  SNLDesignModeling::addCombinatorialArcs({clock}, {gated});
+  SNLDesignModeling::SequentialModel sequentialModel;
+  sequentialModel.kind = SNLDesignModeling::SequentialModel::Kind::Latch;
+  SNLDesignModeling::BooleanExpression open;
+  open.root = open.addOperation(Operator::Not, {open.addTerm(clock)});
+  sequentialModel.clockedOn = open;
+  SNLDesignModeling::SequentialState state;
+  state.nextState = makeSequentialTermExpression(enable);
+  sequentialModel.states.push_back(std::move(state));
+  SNLDesignModeling::BooleanExpression output;
+  output.root = output.addOperation(
+      Operator::And, {output.addTerm(clock), output.addState(0)});
+  sequentialModel.outputs.push_back({gated, output});
+  SNLDesignModeling::setSequentialModel(model, sequentialModel);
+  return model;
+}
+
+// A flop clocked by an integrated clock gate on `clk` with enable `en`, or by
+// `clk` itself when `ungated`.
+SNLDesign* createIntegratedClockGateTop(
+    NLLibrary* library, const std::string& name, SNLDesign* gateModel,
+    bool ungated = false) {
+  auto* top =
+      SNLDesign::create(library, SNLDesign::Type::Standard, NLName(name));
+  auto* netClock = SNLScalarNet::create(top, NLName("net_clk"));
+  auto* netEnable = SNLScalarNet::create(top, NLName("net_en"));
+  auto* netData = SNLScalarNet::create(top, NLName("net_d"));
+  auto* netGated = SNLScalarNet::create(top, NLName("net_gclk"));
+  auto* netQ = SNLScalarNet::create(top, NLName("net_q"));
+  SNLScalarTerm::create(top, SNLTerm::Direction::Input, NLName("clk"))
+      ->setNet(netClock);
+  SNLScalarTerm::create(top, SNLTerm::Direction::Input, NLName("en"))
+      ->setNet(netEnable);
+  SNLScalarTerm::create(top, SNLTerm::Direction::Input, NLName("d"))
+      ->setNet(netData);
+  SNLScalarTerm::create(top, SNLTerm::Direction::Output, NLName("q"))
+      ->setNet(netQ);
+  auto* gate = SNLInstance::create(top, gateModel, NLName("clock_gate"));
+  gate->getInstTerm(gateModel->getScalarTerm(NLName("CK")))->setNet(netClock);
+  gate->getInstTerm(gateModel->getScalarTerm(NLName("E")))->setNet(netEnable);
+  gate->getInstTerm(gateModel->getScalarTerm(NLName("GCK")))->setNet(netGated);
+  auto* ff = SNLInstance::create(top, NLDB0::getDFF(), NLName("ff"));
+  ff->getInstTerm(NLDB0::getDFFClock())->setNet(ungated ? netClock : netGated);
+  ff->getInstTerm(NLDB0::getDFFData())->setNet(netData);
+  ff->getInstTerm(NLDB0::getDFFOutput())->setNet(netQ);
+  return top;
+}
+
 SNLDesign* createClockTreeBufferedDffTop(
     NLLibrary* library,
     const std::string& name,
@@ -5286,6 +5350,60 @@ TEST_F(SequentialEquivalenceStrategyTests,
   const auto result = strategy.run(4);
   EXPECT_EQ(result.status, SequentialEquivalenceStatus::Unsupported);
   EXPECT_EQ(result.coveredOutputs, 0u);
+}
+
+TEST_F(SequentialEquivalenceStrategyTests,
+       IntegratedClockGateMatchesLatchAndGate) {
+  NLUniverse::create();
+  auto* db = NLDB::create(NLUniverse::get());
+  auto* library = NLLibrary::create(db, NLName("LIB"));
+  auto* primitives =
+      NLLibrary::create(db, NLLibrary::Type::Primitives, NLName("PRIMS"));
+  auto* gateModel = createIntegratedClockGateModel(primitives);
+  auto* latchModel = createLatchModel(primitives, "DLATCH_LOW", true);
+  auto* and2Model = createAnd2Model(primitives);
+  EXPECT_TRUE(StatefulCellDecomposition::needsDecomposition(gateModel));
+  EXPECT_FALSE(StatefulCellDecomposition::needsDecomposition(latchModel));
+  EXPECT_FALSE(StatefulCellDecomposition::needsDecomposition(and2Model));
+  auto* top0 = createIntegratedClockGateTop(library, "top0", gateModel);
+  auto* top1 = createClockGateTop(library, "top1", latchModel, and2Model);
+  const size_t libraryCount = db->getLibraries().size();
+
+  // As with the separate latch and AND, the latch is a wire when the flop
+  // samples and only the flop remains as state.
+  const auto model0 = SequentialDesignModel::extract(top0, {}, 0);
+  EXPECT_EQ(model0.stateBits.size(), 1u);
+  EXPECT_TRUE(model0.connectivitySkipInfoByKey.empty());
+  // The split only lasts for the extraction.
+  EXPECT_EQ(gateModel,
+            top0->getInstance(NLName("clock_gate"))->getModel());
+  EXPECT_EQ(libraryCount, db->getLibraries().size());
+
+  SequentialEquivalenceStrategy strategy(
+      top0, top1, KEPLER_FORMAL::Config::SolverType::KISSAT, SecEngine::Pdr,
+      SecEncoding::DualRailSteady);
+  const auto result = strategy.run(4);
+  EXPECT_EQ(result.status, SequentialEquivalenceStatus::Equivalent);
+  EXPECT_EQ(result.coveredOutputs, 1u);
+}
+
+TEST_F(SequentialEquivalenceStrategyTests,
+       IntegratedClockGateDiffersFromUngatedFlop) {
+  NLUniverse::create();
+  auto* db = NLDB::create(NLUniverse::get());
+  auto* library = NLLibrary::create(db, NLName("LIB"));
+  auto* primitives =
+      NLLibrary::create(db, NLLibrary::Type::Primitives, NLName("PRIMS"));
+  auto* gateModel = createIntegratedClockGateModel(primitives);
+  auto* top0 = createIntegratedClockGateTop(library, "top0", gateModel);
+  auto* top1 = createIntegratedClockGateTop(
+      library, "top1", gateModel, /*ungated=*/true);
+
+  SequentialEquivalenceStrategy strategy(
+      top0, top1, KEPLER_FORMAL::Config::SolverType::KISSAT, SecEngine::Pdr,
+      SecEncoding::DualRailSteady);
+  const auto result = strategy.run(4);
+  EXPECT_EQ(result.status, SequentialEquivalenceStatus::Different);
 }
 
 TEST_F(SequentialEquivalenceStrategyTests,

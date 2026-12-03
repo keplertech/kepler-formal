@@ -42,6 +42,7 @@
 #include "../../clauses/Tree2BoolExpr.h"
 #include "common/BoolExprUtils.h"
 #include "model/SecNetlistChecks.h"
+#include "model/StatefulCellDecomposition.h"
 #include "../../strategies/miter/BuildPrimaryOutputClauses.h"
 
 namespace KEPLER_FORMAL::SEC {
@@ -5746,6 +5747,11 @@ SequentialDesignModel SequentialDesignModel::extract(
   if (universe == nullptr) {
     throw std::runtime_error("SequentialDesignModel::extract: NLUniverse not created");
   }
+
+  // Split cells whose outputs read both state and inputs into storage and
+  // output logic for the duration of the extraction. Declared before the
+  // model so the netlist is restored after the DNL is gone.
+  const StatefulCellDecomposition decomposition(top);
 
   SequentialDesignModel model;
   ExtractContext ctx{
