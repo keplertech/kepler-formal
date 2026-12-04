@@ -1,3 +1,6 @@
+# Copyright 2026 keplertech.io
+# SPDX-License-Identifier: Apache-2.0
+
 """One-shot execution and verdict parsing for kepler-formal."""
 
 from __future__ import annotations

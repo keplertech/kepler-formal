@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # Copyright 2026 keplertech.io
-# SPDX-License-Identifier: GPL-3.0-only
+# SPDX-License-Identifier: Apache-2.0
 
 """Build a local NajaEDA provider for CI, and repair consumers without copying it.
 
