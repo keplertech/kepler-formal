@@ -254,6 +254,8 @@ struct KInductionProblem {
   // the normal reset-bootstrap prefix so reset controls are driven exactly as
   // they are in the binary SEC flow.
   bool usesDualRailStateEncoding = false;
+  // Explicit report recovery expands the solved cone to every observed output.
+  bool captureAllOutputValues = false;
   // The second dual-rail SEC round proves strict equality of both rails. Its
   // recursive output splits use path-local incremental PDR solver contexts.
   bool usesStrictDualRailEqualityProperty = false;

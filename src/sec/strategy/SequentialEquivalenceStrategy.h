@@ -12,6 +12,7 @@
 #include "../../config/Config.h"
 #include "../../utils/DesignBoundary.h"
 #include "export/Btor2ExportOptions.h"
+#include "kinduction/KInductionEngine.h"
 #include "proof/InternalRelations.h"
 
 namespace naja::NL {
@@ -112,6 +113,7 @@ struct SequentialEquivalenceResult {  // LCOV_EXCL_LINE
   std::vector<std::string> opaqueCellSkippedOutputs;
   std::vector<ExtractedBoundaryReportEntry> extractedBoundaryReports;
   SequentialEquivalenceResetReport resetReport;
+  std::optional<KInductionResult::CounterexampleWitness> witness;
 
   double outputCoveragePercent() const {
     if (totalOutputs == 0) {
@@ -141,6 +143,9 @@ class SequentialEquivalenceStrategy {
       Btor2ExportOptions exportOptions = {});
 
   SequentialEquivalenceResult run(size_t maxK) const;
+  void setCompleteCounterexample(bool enabled) {
+    completeCounterexample_ = enabled;
+  }
   void setBoundaryPairs(const BoundaryPairs& pairs) { boundaryPairs_ = pairs; }
   void setInternalRelationOptions(InternalRelationOptions options) {
     internalRelationOptions_ = options;
@@ -159,6 +164,7 @@ class SequentialEquivalenceStrategy {
   SecResetSpec resetSpec_;
   Btor2ExportOptions exportOptions_;
   BoundaryPairs boundaryPairs_;
+  bool completeCounterexample_ = false;
   InternalRelationOptions internalRelationOptions_;
 };
 

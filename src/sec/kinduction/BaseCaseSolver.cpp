@@ -567,6 +567,23 @@ BaseCaseCoi buildBaseCaseCoi(const KInductionProblem& problem,
     solverSymbols.insert(symbol);
   }
 
+  if (problem.captureAllOutputValues) {
+    const auto includeOutput = [&](BoolExpr* expr) {
+      addFormulaSupport(expr, solverSymbols);
+      for (size_t frame = firstBadFrame; frame <= internalK; ++frame) {
+        addFormulaStateSupport(expr, stateSymbols, requiredStates[frame]);
+      }
+    };
+    for (auto* expr : problem.observedOutputExprs0) includeOutput(expr);
+    for (auto* expr : problem.observedOutputExprs1) includeOutput(expr);
+    for (const auto* outputs : {&problem.dualRailObservedOutputs0,
+                                &problem.dualRailObservedOutputs1}) {
+      for (const auto& output : *outputs) {
+        includeOutput(output.mayBeOne);
+        includeOutput(output.mayBeZero);
+      }
+    }
+  }
   addFormulaSupport(problem.bad, solverSymbols);
   for (size_t frame = firstBadFrame; frame <= internalK; ++frame) {
     addFormulaStateSupport(problem.bad, stateSymbols, requiredStates[frame]);
@@ -1320,21 +1337,22 @@ std::vector<KInductionResult::FrameInputAssignments> buildInputTrace(
     frameAssignments.frame = frame - frameOffset;
     frameAssignments.assignments.reserve(problem.inputSymbols.size());
     for (size_t i = 0; i < problem.inputSymbols.size(); ++i) {
-      // COI-reduced proof obligations intentionally do not allocate SAT
-      // literals for environment inputs that cannot affect the checked output.
-      // A counterexample witness only needs assignments for inputs present in
-      // the solved cone.
-      if (!variables.hasSymbol(problem.inputSymbols[i])) {
-        continue;
+      // Inputs outside the cone are free: complete them with zero for replay.
+      // Keep explicitly driven reset controls even if this output ignores them.
+      bool value = false;
+      if (variables.hasSymbol(problem.inputSymbols[i])) {
+        value = solver.getLiteralValue(
+            variables.getLiteral(problem.inputSymbols[i], frame));
+      } else if (frame < resetBootstrapFrames(problem)) {
+        for (const auto& [symbol, active] : problem.resetBootstrapInputs) {
+          if (symbol == problem.inputSymbols[i]) value = active;
+        }
       }
       const std::string inputName =
           i < problem.environmentInputNames.size()
               ? problem.environmentInputNames[i]
               : "input_" + std::to_string(problem.inputSymbols[i]);
-      frameAssignments.assignments.push_back(
-          {inputName,
-           solver.getLiteralValue(
-               variables.getLiteral(problem.inputSymbols[i], frame))});
+      frameAssignments.assignments.push_back({inputName, value});
     }
     trace.push_back(std::move(frameAssignments));
   }
@@ -1348,19 +1366,46 @@ std::vector<KInductionResult::SignalMismatch> collectObservedOutputMismatches(
     size_t frame) {
   std::vector<KInductionResult::SignalMismatch> mismatches;
   for (size_t i = 0; i < problem.observedOutputExprs0.size(); ++i) {
-    // LCOV_EXCL_START
-    if (!formulaSupportCoveredByVariables(variables, problem.observedOutputExprs0[i]) ||
-    // LCOV_EXCL_STOP
-        !formulaSupportCoveredByVariables(variables, problem.observedOutputExprs1[i])) {
-      continue;  // LCOV_EXCL_LINE
+    BoolExpr* output0 = problem.observedOutputExprs0[i];
+    BoolExpr* output1 = problem.observedOutputExprs1[i];
+    if (problem.usesDualRailStateEncoding) {
+      // The proof compares guarded equality with true. Those are predicates,
+      // not the two designs' values; decode the original output rails instead.
+      if (i >= problem.dualRailObservedOutputs0.size() ||
+          i >= problem.dualRailObservedOutputs1.size()) {
+        continue;
+      }
+      output0 = problem.dualRailObservedOutputs0[i].mayBeOne;
+      output1 = problem.dualRailObservedOutputs1[i].mayBeOne;
+    }
+    if (!formulaSupportCoveredByVariables(variables, output0) ||
+        !formulaSupportCoveredByVariables(variables, output1)) {
+      continue;
     }
     std::unordered_map<size_t, bool> environment;
-    addFormulaValuesToEnvironment(
-        solver, variables, problem.observedOutputExprs0[i], frame, environment);
-    addFormulaValuesToEnvironment(
-        solver, variables, problem.observedOutputExprs1[i], frame, environment);
-    const bool value0 = problem.observedOutputExprs0[i]->evaluate(environment);
-    const bool value1 = problem.observedOutputExprs1[i]->evaluate(environment);
+    addFormulaValuesToEnvironment(solver, variables, output0, frame,
+                                  environment);
+    addFormulaValuesToEnvironment(solver, variables, output1, frame,
+                                  environment);
+    if (problem.usesDualRailStateEncoding) {
+      bool defined = true;
+      for (const auto& rails : {problem.dualRailObservedOutputs0[i],
+                                problem.dualRailObservedOutputs1[i]}) {
+        if (!formulaSupportCoveredByVariables(variables, rails.mayBeZero)) {
+          defined = false;
+          break;
+        }
+        addFormulaValuesToEnvironment(solver, variables, rails.mayBeZero, frame,
+                                      environment);
+        defined &= rails.mayBeOne->evaluate(environment) !=
+                   rails.mayBeZero->evaluate(environment);
+      }
+      if (!defined) {
+        continue;
+      }
+    }
+    const bool value0 = output0->evaluate(environment);
+    const bool value1 = output1->evaluate(environment);
     if (value0 != value1) {
       const std::string outputName =
           i < problem.observedOutputNames.size()
@@ -1386,6 +1431,10 @@ KInductionResult::CounterexampleWitness buildCounterexampleWitness(
   witness.badFrame = internalBadFrame - frameOffset;
   witness.inputTrace = buildInputTrace(
       solver, variables, problem, frameOffset, internalBadFrame, frameOffset);
+  if (frameOffset != 0) {
+    witness.resetInputTrace =
+        buildInputTrace(solver, variables, problem, 0, frameOffset - 1, 0);
+  }
   witness.outputMismatches = collectObservedOutputMismatches(
       solver, variables, problem, internalBadFrame);
   return witness;
@@ -1427,6 +1476,15 @@ KInductionProblem makeSingleObservedOutputProblem(  // LCOV_EXCL_LINE
           : std::vector<std::string>{};  // LCOV_EXCL_LINE
   single.observedOutputExprs0 = {problem.observedOutputExprs0[outputIndex]};  // LCOV_EXCL_LINE
   single.observedOutputExprs1 = {problem.observedOutputExprs1[outputIndex]};  // LCOV_EXCL_LINE
+  if (problem.dualRailObservedOutputs0.size() ==
+          problem.observedOutputExprs0.size() &&
+      problem.dualRailObservedOutputs1.size() ==
+          problem.observedOutputExprs0.size()) {
+    single.dualRailObservedOutputs0 = {
+        problem.dualRailObservedOutputs0[outputIndex]};
+    single.dualRailObservedOutputs1 = {
+        problem.dualRailObservedOutputs1[outputIndex]};
+  }
 
   BoolExpr* outputBad = BoolExpr::simplify(  // LCOV_EXCL_LINE
       BoolExpr::Xor(  // LCOV_EXCL_LINE
@@ -2300,6 +2358,16 @@ findResetFrontierMismatch(const KInductionProblem& problem,
       problem, solverType, 0, 0, /*localizeMultiOutputFrontier=*/false,
       BaseCaseSolverProfile::SecConeProof, nullptr,
       /*assumeResetFrontierProperty=*/false);
+}
+
+std::optional<KInductionResult::CounterexampleWitness>
+findFullCounterexampleWitness(const KInductionProblem& problem,
+                              KEPLER_FORMAL::Config::SolverType solverType,
+                              size_t bound) {
+  KInductionProblem full = problem;
+  full.captureAllOutputValues = true;
+  return findBaseCounterexampleImpl(full, solverType, bound, std::nullopt,
+                                    false);
 }
 
 std::optional<KInductionResult::CounterexampleWitness> findBaseCounterexample(
