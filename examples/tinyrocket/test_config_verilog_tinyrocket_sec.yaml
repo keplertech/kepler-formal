@@ -1,3 +1,5 @@
+# Copyright 2024-2026 keplertech.io
+# SPDX-License-Identifier: Apache-2.0
 # tinyrocket_sec_config.yaml
 format: verilog
 verification: sec

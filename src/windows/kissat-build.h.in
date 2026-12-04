@@ -1,5 +1,5 @@
 /* Copyright 2024-2026 keplertech.io
- * SPDX-License-Identifier: GPL-3.0-only */
+ * SPDX-License-Identifier: Apache-2.0 */
 #define VERSION "@KEPLER_KISSAT_VERSION@"
 #define COMPILER "@CMAKE_C_COMPILER_ID@ @CMAKE_C_COMPILER_VERSION@"
 #define ID "unknown"

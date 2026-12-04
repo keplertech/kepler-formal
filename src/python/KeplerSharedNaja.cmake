@@ -1,5 +1,5 @@
 # Copyright 2026 keplertech.io
-# SPDX-License-Identifier: GPL-3.0-only
+# SPDX-License-Identifier: Apache-2.0
 
 # A Python build links the NajaEDA runtime installed in the build interpreter
 # instead of compiling the vendored Naja. The default provider is a wheel built
