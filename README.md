@@ -197,6 +197,7 @@ build/src/bin/kepler-formal -v sec \
 | `--dump-btor2 <file>` | Export the prepared SEC equivalence problem as BTOR2 before solving. |
 | `--dump-only` | Stop after BTOR2 export without a proof verdict; requires `--dump-btor2`. |
 | `--allow-boundary-mismatch` | Allow LEC to continue when top-level inputs or sequential-element outputs do not match by name. By default, such a mismatch stops the run before SAT solving. |
+| `--ignore-unconnected-ports <true\|false>` | Leave top-level input and inout ports that connect to nothing out of the compared ports, in LEC and SEC, for example the supply ports of a power-aware netlist. Defaults to `false`. |
 | `-verilog` | Parse both designs as Verilog. |
 | `-naja_if` | Parse both designs as Naja IF. |
 | `-systemverilog`, `-sv` | Parse both designs as SystemVerilog. Requires SEC. |
@@ -236,6 +237,7 @@ build/src/bin/kepler-formal --config <file.yaml>
 | `btor2_export_path` | string | BTOR2 destination; defaults to `miter.btor2` when enabled. Requires `btor2_export: true`. |
 | `dump_only` | bool | Stop after export without solving. Defaults to `false`; requires `btor2_export: true`. |
 | `allow-boundary-mismatch` | bool | Allow an LEC boundary mismatch. Defaults to `false`; ignored for SEC. |
+| `ignore_unconnected_ports` | bool | Defaults to `false`. Same as `--ignore-unconnected-ports`. |
 | `input_paths` | list | Required. Either `[design0, design1]` or `[[design0_file...], [design1_file...]]`. The nested form is for multi-file Verilog. |
 | `verilog_design1_top`, `verilog_design2_top` | string | Select the top module for each Verilog design. In `sv2v` mode, only `verilog_design2_top` is valid. |
 | `vhdl_design1_top`, `vhdl_design2_top` | string | Select the top entity for each VHDL design. Only valid with `format: vhdl`. |
