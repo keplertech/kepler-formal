@@ -47,13 +47,3 @@ License: Apache-2.0
 Comment: Copies of keplertech/cfg/rtl_0N.v from
  https://github.com/xtofalex/TR-1um_C4004_Clone2Build at commit e8e387e, and
  one-line mutations of them; see regress/c4004_rtl/README.md.
-
-Files: examples/tinyrocket/NangateOpenCellLibrary_typical.lib
-Copyright: 2004-2011 Nangate Inc.
-License: Apache-2.0
-Comment: Unmodified copy of
- flow/platforms/nangate45/lib/NangateOpenCellLibrary_typical.lib from
- https://github.com/The-OpenROAD-Project/OpenROAD-flow-scripts at commit
- 0a50d3f, which distributes the Nangate Open Cell Library
- (PDKv1.3_v2010_12.Apache.CCL) under Apache-2.0; see
- flow/platforms/nangate45/LICENSE and README.md there.
