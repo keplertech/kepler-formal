@@ -154,29 +154,103 @@ that it may break that assumption.
 
 ## How it works
 
-1. The SystemVerilog frontend is run with `preserveAssertions` and
-   `keepASTLink`. Each assertion becomes one input-only
-   `naja_formal_property` instance. Its `DATA` pins are connected to the
-   signals the assertion reads, and it records the source text and where each
-   signal sits in `DATA`. The frontend builds no logic for the assertion, and
-   the instance drives nothing, so the design is unchanged.
-2. These instances are selected as verification boundaries, which makes the
-   extracted model publish the logic of every `DATA` bit.
-3. `SvaPropertyTranslator` reads the elaborated assertion the frontend kept
-   for the instance. It compiles the clock, the disable condition and every
-   Boolean operand into logic over the `DATA` bits, and writes the temporal
-   structure as a prefix expression, for example
-   `(implies_next (leaf 0) (leaf 1))`. Each `$past` adds history registers.
-4. `PropertyCompiler` turns that expression into a 1-bit violation (or match)
-   signal plus monitor state. A sequence on the left of an implication is
-   matched with one state bit per delay step, shared by all attempts. A
-   sequence on the right is followed step by step; a final delay window fails
-   at its deadline when the operand was false throughout.
-5. The reset sequence and the free initial values are added to the model as
-   ordinary logic, so every state bit has an initial value.
-6. Each assertion and each cover is proved separately by the selected engine,
-   as "this signal is always 1".
-7. The liveness part of an assertion is checked in two published steps, and
+Property checking is built on top of sequential equivalence checking (SEC).
+It uses the same sequential model of the design and the same proof engines.
+What it adds is one monitor per property.
+
+The steps below follow one example: a register `gnt` that takes the value of
+the input `req` at every clock edge, and one assertion on it.
+
+```systemverilog
+always_ff @(posedge clk) begin
+  if (rst) gnt <= 1'b0;
+  else     gnt <= req;
+end
+
+a_grant: assert property (@(posedge clk) disable iff (rst) req |=> gnt);
+```
+
+1. **The frontend keeps each property as a marker.** It builds logic for the
+   design only. A property becomes a box with inputs and no outputs. The
+   inputs are wired to the signals the property reads, and the box records
+   the source text of the property and which wire carries which signal. It
+   drives nothing, so the design is unchanged.
+
+   In the example, there is one marker with four wires: `clk`, `rst`, `req`
+   and `gnt`.
+
+2. **Kepler Formal collects the markers.** It finds every marker in the
+   design hierarchy. Each one is a property to check, and its wires are
+   signals that the model must give a value to. The meaning of the
+   properties is not looked at yet.
+
+3. **It builds the sequential model of the design.** This is the model of
+   SEC, built in the same way: the registers of the design and, for each
+   one, the logic that gives its next value. It is built once, for the whole
+   design, and shared by all the properties. The only addition for property
+   checking: the model also gives the value of every marker wire.
+
+   In the example, the model has one register, `gnt`. Its next value is
+   `req`, or 0 while `rst` is 1.
+
+4. **It adds the reset and the start state.** With the reset flags, the
+   reset inputs are held active for the given number of steps and inactive
+   afterwards. A register with no initial value starts from an arbitrary
+   value. Without reset flags there is no reset phase: a reset input is an
+   input like any other, and the properties are checked from every possible
+   state. The reset sequence and the arbitrary start values are added to the
+   model as ordinary logic, so every register has an initial value.
+
+   In the example, with one reset step, `rst` is 1 in the first step and 0
+   afterwards. `gnt` starts at 0 or at 1, and the reset step sets it to 0.
+
+5. **It works out what each property means.** It goes back to the property
+   that the frontend kept for the marker and splits it into four parts: the
+   clock, the disable condition, the Boolean conditions that the property
+   tests, and the rule in time that links these conditions. The first three
+   become logic over the marker wires. The rule is kept as a small
+   expression.
+
+   In the example, the clock is `clk`, the disable condition is `rst`, and
+   the conditions are `req` and `gnt`. The rule is
+   `(implies_next (leaf 0) (leaf 1))`: when condition 0 holds, condition 1
+   must hold at the next step.
+
+6. **It turns each property into a monitor.** A monitor is a small circuit
+   added on top of the sequential model. It watches the conditions, keeps in
+   registers of its own what it must remember, and has one output: 1 in a
+   step where the assertion is violated, or where the cover is matched. A
+   sequence on the left of an implication is matched with one register per
+   delay step, shared by all attempts. A sequence on the right is followed
+   step by step; a final delay window fails at its deadline when the operand
+   was false throughout. Each `$past` adds history registers.
+
+   In the example, the monitor has one register, which remembers that `req`
+   was 1 at the previous step. Its output is 1 when this register is 1 and
+   `gnt` is 0.
+
+7. **It proves each property with the engines of SEC.** For an assertion,
+   the claim is "the output of the monitor is never 1". It is given to the
+   selected engine as an equivalence question between two models: the design
+   with its monitor, whose output is "no violation", and a model whose
+   output is the constant 1. If the two outputs are always equal, the
+   assertion is proved. If not, the counterexample of the engine is the
+   failure trace. For a cover, a counterexample is a trace that reaches the
+   cover, and a proof means that the cover is unreachable.
+
+   Properties are proved one at a time. The design model is shared; each
+   assertion and each cover adds its own monitor to a copy of it, and gets
+   its own proof and its own result. The monitors of the assumptions are
+   part of every proof: a trace must keep every assumption up to the step
+   where it violates the assertion or reaches the cover. Only the logic that
+   can influence a monitor matters for its proof: the rest of the design is
+   in the model, but the engine can leave it out.
+
+   In the example, the output of the monitor can never be 1, so `a_grant` is
+   proved. With `req |=> !gnt` instead, the engine returns a trace where
+   `req` is 1 in one step, and the assertion fails in the next step.
+
+8. The liveness part of an assertion is checked in two published steps, and
    then proved by the same engine:
    - The claim "the assumed obligations imply the asserted ones" is negated
      and turned into a tableau, as in E. Clarke, O. Grumberg and K. Hamaguchi,
