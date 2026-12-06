@@ -1,5 +1,5 @@
 # Copyright 2024-2026 keplertech.io
-# SPDX-License-Identifier: GPL-3.0-only
+# SPDX-License-Identifier: Apache-2.0
 
 # Run at build time so switching commits also refreshes an existing build.
 if(NOT DEFINED KEPLER_GIT_HASH OR KEPLER_GIT_HASH STREQUAL "")

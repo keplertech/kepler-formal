@@ -1,5 +1,5 @@
 # Copyright 2026 keplertech.io
-# SPDX-License-Identifier: GPL-3.0-only
+# SPDX-License-Identifier: Apache-2.0
 
 from __future__ import annotations
 
@@ -30,7 +30,7 @@ endforeach()
 """
 
 
-def _make_provider(site: Path, version: str = "0.7.33", git_hash: str = "abc1234") -> Path:
+def _make_provider(site: Path, version: str = "0.8.4", git_hash: str = "abc1234") -> Path:
     """Create an importable fake NajaEDA development wheel installed in ``site``."""
     package = site / "najaeda"
     (package / "sdk/include/naja/core").mkdir(parents=True)

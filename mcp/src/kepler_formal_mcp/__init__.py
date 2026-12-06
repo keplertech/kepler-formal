@@ -1,3 +1,6 @@
+# Copyright 2026 keplertech.io
+# SPDX-License-Identifier: Apache-2.0
+
 """Local MCP integration for the native kepler-formal checker."""
 
 from importlib.metadata import PackageNotFoundError, version
