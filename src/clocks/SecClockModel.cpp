@@ -100,6 +100,19 @@ BoolExpr* specializeClockCarrier(BoolExpr* expr, size_t carrierVarID, bool value
       expr, substituteBoolExprAssignments(expr, assignments, memo));
 }
 
+// A flop on a gated clock is a flop on the root clock with a clock enable
+// (Savoj, Berthelot, Mishchenko, Brayton, IWLS 2012, sec. 3 and fig. 1; Dai,
+// Khoo, Brayton, DAC 2015, sec. 2.2 and fig. 2). The enable is the condition
+// under which a root clock transition reaches the clock pin. With F the pin
+// formula and F(0), F(1) its values for the clock low and high, the pin rises
+// with the clock when !F(0) & F(1) and rises as the clock falls when
+// F(0) & !F(1): the directed Boolean derivatives of F by the clock (Tucker,
+// "A Transition Calculus for Boolean Functions", Virginia Tech, 1974, defs.
+// 2-2.1 and 2-2.2), applied to a gated flop clock in Tapia, "Development of
+// Boolean Calculus and its Applications", NASA CR-163802, 1980. In gate
+// terms, an AND gate gates a clock active on the rising edge and an OR gate
+// one active on the falling edge (Quartus II Handbook, vol. 1, ch. 6, Altera,
+// 2004).
 BoolExpr* makeRisingEnable(BoolExpr* whenClockLow, BoolExpr* whenClockHigh) {
   return BoolExpr::simplify(
       BoolExpr::And(BoolExpr::Not(whenClockLow), whenClockHigh));

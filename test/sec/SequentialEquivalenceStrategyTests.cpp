@@ -3472,6 +3472,157 @@ SNLDesign* createLatchPipelineTop(
   return top;
 }
 
+// What the falling-edge flop of `createFallingEdgeReaderTop` reads: input `d`
+// through a transparent-high latch, `d` itself, or `d` through another
+// falling-edge flop.
+enum class FallingEdgeSource { Latch, Wire, Flop };
+
+// A falling-edge flop, built as a flop behind an inverted clock, reading `d`
+// through `source` on the same clock. `risingReader` adds a positive-edge
+// flop reading the same net.
+SNLDesign* createFallingEdgeReaderTop(
+    NLLibrary* library,
+    const std::string& name,
+    SNLDesign* latchModel,
+    SNLDesign* invModel,
+    FallingEdgeSource source,
+    bool risingReader = false) {
+  auto* top =
+      SNLDesign::create(library, SNLDesign::Type::Standard, NLName(name));
+  auto* topClock =
+      SNLScalarTerm::create(top, SNLTerm::Direction::Input, NLName("clk"));
+  auto* topData =
+      SNLScalarTerm::create(top, SNLTerm::Direction::Input, NLName("d"));
+  auto* topOut =
+      SNLScalarTerm::create(top, SNLTerm::Direction::Output, NLName("q"));
+  auto* netClock = SNLScalarNet::create(top, NLName("net_clk"));
+  auto* netClockLow = SNLScalarNet::create(top, NLName("net_nclk"));
+  auto* netData = SNLScalarNet::create(top, NLName("net_d"));
+  auto* netQ = SNLScalarNet::create(top, NLName("net_q"));
+  topClock->setNet(netClock);
+  topData->setNet(netData);
+  topOut->setNet(netQ);
+  auto* inv = SNLInstance::create(top, invModel, NLName("clk_inv"));
+  inv->getInstTerm(invModel->getScalarTerm(NLName("A")))->setNet(netClock);
+  inv->getInstTerm(invModel->getScalarTerm(NLName("Y")))->setNet(netClockLow);
+  SNLScalarNet* netRead = netData;
+  if (source == FallingEdgeSource::Latch) {
+    netRead = SNLScalarNet::create(top, NLName("net_lq"));
+    auto* latch = SNLInstance::create(top, latchModel, NLName("stage_latch"));
+    latch->getInstTerm(latchModel->getScalarTerm(NLName("G")))->setNet(netClock);
+    latch->getInstTerm(latchModel->getScalarTerm(NLName("D")))->setNet(netData);
+    latch->getInstTerm(latchModel->getScalarTerm(NLName("Q")))->setNet(netRead);
+  } else if (source == FallingEdgeSource::Flop) {
+    netRead = SNLScalarNet::create(top, NLName("net_fq"));
+    auto* stage = SNLInstance::create(top, NLDB0::getDFF(), NLName("stage_ff"));
+    stage->getInstTerm(NLDB0::getDFFClock())->setNet(netClockLow);
+    stage->getInstTerm(NLDB0::getDFFData())->setNet(netData);
+    stage->getInstTerm(NLDB0::getDFFOutput())->setNet(netRead);
+  }
+  auto* ff = SNLInstance::create(top, NLDB0::getDFF(), NLName("ff_neg"));
+  ff->getInstTerm(NLDB0::getDFFClock())->setNet(netClockLow);
+  ff->getInstTerm(NLDB0::getDFFData())->setNet(netRead);
+  ff->getInstTerm(NLDB0::getDFFOutput())->setNet(netQ);
+  if (risingReader) {
+    auto* netPosQ = SNLScalarNet::create(top, NLName("net_qpos"));
+    SNLScalarTerm::create(top, SNLTerm::Direction::Output, NLName("qpos"))
+        ->setNet(netPosQ);
+    auto* posFlop = SNLInstance::create(top, NLDB0::getDFF(), NLName("ff_pos"));
+    posFlop->getInstTerm(NLDB0::getDFFClock())->setNet(netClock);
+    posFlop->getInstTerm(NLDB0::getDFFData())->setNet(netRead);
+    posFlop->getInstTerm(NLDB0::getDFFOutput())->setNet(netPosQ);
+  }
+  return top;
+}
+
+// Two-input OR given by its truth table.
+SNLDesign* createOr2TableModel(NLLibrary* library) {
+  auto* model =
+      SNLDesign::create(library, SNLDesign::Type::Primitive, NLName("OR2_TABLE"));
+  auto* input0 =
+      SNLScalarTerm::create(model, SNLTerm::Direction::Input, NLName("A"));
+  auto* input1 =
+      SNLScalarTerm::create(model, SNLTerm::Direction::Input, NLName("B"));
+  auto* output =
+      SNLScalarTerm::create(model, SNLTerm::Direction::Output, NLName("Y"));
+  SNLDesignModeling::addCombinatorialArcs({input0, input1}, {output});
+  SNLDesignModeling::setTruthTable(
+      model,
+      SNLTruthTable(2, 0b1110, SNLTruthTable::fullDependencies(2)));
+  return model;
+}
+
+// How `createFallingEdgeGateTop` controls its falling-edge flop.
+enum class FallingEdgeGate { GatedClock, ClockEnable, Ungated };
+
+// A falling-edge flop that updates only when `en` is one. `GatedClock` gates
+// its clock the way design handbooks give for a falling-edge clock: an OR
+// gate holds the clock high while disabled, behind a transparent-high latch
+// that keeps the enable steady through the low phase. `ClockEnable` is the
+// same flop on the plain clock, holding its value through a multiplexer.
+// `Ungated` updates in every cycle.
+SNLDesign* createFallingEdgeGateTop(
+    NLLibrary* library,
+    const std::string& name,
+    SNLDesign* latchModel,
+    SNLDesign* invModel,
+    SNLDesign* and2Model,
+    SNLDesign* or2Model,
+    FallingEdgeGate shape) {
+  auto* top =
+      SNLDesign::create(library, SNLDesign::Type::Standard, NLName(name));
+  auto* topClock =
+      SNLScalarTerm::create(top, SNLTerm::Direction::Input, NLName("clk"));
+  auto* topEnable =
+      SNLScalarTerm::create(top, SNLTerm::Direction::Input, NLName("en"));
+  auto* topData =
+      SNLScalarTerm::create(top, SNLTerm::Direction::Input, NLName("d"));
+  auto* topOut =
+      SNLScalarTerm::create(top, SNLTerm::Direction::Output, NLName("q"));
+  auto* netClock = SNLScalarNet::create(top, NLName("net_clk"));
+  auto* netEnable = SNLScalarNet::create(top, NLName("net_en"));
+  auto* netData = SNLScalarNet::create(top, NLName("net_d"));
+  auto* netQ = SNLScalarNet::create(top, NLName("net_q"));
+  topClock->setNet(netClock);
+  topEnable->setNet(netEnable);
+  topData->setNet(netData);
+  topOut->setNet(netQ);
+  size_t gateCount = 0;
+  const auto addGate = [&](SNLDesign* model,
+                           std::initializer_list<SNLScalarNet*> inputs) {
+    const std::string index = std::to_string(gateCount++);
+    auto* output = SNLScalarNet::create(top, NLName("net_g" + index));
+    auto* gate = SNLInstance::create(top, model, NLName("gate" + index));
+    const char* pin = "A";
+    for (auto* input : inputs) {
+      gate->getInstTerm(model->getScalarTerm(NLName(pin)))->setNet(input);
+      pin = "B";
+    }
+    gate->getInstTerm(model->getScalarTerm(NLName("Y")))->setNet(output);
+    return output;
+  };
+  SNLScalarNet* flopClock = netClock;
+  SNLScalarNet* flopData = netData;
+  if (shape == FallingEdgeGate::GatedClock) {
+    auto* netLatch = SNLScalarNet::create(top, NLName("net_lq"));
+    auto* latch = SNLInstance::create(top, latchModel, NLName("enable_latch"));
+    latch->getInstTerm(latchModel->getScalarTerm(NLName("G")))->setNet(netClock);
+    latch->getInstTerm(latchModel->getScalarTerm(NLName("D")))->setNet(netEnable);
+    latch->getInstTerm(latchModel->getScalarTerm(NLName("Q")))->setNet(netLatch);
+    flopClock = addGate(or2Model, {netClock, addGate(invModel, {netLatch})});
+  } else if (shape == FallingEdgeGate::ClockEnable) {
+    flopData = addGate(
+        or2Model,
+        {addGate(and2Model, {netEnable, netData}),
+         addGate(and2Model, {addGate(invModel, {netEnable}), netQ})});
+  }
+  auto* ff = SNLInstance::create(top, NLDB0::getDFF(), NLName("ff_neg"));
+  ff->getInstTerm(NLDB0::getDFFClock())->setNet(addGate(invModel, {flopClock}));
+  ff->getInstTerm(NLDB0::getDFFData())->setNet(flopData);
+  ff->getInstTerm(NLDB0::getDFFOutput())->setNet(netQ);
+  return top;
+}
+
 // A latch whose enable is a registered data signal, not a clock. The data is
 // a flop on `clk`. `Cascade` feeds a second such latch from the first;
 // `Loop` feeds the first latch's data from the second through an AND.
@@ -5433,6 +5584,148 @@ TEST_F(SequentialEquivalenceStrategyTests,
   const auto result = strategy.run(4);
   EXPECT_EQ(result.status, SequentialEquivalenceStatus::Equivalent);
   EXPECT_EQ(result.coveredOutputs, 1u);
+}
+
+TEST_F(SequentialEquivalenceStrategyTests,
+       LatchAbstractionMakesTransparentHighLatchAWireForFallingEdgeReader) {
+  NLUniverse::create();
+  auto* db = NLDB::create(NLUniverse::get());
+  auto* library = NLLibrary::create(db, NLName("LIB"));
+  auto* primitives =
+      NLLibrary::create(db, NLLibrary::Type::Primitives, NLName("PRIMS"));
+  auto* latchModel = createLatchModel(primitives, "DLATCH_HIGH", false);
+  auto* invModel = createInvModel(primitives);
+  auto* top0 = createFallingEdgeReaderTop(library, "top0", latchModel, invModel,
+                                          FallingEdgeSource::Latch);
+  auto* top1 = createFallingEdgeReaderTop(library, "top1", latchModel, invModel,
+                                          FallingEdgeSource::Wire);
+
+  // The flop samples as the latch closes, when the latch still passes its
+  // data input: only the flop remains as state and it reads `d` directly.
+  const auto model0 = SequentialDesignModel::extract(top0, {}, 0);
+  EXPECT_EQ(model0.stateBits.size(), 1u);
+  EXPECT_TRUE(model0.connectivitySkipInfoByKey.empty());
+
+  SequentialEquivalenceStrategy strategy(
+      top0, top1, KEPLER_FORMAL::Config::SolverType::KISSAT, SecEngine::Pdr,
+      SecEncoding::DualRailSteady);
+  const auto result = strategy.run(4);
+  EXPECT_EQ(result.status, SequentialEquivalenceStatus::Equivalent);
+  EXPECT_EQ(result.coveredOutputs, 1u);
+}
+
+TEST_F(SequentialEquivalenceStrategyTests,
+       LatchAbstractionFallingEdgeReaderDoesNotSeeHeldLatchValue) {
+  NLUniverse::create();
+  auto* db = NLDB::create(NLUniverse::get());
+  auto* library = NLLibrary::create(db, NLName("LIB"));
+  auto* primitives =
+      NLLibrary::create(db, NLLibrary::Type::Primitives, NLName("PRIMS"));
+  auto* latchModel = createLatchModel(primitives, "DLATCH_HIGH", false);
+  auto* invModel = createInvModel(primitives);
+  auto* top0 = createFallingEdgeReaderTop(library, "top0", latchModel, invModel,
+                                          FallingEdgeSource::Latch);
+  auto* top1 = createFallingEdgeReaderTop(library, "top1", latchModel, invModel,
+                                          FallingEdgeSource::Flop);
+
+  // A latch held for the reader would delay `d` by a cycle, as the flop in
+  // its place does.
+  SequentialEquivalenceStrategy strategy(
+      top0, top1, KEPLER_FORMAL::Config::SolverType::KISSAT, SecEngine::Pdr,
+      SecEncoding::DualRailSteady);
+  const auto result = strategy.run(4);
+  EXPECT_EQ(result.status, SequentialEquivalenceStatus::Different);
+}
+
+TEST_F(SequentialEquivalenceStrategyTests,
+       LatchAbstractionLeavesLatchReadOnBothEdgesUnsupported) {
+  NLUniverse::create();
+  auto* db = NLDB::create(NLUniverse::get());
+  auto* library = NLLibrary::create(db, NLName("LIB"));
+  auto* primitives =
+      NLLibrary::create(db, NLLibrary::Type::Primitives, NLName("PRIMS"));
+  auto* latchModel = createLatchModel(primitives, "DLATCH_HIGH", false);
+  auto* invModel = createInvModel(primitives);
+  auto* top0 = createFallingEdgeReaderTop(library, "top0", latchModel, invModel,
+                                          FallingEdgeSource::Latch,
+                                          /*risingReader=*/true);
+  auto* top1 = createFallingEdgeReaderTop(library, "top1", latchModel, invModel,
+                                          FallingEdgeSource::Latch,
+                                          /*risingReader=*/true);
+
+  // The rising-edge flop sees the held value and the falling-edge flop the
+  // data input: no single replacement serves both, so both cones are skipped.
+  const auto model0 = SequentialDesignModel::extract(top0, {}, 0);
+  bool readOnBothEdges = false;
+  for (const auto& [key, info] : model0.connectivitySkipInfoByKey) {
+    readOnBothEdges = readOnBothEdges ||
+        info.detail.find("read on both clock edges") != std::string::npos;
+  }
+  EXPECT_TRUE(readOnBothEdges);
+
+  SequentialEquivalenceStrategy strategy(
+      top0, top1, KEPLER_FORMAL::Config::SolverType::KISSAT, SecEngine::Pdr,
+      SecEncoding::DualRailSteady);
+  const auto result = strategy.run(4);
+  EXPECT_EQ(result.status, SequentialEquivalenceStatus::Unsupported);
+  EXPECT_EQ(result.coveredOutputs, 0u);
+}
+
+TEST_F(SequentialEquivalenceStrategyTests,
+       GatedFallingEdgeClockMatchesClockEnable) {
+  NLUniverse::create();
+  auto* db = NLDB::create(NLUniverse::get());
+  auto* library = NLLibrary::create(db, NLName("LIB"));
+  auto* primitives =
+      NLLibrary::create(db, NLLibrary::Type::Primitives, NLName("PRIMS"));
+  auto* latchModel = createLatchModel(primitives, "DLATCH_HIGH", false);
+  auto* invModel = createInvModel(primitives);
+  auto* and2Model = createAnd2Model(primitives);
+  auto* or2Model = createOr2TableModel(primitives);
+  auto* top0 = createFallingEdgeGateTop(library, "top0", latchModel, invModel,
+                                        and2Model, or2Model,
+                                        FallingEdgeGate::GatedClock);
+  auto* top1 = createFallingEdgeGateTop(library, "top1", latchModel, invModel,
+                                        and2Model, or2Model,
+                                        FallingEdgeGate::ClockEnable);
+
+  // The flop is the latch's only reader and samples as it closes: the latch
+  // is a wire and the flop's clock enable is the latch data input.
+  const auto model0 = SequentialDesignModel::extract(top0, {}, 0);
+  EXPECT_EQ(model0.stateBits.size(), 1u);
+  EXPECT_TRUE(model0.connectivitySkipInfoByKey.empty());
+
+  SequentialEquivalenceStrategy strategy(
+      top0, top1, KEPLER_FORMAL::Config::SolverType::KISSAT, SecEngine::Pdr,
+      SecEncoding::DualRailSteady);
+  const auto result = strategy.run(4);
+  EXPECT_EQ(result.status, SequentialEquivalenceStatus::Equivalent);
+  EXPECT_EQ(result.coveredOutputs, 1u);
+}
+
+TEST_F(SequentialEquivalenceStrategyTests,
+       GatedFallingEdgeClockDiffersFromUngatedFlop) {
+  NLUniverse::create();
+  auto* db = NLDB::create(NLUniverse::get());
+  auto* library = NLLibrary::create(db, NLName("LIB"));
+  auto* primitives =
+      NLLibrary::create(db, NLLibrary::Type::Primitives, NLName("PRIMS"));
+  auto* latchModel = createLatchModel(primitives, "DLATCH_HIGH", false);
+  auto* invModel = createInvModel(primitives);
+  auto* and2Model = createAnd2Model(primitives);
+  auto* or2Model = createOr2TableModel(primitives);
+  auto* top0 = createFallingEdgeGateTop(library, "top0", latchModel, invModel,
+                                        and2Model, or2Model,
+                                        FallingEdgeGate::GatedClock);
+  auto* top1 = createFallingEdgeGateTop(library, "top1", latchModel, invModel,
+                                        and2Model, or2Model,
+                                        FallingEdgeGate::Ungated);
+
+  SequentialEquivalenceStrategy strategy(
+      top0, top1, KEPLER_FORMAL::Config::SolverType::KISSAT, SecEngine::Pdr,
+      SecEncoding::DualRailSteady);
+  const auto result = strategy.run(4);
+  EXPECT_EQ(result.status, SequentialEquivalenceStatus::Different);
 }
 
 TEST_F(SequentialEquivalenceStrategyTests,

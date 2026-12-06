@@ -14,7 +14,7 @@ during extraction, into one of four forms, or left opaque:
 
 | Enable of the latch | Form in the transition system |
 | --- | --- |
-| A clock phase, open while the clock is high (`clk`, or `clk & g`) | Negative-phase state. The latch closes at the falling edge. |
+| A clock phase, open while the clock is high (`clk`, or `clk & g`) | Negative-phase state. The latch closes at the falling edge. A wire when only falling-edge state reads it. |
 | A clock phase, open while the clock is low (`!clk`) | A wire. The latch is open when the positive-edge state samples. |
 | A gated low phase (`!clk & g`) | Positive-phase state that is transparent within the step. |
 | Data logic, not a clock phase | Data-enabled state that is transparent within the step. |
@@ -96,6 +96,26 @@ next-state values.
   when the clock fell, so it is negative-phase state with `next = data`. A
   gated enable `clk & g` is folded by the clock model into the usual
   clock-enable form, `next = g ? data : q`.
+- **Open while the clock is high, read on the falling edge.** What a reader
+  sees of a latch depends on the phase it samples in (NASA CR-4521, section
+  4.1.1). A reader on the rising edge samples as the latch opens and sees the
+  held value, the state above. A reader on the falling edge samples as the
+  latch closes, when the latch still passes its data input, so for that
+  reader the latch is a wire. Once every next-state expression is built, each
+  such latch is classified by its readers:
+  - no falling-edge reader: it stays negative-phase state;
+  - only falling-edge readers in the latch's own clock domain: the state
+    variable is replaced by the data formula and removed from the state, as
+    for a latch open while the clock is low;
+  - readers of both kinds: no single replacement serves both, and the latch
+    is opaque with the reason `latch open while the clock is high is read on
+    both clock edges`.
+
+  Observed outputs and asynchronous memory reads count as rising-edge
+  readers, since outputs are compared with the positive-edge state. This is
+  the gated falling-edge clock case: an OR gate holds the clock high while
+  disabled, behind a latch open while the clock is high, and the flop's clock
+  enable becomes the latch data input.
 - **Open while the clock is low.** When the positive-edge state samples, the
   latch is open: its output is its data input. The state variable is replaced
   by the data formula in every next-state and output expression and removed
@@ -112,7 +132,9 @@ next-state values.
 
 The method assumes that a latch on one phase feeds logic read on the other
 phase. A latch reading a latch breaks that assumption, so such chains are not
-reduced and stay opaque.
+reduced and stay opaque. The reader-edge rule above covers a latch open while
+the clock is high that feeds falling-edge state; a latch open while the clock
+is low is treated as a wire for all its readers.
 
 ## 5. Data-enabled latch model
 
@@ -171,6 +193,8 @@ counts remaining uses of a replaced variable and is expected to be zero.
   of section 1. Behavior between step boundaries, including the order in which
   several transparent latches settle, is not modeled.
 - Chains of clock-phase latches are not reduced.
+- A latch open while the clock is high that is read on both clock edges stays
+  opaque.
 - A latch whose output reaches a clock, a latch whose clear or preset can
   fire, and a loop of data-enabled latches stay opaque.
 - Phase is relative to one clock domain; outputs whose cones span several
@@ -181,3 +205,16 @@ counts remaining uses of a replaced variable and is expected to be zero.
 - Hasteer, Mathur, Banerjee, "Efficient equivalence checking of multi-phase
   designs using phase abstraction and retiming", ACM Transactions on Design
   Automation of Electronic Systems, 1998.
+- Fura, Windley, Cohen, "Towards the Formal Specification of the Requirements
+  and Design of a Processor Interface Unit", NASA Contractor Report 4521,
+  1993, section 4.1.1: the value a latch shows depends on the clock phase in
+  which its reader samples.
+- NASA Contractor Report 189698, 1992, section 3.1.1: an edge-triggered
+  element as a pair of latches on opposite phases.
+- Payne, "Fault tolerant computing testbed: a tool for the analysis of
+  hardware and software fault handling techniques", Naval Postgraduate School
+  thesis, 1998, pp. 60-61: a transparent latch passes its input while the
+  enable is high and holds it from the high-to-low transition.
+- Altera, "Quartus II Handbook", volume 1, chapter 6, 2004: an AND gate gates
+  a rising-edge clock and an OR gate a falling-edge clock; a clock-enable
+  register with a multiplexer performs the same function as a gated clock.

@@ -4278,8 +4278,10 @@ void materializeTopObservedOutputs(
 // LCOV_EXCL_STOP
 struct RebuiltTransitionArtifacts {
   std::unordered_set<SignalKey, SignalKeyHash> requiredStateKeys;
-  // Latches open while the positive-edge state samples: their state variable
-  // is replaced by this data-input formula and removed from the state.
+  // Latches open when all their readers sample: their state variable is
+  // replaced by this data-input formula and removed from the state. These are
+  // the latches open while the clock is low, read by the positive-edge state,
+  // and those open while the clock is high that only falling-edge state reads.
   std::unordered_map<SignalKey, BoolExpr*, SignalKeyHash> transparentLatchExprByKey;
   // Latches whose enable is data logic rather than a clock phase: state with
   // next value `enable ? data : q`, and readers see that value, so the latch
@@ -4307,13 +4309,17 @@ bool latchControlMayFire(
          mayFire(pending.sequentialState->preset);
 }
 
-// Phase abstraction (Hasteer, Mathur, Banerjee, ACM TODAES 1998) for a latch
-// whose enable is one phase of a clock. The enable's clock event says when the
-// latch opens: at the positive edge it closes at the falling edge and becomes
-// negative-phase state; at the negative edge it is open when the positive-edge
-// state samples and becomes a wire carrying its data input. A latch reading
-// another latch is left opaque: the published method assumes alternating
-// phases and does not reduce such chains.
+// Phase abstraction (Hasteer, Mathur, Banerjee, ACM TODAES 1998, sec. 3.1) for
+// a latch whose enable is one phase of a clock: a latch is a register
+// triggered at its closing edge, and the latches of one phase become
+// transparent. The enable's clock event says when the latch opens: at the
+// positive edge it closes at the falling edge and becomes negative-phase
+// state; at the negative edge it is open when the positive-edge state samples
+// and becomes a wire carrying its data input. A latch open while the clock is
+// high that only falling-edge state reads becomes a wire as well, once its
+// readers are known (the reader-edge rule in rebuildRequiredStateTransitions).
+// A latch reading another latch is left opaque: the published method assumes
+// alternating phases and does not reduce such chains.
 std::optional<std::string> getLatchAbstractionUnsupportedReason(
     const PendingTransition& pending,
     const std::optional<ClockEvent>& clockEvent,
@@ -4677,6 +4683,10 @@ RebuiltTransitionArtifacts rebuildRequiredStateTransitions(
   std::unordered_map<BoolExpr*, BoolExpr*> transitionClockStripMemo;
   std::unordered_map<SignalKey, const PendingTransition*, SignalKeyHash>
       dataLatchPendingByKey;
+  // Latches open while the clock is high, kept as negative-phase state until
+  // the edge their readers sample on is known.
+  std::unordered_map<SignalKey, const PendingTransition*, SignalKeyHash>
+      highPhaseLatchPendingByKey;
   materializedOutputTerms.reserve(outputExprByTerm.size());
   for (const auto& [termID, _] : outputExprByTerm) {
     materializedOutputTerms.insert(termID);
@@ -5002,6 +5012,7 @@ RebuiltTransitionArtifacts rebuildRequiredStateTransitions(
         if (clockEvent->phase == ClockPhase::Pos) {
           // Open while the clock is high: closes at the falling edge.
           clockEvent->phase = ClockPhase::Neg;
+          highPhaseLatchPendingByKey.emplace(pending.stateKey, &pending);
         } else {
           // Open while the clock is low: a wire when the state samples.
           artifacts.transparentLatchExprByKey.emplace(pending.stateKey,
@@ -5109,6 +5120,95 @@ RebuiltTransitionArtifacts rebuildRequiredStateTransitions(
   gateStructuredMemoryWritesByClock(
       ctx, outputExprByTerm, pureClockCarrierTermIDs, topClockCarrierVarIDs,
       clockEventByCarrierVarID, transitionClockStripMemo, model);
+
+  if (!highPhaseLatchPendingByKey.empty()) {
+    // Reader-edge rule. What a reader sees of a latch depends on the clock
+    // phase it samples in (Fura, Windley, Cohen, NASA CR-4521, 1993, sec.
+    // 4.1.1): while the enable is high a transparent latch passes its data
+    // input, and the high-to-low transition holds it (Payne, NPS thesis,
+    // 1998, pp. 60-61). A latch open while the clock is high therefore shows
+    // a reader on the rising edge its held value, the negative-phase state
+    // above, and shows a reader on the falling edge, which samples as the
+    // latch closes, its data input: for that reader the latch is a wire. A
+    // flop takes the place of the destination latch of that report, being a
+    // latch pair itself (NASA CR-189698, 1992, sec. 3.1.1).
+    // The same report finds no single abstraction for a latch read in both
+    // phases, so that case is left unsupported.
+    std::unordered_map<size_t, SignalKey> latchKeyByVar;
+    const auto addLatchVar = [&](const SignalKey& stateKey,
+                                 const SignalKey& latchKey) {
+      if (const auto varIt = model.inputVarByKey.find(stateKey);
+          varIt != model.inputVarByKey.end()) {
+        latchKeyByVar.emplace(varIt->second, latchKey);
+      }
+    };
+    for (const auto& [key, pending] : highPhaseLatchPendingByKey) {
+      addLatchVar(key, key);
+      for (const auto& complementedKey : pending->complementedStateKeys) {
+        addLatchVar(complementedKey, key);
+      }
+    }
+    std::unordered_set<SignalKey, SignalKeyHash> readOnClosingEdge;
+    std::unordered_set<SignalKey, SignalKeyHash> readOtherwise;
+    const auto recordReads = [&](BoolExpr* expr, const SignalKey* reader) {
+      const auto readerEventIt = reader == nullptr
+          ? model.clockEventByStateKey.end()
+          : model.clockEventByStateKey.find(*reader);
+      for (const auto varID : expr->getSupportVars()) {
+        const auto latchIt = latchKeyByVar.find(varID);
+        if (latchIt == latchKeyByVar.end()) {
+          continue;
+        }
+        const SignalKey& latchKey = latchIt->second;
+        const auto& latchEvent = model.clockEventByStateKey.at(latchKey);
+        // Only state on the falling edge of the latch's own clock samples as
+        // the latch closes. Outputs are observed with the rising-edge state.
+        const bool closingEdge =
+            readerEventIt != model.clockEventByStateKey.end() &&
+            readerEventIt->second.phase == ClockPhase::Neg &&
+            readerEventIt->second.domain == latchEvent.domain &&
+            !model.memoryReadExprByKey.contains(*reader);
+        (closingEdge ? readOnClosingEdge : readOtherwise).insert(latchKey);
+      }
+    };
+    for (const auto& [key, expr] : model.nextStateExprByStateKey) {
+      const auto varIt = model.inputVarByKey.find(key);
+      if (varIt == model.inputVarByKey.end() ||
+          !latchKeyByVar.contains(varIt->second)) {
+        recordReads(expr, &key);
+      }
+    }
+    for (const auto& [_, expr] : model.observedOutputExprByKey) {
+      recordReads(expr, nullptr);
+    }
+    for (const auto& [_, expr] : model.memoryReadExprByKey) {
+      recordReads(expr, nullptr);
+    }
+    for (const auto& [key, pending] : highPhaseLatchPendingByKey) {
+      if (!readOnClosingEdge.contains(key)) {
+        continue;
+      }
+      const auto& complementedKeys = pending->complementedStateKeys;
+      if (readOtherwise.contains(key)) {
+        markOpaqueState(*pending,
+                        "latch open while the clock is high is read on both "
+                        "clock edges");
+        model.nextStateExprByStateKey.erase(key);
+        model.clockEventByStateKey.erase(key);
+        for (const auto& complementedKey : complementedKeys) {
+          model.nextStateExprByStateKey.erase(complementedKey);
+          model.clockEventByStateKey.erase(complementedKey);
+        }
+        continue;
+      }
+      BoolExpr* data = model.nextStateExprByStateKey.at(key);
+      artifacts.transparentLatchExprByKey.emplace(key, data);
+      for (const auto& complementedKey : complementedKeys) {
+        artifacts.transparentLatchExprByKey.emplace(complementedKey,
+                                                    BoolExpr::Not(data));
+      }
+    }
+  }
 
   model.clockCarrierVarIDs.assign(topClockCarrierVarIDs.begin(),
                                   topClockCarrierVarIDs.end());
