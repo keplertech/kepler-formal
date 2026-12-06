@@ -24,6 +24,16 @@ The SEC-specific flag surface is documented separately in
 LEC is the default. Select SEC with `-v sec`, `--verification sec`, or
 `verification: sec` in YAML.
 
+## Miter log
+
+The verdict of a LEC difference names the miter log the run wrote, and that
+log gives the size of each SAT problem and the time it took:
+
+```text
+Starting solver: <v> variables, <c> clauses, <n> outputs compared
+SAT solver finished: UNSAT in <s> s
+```
+
 ## Binary flags
 
 | Flag | Meaning |
@@ -34,12 +44,15 @@ LEC is the default. Select SEC with `-v sec`, `--verification sec`, or
 | `--sec-encoding <binary\|dual_rail_steady>` | Select the SEC encoding. Defaults to `dual_rail_steady`; SEC only. |
 | `--learn-internal-relations <bool>` | Learn certified internal register relations. Defaults to `true`; SEC only. |
 | `--allow-x-equality-in-internal-relations <bool>` | Permit X/X in internal relations only. Defaults to `true`; SEC only. |
-| `--binary-relation-round <bool>` | Retry unproved internal relations in binary semantics and share the proved transitions. Defaults to `true`; SEC only. |
+| `--binary-relation-round <bool>` | Switch for the binary passes of dual-rail SEC: retry unproved internal relations in binary semantics and constrain the proved pairs on the rails, and run signal correspondence on the binary functions. Defaults to `true`; SEC only. |
+| `--signal-correspondence <bool>` | Try outputs the register relations leave open by signal correspondence. Defaults to `true`; SEC only. |
+| `--signal-correspondence-step <n>` | Clock cycles one induction step of the binary signal correspondence runs spans; registers are compared every `n` cycles, outputs every cycle. Defaults to `1`; SEC only. |
 | `--sec-reset-cycles <n>` | Hold user-listed reset ports active for `n` SEC cycles; SEC only. |
 | `--sec-reset-port <name=0\|1>` | Add a top-level reset port asserted value. Repeat for multiple reset ports; SEC only. |
 | `--dump-btor2 <file>` | Write the prepared SEC equivalence obligation as BTOR2 before solving; SEC only. See [BTOR2 export](btor2-export.md). |
 | `--dump-only` | Stop after successful BTOR2 export; requires `--dump-btor2`. Exit code `0` indicates export success, without a proof verdict. |
 | `--allow-boundary-mismatch` | Allow LEC to continue when top-level inputs or sequential-element outputs do not match by name. Without this flag, a mismatch stops the run before SAT solving. LEC only. |
+| `--ignore-unconnected-ports <bool>` | Leave top-level input and inout ports whose net reaches no cell pin and no other port out of the compared ports, for example the supply ports of a power-aware netlist. The ignored ports are logged. A port that drives logic is never ignored. Defaults to `false`. LEC and SEC. |
 | `--set-as-boundary <design1-path> <design2-path>` | Treat the paired leaf instances as a proof boundary. Repeat the flag for multiple instance pairs. The compatibility alias `--set_as_boundary` is also accepted. |
 | `-verilog` | Use Verilog Format. |
 | `-naja_if` | Use naja-if format. |
@@ -78,12 +91,15 @@ LEC is the default. Select SEC with `-v sec`, `--verification sec`, or
 | `sec_encoding` | string | `binary` or `dual_rail_steady`. Defaults to `dual_rail_steady`. |
 | `learn_internal_relations` | bool | Learn certified internal register relations. Defaults to `true`. Alias: `learn_ineternal_relations`. |
 | `allow_x_equality_in_internal_relations` | bool | Permit X/X in internal relations only. Defaults to `true`; never relaxes final output equality. |
-| `binary_relation_round` | bool | Retry unproved internal relations in binary semantics and share the proved transitions. Defaults to `true`. |
+| `binary_relation_round` | bool | Switch for the binary passes of dual-rail SEC: retry unproved internal relations in binary semantics and constrain the proved pairs on the rails, and run signal correspondence on the binary functions. Defaults to `true`. |
+| `signal_correspondence` | bool | Try outputs the register relations leave open by signal correspondence. Defaults to `true`. |
+| `signal_correspondence_step` | integer | Clock cycles one induction step of the binary signal correspondence runs spans. Defaults to `1`. |
 | `sec_reset` | map | Optional SEC reset bootstrap. See [sec-reset-bootstrap.md](sec-reset-bootstrap.md). |
 | `btor2_export` | bool | Enable SEC BTOR2 export before solving. Defaults to `false`. |
 | `btor2_export_path` | string | Non-empty BTOR2 output path. Defaults to `miter.btor2` when enabled; requires `btor2_export: true`. |
 | `dump_only` | bool | Stop after BTOR2 export without running a proof engine. Defaults to `false`; requires `btor2_export: true`. |
 | `allow-boundary-mismatch` | bool | Allow an LEC boundary mismatch. Defaults to `false`; ignored for SEC. |
+| `ignore_unconnected_ports` | bool | Defaults to `false`. Same as `--ignore-unconnected-ports`. |
 | `set_as_boundary` | list[list[string, string]] | Paired, top-relative instance paths to turn into proof boundaries, for example `[[u_core/u_mem, u_core/u_mem_impl]]`. |
 | `input_paths` | list | Required for normal runs. Accepts either `[design0, design1]` or `[[design0_file...], [design1_file...]]`. The nested form is for multi-file Verilog. |
 | `liberty_files` | list[string] | Liberty libraries loaded through `SNLLibertyConstructor`. |

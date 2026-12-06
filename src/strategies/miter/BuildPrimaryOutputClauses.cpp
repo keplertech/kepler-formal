@@ -19,6 +19,7 @@
 #include <sstream>
 #include <string_view>
 #include <thread>
+#include <spdlog/spdlog.h>
 #include <tbb/global_control.h>
 
 #ifdef DEBUG_PRINTS
@@ -419,21 +420,48 @@ BuildPrimaryOutputClauses::getTerminalPathKey(
   return {std::move(pathIDs), std::move(objectIDs)};
 }
 
+bool BuildPrimaryOutputClauses::isIgnoredUnconnectedTopPort(DNLID termID) {
+  if (!Config::getIgnoreUnconnectedPorts()) {
+    return false;
+  }
+  const auto* dnl = naja::DNL::get();
+  const DNLTerminalFull& term = dnl->getDNLTerminalFromID(termID);
+  if (!term.isTopPort() ||
+      term.getSnlBitTerm()->getDirection() == SNLBitTerm::Direction::Output) {
+    return false;
+  }
+  if (term.getIsoID() == DNLID_MAX) {
+    return true;  // LCOV_EXCL_LINE
+  }
+  // The port is the only terminal of its net.
+  const auto& iso = dnl->getDNLIsoDB().getIsoFromIsoIDconst(term.getIsoID());
+  return iso.getReaders().empty() && iso.getDrivers().size() == 1;
+}
+
 std::vector<DNLID> BuildPrimaryOutputClauses::collectInputs() {
   std::vector<DNLID> inputs;
   if (const auto* boundary = getLeafBoundary()) inputs = boundary->getInputs();
   auto dnl = get();
   DNLInstanceFull top = dnl->getTop();
 
+  std::string ignoredPorts;
   for (DNLID termId = top.getTermIndexes().first;
        termId != DNLID_MAX && termId <= top.getTermIndexes().second; termId++) {
     const DNLTerminalFull& term = dnl->getDNLTerminalFromID(termId);
     if (term.getSnlBitTerm()->getDirection() != SNLBitTerm::Direction::Output) {
+      if (isIgnoredUnconnectedTopPort(termId)) {
+        ignoredPorts += (ignoredPorts.empty() ? "" : ", ") +
+                        term.getSnlBitTerm()->getString();
+        continue;
+      }
       DEBUG_LOG("Collecting input %s\n",
                 term.getSnlBitTerm()->getName().getString().c_str());
       assert(termId < naja::DNL::get()->getDNLTerms().size());
       inputs.emplace_back(termId);
     }
+  }
+  if (!ignoredPorts.empty()) {
+    spdlog::info("Ignoring unconnected top-level ports: {}", ignoredPorts);
   }
 
   for (DNLID leaf : dnl->getLeaves()) {
@@ -601,7 +629,8 @@ std::vector<DNLID> BuildPrimaryOutputClauses::collectOutputs() {
   for (DNLID termId = top.getTermIndexes().first;
        termId != DNLID_MAX && termId <= top.getTermIndexes().second; termId++) {
     const DNLTerminalFull& term = dnl->getDNLTerminalFromID(termId);
-    if (term.getSnlBitTerm()->getDirection() != SNLBitTerm::Direction::Input) {
+    if (term.getSnlBitTerm()->getDirection() != SNLBitTerm::Direction::Input &&
+        !isIgnoredUnconnectedTopPort(termId)) {
       outputsSet.insert(termId);
       DEBUG_LOG(
           "Collecting top output %s of model %s\n",

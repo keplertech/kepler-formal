@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # Copyright 2026 keplertech.io
-# SPDX-License-Identifier: GPL-3.0-only
+# SPDX-License-Identifier: Apache-2.0
 
 """Build a local NajaEDA provider for CI, and repair consumers without copying it.
 
@@ -28,7 +28,7 @@ USE_PUBLISHED_PROVIDER = os.environ.get("KEPLER_USE_PUBLISHED_NAJAEDA") == "1"
 # development path builds the version thirdparty/naja carries. Keep in sync
 # with ci/prepare_python_release.py.
 PUBLISHED_REQUIREMENT = "najaeda==0.7.33"
-DEVELOPMENT_REQUIREMENT = "najaeda==0.8.2"
+DEVELOPMENT_REQUIREMENT = "najaeda==0.8.4"
 PROVIDER_REQUIREMENT = PUBLISHED_REQUIREMENT if USE_PUBLISHED_PROVIDER else DEVELOPMENT_REQUIREMENT
 
 
@@ -167,9 +167,12 @@ def build_provider(project: Path) -> None:
         environment = os.environ.copy()
         if sys.platform == "win32":
             toolchain = Path(os.environ["USERPROFILE"]) / "vcpkg/scripts/buildsystems/vcpkg.cmake"
+            # fmt adds a C++ module target for any recent Clang, and the CMake
+            # 3.31 of the windows-2022 image cannot scan modules with clang-cl.
+            # Nothing uses that target.
             environment["CMAKE_ARGS"] = (
                 f'-DCMAKE_TOOLCHAIN_FILE="{toolchain.as_posix()}" '
-                '-DPREGENERATED_PARSER_SOURCES=ON')
+                '-DPREGENERATED_PARSER_SOURCES=ON -DFMT_MODULE=OFF')
         else:
             environment["CMAKE_ARGS"] = (
                 environment.get("CMAKE_ARGS", "") + " -DPREGENERATED_PARSER_SOURCES=OFF")

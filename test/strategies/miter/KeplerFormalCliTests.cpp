@@ -12,6 +12,7 @@
 #include <fstream>
 #include <iterator>
 #include <memory>
+#include <regex>
 #include <sstream>
 #include <string>
 #include <utility>
@@ -1032,6 +1033,70 @@ TEST_F(KeplerFormalCliTests, InProcessDriverRejectsAnActiveNajaUniverse) {
   const auto help =
       runStructuredWithArgs({"kepler-formal", "--help"});
   EXPECT_EQ(help.result.status, KEPLER_FORMAL::RunStatus::NoResult);
+}
+
+TEST_F(KeplerFormalCliTests, LecLogNamesTheSolverProblemAndItsTime) {
+  // An equivalent pair the miter cannot hash away, so the solver runs. Its
+  // start line names the problem it was given and its finish line the time:
+  // a long solve can then be told from a hang and compared with a smaller.
+  NamedLoggerGuard loggerGuard("kepler_formal_main_logger");
+  const auto fixture = createDesignFixture(
+      "v",
+      "module top(input a, input b, output y);\n"
+      "  AND2 u (.A(a), .B(b), .Y(y));\n"
+      "endmodule\n",
+      "module top(input a, input b, output y);\n"
+      "  wire n;\n"
+      "  NAND2 u0 (.A(a), .B(b), .Y(n));\n"
+      "  INV u1 (.A(n), .Y(y));\n"
+      "endmodule\n");
+  const auto liberty = fixture.tmpDir / "tiny.lib";
+  {
+    std::ofstream out(liberty);
+    out << "library(tiny) {\n"
+           "  cell(AND2) {\n"
+           "    pin(A) { direction : input; }\n"
+           "    pin(B) { direction : input; }\n"
+           "    pin(Y) { direction : output; function : \"(A&B)\"; }\n"
+           "  }\n"
+           "  cell(NAND2) {\n"
+           "    pin(A) { direction : input; }\n"
+           "    pin(B) { direction : input; }\n"
+           "    pin(Y) { direction : output; function : \"!(A&B)\"; }\n"
+           "  }\n"
+           "  cell(INV) {\n"
+           "    pin(A) { direction : input; }\n"
+           "    pin(Y) { direction : output; function : \"!A\"; }\n"
+           "  }\n"
+           "}\n";
+  }
+  const auto log = fixture.tmpDir / "problem_size.log";
+  const auto cfg = writeTempConfig(
+      "format: verilog\n"
+      "verification: lec\n"
+      "input_paths:\n"
+      "  - " + fixture.design0Path.string() + "\n"
+      "  - " + fixture.design1Path.string() + "\n"
+      "liberty_files:\n"
+      "  - " + liberty.string() + "\n"
+      "log_file: " + log.string() + "\n");
+  const auto run = runStructuredWithConfigFile(cfg);
+  EXPECT_EQ(run.exitCode, EXIT_SUCCESS);
+  EXPECT_EQ(run.result.status, KEPLER_FORMAL::RunStatus::Equivalent);
+  std::ifstream in(log);
+  std::stringstream text;
+  text << in.rdbuf();
+  EXPECT_TRUE(std::regex_search(
+      text.str(),
+      std::regex("Starting solver: [0-9]+ variables, [0-9]+ clauses, "
+                 "[0-9]+ outputs compared")))
+      << text.str();
+  EXPECT_TRUE(std::regex_search(
+      text.str(),
+      std::regex("SAT solver finished: (SAT|UNSAT) in [0-9]+\\.[0-9] s")))
+      << text.str();
+  std::filesystem::remove(cfg);
+  std::filesystem::remove_all(fixture.tmpDir);
 }
 
 TEST_F(KeplerFormalCliTests, InProcessDriverReturnsStructuredLecResults) {
@@ -6728,6 +6793,82 @@ TEST_F(KeplerFormalCliTests, WriteBoundaryTermsReportSkipsEmptyReports) {
   std::filesystem::remove_all(tempDir);
 }
 
+TEST_F(KeplerFormalCliTests, SecIncompleteResetWarningsNameTheUnknownState) {
+  KEPLER_FORMAL::SEC::SequentialEquivalenceResetReport report;
+  EXPECT_TRUE(secIncompleteResetWarnings(report).empty());
+
+  report.resetCycles = 3;
+  report.binaryPasses = true;
+  report.unknownState[0] = {10, 12, {"u0.a[0]", "u0.b[0]"}};
+  report.unknownState[1] = {0, 14, {}};
+  auto warnings = secIncompleteResetWarnings(report);
+  ASSERT_EQ(warnings.size(), 2u);
+  EXPECT_NE(warnings[0].find("after the reset window of 3 cycle(s), 10 of 12 state bits of "
+                             "design 1 and 0 of 14 state bits of design 2 can still be "
+                             "unknown (X)."),
+            std::string::npos)
+      << warnings[0];
+  EXPECT_NE(warnings[0].find("Design 1: u0.a[0], u0.b[0], and 8 more."), std::string::npos)
+      << warnings[0];
+  EXPECT_EQ(warnings[0].find("Design 2:"), std::string::npos) << warnings[0];
+  EXPECT_NE(warnings[1].find("--binary-relation-round false"), std::string::npos);
+
+  report.resetCycles = 0;
+  report.binaryPasses = false;
+  report.unknownState[0] = {1, 1, {"q[0]"}};
+  warnings = secIncompleteResetWarnings(report);
+  ASSERT_EQ(warnings.size(), 1u);
+  EXPECT_NE(warnings[0].find("no reset window is given, and 1 of 1 state bits of design 1"),
+            std::string::npos)
+      << warnings[0];
+  EXPECT_NE(warnings[0].find("Design 1: q[0]."), std::string::npos) << warnings[0];
+}
+
+TEST_F(KeplerFormalCliTests, CliSecWarnsWhenTheResetLeavesUnknownState) {
+  const auto fixture = createEquivalentDesignFixture(
+      "sv",
+      "module top(input logic clk, input logic reset, input logic a, output logic y,\n"
+      "    output logic z);\n"
+      "  always_ff @(posedge clk) begin\n"
+      "    if (reset) y <= 1'b0;\n"
+      "    else y <= a;\n"
+      "    z <= z ^ a;\n"
+      "  end\n"
+      "endmodule\n");
+  const auto run = [&](const std::string& logName, const std::string& extra) {
+    const auto logPath = fixture.tmpDir / logName;
+    const auto cfgPath = writeTempConfig(
+        "format: systemverilog\n"
+        "verification: sec\n"
+        "max_k: 2\n" + extra +
+        "sec_reset:\n"
+        "  cycles: 1\n"
+        "  ports:\n"
+        "    - name: reset\n"
+        "      active_value: 1\n"
+        "input_paths:\n"
+        "  - " + fixture.design0Path.string() + "\n"
+        "  - " + fixture.design1Path.string() + "\n"
+        "log_file: " + logPath.string() + "\n");
+    EXPECT_EQ(runWithConfigFile(cfgPath), kSecProvedExitCode);
+    std::filesystem::remove(cfgPath);
+    return readFileContents(logPath);
+  };
+
+  // `z` has no reset: it stays X, and the run says so next to the verdict.
+  const auto withPasses = run("passes_on.log", "");
+  EXPECT_NE(withPasses.find("SEC reset is incomplete: after the reset window of 1 cycle(s), "
+                            "1 of 2 state bits of design 1 and 1 of 2 state bits of design 2"),
+            std::string::npos)
+      << withPasses;
+  EXPECT_NE(withPasses.find("SEC binary passes are on"), std::string::npos) << withPasses;
+
+  const auto withoutPasses = run("passes_off.log", "binary_relation_round: false\n");
+  EXPECT_NE(withoutPasses.find("SEC reset is incomplete"), std::string::npos) << withoutPasses;
+  EXPECT_EQ(withoutPasses.find("SEC binary passes are on"), std::string::npos) << withoutPasses;
+  std::filesystem::remove_all(fixture.tmpDir);
+}
+
 TEST_F(KeplerFormalCliTests, WriteResetUnanchoredSkippedOutputsReportFormatsEntries) {
   const auto tempDir =
       makeUniqueTempDir("kepler_formal_cli_reset_unanchored_report");
@@ -7040,6 +7181,80 @@ TEST_F(KeplerFormalCliTests, LecBoundaryCheckEnabledByDefault) {
       "  - " + fixture.design0IfPath.string() + "\n"
       "  - " + fixture.design1IfPath.string() + "\n");
   EXPECT_EQ(runWithConfigFile(cfgPath), EXIT_SUCCESS);
+
+  std::filesystem::remove(cfgPath);
+  std::filesystem::remove_all(fixture.tmpDir);
+}
+
+TEST_F(KeplerFormalCliTests, IgnoreUnconnectedPortsLeavesDanglingTopPortsOut) {
+  // Design 2 adds two top-level ports that connect to nothing.
+  const auto fixture = createDesignFixture(
+      "v",
+      "module top(input a, output y);\n"
+      "  assign y = a;\n"
+      "endmodule\n",
+      "module top(a, y, VDD, VSS);\n"
+      "  input a;\n"
+      "  output y;\n"
+      "  input VDD;\n"
+      "  inout VSS;\n"
+      "  assign y = a;\n"
+      "endmodule\n");
+  const std::string design0 = fixture.design0Path.string();
+  const std::string design1 = fixture.design1Path.string();
+
+  // Off by default: the ports of both designs must match by name.
+  EXPECT_EQ(runWithArgs({"kepler-formal", "-verilog", design0, design1}),
+            EXIT_FAILURE);
+  EXPECT_EQ(runWithArgs({"kepler-formal", "-v", "sec", "-verilog", design0,
+                         design1, "--ignore-unconnected-ports", "false"}),
+            EXIT_FAILURE);
+
+  // On: accepted before and after the input format, in LEC and SEC.
+  EXPECT_EQ(runWithArgs({"kepler-formal", "--ignore-unconnected-ports", "true",
+                         "-verilog", design0, design1}),
+            EXIT_SUCCESS);
+  EXPECT_EQ(runWithArgs({"kepler-formal", "-v", "sec", "-verilog", design0,
+                         design1, "--ignore-unconnected-ports", "1"}),
+            kSecProvedExitCode);
+
+  // The YAML key does the same, and the ignored ports are logged.
+  const auto logPath = fixture.tmpDir / "ignored_ports.log";
+  const auto cfgPath = writeTempConfig(
+      "format: verilog\n"
+      "verification: sec\n"
+      "ignore_unconnected_ports: true\n"
+      "input_paths:\n"
+      "  - " + design0 + "\n"
+      "  - " + design1 + "\n"
+      "log_file: " + logPath.string() + "\n");
+  EXPECT_EQ(runWithConfigFile(cfgPath), kSecProvedExitCode);
+  EXPECT_NE(readFileContents(logPath).find(
+                "Ignoring unconnected top-level ports: VDD, VSS"),
+            std::string::npos);
+
+  // A port that drives logic is never ignored.
+  const auto usedPortPath = fixture.tmpDir / "used_port.v";
+  std::ofstream(usedPortPath)
+      << "module top(input a, input b, output y, output w);\n"
+         "  assign y = a;\n"
+         "  assign w = b;\n"
+         "endmodule\n";
+  for (const auto* mode : {"lec", "sec"}) {
+    EXPECT_EQ(runWithArgs({"kepler-formal", "-v", mode,
+                           "--ignore-unconnected-ports", "true", "-verilog",
+                           design0, usedPortPath.string()}),
+              EXIT_FAILURE)
+        << mode;
+  }
+
+  // A missing or malformed value is rejected.
+  EXPECT_EQ(runWithArgs({"kepler-formal", "-verilog", design0, design1,
+                         "--ignore-unconnected-ports"}),
+            EXIT_FAILURE);
+  EXPECT_EQ(runWithArgs({"kepler-formal", "--ignore-unconnected-ports", "maybe",
+                         "-verilog", design0, design1}),
+            EXIT_FAILURE);
 
   std::filesystem::remove(cfgPath);
   std::filesystem::remove_all(fixture.tmpDir);

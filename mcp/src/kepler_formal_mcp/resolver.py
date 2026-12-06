@@ -1,3 +1,6 @@
+# Copyright 2026 keplertech.io
+# SPDX-License-Identifier: Apache-2.0
+
 """Resolve or install the native kepler-formal release binary."""
 
 from __future__ import annotations

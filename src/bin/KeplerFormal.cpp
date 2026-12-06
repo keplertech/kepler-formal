@@ -69,7 +69,7 @@ static void print_usage(const char* prog) {
   SPDLOG_INFO(
   // LCOV_EXCL_STOP
       "Usage: {} --version | [--config <file>] | [-naja_if/-verilog/-systemverilog/-sv/-sv2v/-vhdl/-python] "
-      "[-v <lec|sec>] [-k <max-k>] [--sec-engine <k_induction|imc|pdr>] [--sec-encoding <binary|dual_rail_steady>] [--learn-internal-relations <true|false>] [--allow-x-equality-in-internal-relations <true|false>] [--binary-relation-round <true|false>] [--sec-reset-cycles <n>] [--sec-reset-port <name=0|1>...] "
+      "[-v <lec|sec>] [-k <max-k>] [--sec-engine <k_induction|imc|pdr>] [--sec-encoding <binary|dual_rail_steady>] [--learn-internal-relations <true|false>] [--allow-x-equality-in-internal-relations <true|false>] [--binary-relation-round <true|false>] [--signal-correspondence <true|false>] [--signal-correspondence-step <n>] [--sec-reset-cycles <n>] [--sec-reset-port <name=0|1>...] "
       "[--verilog_design1_top <name>] [--verilog_design2_top <name>] "
       "[--vhdl_design1_top <name>] [--vhdl_design2_top <name>] "
       "[--python_design1_top <name>] [--python_design2_top <name>] "
@@ -80,14 +80,14 @@ static void print_usage(const char* prog) {
       "[--design2_format <verilog|systemverilog|vhdl|python|naja_if>] "
       "(without a format flag; default verilog) "
       "--design1 <file...> --design2 "
-      "<file...> [--verilog_design1_top <name>] [--verilog_design2_top <name>] [--vhdl_design1_top <name>] [--vhdl_design2_top <name>] [--python_design1_top <name>] [--python_design2_top <name>] [--liberty <library-file>...] [-v <lec|sec>] [-k <max-k>] [--sec-engine <k_induction|imc|pdr>] [--sec-encoding <binary|dual_rail_steady>] [--learn-internal-relations <true|false>] [--allow-x-equality-in-internal-relations <true|false>] [--binary-relation-round <true|false>] [--sec-reset-cycles <n>] [--sec-reset-port <name=0|1>...] "
-      "[--allow-boundary-mismatch] [--compact] "
+      "<file...> [--verilog_design1_top <name>] [--verilog_design2_top <name>] [--vhdl_design1_top <name>] [--vhdl_design2_top <name>] [--python_design1_top <name>] [--python_design2_top <name>] [--liberty <library-file>...] [-v <lec|sec>] [-k <max-k>] [--sec-engine <k_induction|imc|pdr>] [--sec-encoding <binary|dual_rail_steady>] [--learn-internal-relations <true|false>] [--allow-x-equality-in-internal-relations <true|false>] [--binary-relation-round <true|false>] [--signal-correspondence <true|false>] [--signal-correspondence-step <n>] [--sec-reset-cycles <n>] [--sec-reset-port <name=0|1>...] "
+      "[--allow-boundary-mismatch] [--ignore-unconnected-ports <true|false>] [--compact] "
       "[--set-as-boundary <design1-path> <design2-path>]... "
       "[--report-skipped-pos] [--latch-abstraction <true|false>] [--data-latch-model <true|false>] | "
       "-systemverilog/-sv [--sv_design1_flist <file>] [--sv_design1_top <name>] "
-      "[--sv_design2_flist <file>] [--sv_design2_top <name>] [--sv_single_unit] [-v <lec|sec>] [-k <max-k>] [--sec-engine <k_induction|imc|pdr>] [--sec-encoding <binary|dual_rail_steady>] [--learn-internal-relations <true|false>] [--allow-x-equality-in-internal-relations <true|false>] [--binary-relation-round <true|false>] [--sec-reset-cycles <n>] [--sec-reset-port <name=0|1>...] "
+      "[--sv_design2_flist <file>] [--sv_design2_top <name>] [--sv_single_unit] [-v <lec|sec>] [-k <max-k>] [--sec-engine <k_induction|imc|pdr>] [--sec-encoding <binary|dual_rail_steady>] [--learn-internal-relations <true|false>] [--allow-x-equality-in-internal-relations <true|false>] [--binary-relation-round <true|false>] [--signal-correspondence <true|false>] [--signal-correspondence-step <n>] [--sec-reset-cycles <n>] [--sec-reset-port <name=0|1>...] "
       "[--design1 <file...>] [--design2 <file...>] "
-      "[--allow-boundary-mismatch] [--compact] "
+      "[--allow-boundary-mismatch] [--ignore-unconnected-ports <true|false>] [--compact] "
       "[--set-as-boundary <design1-path> <design2-path>]... "
       "[--report-skipped-pos] [--latch-abstraction <true|false>] [--data-latch-model <true|false>] "
       "[--dump-btor2 <file>] [--dump-only] (BTOR2 export requires SEC) | "
@@ -334,6 +334,21 @@ static bool parseNonNegativeSizeToken(const std::string& token,
   return true;
 }
 
+// The clock cycles one signal correspondence step spans: at least one.
+static bool parseSignalCorrespondenceStepToken(const std::string& token,
+                                               const char* optionName,
+                                               size_t& value,
+                                               std::string& error) {
+  if (!parseNonNegativeSizeToken(token, optionName, value, error)) {
+    return false;
+  }
+  if (value == 0) {
+    error = std::string(optionName) + " must be at least 1";
+    return false;
+  }
+  return true;
+}
+
 // LCOV_EXCL_START
 static bool parseMaxKToken(const std::string& token,
 // LCOV_EXCL_STOP
@@ -499,11 +514,14 @@ static bool validateConfigKeys(const YAML::Node& cfg) {
       "learn_ineternal_relations",
       "allow_x_equality_in_internal_relations",
       "binary_relation_round",
+      "signal_correspondence",
+      "signal_correspondence_step",
       "sec_reset",
       "btor2_export",
       "btor2_export_path",
       "dump_only",
       "allow-boundary-mismatch",
+      "ignore_unconnected_ports",
       "set_as_boundary",
       "input_paths",
       "liberty_files",
@@ -1397,6 +1415,7 @@ static int KeplerFormalMainImpl(
   bool dumpPoCnf = false;
   bool compactMode = false;
   bool allowBoundaryMismatch = false;
+  bool ignoreUnconnectedPorts = false;
   bool reportSkippedPOs = false;
   bool latchAbstraction = true;
   bool dataLatchModel = true;
@@ -1550,7 +1569,7 @@ static int KeplerFormalMainImpl(
         }
         for (const auto* name : {"learn_internal_relations", "learn_ineternal_relations",
                                  "allow_x_equality_in_internal_relations",
-                                 "binary_relation_round"}) {
+                                 "binary_relation_round", "signal_correspondence"}) {
           if (!cfg[name]) {
             continue;
           }
@@ -1558,11 +1577,25 @@ static int KeplerFormalMainImpl(
               ? internalRelationOptions.allowXEqualityInInternalRelations
               : std::string(name) == "binary_relation_round"
                   ? internalRelationOptions.binaryRelationRound
-                  : internalRelationOptions.learnInternalRelations;
+                  : std::string(name) == "signal_correspondence"
+                      ? internalRelationOptions.signalCorrespondence
+                      : internalRelationOptions.learnInternalRelations;
           std::string error;
           if (!cfg[name].IsScalar() ||
               !parseBooleanToken(cfg[name].as<std::string>(), name, value, error)) {
             SPDLOG_CRITICAL("Invalid {}: expected true or false ({})", name, error);
+            return EXIT_FAILURE;
+          }
+          internalRelationOptionsExplicit = true;
+        }
+        if (cfg["signal_correspondence_step"]) {
+          std::string error;
+          if (!cfg["signal_correspondence_step"].IsScalar() ||
+              !parseSignalCorrespondenceStepToken(
+                  cfg["signal_correspondence_step"].as<std::string>(),
+                  "signal_correspondence_step",
+                  internalRelationOptions.signalCorrespondenceStep, error)) {
+            SPDLOG_CRITICAL("Invalid signal_correspondence_step: {}", error);
             return EXIT_FAILURE;
           }
           internalRelationOptionsExplicit = true;
@@ -1673,6 +1706,12 @@ static int KeplerFormalMainImpl(
         if (cfg["allow-boundary-mismatch"] &&
             cfg["allow-boundary-mismatch"].IsScalar()) {
           allowBoundaryMismatch = cfg["allow-boundary-mismatch"].as<bool>();
+        }
+
+        // ignore_unconnected_ports (default false)
+        if (cfg["ignore_unconnected_ports"] &&
+            cfg["ignore_unconnected_ports"].IsScalar()) {
+          ignoreUnconnectedPorts = cfg["ignore_unconnected_ports"].as<bool>();
         }
 
         // report_skipped_pos
@@ -1861,7 +1900,8 @@ static int KeplerFormalMainImpl(
       }
       if (arg == "--learn-internal-relations" ||
           arg == "--allow-x-equality-in-internal-relations" ||
-          arg == "--binary-relation-round") {
+          arg == "--binary-relation-round" ||
+          arg == "--signal-correspondence") {
         if (parseStart + 1 >= argc) {
           SPDLOG_CRITICAL("Missing boolean value after {}", arg);
           return EXIT_FAILURE;
@@ -1870,7 +1910,9 @@ static int KeplerFormalMainImpl(
             ? internalRelationOptions.learnInternalRelations
             : arg == "--binary-relation-round"
                 ? internalRelationOptions.binaryRelationRound
-                : internalRelationOptions.allowXEqualityInInternalRelations;
+                : arg == "--signal-correspondence"
+                    ? internalRelationOptions.signalCorrespondence
+                    : internalRelationOptions.allowXEqualityInInternalRelations;
         std::string error;
         if (!parseBooleanToken(argv[parseStart + 1], arg, value, error)) {
           SPDLOG_CRITICAL("{}", error);
@@ -1880,13 +1922,32 @@ static int KeplerFormalMainImpl(
         parseStart += 2;
         continue;
       }
-      if (arg == "--latch-abstraction" || arg == "--data-latch-model") {
+      if (arg == "--signal-correspondence-step") {
+        if (parseStart + 1 >= argc) {
+          SPDLOG_CRITICAL("Missing cycle count after {}", arg);
+          return EXIT_FAILURE;
+        }
+        std::string error;
+        if (!parseSignalCorrespondenceStepToken(
+                argv[parseStart + 1], "--signal-correspondence-step",
+                internalRelationOptions.signalCorrespondenceStep, error)) {
+          SPDLOG_CRITICAL("{}", error);
+          return EXIT_FAILURE;
+        }
+        internalRelationOptionsExplicit = true;
+        parseStart += 2;
+        continue;
+      }
+      if (arg == "--latch-abstraction" || arg == "--data-latch-model" ||
+          arg == "--ignore-unconnected-ports") {
         if (parseStart + 1 >= argc) {
           SPDLOG_CRITICAL("Missing boolean value after {}", arg);
           return EXIT_FAILURE;
         }
         bool& value =
-            arg == "--latch-abstraction" ? latchAbstraction : dataLatchModel;
+            arg == "--latch-abstraction" ? latchAbstraction
+            : arg == "--data-latch-model" ? dataLatchModel
+            : ignoreUnconnectedPorts;
         std::string error;
         if (!parseBooleanToken(argv[parseStart + 1], arg, value, error)) {
           SPDLOG_CRITICAL("{}", error);
@@ -2087,7 +2148,8 @@ static int KeplerFormalMainImpl(
       }
       if (arg == "--learn-internal-relations" ||
           arg == "--allow-x-equality-in-internal-relations" ||
-          arg == "--binary-relation-round") {
+          arg == "--binary-relation-round" ||
+          arg == "--signal-correspondence") {
         if (i + 1 >= argc) {
           SPDLOG_CRITICAL("Missing boolean value after {}", arg);
           return EXIT_FAILURE;
@@ -2096,7 +2158,9 @@ static int KeplerFormalMainImpl(
             ? internalRelationOptions.learnInternalRelations
             : arg == "--binary-relation-round"
                 ? internalRelationOptions.binaryRelationRound
-                : internalRelationOptions.allowXEqualityInInternalRelations;
+                : arg == "--signal-correspondence"
+                    ? internalRelationOptions.signalCorrespondence
+                    : internalRelationOptions.allowXEqualityInInternalRelations;
         std::string error;
         if (!parseBooleanToken(argv[i + 1], arg, value, error)) {
           SPDLOG_CRITICAL("{}", error);
@@ -2106,13 +2170,32 @@ static int KeplerFormalMainImpl(
         ++i;
         continue;
       }
-      if (arg == "--latch-abstraction" || arg == "--data-latch-model") {
+      if (arg == "--signal-correspondence-step") {
+        if (i + 1 >= argc) {
+          SPDLOG_CRITICAL("Missing cycle count after {}", arg);
+          return EXIT_FAILURE;
+        }
+        std::string error;
+        if (!parseSignalCorrespondenceStepToken(
+                argv[i + 1], "--signal-correspondence-step",
+                internalRelationOptions.signalCorrespondenceStep, error)) {
+          SPDLOG_CRITICAL("{}", error);
+          return EXIT_FAILURE;
+        }
+        internalRelationOptionsExplicit = true;
+        ++i;
+        continue;
+      }
+      if (arg == "--latch-abstraction" || arg == "--data-latch-model" ||
+          arg == "--ignore-unconnected-ports") {
         if (i + 1 >= argc) {
           SPDLOG_CRITICAL("Missing boolean value after {}", arg);
           return EXIT_FAILURE;
         }
         bool& value =
-            arg == "--latch-abstraction" ? latchAbstraction : dataLatchModel;
+            arg == "--latch-abstraction" ? latchAbstraction
+            : arg == "--data-latch-model" ? dataLatchModel
+            : ignoreUnconnectedPorts;
         std::string error;
         if (!parseBooleanToken(argv[i + 1], arg, value, error)) {
           SPDLOG_CRITICAL("{}", error);
@@ -2679,6 +2762,7 @@ static int KeplerFormalMainImpl(
   KEPLER_FORMAL::Config::setReportSkippedPOs(reportSkippedPOs);
   KEPLER_FORMAL::Config::setSecLatchAbstraction(latchAbstraction);
   KEPLER_FORMAL::Config::setSecDataLatchModel(dataLatchModel);
+  KEPLER_FORMAL::Config::setIgnoreUnconnectedPorts(ignoreUnconnectedPorts);
   const char* solverName =
       solverType == KEPLER_FORMAL::Config::SolverType::KISSAT
           ? "KISSAT"
@@ -2693,10 +2777,13 @@ static int KeplerFormalMainImpl(
     SPDLOG_INFO("SEC max_k: {}", secMaxK);
     SPDLOG_INFO("SEC engine: {}", secEngineName(secEngine));
     SPDLOG_INFO("SEC encoding: {}", secEncodingName(secEncoding));
-    SPDLOG_INFO("SEC internal relations: learn={} allow_x_equality={} binary_relation_round={}",
+    SPDLOG_INFO("SEC internal relations: learn={} allow_x_equality={} binary_relation_round={} "
+                "signal_correspondence={} signal_correspondence_step={}",
                 internalRelationOptions.learnInternalRelations,
                 internalRelationOptions.allowXEqualityInInternalRelations,
-                internalRelationOptions.binaryRelationRound);
+                internalRelationOptions.binaryRelationRound,
+                internalRelationOptions.signalCorrespondence,
+                internalRelationOptions.signalCorrespondenceStep);
     if (secResetSpec.enabled()) {
       SPDLOG_INFO("SEC reset bootstrap: {} cycle(s)", secResetSpec.cycles);
       for (const auto& port : secResetSpec.ports) {
@@ -2761,6 +2848,9 @@ static int KeplerFormalMainImpl(
               result.outputCoveragePercent(),
               result.coveredOutputs,
               result.totalOutputs);
+        }
+        for (const auto& warning : secIncompleteResetWarnings(result.resetReport)) {
+          SPDLOG_WARN("{}", warning);
         }
         if (result.proofProgress.has_value()) {
           const auto& progress = *result.proofProgress;
@@ -2967,11 +3057,20 @@ static int KeplerFormalMainImpl(
     // A SystemVerilog design compared with a netlist may instantiate the
     // loaded primitives itself, so it is parsed with generated stubs for
     // them: design 1 of sv2v, and the SystemVerilog design of a pair with
-    // different formats.
-    const auto designUsesPrimitiveStubs = [&](int designIndex) {
-      return (inputFormatType == FormatType::SV2V && designIndex == 0) ||
-             (inputFormatType == FormatType::PER_DESIGN &&
-              designUsesSystemVerilog(designIndex));
+    // different formats. With -sv both designs go through the SystemVerilog
+    // frontend, and either may be a gate netlist of the loaded cells (RTL
+    // against the netlist synthesized from it), so both get the stubs when
+    // a library was given. Without one the parse is as it was.
+    const auto designUsesPrimitiveStubs =
+        [&](int designIndex,
+            const std::vector<NLLibrary*>& primitiveLibraries) {
+      if ((inputFormatType == FormatType::SV2V && designIndex == 0) ||
+          (inputFormatType == FormatType::PER_DESIGN &&
+           designUsesSystemVerilog(designIndex))) {
+        return true;
+      }
+      return inputFormatType == FormatType::SYSTEMVERILOG &&
+             !primitiveLibraries.empty();
     };
 
     auto loadOneDesign = [&](const std::vector<std::string>& designPaths,
@@ -3030,7 +3129,8 @@ static int KeplerFormalMainImpl(
           std::vector<std::filesystem::path> temporaryFiles;
           // LCOV_EXCL_STOP
           const auto* sv2vPrimitiveLibraries =
-              designUsesPrimitiveStubs(designIndex) ? &primitiveLibraries
+              designUsesPrimitiveStubs(designIndex, primitiveLibraries)
+                  ? &primitiveLibraries
                                                     : nullptr;
           std::filesystem::path generatedStubPath;
           const auto svInputPaths =
@@ -3210,7 +3310,8 @@ static int KeplerFormalMainImpl(
         if (equivalent) {
           SPDLOG_INFO("No difference was found.");
         } else {
-          SPDLOG_INFO("Difference was found. Please refer to the log(miter_log_x.txt) for details.");
+          SPDLOG_INFO("Difference was found. Please refer to the log({}) for details.",
+                      KEPLER_FORMAL::MiterStrategy::getActualLogFileName());
           // LCOV_EXCL_STOP
         }
 	      // LCOV_EXCL_START
@@ -3409,7 +3510,9 @@ static int KeplerFormalMainImpl(
         SNLSVConstructor constructor(designLibrary);
         std::vector<std::filesystem::path> temporaryFiles;
         const auto* sv2vPrimitiveLibraries =
-            designUsesPrimitiveStubs(0) ? &db0PrimitiveLibraries : nullptr;
+            designUsesPrimitiveStubs(0, db0PrimitiveLibraries)
+                ? &db0PrimitiveLibraries
+                : nullptr;
         std::filesystem::path generatedStubPath;
         const auto svInputPaths = buildSystemVerilogInputPaths(
             designInputs.design0,
@@ -3551,7 +3654,9 @@ static int KeplerFormalMainImpl(
         SNLSVConstructor constructor(designLibrary);
         std::vector<std::filesystem::path> temporaryFiles;
         const auto* sv2vPrimitiveLibraries =
-            designUsesPrimitiveStubs(1) ? &db1PrimitiveLibraries : nullptr;
+            designUsesPrimitiveStubs(1, db1PrimitiveLibraries)
+                ? &db1PrimitiveLibraries
+                : nullptr;
         std::filesystem::path generatedStubPath;
         const auto svInputPaths = buildSystemVerilogInputPaths(
             designInputs.design1,
@@ -3714,10 +3819,11 @@ static int KeplerFormalMainImpl(
         // LCOV_EXCL_START
         } else {
           allScopesEquivalent = false;
-          SPDLOG_INFO("Difference was found for scope: {} , {}. Please refer to the log(miter_log_x.txt) for details.",  // LCOV_EXCL_LINE
+          SPDLOG_INFO("Difference was found for scope: {} , {}. Please refer to the log({}) for details.",  // LCOV_EXCL_LINE
           // LCOV_EXCL_STOP
                       scopes.first->getName().getString(),
-                      scopes.second->getName().getString());
+                      scopes.second->getName().getString(),
+                      KEPLER_FORMAL::MiterStrategy::getActualLogFileName());
         }
       // LCOV_EXCL_START
       } catch (const std::exception& e) {
@@ -3769,7 +3875,8 @@ static int KeplerFormalMainImpl(
       if (equivalent) {
         SPDLOG_INFO("No difference was found.");
       } else {
-        SPDLOG_INFO("Difference was found. Please refer to the log(miter_log_x.txt) for details.");
+        SPDLOG_INFO("Difference was found. Please refer to the log({}) for details.",
+                    KEPLER_FORMAL::MiterStrategy::getActualLogFileName());
         // LCOV_EXCL_STOP
       }
     // LCOV_EXCL_START
@@ -4114,6 +4221,8 @@ int runKeplerFormal(int argc, char** argv, RunResult& result,
   const bool previousReportSkippedPOs = Config::getReportSkippedPOs();
   const bool previousLatchAbstraction = Config::getSecLatchAbstraction();
   const bool previousDataLatchModel = Config::getSecDataLatchModel();
+  const bool previousIgnoreUnconnectedPorts =
+      Config::getIgnoreUnconnectedPorts();
   const auto previousDefaultLogger = spdlog::default_logger();
   const auto previousNamedLogger = spdlog::get("kepler_formal_main_logger");
   const auto previousMiterLogger = spdlog::get("miter_logger");
@@ -4124,6 +4233,7 @@ int runKeplerFormal(int argc, char** argv, RunResult& result,
     bool reportSkippedPOs;
     bool latchAbstraction;
     bool dataLatchModel;
+    bool ignoreUnconnectedPorts;
     std::shared_ptr<spdlog::logger> defaultLogger;
     std::shared_ptr<spdlog::logger> namedLogger;
     std::shared_ptr<spdlog::logger> miterLogger;
@@ -4134,6 +4244,7 @@ int runKeplerFormal(int argc, char** argv, RunResult& result,
       Config::setReportSkippedPOs(reportSkippedPOs);
       Config::setSecLatchAbstraction(latchAbstraction);
       Config::setSecDataLatchModel(dataLatchModel);
+      Config::setIgnoreUnconnectedPorts(ignoreUnconnectedPorts);
       const auto restoreNamedLogger = [](
                                           const char* name,
                                           const std::shared_ptr<spdlog::logger>&
@@ -4155,6 +4266,7 @@ int runKeplerFormal(int argc, char** argv, RunResult& result,
       previousReportSkippedPOs,
       previousLatchAbstraction,
       previousDataLatchModel,
+      previousIgnoreUnconnectedPorts,
       previousDefaultLogger,
       previousNamedLogger,
       previousMiterLogger,
@@ -4164,6 +4276,7 @@ int runKeplerFormal(int argc, char** argv, RunResult& result,
   Config::setReportSkippedPOs(false);
   Config::setSecLatchAbstraction(true);
   Config::setSecDataLatchModel(true);
+  Config::setIgnoreUnconnectedPorts(false);
   const int rc = runKeplerFormalWorkflow(argc, argv, result, primitiveLoader);
   result.exitCode = rc;
   if (rc != EXIT_SUCCESS && result.status == RunStatus::Error &&
