@@ -183,6 +183,20 @@ void configureOutputBatchProblem(KInductionProblem& batch,
   batch.observedOutputExprs1.assign(
       source.observedOutputExprs1.begin() + firstOutput,
       source.observedOutputExprs1.begin() + endOutput);
+  if (source.dualRailObservedOutputs0.size() ==
+          source.observedOutputExprs0.size() &&
+      source.dualRailObservedOutputs1.size() ==
+          source.observedOutputExprs0.size()) {
+    batch.dualRailObservedOutputs0.assign(
+        source.dualRailObservedOutputs0.begin() + firstOutput,
+        source.dualRailObservedOutputs0.begin() + endOutput);
+    batch.dualRailObservedOutputs1.assign(
+        source.dualRailObservedOutputs1.begin() + firstOutput,
+        source.dualRailObservedOutputs1.begin() + endOutput);
+  } else {
+    batch.dualRailObservedOutputs0.clear();
+    batch.dualRailObservedOutputs1.clear();
+  }
   if (source.dualRailOutputStrictEqualityExprs.size() ==
       source.observedOutputExprs0.size()) {
     batch.dualRailOutputStrictEqualityExprs.assign(

@@ -6555,6 +6555,13 @@ TEST_F(SequentialEquivalenceStrategyTests,
   problem.allSymbols = {2, 3, 4};
   problem.observedOutputExprs0 = {BoolExpr::createFalse(), BoolExpr::Var(3)};
   problem.observedOutputExprs1 = {BoolExpr::createFalse(), BoolExpr::Var(4)};
+  // This cache fixture uses binary-valued rails for its modeled outputs.
+  problem.dualRailObservedOutputs0 = {
+      {BoolExpr::createFalse(), BoolExpr::createTrue()},
+      {BoolExpr::Var(3), BoolExpr::Not(BoolExpr::Var(3))}};
+  problem.dualRailObservedOutputs1 = {
+      {BoolExpr::createFalse(), BoolExpr::createTrue()},
+      {BoolExpr::Var(4), BoolExpr::Not(BoolExpr::Var(4))}};
   problem.transitions0 = {{3, BoolExpr::Var(2)}};
   problem.transitions1 = {{4, BoolExpr::createFalse()}};
   problem.property = BoolExpr::And(
@@ -13542,6 +13549,15 @@ TEST_F(SequentialEquivalenceStrategyTests,
   problem.initializedStateCount = 2;
   problem.totalStateCount = 13;
   problem.usesDualRailStateEncoding = true;
+  // This proof-only budget fixture models binary outputs; supply their rails
+  // so witness decoding follows the same contract as extracted dual-rail SEC.
+  problem.dualRailObservedOutputs0 = {
+      {BoolExpr::createFalse(), BoolExpr::createTrue()},
+      {BoolExpr::Var(delayedBadState),
+       BoolExpr::Not(BoolExpr::Var(delayedBadState))}};
+  problem.dualRailObservedOutputs1 = {
+      {BoolExpr::createFalse(), BoolExpr::createTrue()},
+      {BoolExpr::createFalse(), BoolExpr::createTrue()}};
   problem.property = BoolExpr::And(
       makeEqualityExpr(
           problem.observedOutputExprs0[0], problem.observedOutputExprs1[0]),
@@ -21451,4 +21467,63 @@ TEST_F(SequentialEquivalenceStrategyTests,
        BinaryRoundKeepsADifferenceVisible) {
   const auto result = runUnknownReadPair(/*binaryRelationRound=*/true);
   EXPECT_EQ(result.status, SequentialEquivalenceStatus::Different) << result.reason;
+}
+
+// Issue #312: guarded equality is false/true regardless of design order.
+// Decode each design's output rails and retain them through nonzero slices.
+TEST_F(SequentialEquivalenceStrategyTests,
+       DualRailCounterexampleValuesFollowDesignOrder) {
+  for (const auto engine :
+       {SecEngine::KInduction, SecEngine::Pdr, SecEngine::Imc}) {
+    auto models = makeWideFrameZeroMismatchModelsForTest(3, 0);
+    const auto probe = makeSignalKey("wideFrameZeroProbe");
+    models.model0.observedOutputExprByKey[probe] = BoolExpr::createFalse();
+    models.model1.observedOutputExprByKey[probe] = BoolExpr::createTrue();
+    for (bool swap : {false, true}) {
+      SequentialEquivalenceStrategy strategy(
+          nullptr, nullptr, KEPLER_FORMAL::Config::SolverType::KISSAT, engine,
+          SecEncoding::DualRailSteady);
+      const auto result =
+          swap ? strategy.runExtractedModels(models.model1, models.model0, 2)
+               : strategy.runExtractedModels(models.model0, models.model1, 2);
+      ASSERT_EQ(result.status, SequentialEquivalenceStatus::Different);
+      ASSERT_TRUE(result.witness);
+      ASSERT_EQ(result.witness->outputMismatches.size(), 1u);
+      const auto& mismatch = result.witness->outputMismatches.front();
+      EXPECT_NE(mismatch.design0Value, mismatch.design1Value);
+      EXPECT_EQ(mismatch.design0Value, swap);
+      EXPECT_EQ(mismatch.design1Value, !swap);
+    }
+  }
+}
+
+TEST_F(SequentialEquivalenceStrategyTests,
+       DualRailCounterexampleValuesSurviveOutputBatching) {
+  KInductionProblem source;
+  source.usesDualRailStateEncoding = true;
+  source.observedOutputNames = {"same[0]", "left[0]", "right[0]"};
+  source.observedOutputExprs0 = {
+      BoolExpr::createTrue(), BoolExpr::createFalse(), BoolExpr::createFalse()};
+  source.observedOutputExprs1 = {BoolExpr::createTrue(), BoolExpr::createTrue(),
+                                 BoolExpr::createTrue()};
+  source.dualRailObservedOutputs0 = {
+      {BoolExpr::createFalse(), BoolExpr::createTrue()},
+      {BoolExpr::createTrue(), BoolExpr::createFalse()},
+      {BoolExpr::createFalse(), BoolExpr::createTrue()}};
+  source.dualRailObservedOutputs1 = {
+      {BoolExpr::createFalse(), BoolExpr::createTrue()},
+      {BoolExpr::createFalse(), BoolExpr::createTrue()},
+      {BoolExpr::createTrue(), BoolExpr::createFalse()}};
+  KInductionProblem batch = source;
+  for (size_t output : {1u, 2u}) {
+    configureOutputBatchProblem(batch, source, output, output + 1);
+    const auto witness = findBaseCounterexample(
+        batch, KEPLER_FORMAL::Config::SolverType::KISSAT, 0);
+    ASSERT_TRUE(witness);
+    ASSERT_EQ(witness->outputMismatches.size(), 1u);
+    EXPECT_EQ(witness->outputMismatches[0].signal,
+              source.observedOutputNames[output]);
+    EXPECT_EQ(witness->outputMismatches[0].design0Value, output == 1);
+    EXPECT_EQ(witness->outputMismatches[0].design1Value, output == 2);
+  }
 }

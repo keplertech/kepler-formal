@@ -1,3 +1,4 @@
+load("@rules_python//python:defs.bzl", "py_test")
 load("@rules_shell//shell:sh_test.bzl", "sh_test")
 
 sh_test(
@@ -5,4 +6,13 @@ sh_test(
     srcs = ["VersionCliTest.sh"],
     args = ["$(rootpath //src/bin:kepler-formal)"],
     data = ["//src/bin:kepler-formal"],
+)
+
+py_test(
+    name = "CExReportCliTest",
+    srcs = ["CExReportCliTest.py"],
+    main = "CExReportCliTest.py",
+    args = ["$(rootpath //src/bin:kepler-formal)"],
+    data = ["//src/bin:kepler-formal"],
+    size = "medium",
 )
