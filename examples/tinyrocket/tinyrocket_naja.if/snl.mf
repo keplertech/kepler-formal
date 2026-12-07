@@ -1,4 +1,4 @@
 # SNL manifest
 V 0 3 0
-D 3
-P 0.7.33 4c8783bd
+D 8
+P 0.8.4 d1f56efe

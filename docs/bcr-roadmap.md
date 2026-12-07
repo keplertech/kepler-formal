@@ -34,6 +34,12 @@ that naja builds with. A downstream module has to repeat the override, as
 `.github/consumer-test` does, because overrides only take effect in the root
 module.
 
+The Bazel tests read the Naja IF snapshots checked in under
+`examples/tinyrocket`, which the CMake jobs regenerate before testing. Naja
+rejects a snapshot whose primitive interface differs from the one it builds
+from the Liberty files, so the checked-in snapshots are regenerated with
+`to_naja_if.py` and `edit.py` whenever the naja commit moves.
+
 ## Depending on kepler-formal
 
 Until kepler-formal is on BCR, a downstream module pins it to a commit:
