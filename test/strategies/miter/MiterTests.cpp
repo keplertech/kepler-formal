@@ -441,8 +441,9 @@ class MiterTests : public ::testing::Test {
   void TearDown() override {
     // Code here will be called immediately after each test (right
     // before the destructor).
-    // Destroy the SNL
-    naja::DNL::destroy();
+    // Destroy the SNL. destroyDnl() also starts a new DNL epoch, so truth
+    // tables cached by design address do not reach the next test's netlist.
+    KEPLER_FORMAL::destroyDnl();
     NLUniverse::get()->destroy();
     KEPLER_FORMAL::Tree2BoolExpr::iso2boolExpr_.clear();
     KEPLER_FORMAL::BoolExprCache::destroy();
