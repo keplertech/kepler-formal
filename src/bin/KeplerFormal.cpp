@@ -45,6 +45,7 @@
 #include "SNLUtils.h"
 #include "ScopeExtraction.h"
 #include "Btor2ExportConfig.h"
+#include "CExReport.h"
 #include "Config.h"
 #include "DesignBoundary.h"
 #include "KeplerFormalDriver.h"
@@ -90,7 +91,7 @@ static void print_usage(const char* prog) {
       "[--allow-boundary-mismatch] [--ignore-unconnected-ports <true|false>] [--compact] "
       "[--set-as-boundary <design1-path> <design2-path>]... "
       "[--report-skipped-pos] [--latch-abstraction <true|false>] [--data-latch-model <true|false>] "
-      "[--dump-btor2 <file>] [--dump-only] (BTOR2 export requires SEC) | "
+      "[--cex-report <file>] [--dump-btor2 <file>] [--dump-only] (BTOR2 export requires SEC) | "
       "-systemverilog/-sv -v fpv [--top <name>] [-f <flist>] [-k <max-k>] "
       "[--sec-engine <k_induction|imc|pdr>] [--sec-reset-cycles <n>] "
       "[--sec-reset-port <name=0|1>...] <file...>",
@@ -517,6 +518,7 @@ static bool validateConfigKeys(const YAML::Node& cfg) {
       "signal_correspondence",
       "signal_correspondence_step",
       "sec_reset",
+      "cex_report",
       "btor2_export",
       "btor2_export_path",
       "dump_only",
@@ -1379,6 +1381,8 @@ static int KeplerFormalMainImpl(
   KEPLER_FORMAL::BoundaryPairs boundaryPairs;
   std::vector<std::string> libertyFiles;
   std::vector<std::string> pythonFiles;
+  std::string cexReportPath;
+  std::array<KEPLER_FORMAL::CExDesign, 2> cexElaboration;
   std::string logLevel = "info";
   VerificationMode verificationMode = VerificationMode::LEC;
   KEPLER_FORMAL::SEC::SecEngine secEngine = KEPLER_FORMAL::SEC::SecEngine::Pdr;
@@ -1489,6 +1493,15 @@ static int KeplerFormalMainImpl(
             SPDLOG_CRITICAL("Unrecognized {} in config: {}", key, token);
             return EXIT_FAILURE;
           }
+        }
+
+        if (cfg["cex_report"]) {
+          if (!cfg["cex_report"].IsScalar() ||
+              cfg["cex_report"].as<std::string>().empty()) {
+            SPDLOG_CRITICAL("cex_report must be a non-empty file path");
+            return EXIT_FAILURE;
+          }
+          cexReportPath = cfg["cex_report"].as<std::string>();
         }
 
         if (cfg["verification"]) {
@@ -1807,6 +1820,17 @@ static int KeplerFormalMainImpl(
     int parseStart = 1;
     while (parseStart < argc) {
       std::string arg = argv[parseStart];
+      if (arg == "--cex-report") {
+        if (parseStart + 1 >= argc ||
+            std::string(argv[parseStart + 1]).empty() ||
+            argv[parseStart + 1][0] == '-') {
+          SPDLOG_CRITICAL("Missing file path after --cex-report");
+          return EXIT_FAILURE;
+        }
+        cexReportPath = argv[parseStart + 1];
+        parseStart += 2;
+        continue;
+      }
       std::string btor2ExportError;
       const auto exportArgument = btor2ExportConfig.parseArgument(
           argc, argv, parseStart, btor2ExportError);
@@ -2069,6 +2093,15 @@ static int KeplerFormalMainImpl(
     // LCOV_EXCL_START
     for (int i = parseStart; i < argc; ++i) {
       std::string arg = argv[i];
+      if (arg == "--cex-report") {
+        if (i + 1 >= argc || std::string(argv[i + 1]).empty() ||
+            argv[i + 1][0] == '-') {
+          SPDLOG_CRITICAL("Missing file path after --cex-report");
+          return EXIT_FAILURE;
+        }
+        cexReportPath = argv[++i];
+        continue;
+      }
       std::string btor2ExportError;
       const auto exportArgument = btor2ExportConfig.parseArgument(
           argc, argv, i, btor2ExportError);
@@ -2794,6 +2827,20 @@ static int KeplerFormalMainImpl(
       }
     }
   }
+  if (!cexReportPath.empty()) {
+    if (useScopes || cleanScopes) {
+      SPDLOG_CRITICAL(
+          "--cex-report requires whole-design verification without scope "
+          "cleaning");
+      return EXIT_FAILURE;
+    }
+    if (compactMode) {
+      SPDLOG_INFO(
+          "Retaining elaborated designs for counterexample diagnosis "
+          "(--cex-report).");
+      compactMode = false;
+    }
+  }
   SPDLOG_INFO("Compact mode: {}", compactMode ? "enabled" : "disabled");
   SPDLOG_INFO("Skipped PO reports: {}", reportSkippedPOs ? "enabled" : "disabled");
   SPDLOG_INFO("SEC latch abstraction: {}", latchAbstraction ? "enabled" : "disabled");
@@ -2812,6 +2859,35 @@ static int KeplerFormalMainImpl(
     for (const auto& pf : pythonFiles) SPDLOG_INFO("Python library: {}", pf);
   }
   // LCOV_EXCL_STOP
+
+  const auto cexOptions = [&]() {
+    KEPLER_FORMAL::CExReportOptions options;
+    options.path = cexReportPath;
+    for (int i = 0; i < argc; ++i) options.arguments.emplace_back(argv[i]);
+    options.engine = verificationMode == VerificationMode::LEC         ? "lec"
+                     : secEngine == KEPLER_FORMAL::SEC::SecEngine::Pdr ? "pdr"
+                     : secEngine == KEPLER_FORMAL::SEC::SecEngine::Imc
+                         ? "imc"
+                         : "k_induction";
+    options.boundaries = boundaryPairs;
+    options.resetCycles = secResetSpec.cycles;
+    for (const auto& port : secResetSpec.ports)
+      options.resetPorts.emplace_back(port.name, port.activeValue);
+    for (size_t side = 0; side < 2; ++side) {
+      auto& design = options.designs[side];
+      design = cexElaboration[side];
+      design.format = designFormatName(designFormat(side));
+      design.files = side == 0 ? designInputs.design0 : designInputs.design1;
+      design.liberty = libertyFiles;
+      design.pythonTechFiles = pythonFiles;
+      const auto& sv = side == 0 ? systemVerilogOptions.design0
+                                 : systemVerilogOptions.design1;
+      if (sv.flist) design.flist = *sv.flist;
+      design.singleUnit = design.singleUnit || sv.singleUnit;
+      design.verilogPreprocessing = verilogPreprocessing;
+    }
+    return options;
+  };
 
   auto emitSecResult =
       [&](const KEPLER_FORMAL::SEC::SequentialEquivalenceResult& result) {
@@ -3144,7 +3220,13 @@ static int KeplerFormalMainImpl(
               // LCOV_EXCL_STOP
           try {
             // LCOV_EXCL_START
-            constructor.construct(svInputPaths);
+            SNLSVConstructor::ConstructOptions constructOptions;
+            constructOptions.keepASTLink = !cexReportPath.empty();
+            constructor.construct(svInputPaths, constructOptions);
+            if (!cexReportPath.empty()) {
+              KEPLER_FORMAL::captureCExSystemVerilogInputs(
+                  cexElaboration[designIndex], designLibrary, temporaryFiles);
+            }
             if (sv2vPrimitiveLibraries != nullptr) {
               reconnectGeneratedPrimitiveStubs(
                   designLibrary, *sv2vPrimitiveLibraries, generatedStubPath);
@@ -3523,7 +3605,13 @@ static int KeplerFormalMainImpl(
             // LCOV_EXCL_STOP
         try {
           // LCOV_EXCL_START
-          constructor.construct(svInputPaths);
+          SNLSVConstructor::ConstructOptions constructOptions;
+          constructOptions.keepASTLink = !cexReportPath.empty();
+          constructor.construct(svInputPaths, constructOptions);
+          if (!cexReportPath.empty()) {
+            KEPLER_FORMAL::captureCExSystemVerilogInputs(
+                cexElaboration[0], designLibrary, temporaryFiles);
+          }
           if (sv2vPrimitiveLibraries != nullptr) {
             reconnectGeneratedPrimitiveStubs(
                 designLibrary, *sv2vPrimitiveLibraries, generatedStubPath);
@@ -3667,7 +3755,13 @@ static int KeplerFormalMainImpl(
             // LCOV_EXCL_STOP
         try {
           // LCOV_EXCL_START
-          constructor.construct(svInputPaths);
+          SNLSVConstructor::ConstructOptions constructOptions;
+          constructOptions.keepASTLink = !cexReportPath.empty();
+          constructor.construct(svInputPaths, constructOptions);
+          if (!cexReportPath.empty()) {
+            KEPLER_FORMAL::captureCExSystemVerilogInputs(
+                cexElaboration[1], designLibrary, temporaryFiles);
+          }
           if (sv2vPrimitiveLibraries != nullptr) {
             reconnectGeneratedPrimitiveStubs(
                 designLibrary, *sv2vPrimitiveLibraries, generatedStubPath);
@@ -3765,7 +3859,18 @@ static int KeplerFormalMainImpl(
           btor2ExportConfig.options());
       strategy.setInternalRelationOptions(internalRelationOptions);
       strategy.setBoundaryPairs(boundaryPairs);
-      return emitSecResult(strategy.run(secMaxK));
+      strategy.setCompleteCounterexample(!cexReportPath.empty());
+      const auto result = strategy.run(secMaxK);
+      if (!cexReportPath.empty() &&
+          result.status ==
+              KEPLER_FORMAL::SEC::SequentialEquivalenceStatus::Different) {
+        if (!result.witness)
+          throw std::runtime_error(
+              "SEC found a difference without a concrete report witness");
+        KEPLER_FORMAL::writeCExReport(cexOptions(), *result.witness, top0,
+                                      top1);
+      }
+      return emitSecResult(result);
       // LCOV_EXCL_STOP
     // LCOV_EXCL_START
     // LCOV_DISABLED_START
@@ -3864,8 +3969,24 @@ static int KeplerFormalMainImpl(
         const std::string outPath = dumpPoCnfPath.empty() ? "po_cnfs" : dumpPoCnfPath;
         MiterS.setPoCnfDump(true, outPath);
       }
+      MiterS.setCollectCounterexample(!cexReportPath.empty());
       MiterS.init();
       const bool equivalent = MiterS.run(compactMode);
+      if (!equivalent && !cexReportPath.empty()) {
+        const auto& found = MiterS.getCounterexample();
+        if (!found)
+          throw std::runtime_error(
+              "LEC found a difference without a concrete report witness");
+        KEPLER_FORMAL::SEC::KInductionResult::CounterexampleWitness witness;
+        witness.inputTrace.push_back({0, {}});
+        for (const auto& [signal, value] : found->inputs)
+          witness.inputTrace[0].assignments.push_back({signal, value});
+        for (const auto& mismatch : found->mismatches)
+          witness.outputMismatches.push_back(
+              {mismatch.signal, mismatch.reference, mismatch.candidate});
+        KEPLER_FORMAL::writeCExReport(cexOptions(), witness, top0, top1);
+      }
+
       if (runResult != nullptr) {
         runResult->logFile =
             KEPLER_FORMAL::MiterStrategy::getActualLogFileName();

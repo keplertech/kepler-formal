@@ -40,6 +40,7 @@ struct KInductionResult {
     size_t badFrame = 0;
     std::vector<FrameInputAssignments> inputTrace;
     std::vector<SignalMismatch> outputMismatches;
+    std::vector<FrameInputAssignments> resetInputTrace;
   };
 
   std::optional<CounterexampleWitness> witness;

@@ -14,3 +14,6 @@ sec_reset:
       active_value: 1
 signal_correspondence_step: 8
 log_level: info
+
+# Inspect with naja-schematic --diagnosis after an expect-different run.
+cex_report: regress-output/c4004_rtl_01_vs_03_bug_step8.cex.json

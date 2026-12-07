@@ -36,3 +36,8 @@ set_tests_properties(kepler-formal-windows-glucose-stdio PROPERTIES TIMEOUT 180)
 if(BUILD_KEPLER_PYTHON)
   add_subdirectory(python)
 endif()
+
+find_package(Python3 COMPONENTS Interpreter REQUIRED)
+add_test(NAME CExReportCliTest
+  COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/CExReportCliTest.py"
+    $<TARGET_FILE:kepler-formal>)

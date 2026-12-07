@@ -33,6 +33,12 @@ KEPLER_FORMAL::Config::SolverType baseCaseValidationSolverType(
 bool baseCaseValidationUsesLocalQueryProfile(
     KEPLER_FORMAL::Config::SolverType solverType);
 
+// Recover one full-output SAT assignment after a report was requested.
+std::optional<KInductionResult::CounterexampleWitness>
+findFullCounterexampleWitness(const KInductionProblem& problem,
+                              KEPLER_FORMAL::Config::SolverType solverType,
+                              size_t bound);
+
 enum class BaseCounterexampleCheckStatus {
   NoCounterexample,
   Counterexample,
