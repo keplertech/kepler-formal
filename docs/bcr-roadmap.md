@@ -29,10 +29,11 @@ Every dependency is a `bazel_dep` from BCR: `naja`, `onetbb`, `spdlog`,
 
 One exception, to be dropped once a naja with the Liberty statetable latch
 model is published: `naja` comes from a `git_override` on the commit the CMake
-submodule points at, with `naja-if` and `naja-verilog` pinned to the versions
-that naja builds with. A downstream module has to repeat the override, as
-`.github/consumer-test` does, because overrides only take effect in the root
-module.
+submodule points at, with `naja-if` and `naja-verilog` pinned to the newest
+registered versions. The registered `naja-verilog` is one commit older than the
+one naja builds with and does not read gzip-compressed Verilog. A downstream
+module has to repeat the override, as `.github/consumer-test` does, because
+overrides only take effect in the root module.
 
 The Bazel tests read the Naja IF snapshots checked in under
 `examples/tinyrocket`, which the CMake jobs regenerate before testing. Naja

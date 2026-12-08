@@ -21,13 +21,15 @@ bazel_dep(name = "naja", version = "0.7.26-20261031-56ddbd31")
 # statetable latch model the SEC tests read, so naja comes from the commit the
 # CMake submodule points at until a newer naja is published. naja's own
 # MODULE.bazel pins the naja-if and naja-verilog versions its BCR overlay
-# replaces; the two pins below select the ones naja builds and tests with
-# (its submodules). Overrides apply to the root module only:
+# replaces; the two pins below select the newest registered ones. naja-if is
+# the one naja builds and tests with (its submodule). naja-verilog is one
+# commit older than naja's submodule, which adds gzip-compressed Verilog input
+# and is not registered yet. Overrides apply to the root module only:
 # .github/consumer-test repeats the override.
 git_override(
     module_name = "naja",
     remote = "https://github.com/nanocoh/naja.git",
-    commit = "d1f56efe897162fb94b724f578eaa3d94f5ef11c",
+    commit = "99765a353b60393fa446e1e93ed07db49970d92c",
 )
 bazel_dep(name = "naja-if", version = "0.0.0-20261020-e1ce72c5")
 bazel_dep(name = "naja-verilog", version = "0.0.0-20261014-4459520a")
