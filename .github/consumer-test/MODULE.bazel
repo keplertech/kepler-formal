@@ -21,8 +21,8 @@ local_path_override(
 # override (see the root MODULE.bazel) until that naja is on BCR.
 git_override(
     module_name = "naja",
-    remote = "https://github.com/keplertech/naja.git",
-    commit = "e353a8356a510cfe6501fe4125e7ecd11b7e06e4",
+    remote = "https://github.com/nanocoh/naja.git",
+    commit = "99765a353b60393fa446e1e93ed07db49970d92c",
 )
 
 bazel_dep(name = "llvm", version = "0.8.26")

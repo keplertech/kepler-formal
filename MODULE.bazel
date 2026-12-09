@@ -1,7 +1,7 @@
 """kepler-formal: formal equivalence checking on naja netlists.
 
-Every dependency is a plain bazel_dep from the Bazel Central Registry.
-See docs/bcr-roadmap.md.
+Every dependency is a plain bazel_dep from the Bazel Central Registry,
+except naja for now (see the git_override below). See docs/bcr-roadmap.md.
 """
 
 module(
@@ -16,17 +16,20 @@ bazel_dep(name = "glucose", version = "4.2.1-20251230-674dbba")
 bazel_dep(name = "kissat", version = "4.0.4")
 bazel_dep(name = "naja", version = "0.7.26-20261031-56ddbd31")
 
-# The newest naja on BCR predates the capture of concurrent assertions
-# (naja#553), which property checking reads, so naja comes from upstream
-# naja#566 until a newer naja is published. naja's own MODULE.bazel pins the
-# naja-if and naja-verilog versions its BCR overlay replaces; the two pins
-# below select the ones naja builds and tests with (its submodules).
-# Overrides apply to the root module only: .github/consumer-test repeats the
-# override.
+# The newest naja on BCR predates the asynchronous-load state fields that
+# src/sec/model/StatefulCellDecomposition.cpp copies and the Liberty
+# statetable latch model the SEC tests read, so naja comes from the commit the
+# CMake submodule points at until a newer naja is published. naja's own
+# MODULE.bazel pins the naja-if and naja-verilog versions its BCR overlay
+# replaces; the two pins below select the newest registered ones. naja-if is
+# the one naja builds and tests with (its submodule). naja-verilog is one
+# commit older than naja's submodule, which adds gzip-compressed Verilog input
+# and is not registered yet. Overrides apply to the root module only:
+# .github/consumer-test repeats the override.
 git_override(
     module_name = "naja",
-    remote = "https://github.com/keplertech/naja.git",
-    commit = "e353a8356a510cfe6501fe4125e7ecd11b7e06e4",
+    remote = "https://github.com/nanocoh/naja.git",
+    commit = "99765a353b60393fa446e1e93ed07db49970d92c",
 )
 bazel_dep(name = "naja-if", version = "0.0.0-20261020-e1ce72c5")
 bazel_dep(name = "naja-verilog", version = "0.0.0-20261014-4459520a")

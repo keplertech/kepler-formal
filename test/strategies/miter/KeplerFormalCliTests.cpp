@@ -5720,64 +5720,89 @@ TEST_F(KeplerFormalCliTests,
   std::filesystem::remove_all(fixture.tmpDir);
 }
 
-TEST_F(KeplerFormalCliTests,
-     SecStatefulClockGateWithoutBehavioralModelIsSkippedAsOpaque) {
-  const auto fixture = createDesignFixture(
-      "v",
-      "module top(input clk, input rst_n, input en, input d, output q, output pass);\n"
-      "  wire gclk;\n"
-      "  wire qn;\n"
-      "  wire pass_n;\n"
-      "  CLKGATE_X1 u_gate(.CK(clk), .E(en), .GCK(gclk));\n"
-      "  DFFR_X1 u_q(.CK(gclk), .D(d), .Q(q), .QN(qn), .RN(rst_n));\n"
-      "  DFFR_X1 u_pass(.CK(clk), .D(d), .Q(pass), .QN(pass_n), .RN(rst_n));\n"
-      "endmodule\n",
-      "module top(input clk, input rst_n, input en, input d, output q, output pass);\n"
-      "  wire next_q;\n"
-      "  wire qn;\n"
-      "  wire pass_n;\n"
-      "  MUX2_X1 u_hold(.A(q), .B(d), .S(en), .Z(next_q));\n"
-      "  DFFR_X1 u_q(.CK(clk), .D(next_q), .Q(q), .QN(qn), .RN(rst_n));\n"
-      "  DFFR_X1 u_pass(.CK(clk), .D(d), .Q(pass), .QN(pass_n), .RN(rst_n));\n"
-      "endmodule\n");
-  const auto logPath = fixture.tmpDir / "sec_clockgate_opaque.log";
+// Liberty `statetable` clock gates of an open-source library: a latch open
+// while the clock is low, and a gated clock that is the clock AND the latched
+// enable. A flop on the gated clock is equivalent to a flop that reloads its
+// own value unless the enable is one.
+TEST_F(KeplerFormalCliTests, SecStatetableClockGateMatchesHoldMux) {
   const auto libertyPath =
       repoRoot() / "examples" / "tinyrocket" /
       "NangateOpenCellLibrary_typical.lib";
-  const auto cfgPath = writeTempConfig(
-      "format: verilog\n"
-      "verification: sec\n"
-      "sec_encoding: dual_rail_steady\n"
-      "sec_engine: pdr\n"
-      "max_k: 2\n"
-      "input_paths:\n"
-      "  - " + fixture.design0Path.string() + "\n"
-      "  - " + fixture.design1Path.string() + "\n"
-      "liberty_files:\n"
-      "  - " + libertyPath.string() + "\n"
-      "log_file: " + logPath.string() + "\n");
+  struct Case {
+    std::string name;
+    std::string gate;
+    std::string reference;
+    int exitCode;
+  };
+  const std::string header =
+      "module top(input clk, input rst_n, input en, input se, input d, "
+      "output q, output pass);\n"
+      "  wire qn;\n"
+      "  wire pass_n;\n"
+      "  DFFR_X1 u_pass(.CK(clk), .D(d), .Q(pass), .QN(pass_n), .RN(rst_n));\n";
+  const std::string gated =
+      "  wire gclk;\n"
+      "  DFFR_X1 u_q(.CK(gclk), .D(d), .Q(q), .QN(qn), .RN(rst_n));\n";
+  const std::string hold =
+      "  wire next_q;\n"
+      "  DFFR_X1 u_q(.CK(clk), .D(next_q), .Q(q), .QN(qn), .RN(rst_n));\n";
+  const std::vector<Case> cases = {
+      {"enable",
+       "  CLKGATE_X1 u_gate(.CK(clk), .E(en), .GCK(gclk));\n",
+       "  MUX2_X1 u_hold(.A(q), .B(d), .S(en), .Z(next_q));\n",
+       kSecProvedExitCode},
+      {"test_enable",
+       "  CLKGATETST_X1 u_gate(.CK(clk), .E(en), .SE(se), .GCK(gclk));\n",
+       "  wire load;\n"
+       "  OR2_X1 u_load(.A1(en), .A2(se), .ZN(load));\n"
+       "  MUX2_X1 u_hold(.A(q), .B(d), .S(load), .Z(next_q));\n",
+       kSecProvedExitCode},
+      {"inverted_enable",
+       "  CLKGATE_X1 u_gate(.CK(clk), .E(en), .GCK(gclk));\n",
+       "  wire en_n;\n"
+       "  INV_X1 u_inv(.A(en), .ZN(en_n));\n"
+       "  MUX2_X1 u_hold(.A(q), .B(d), .S(en_n), .Z(next_q));\n",
+       kSecCounterexampleExitCode},
+  };
+  for (const auto& testCase : cases) {
+    SCOPED_TRACE(testCase.name);
+    const auto fixture = createDesignFixture(
+        "v",
+        header + gated + testCase.gate + "endmodule\n",
+        header + hold + testCase.reference + "endmodule\n");
+    const auto logPath = fixture.tmpDir / ("sec_clockgate_" + testCase.name + ".log");
+    const auto cfgPath = writeTempConfig(
+        "format: verilog\n"
+        "verification: sec\n"
+        "sec_encoding: dual_rail_steady\n"
+        "sec_engine: pdr\n"
+        "max_k: 4\n"
+        "input_paths:\n"
+        "  - " + fixture.design0Path.string() + "\n"
+        "  - " + fixture.design1Path.string() + "\n"
+        "liberty_files:\n"
+        "  - " + libertyPath.string() + "\n"
+        "log_file: " + logPath.string() + "\n");
 
-  EXPECT_EQ(runWithConfigFile(cfgPath), kSecPartiallyProvedExitCode);
+    EXPECT_EQ(runWithConfigFile(cfgPath), testCase.exitCode);
 
-  const auto contents = readFileContents(logPath);
-  EXPECT_NE(contents.find("SEC checked-output coverage: 50.00% (1/2"),
-            std::string::npos);
-  EXPECT_NE(contents.find("q[0]: design0 opaque-internal"), std::string::npos);
-  EXPECT_NE(contents.find("CLKGATE_X1"), std::string::npos);
-  EXPECT_NE(contents.find("no initialized combinational truth table or usable "
-                          "sequential model"),
-            std::string::npos);
-  // Liberty `statetable`/`state_function` cells must remain opaque until their
-  // stateful behavior is modeled. In particular, the frontend must not invent
-  // the old zero-input truth table for GCK.
-  EXPECT_EQ(contents.find("combinational truth table arity does not match "
-                          "instance inputs"),
-            std::string::npos);
-  EXPECT_EQ(contents.find("SNLLogicCloud arity mismatch"), std::string::npos);
-  EXPECT_EQ(contents.find("unpublished internal support"), std::string::npos);
+    const auto contents = readFileContents(logPath);
+    EXPECT_NE(contents.find("SEC checked-output coverage: 100.00% (2/2"),
+              std::string::npos);
+    EXPECT_NE(contents.find(testCase.exitCode == kSecProvedExitCode
+                                ? "SEC proved equivalence"
+                                : "SEC found a counterexample"),
+              std::string::npos);
+    EXPECT_EQ(contents.find("opaque-internal"), std::string::npos);
+    // The frontend must not invent a zero-input truth table for the gate.
+    EXPECT_EQ(contents.find("combinational truth table arity does not match "
+                            "instance inputs"),
+              std::string::npos);
+    EXPECT_EQ(contents.find("SNLLogicCloud arity mismatch"), std::string::npos);
 
-  std::filesystem::remove(cfgPath);
-  std::filesystem::remove_all(fixture.tmpDir);
+    std::filesystem::remove(cfgPath);
+    std::filesystem::remove_all(fixture.tmpDir);
+  }
 }
 
 TEST_F(KeplerFormalCliTests, ConfigSecUnsupportedMismatchLogUsesUnsupportedResult) {

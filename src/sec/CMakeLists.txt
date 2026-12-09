@@ -12,6 +12,7 @@ add_library(kepler_sec STATIC
     kinduction/OutputBatching.cpp
     model/SecNetlistChecks.cpp
     model/SequentialDesignModel.cpp
+    model/StatefulCellDecomposition.cpp
     pdr/PDREngine.cpp
     proof/DualRailEncoding.cpp
     proof/InternalRelations.cpp

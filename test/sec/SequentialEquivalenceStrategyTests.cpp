@@ -56,6 +56,7 @@
 #include "kinduction/InductionStepSolver.h"
 #include "model/SecNetlistChecks.h"
 #include "model/SequentialDesignModel.h"
+#include "model/StatefulCellDecomposition.h"
 #include "proof/TransitionExprResolver.h"
 #include "BuildPrimaryOutputClauses.h"
 #include "Tree2BoolExpr.h"
@@ -3471,6 +3472,83 @@ SNLDesign* createLatchPipelineTop(
   return top;
 }
 
+// What the falling-edge flop of `createFallingEdgeReaderTop` reads: input `d`
+// through a transparent-high latch, `d` itself, or `d` through another
+// falling-edge flop.
+enum class FallingEdgeSource { Latch, Wire, Flop };
+
+// A falling-edge flop, built as a flop behind an inverted clock, reading `d`
+// through `source` on the same clock. `risingReader` adds a positive-edge
+// flop reading the same net. `complement` reads the inverted value: the latch
+// output `QN`, or `d` behind an inverter for the other sources.
+SNLDesign* createFallingEdgeReaderTop(
+    NLLibrary* library,
+    const std::string& name,
+    SNLDesign* latchModel,
+    SNLDesign* invModel,
+    FallingEdgeSource source,
+    bool risingReader = false,
+    bool complement = false) {
+  auto* top =
+      SNLDesign::create(library, SNLDesign::Type::Standard, NLName(name));
+  auto* topClock =
+      SNLScalarTerm::create(top, SNLTerm::Direction::Input, NLName("clk"));
+  auto* topData =
+      SNLScalarTerm::create(top, SNLTerm::Direction::Input, NLName("d"));
+  auto* topOut =
+      SNLScalarTerm::create(top, SNLTerm::Direction::Output, NLName("q"));
+  auto* netClock = SNLScalarNet::create(top, NLName("net_clk"));
+  auto* netClockLow = SNLScalarNet::create(top, NLName("net_nclk"));
+  auto* netData = SNLScalarNet::create(top, NLName("net_d"));
+  auto* netQ = SNLScalarNet::create(top, NLName("net_q"));
+  topClock->setNet(netClock);
+  topData->setNet(netData);
+  topOut->setNet(netQ);
+  auto* inv = SNLInstance::create(top, invModel, NLName("clk_inv"));
+  inv->getInstTerm(invModel->getScalarTerm(NLName("A")))->setNet(netClock);
+  inv->getInstTerm(invModel->getScalarTerm(NLName("Y")))->setNet(netClockLow);
+  SNLScalarNet* netSource = netData;
+  if (complement && source != FallingEdgeSource::Latch) {
+    netSource = SNLScalarNet::create(top, NLName("net_nd"));
+    auto* dataInv = SNLInstance::create(top, invModel, NLName("d_inv"));
+    dataInv->getInstTerm(invModel->getScalarTerm(NLName("A")))->setNet(netData);
+    dataInv->getInstTerm(invModel->getScalarTerm(NLName("Y")))->setNet(netSource);
+  }
+  SNLScalarNet* netRead = netSource;
+  if (source == FallingEdgeSource::Latch) {
+    auto* netLatch = SNLScalarNet::create(top, NLName("net_lq"));
+    netRead = netLatch;
+    auto* latch = SNLInstance::create(top, latchModel, NLName("stage_latch"));
+    latch->getInstTerm(latchModel->getScalarTerm(NLName("G")))->setNet(netClock);
+    latch->getInstTerm(latchModel->getScalarTerm(NLName("D")))->setNet(netData);
+    latch->getInstTerm(latchModel->getScalarTerm(NLName("Q")))->setNet(netLatch);
+    if (complement) {
+      netRead = SNLScalarNet::create(top, NLName("net_lqn"));
+      latch->getInstTerm(latchModel->getScalarTerm(NLName("QN")))->setNet(netRead);
+    }
+  } else if (source == FallingEdgeSource::Flop) {
+    netRead = SNLScalarNet::create(top, NLName("net_fq"));
+    auto* stage = SNLInstance::create(top, NLDB0::getDFF(), NLName("stage_ff"));
+    stage->getInstTerm(NLDB0::getDFFClock())->setNet(netClockLow);
+    stage->getInstTerm(NLDB0::getDFFData())->setNet(netSource);
+    stage->getInstTerm(NLDB0::getDFFOutput())->setNet(netRead);
+  }
+  auto* ff = SNLInstance::create(top, NLDB0::getDFF(), NLName("ff_neg"));
+  ff->getInstTerm(NLDB0::getDFFClock())->setNet(netClockLow);
+  ff->getInstTerm(NLDB0::getDFFData())->setNet(netRead);
+  ff->getInstTerm(NLDB0::getDFFOutput())->setNet(netQ);
+  if (risingReader) {
+    auto* netPosQ = SNLScalarNet::create(top, NLName("net_qpos"));
+    SNLScalarTerm::create(top, SNLTerm::Direction::Output, NLName("qpos"))
+        ->setNet(netPosQ);
+    auto* posFlop = SNLInstance::create(top, NLDB0::getDFF(), NLName("ff_pos"));
+    posFlop->getInstTerm(NLDB0::getDFFClock())->setNet(netClock);
+    posFlop->getInstTerm(NLDB0::getDFFData())->setNet(netRead);
+    posFlop->getInstTerm(NLDB0::getDFFOutput())->setNet(netPosQ);
+  }
+  return top;
+}
+
 // A latch whose enable is a registered data signal, not a clock. The data is
 // a flop on `clk`. `Cascade` feeds a second such latch from the first;
 // `Loop` feeds the first latch's data from the second through an AND.
@@ -4799,6 +4877,179 @@ SNLDesign* createClockGateLatchDffTop(
   return top;
 }
 
+// Integrated clock gate primitive ICG_AND, as a Liberty statetable describes
+// it: a latch open while CK is low samples E, and GCK is CK AND the latched
+// enable, so the output reads both the state and an input.
+SNLDesign* createIntegratedClockGateModel(NLLibrary* library) {
+  using Operator = SNLDesignModeling::BooleanExpression::Operator;
+  auto* model =
+      SNLDesign::create(library, SNLDesign::Type::Primitive, NLName("ICG_AND"));
+  auto* clock =
+      SNLScalarTerm::create(model, SNLTerm::Direction::Input, NLName("CK"));
+  auto* enable =
+      SNLScalarTerm::create(model, SNLTerm::Direction::Input, NLName("E"));
+  auto* gated =
+      SNLScalarTerm::create(model, SNLTerm::Direction::Output, NLName("GCK"));
+  SNLDesignModeling::addInputsToClockArcs({enable}, clock);
+  SNLDesignModeling::addClockToOutputsArcs(clock, {gated});
+  SNLDesignModeling::addCombinatorialArcs({clock}, {gated});
+  SNLDesignModeling::SequentialModel sequentialModel;
+  sequentialModel.kind = SNLDesignModeling::SequentialModel::Kind::Latch;
+  SNLDesignModeling::BooleanExpression open;
+  open.root = open.addOperation(Operator::Not, {open.addTerm(clock)});
+  sequentialModel.clockedOn = open;
+  SNLDesignModeling::SequentialState state;
+  state.nextState = makeSequentialTermExpression(enable);
+  sequentialModel.states.push_back(std::move(state));
+  SNLDesignModeling::BooleanExpression output;
+  output.root = output.addOperation(
+      Operator::And, {output.addTerm(clock), output.addState(0)});
+  sequentialModel.outputs.push_back({gated, output});
+  SNLDesignModeling::setSequentialModel(model, sequentialModel);
+  return model;
+}
+
+// A flop clocked by an integrated clock gate on `clk` with enable `en`, or by
+// `clk` itself when `ungated`.
+SNLDesign* createIntegratedClockGateTop(
+    NLLibrary* library, const std::string& name, SNLDesign* gateModel,
+    bool ungated = false) {
+  auto* top =
+      SNLDesign::create(library, SNLDesign::Type::Standard, NLName(name));
+  auto* netClock = SNLScalarNet::create(top, NLName("net_clk"));
+  auto* netEnable = SNLScalarNet::create(top, NLName("net_en"));
+  auto* netData = SNLScalarNet::create(top, NLName("net_d"));
+  auto* netGated = SNLScalarNet::create(top, NLName("net_gclk"));
+  auto* netQ = SNLScalarNet::create(top, NLName("net_q"));
+  SNLScalarTerm::create(top, SNLTerm::Direction::Input, NLName("clk"))
+      ->setNet(netClock);
+  SNLScalarTerm::create(top, SNLTerm::Direction::Input, NLName("en"))
+      ->setNet(netEnable);
+  SNLScalarTerm::create(top, SNLTerm::Direction::Input, NLName("d"))
+      ->setNet(netData);
+  SNLScalarTerm::create(top, SNLTerm::Direction::Output, NLName("q"))
+      ->setNet(netQ);
+  auto* gate = SNLInstance::create(top, gateModel, NLName("clock_gate"));
+  gate->getInstTerm(gateModel->getScalarTerm(NLName("CK")))->setNet(netClock);
+  gate->getInstTerm(gateModel->getScalarTerm(NLName("E")))->setNet(netEnable);
+  gate->getInstTerm(gateModel->getScalarTerm(NLName("GCK")))->setNet(netGated);
+  auto* ff = SNLInstance::create(top, NLDB0::getDFF(), NLName("ff"));
+  ff->getInstTerm(NLDB0::getDFFClock())->setNet(ungated ? netClock : netGated);
+  ff->getInstTerm(NLDB0::getDFFData())->setNet(netData);
+  ff->getInstTerm(NLDB0::getDFFOutput())->setNet(netQ);
+  return top;
+}
+
+// Flop primitive DFF_MULTI_OUT with clear `R` and preset `S`. Its outputs read
+// the state IQ through each expression operator: Q = IQ, X = IQ xor A,
+// N = IQ and not (A or B), and K = IQ and 1.
+SNLDesign* createMultiOutputFlopModel(NLLibrary* library) {
+  using Expression = SNLDesignModeling::BooleanExpression;
+  using Operator = Expression::Operator;
+  auto* model = SNLDesign::create(
+      library, SNLDesign::Type::Primitive, NLName("DFF_MULTI_OUT"));
+  const auto addTerm = [&](SNLTerm::Direction direction, const char* name) {
+    return SNLScalarTerm::create(model, direction, NLName(name));
+  };
+  auto* clock = addTerm(SNLTerm::Direction::Input, "CK");
+  auto* data = addTerm(SNLTerm::Direction::Input, "D");
+  auto* clear = addTerm(SNLTerm::Direction::Input, "R");
+  auto* preset = addTerm(SNLTerm::Direction::Input, "S");
+  auto* a = addTerm(SNLTerm::Direction::Input, "A");
+  auto* b = addTerm(SNLTerm::Direction::Input, "B");
+  auto* q = addTerm(SNLTerm::Direction::Output, "Q");
+  auto* x = addTerm(SNLTerm::Direction::Output, "X");
+  auto* n = addTerm(SNLTerm::Direction::Output, "N");
+  auto* k = addTerm(SNLTerm::Direction::Output, "K");
+  SNLDesignModeling::addInputsToClockArcs({data, clear, preset}, clock);
+  SNLDesignModeling::addClockToOutputsArcs(clock, {q, x, n, k});
+  SNLDesignModeling::addCombinatorialArcs({a}, {x});
+  SNLDesignModeling::addCombinatorialArcs({a, b}, {n});
+
+  SNLDesignModeling::SequentialModel sequentialModel;
+  sequentialModel.clockedOn = makeSequentialTermExpression(clock);
+  SNLDesignModeling::SequentialState state;
+  state.nextState = makeSequentialTermExpression(data);
+  state.clear = makeSequentialTermExpression(clear);
+  state.preset = makeSequentialTermExpression(preset);
+  state.clearPresetValue =
+      SNLDesignModeling::SequentialState::ClearPresetValue::Zero;
+  sequentialModel.states.push_back(std::move(state));
+
+  sequentialModel.outputs.push_back({q, makeSequentialStateExpression(0)});
+  Expression xorFunction;
+  xorFunction.root = xorFunction.addOperation(
+      Operator::Xor, {xorFunction.addState(0), xorFunction.addTerm(a)});
+  sequentialModel.outputs.push_back({x, xorFunction});
+  Expression norFunction;
+  const auto orNode = norFunction.addOperation(
+      Operator::Or, {norFunction.addTerm(a), norFunction.addTerm(b)});
+  const auto norNode = norFunction.addOperation(Operator::Not, {orNode});
+  norFunction.root = norFunction.addOperation(
+      Operator::And, {norFunction.addState(0), norNode});
+  sequentialModel.outputs.push_back({n, norFunction});
+  Expression constantFunction;
+  constantFunction.root = constantFunction.addOperation(
+      Operator::And,
+      {constantFunction.addState(0), constantFunction.addConstant(true)});
+  sequentialModel.outputs.push_back({k, constantFunction});
+  SNLDesignModeling::setSequentialModel(model, sequentialModel);
+  return model;
+}
+
+// Flop primitive whose output Y is the state AND its inputs I0 .. I<n-1>.
+SNLDesign* createWideOutputFlopModel(
+    NLLibrary* library, const std::string& name, size_t inputCount) {
+  using Expression = SNLDesignModeling::BooleanExpression;
+  auto* model =
+      SNLDesign::create(library, SNLDesign::Type::Primitive, NLName(name));
+  auto* clock =
+      SNLScalarTerm::create(model, SNLTerm::Direction::Input, NLName("CK"));
+  auto* data =
+      SNLScalarTerm::create(model, SNLTerm::Direction::Input, NLName("D"));
+  Expression function;
+  std::vector<Expression::NodeID> operands{function.addState(0)};
+  SNLDesignModeling::BitTerms inputs;
+  for (size_t i = 0; i < inputCount; ++i) {
+    auto* input = SNLScalarTerm::create(
+        model, SNLTerm::Direction::Input, NLName("I" + std::to_string(i)));
+    inputs.push_back(input);
+    operands.push_back(function.addTerm(input));
+  }
+  function.root =
+      function.addOperation(Expression::Operator::And, std::move(operands));
+  auto* output =
+      SNLScalarTerm::create(model, SNLTerm::Direction::Output, NLName("Y"));
+  SNLDesignModeling::addInputsToClockArcs({data}, clock);
+  SNLDesignModeling::addClockToOutputsArcs(clock, {output});
+  SNLDesignModeling::addCombinatorialArcs(inputs, {output});
+
+  SNLDesignModeling::SequentialModel sequentialModel;
+  sequentialModel.clockedOn = makeSequentialTermExpression(clock);
+  SNLDesignModeling::SequentialState state;
+  state.nextState = makeSequentialTermExpression(data);
+  sequentialModel.states.push_back(std::move(state));
+  sequentialModel.outputs.push_back({output, function});
+  SNLDesignModeling::setSequentialModel(model, sequentialModel);
+  return model;
+}
+
+// One instance `cell` of `model` with every pin on a top port of its name.
+SNLDesign* createSingleCellTop(
+    NLLibrary* library, const std::string& name, SNLDesign* model) {
+  auto* top =
+      SNLDesign::create(library, SNLDesign::Type::Standard, NLName(name));
+  auto* cell = SNLInstance::create(top, model, NLName("cell"));
+  for (auto* term : model->getScalarTerms()) {
+    auto* net = SNLScalarNet::create(
+        top, NLName("net_" + term->getName().getString()));
+    SNLScalarTerm::create(top, term->getDirection(), term->getName())
+        ->setNet(net);
+    cell->getInstTerm(term)->setNet(net);
+  }
+  return top;
+}
+
 SNLDesign* createClockTreeBufferedDffTop(
     NLLibrary* library,
     const std::string& name,
@@ -5289,6 +5540,153 @@ TEST_F(SequentialEquivalenceStrategyTests,
 }
 
 TEST_F(SequentialEquivalenceStrategyTests,
+       IntegratedClockGateMatchesLatchAndGate) {
+  NLUniverse::create();
+  auto* db = NLDB::create(NLUniverse::get());
+  auto* library = NLLibrary::create(db, NLName("LIB"));
+  auto* primitives =
+      NLLibrary::create(db, NLLibrary::Type::Primitives, NLName("PRIMS"));
+  auto* gateModel = createIntegratedClockGateModel(primitives);
+  auto* latchModel = createLatchModel(primitives, "DLATCH_LOW", true);
+  auto* and2Model = createAnd2Model(primitives);
+  EXPECT_TRUE(StatefulCellDecomposition::needsDecomposition(gateModel));
+  EXPECT_FALSE(StatefulCellDecomposition::needsDecomposition(latchModel));
+  EXPECT_FALSE(StatefulCellDecomposition::needsDecomposition(and2Model));
+  auto* top0 = createIntegratedClockGateTop(library, "top0", gateModel);
+  auto* top1 = createClockGateTop(library, "top1", latchModel, and2Model);
+  const size_t libraryCount = db->getLibraries().size();
+
+  // As with the separate latch and AND, the latch is a wire when the flop
+  // samples and only the flop remains as state.
+  const auto model0 = SequentialDesignModel::extract(top0, {}, 0);
+  EXPECT_EQ(model0.stateBits.size(), 1u);
+  EXPECT_TRUE(model0.connectivitySkipInfoByKey.empty());
+  // The split only lasts for the extraction.
+  EXPECT_EQ(gateModel,
+            top0->getInstance(NLName("clock_gate"))->getModel());
+  EXPECT_EQ(libraryCount, db->getLibraries().size());
+
+  SequentialEquivalenceStrategy strategy(
+      top0, top1, KEPLER_FORMAL::Config::SolverType::KISSAT, SecEngine::Pdr,
+      SecEncoding::DualRailSteady);
+  const auto result = strategy.run(4);
+  EXPECT_EQ(result.status, SequentialEquivalenceStatus::Equivalent);
+  EXPECT_EQ(result.coveredOutputs, 1u);
+}
+
+TEST_F(SequentialEquivalenceStrategyTests,
+       IntegratedClockGateDiffersFromUngatedFlop) {
+  NLUniverse::create();
+  auto* db = NLDB::create(NLUniverse::get());
+  auto* library = NLLibrary::create(db, NLName("LIB"));
+  auto* primitives =
+      NLLibrary::create(db, NLLibrary::Type::Primitives, NLName("PRIMS"));
+  auto* gateModel = createIntegratedClockGateModel(primitives);
+  auto* top0 = createIntegratedClockGateTop(library, "top0", gateModel);
+  auto* top1 = createIntegratedClockGateTop(
+      library, "top1", gateModel, /*ungated=*/true);
+
+  SequentialEquivalenceStrategy strategy(
+      top0, top1, KEPLER_FORMAL::Config::SolverType::KISSAT, SecEngine::Pdr,
+      SecEncoding::DualRailSteady);
+  const auto result = strategy.run(4);
+  EXPECT_EQ(result.status, SequentialEquivalenceStatus::Different);
+}
+
+TEST_F(SequentialEquivalenceStrategyTests,
+       StatefulCellDecompositionSplitsEachOutputFunction) {
+  NLUniverse::create();
+  auto* db = NLDB::create(NLUniverse::get());
+  auto* library = NLLibrary::create(db, NLName("LIB"));
+  auto* primitives =
+      NLLibrary::create(db, NLLibrary::Type::Primitives, NLName("PRIMS"));
+  // A library already has the name the split cells go to: another is used.
+  NLLibrary::create(db, NLName("kepler_formal_sec_split_cells"));
+  auto* cellModel = createMultiOutputFlopModel(primitives);
+  ASSERT_TRUE(StatefulCellDecomposition::needsDecomposition(cellModel));
+  auto* top = createSingleCellTop(library, "top", cellModel);
+  auto* cell = top->getInstance(NLName("cell"));
+  const size_t libraryCount = db->getLibraries().size();
+  {
+    StatefulCellDecomposition split(top);
+    EXPECT_EQ(split.getDecomposedInstanceCount(), 1u);
+    EXPECT_EQ(db->getLibraries().size(), libraryCount + 2);
+    auto* wrapper = cell->getModel();
+    ASSERT_NE(wrapper, cellModel);
+    ASSERT_NE(wrapper->getInstance(NLName("state")), nullptr);
+    // The plain state output is the storage output: it needs no logic.
+    EXPECT_EQ(wrapper->getInstance(NLName("Q_logic")), nullptr);
+
+    // Each logic part reads the cell inputs of its function, then the state:
+    // the low bits of a truth table row are the inputs, the top bit the state.
+    const auto logicTable = [&](const char* output) {
+      auto* logic =
+          wrapper->getInstance(NLName(std::string(output) + "_logic"));
+      return logic == nullptr
+          ? SNLTruthTable()
+          : SNLDesignModeling::getTruthTable(logic->getModel());
+    };
+    const auto xorTable = logicTable("X");
+    ASSERT_EQ(xorTable.size(), 2u);
+    for (size_t row = 0; row < 4; ++row) {
+      const bool a = (row & 1) != 0;
+      const bool state = (row & 2) != 0;
+      EXPECT_EQ(xorTable.bits().bit(row), state != a) << row;
+    }
+    const auto norTable = logicTable("N");
+    ASSERT_EQ(norTable.size(), 3u);
+    for (size_t row = 0; row < 8; ++row) {
+      const bool a = (row & 1) != 0;
+      const bool b = (row & 2) != 0;
+      const bool state = (row & 4) != 0;
+      EXPECT_EQ(norTable.bits().bit(row), state && !(a || b)) << row;
+    }
+    const auto constantTable = logicTable("K");
+    ASSERT_EQ(constantTable.size(), 1u);
+    EXPECT_FALSE(constantTable.bits().bit(0));
+    EXPECT_TRUE(constantTable.bits().bit(1));
+  }
+  // The split only lasts as long as the object.
+  EXPECT_EQ(cell->getModel(), cellModel);
+  EXPECT_EQ(db->getLibraries().size(), libraryCount);
+}
+
+TEST_F(SequentialEquivalenceStrategyTests,
+       StatefulCellDecompositionBoundsOutputFunctionInputs) {
+  NLUniverse::create();
+  auto* db = NLDB::create(NLUniverse::get());
+  auto* library = NLLibrary::create(db, NLName("LIB"));
+  auto* primitives =
+      NLLibrary::create(db, NLLibrary::Type::Primitives, NLName("PRIMS"));
+  auto* sevenModel = createWideOutputFlopModel(primitives, "DFF_AND6", 6);
+  auto* thirteenModel = createWideOutputFlopModel(primitives, "DFF_AND12", 12);
+  EXPECT_TRUE(StatefulCellDecomposition::needsDecomposition(sevenModel));
+  // Thirteen truth table inputs are over the limit: the cell stays whole.
+  EXPECT_FALSE(StatefulCellDecomposition::needsDecomposition(thirteenModel));
+  auto* top0 = createSingleCellTop(library, "top0", sevenModel);
+  auto* top1 = createSingleCellTop(library, "top1", thirteenModel);
+
+  {
+    StatefulCellDecomposition split(top0);
+    EXPECT_EQ(split.getDecomposedInstanceCount(), 1u);
+    auto* wrapper = top0->getInstance(NLName("cell"))->getModel();
+    auto* logic = wrapper->getInstance(NLName("Y_logic"));
+    ASSERT_NE(logic, nullptr);
+    // Six inputs and the state: one only on the last row.
+    const auto table = SNLDesignModeling::getTruthTable(logic->getModel());
+    ASSERT_EQ(table.size(), 7u);
+    for (size_t row = 0; row < 128; ++row) {
+      EXPECT_EQ(table.bits().bit(row), row == 127) << row;
+    }
+  }
+  {
+    StatefulCellDecomposition split(top1);
+    EXPECT_EQ(split.getDecomposedInstanceCount(), 0u);
+    EXPECT_EQ(top1->getInstance(NLName("cell"))->getModel(), thirteenModel);
+  }
+}
+
+TEST_F(SequentialEquivalenceStrategyTests,
        LatchAbstractionKeepsTransparentHighLatchAsNegedgeState) {
   NLUniverse::create();
   auto* db = NLDB::create(NLUniverse::get());
@@ -5315,6 +5713,181 @@ TEST_F(SequentialEquivalenceStrategyTests,
   const auto result = strategy.run(4);
   EXPECT_EQ(result.status, SequentialEquivalenceStatus::Equivalent);
   EXPECT_EQ(result.coveredOutputs, 1u);
+}
+
+TEST_F(SequentialEquivalenceStrategyTests,
+       LatchAbstractionMakesTransparentHighLatchAWireForFallingEdgeReader) {
+  NLUniverse::create();
+  auto* db = NLDB::create(NLUniverse::get());
+  auto* library = NLLibrary::create(db, NLName("LIB"));
+  auto* primitives =
+      NLLibrary::create(db, NLLibrary::Type::Primitives, NLName("PRIMS"));
+  auto* latchModel = createLatchModel(primitives, "DLATCH_HIGH", false);
+  auto* invModel = createInvModel(primitives);
+  auto* top0 = createFallingEdgeReaderTop(library, "top0", latchModel, invModel,
+                                          FallingEdgeSource::Latch);
+  auto* top1 = createFallingEdgeReaderTop(library, "top1", latchModel, invModel,
+                                          FallingEdgeSource::Wire);
+
+  // The flop samples as the latch closes, when the latch still passes its
+  // data input: only the flop remains as state and it reads `d` directly.
+  const auto model0 = SequentialDesignModel::extract(top0, {}, 0);
+  EXPECT_EQ(model0.stateBits.size(), 1u);
+  EXPECT_TRUE(model0.connectivitySkipInfoByKey.empty());
+
+  SequentialEquivalenceStrategy strategy(
+      top0, top1, KEPLER_FORMAL::Config::SolverType::KISSAT, SecEngine::Pdr,
+      SecEncoding::DualRailSteady);
+  const auto result = strategy.run(4);
+  EXPECT_EQ(result.status, SequentialEquivalenceStatus::Equivalent);
+  EXPECT_EQ(result.coveredOutputs, 1u);
+}
+
+TEST_F(SequentialEquivalenceStrategyTests,
+       LatchAbstractionFallingEdgeReaderDoesNotSeeHeldLatchValue) {
+  NLUniverse::create();
+  auto* db = NLDB::create(NLUniverse::get());
+  auto* library = NLLibrary::create(db, NLName("LIB"));
+  auto* primitives =
+      NLLibrary::create(db, NLLibrary::Type::Primitives, NLName("PRIMS"));
+  auto* latchModel = createLatchModel(primitives, "DLATCH_HIGH", false);
+  auto* invModel = createInvModel(primitives);
+  auto* top0 = createFallingEdgeReaderTop(library, "top0", latchModel, invModel,
+                                          FallingEdgeSource::Latch);
+  auto* top1 = createFallingEdgeReaderTop(library, "top1", latchModel, invModel,
+                                          FallingEdgeSource::Flop);
+
+  // A latch held for the reader would delay `d` by a cycle, as the flop in
+  // its place does.
+  SequentialEquivalenceStrategy strategy(
+      top0, top1, KEPLER_FORMAL::Config::SolverType::KISSAT, SecEngine::Pdr,
+      SecEncoding::DualRailSteady);
+  const auto result = strategy.run(4);
+  EXPECT_EQ(result.status, SequentialEquivalenceStatus::Different);
+}
+
+TEST_F(SequentialEquivalenceStrategyTests,
+       LatchAbstractionLeavesLatchReadOnBothEdgesUnsupported) {
+  NLUniverse::create();
+  auto* db = NLDB::create(NLUniverse::get());
+  auto* library = NLLibrary::create(db, NLName("LIB"));
+  auto* primitives =
+      NLLibrary::create(db, NLLibrary::Type::Primitives, NLName("PRIMS"));
+  auto* latchModel = createLatchModel(primitives, "DLATCH_HIGH", false);
+  auto* invModel = createInvModel(primitives);
+  auto* top0 = createFallingEdgeReaderTop(library, "top0", latchModel, invModel,
+                                          FallingEdgeSource::Latch,
+                                          /*risingReader=*/true);
+  auto* top1 = createFallingEdgeReaderTop(library, "top1", latchModel, invModel,
+                                          FallingEdgeSource::Latch,
+                                          /*risingReader=*/true);
+
+  // The rising-edge flop sees the held value and the falling-edge flop the
+  // data input: no single replacement serves both, so both cones are skipped.
+  const auto model0 = SequentialDesignModel::extract(top0, {}, 0);
+  bool readOnBothEdges = false;
+  for (const auto& [key, info] : model0.connectivitySkipInfoByKey) {
+    readOnBothEdges = readOnBothEdges ||
+        info.detail.find("read on both clock edges") != std::string::npos;
+  }
+  EXPECT_TRUE(readOnBothEdges);
+
+  SequentialEquivalenceStrategy strategy(
+      top0, top1, KEPLER_FORMAL::Config::SolverType::KISSAT, SecEngine::Pdr,
+      SecEncoding::DualRailSteady);
+  const auto result = strategy.run(4);
+  EXPECT_EQ(result.status, SequentialEquivalenceStatus::Unsupported);
+  EXPECT_EQ(result.coveredOutputs, 0u);
+}
+
+TEST_F(SequentialEquivalenceStrategyTests,
+       LatchAbstractionMakesComplementedHighLatchOutputAWire) {
+  NLUniverse::create();
+  auto* db = NLDB::create(NLUniverse::get());
+  auto* library = NLLibrary::create(db, NLName("LIB"));
+  auto* primitives =
+      NLLibrary::create(db, NLLibrary::Type::Primitives, NLName("PRIMS"));
+  auto* latchModel = createLatchModel(
+      primitives, "DLATCH_HIGH_QN", false, /*withClear=*/false,
+      /*withComplement=*/true);
+  auto* invModel = createInvModel(primitives);
+  auto* top0 = createFallingEdgeReaderTop(
+      library, "top0", latchModel, invModel, FallingEdgeSource::Latch,
+      /*risingReader=*/false, /*complement=*/true);
+  auto* top1 = createFallingEdgeReaderTop(
+      library, "top1", latchModel, invModel, FallingEdgeSource::Wire,
+      /*risingReader=*/false, /*complement=*/true);
+
+  // The falling-edge flop reads the inverted latch output: it sees the
+  // inverted data input, and the latch is no state.
+  const auto model0 = SequentialDesignModel::extract(top0, {}, 0);
+  EXPECT_EQ(model0.stateBits.size(), 1u);
+  EXPECT_TRUE(model0.connectivitySkipInfoByKey.empty());
+
+  SequentialEquivalenceStrategy strategy(
+      top0, top1, KEPLER_FORMAL::Config::SolverType::KISSAT, SecEngine::Pdr,
+      SecEncoding::DualRailSteady);
+  const auto result = strategy.run(4);
+  EXPECT_EQ(result.status, SequentialEquivalenceStatus::Equivalent);
+  EXPECT_EQ(result.coveredOutputs, 1u);
+}
+
+TEST_F(SequentialEquivalenceStrategyTests,
+       LatchAbstractionComplementedHighLatchOutputIsNotThePlainOne) {
+  NLUniverse::create();
+  auto* db = NLDB::create(NLUniverse::get());
+  auto* library = NLLibrary::create(db, NLName("LIB"));
+  auto* primitives =
+      NLLibrary::create(db, NLLibrary::Type::Primitives, NLName("PRIMS"));
+  auto* latchModel = createLatchModel(
+      primitives, "DLATCH_HIGH_QN", false, /*withClear=*/false,
+      /*withComplement=*/true);
+  auto* invModel = createInvModel(primitives);
+  auto* top0 = createFallingEdgeReaderTop(
+      library, "top0", latchModel, invModel, FallingEdgeSource::Latch,
+      /*risingReader=*/false, /*complement=*/true);
+  auto* top1 = createFallingEdgeReaderTop(
+      library, "top1", latchModel, invModel, FallingEdgeSource::Wire);
+
+  SequentialEquivalenceStrategy strategy(
+      top0, top1, KEPLER_FORMAL::Config::SolverType::KISSAT, SecEngine::Pdr,
+      SecEncoding::DualRailSteady);
+  const auto result = strategy.run(4);
+  EXPECT_EQ(result.status, SequentialEquivalenceStatus::Different);
+}
+
+TEST_F(SequentialEquivalenceStrategyTests,
+       LatchAbstractionLeavesComplementedLatchReadOnBothEdgesUnsupported) {
+  NLUniverse::create();
+  auto* db = NLDB::create(NLUniverse::get());
+  auto* library = NLLibrary::create(db, NLName("LIB"));
+  auto* primitives =
+      NLLibrary::create(db, NLLibrary::Type::Primitives, NLName("PRIMS"));
+  auto* latchModel = createLatchModel(
+      primitives, "DLATCH_HIGH_QN", false, /*withClear=*/false,
+      /*withComplement=*/true);
+  auto* invModel = createInvModel(primitives);
+  auto* top0 = createFallingEdgeReaderTop(
+      library, "top0", latchModel, invModel, FallingEdgeSource::Latch,
+      /*risingReader=*/true, /*complement=*/true);
+  auto* top1 = createFallingEdgeReaderTop(
+      library, "top1", latchModel, invModel, FallingEdgeSource::Latch,
+      /*risingReader=*/true, /*complement=*/true);
+
+  const auto model0 = SequentialDesignModel::extract(top0, {}, 0);
+  bool readOnBothEdges = false;
+  for (const auto& [key, info] : model0.connectivitySkipInfoByKey) {
+    readOnBothEdges = readOnBothEdges ||
+        info.detail.find("read on both clock edges") != std::string::npos;
+  }
+  EXPECT_TRUE(readOnBothEdges);
+
+  SequentialEquivalenceStrategy strategy(
+      top0, top1, KEPLER_FORMAL::Config::SolverType::KISSAT, SecEngine::Pdr,
+      SecEncoding::DualRailSteady);
+  const auto result = strategy.run(4);
+  EXPECT_EQ(result.status, SequentialEquivalenceStatus::Unsupported);
+  EXPECT_EQ(result.coveredOutputs, 0u);
 }
 
 TEST_F(SequentialEquivalenceStrategyTests,
