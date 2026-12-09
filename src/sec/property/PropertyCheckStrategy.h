@@ -52,6 +52,9 @@ struct PropertyResult {
   // Counterexample of a failed assertion as the text of a VCD file. Filled on
   // request only.
   std::string waveform;
+  // With the waveform: a SystemVerilog testbench that replays the same trace
+  // on the source design.
+  std::string testbench;
 };
 
 struct PropertyCheckResult {

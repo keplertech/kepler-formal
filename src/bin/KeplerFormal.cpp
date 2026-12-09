@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <algorithm>
 #include <string>
@@ -94,7 +95,8 @@ static void print_usage(const char* prog) {
       "[--cex-report <file>] [--dump-btor2 <file>] [--dump-only] (BTOR2 export requires SEC) | "
       "-systemverilog/-sv -v fpv [--top <name>] [-f <flist>] [-k <max-k>] "
       "[--sec-engine <k_induction|imc|pdr>] [--sec-reset-cycles <n>] "
-      "[--sec-reset-port <name=0|1>...] [--cex-vcd-dir <dir>] <file...>",
+      "[--sec-reset-port <name=0|1>...] [--output-dir <dir>] "
+      "[--cex-vcd-dir <dir>] <file...>",
       prog);
 // LCOV_EXCL_START
 }
@@ -4034,6 +4036,83 @@ static bool isPropertyVerificationRequest(int argc, char** argv) {
   return false;
 }
 
+// The script written next to the trace of a failed property: it replays the
+// trace on the design with a simulator and opens a waveform viewer. The two
+// are separate programs, started only when the user runs the script.
+static std::string propertyDebugScript(
+    const std::vector<std::filesystem::path>& sources) {
+  const auto quoted = [](const std::string& text) {
+    std::string out = "'";
+    for (const char character : text) {
+      out += character == '\'' ? std::string("'\\''")
+                               : std::string(1, character);
+    }
+    return out + "'";
+  };
+  std::string files;
+  for (const auto& source : sources) {
+    files += " " + quoted(source.string());
+  }
+  return "#!/bin/sh\n"
+         "# Written by kepler-formal next to the trace of a failed property.\n"
+         "#\n"
+         "# Replays the trace on the design with Verilator (replay.sv) and "
+         "opens the\n"
+         "# waveform of the whole design, replay.vcd. Without Verilator, or "
+         "when the\n"
+         "# simulation does not follow the trace, it opens trace.vcd, the "
+         "waveform\n"
+         "# kepler-formal wrote itself.\n"
+         "#\n"
+         "# The viewer is the command in KEPLER_FORMAL_WAVEFORM_VIEWER, or "
+         "else surfer\n"
+         "# or gtkwave, whichever is installed.\n"
+         "here=$(cd \"$(dirname \"$0\")\" && pwd) || exit 1\n"
+         "wave=\"$here/trace.vcd\"\n"
+         "if [ ! -f \"$here/replay.sv\" ]; then\n"
+         "  echo \"No testbench was written for this trace: showing "
+         "trace.vcd.\"\n"
+         "elif ! command -v verilator > /dev/null 2>&1; then\n"
+         "  echo \"Verilator was not found: showing trace.vcd.\"\n"
+         "else\n"
+         "  build() {\n"
+         "    (cd " +
+         quoted(std::filesystem::current_path().string()) +
+         " &&\n"
+         "       verilator --binary --trace --trace-max-array 4096 "
+         "--trace-max-width 4096 \\\n"
+         "         -Wno-fatal \"$@\" --top-module kepler_formal_replay \\\n"
+         "         -Mdir \"$here/replay_obj\" \"$here/replay.sv\"" +
+         files +
+         ")\n"
+         "  }\n"
+         "  # The simulator checks the assertions too when it can read all "
+         "of them;\n"
+         "  # otherwise it leaves them out.\n"
+         "  { build || build --bbox-unsup --no-assert; } > "
+         "\"$here/replay.log\" 2>&1 &&\n"
+         "    (cd \"$here\" && ./replay_obj/Vkepler_formal_replay "
+         "+verilator+error+limit+1000000) \\\n"
+         "      >> \"$here/replay.log\" 2>&1\n"
+         "  if grep -q '^kepler-formal replay: the simulation follows the "
+         "trace' \"$here/replay.log\"; then\n"
+         "    wave=\"$here/replay.vcd\"\n"
+         "  else\n"
+         "    echo \"The simulation did not follow the trace (see "
+         "$here/replay.log): showing trace.vcd.\"\n"
+         "  fi\n"
+         "fi\n"
+         "if [ -n \"$KEPLER_FORMAL_WAVEFORM_VIEWER\" ]; then\n"
+         "  exec $KEPLER_FORMAL_WAVEFORM_VIEWER \"$wave\"\n"
+         "fi\n"
+         "for viewer in surfer gtkwave; do\n"
+         "  if command -v \"$viewer\" > /dev/null 2>&1; then\n"
+         "    exec \"$viewer\" \"$wave\"\n"
+         "  fi\n"
+         "done\n"
+         "echo \"Waveform: $wave\"\n";
+}
+
 static int runPropertyVerification(int argc, char** argv,
                                    KEPLER_FORMAL::RunResult& runResult) {
   using KEPLER_FORMAL::RunStatus;
@@ -4045,7 +4124,7 @@ static int runPropertyVerification(int argc, char** argv,
   runResult.inputFormat = "SYSTEMVERILOG";
   configureMainLogger("info", false, "");
   // The SystemVerilog frontend installs its own logger while it runs.
-  const auto mainLogger = spdlog::default_logger();
+  auto mainLogger = spdlog::default_logger();
   const auto fail = [&](const std::string& message) {
     spdlog::set_default_logger(mainLogger);
     SPDLOG_CRITICAL("{}", message);
@@ -4061,6 +4140,7 @@ static int runPropertyVerification(int argc, char** argv,
   bool resetExplicit = false;
   std::optional<std::string> topName;
   std::vector<std::filesystem::path> sources;
+  std::filesystem::path outputDirectory = "kepler_formal_results";
   std::filesystem::path waveformDirectory;
   for (int i = 1; i < argc; ++i) {
     const std::string arg(argv[i]);
@@ -4119,6 +4199,13 @@ static int runPropertyVerification(int argc, char** argv,
       resetExplicit = true;
       continue;
     }
+    if (arg == "--output-dir") {
+      if (!value(token) || token.empty()) {
+        return fail("--output-dir requires a directory");
+      }
+      outputDirectory = token;
+      continue;
+    }
     if (arg == "--cex-vcd-dir") {
       if (!value(token) || token.empty()) {
         return fail("--cex-vcd-dir requires a directory");
@@ -4156,6 +4243,21 @@ static int runPropertyVerification(int argc, char** argv,
                   waveformDirectory.string());
     }
   }
+  {
+    std::error_code error;
+    std::filesystem::create_directories(outputDirectory, error);
+    if (!std::filesystem::is_directory(outputDirectory, error)) {
+      return fail("Cannot create the output directory " +
+                  outputDirectory.string());
+    }
+  }
+  // From here on the log is also written in the output directory. The file
+  // is closed when the run ends.
+  configureMainLogger("info", true, (outputDirectory / "run.log").string());
+  mainLogger = spdlog::default_logger();
+  struct LogFileGuard {
+    ~LogFileGuard() { configureMainLogger("info", false, ""); }
+  } logFileGuard;
 
   SPDLOG_INFO("KEPLER FORMAL: Run.");
   SPDLOG_INFO("Input format: SYSTEMVERILOG");
@@ -4183,6 +4285,7 @@ static int runPropertyVerification(int argc, char** argv,
   } cleanupGuard{cleanupNajaState};
 
   KEPLER_FORMAL::SEC::PropertyCheckResult result;
+  std::string checkedTop;
   try {
     NLUniverse::create();
     auto* db = NLDB::create(NLUniverse::get());
@@ -4207,11 +4310,12 @@ static int runPropertyVerification(int argc, char** argv,
     }
     db->setTopDesign(top);
     SPDLOG_INFO("Found top design: {}", top->getString());
+    checkedTop = top->getName().getString();
 
     KEPLER_FORMAL::SEC::PropertyCheckStrategy strategy(
         top, KEPLER_FORMAL::SEC::makeSvaPropertyTranslator(),
         KEPLER_FORMAL::Config::getSolverType(), engine, resetSpec);
-    strategy.setWaveforms(!waveformDirectory.empty());
+    strategy.setWaveforms(true);
     result = strategy.run(maxK);
   } catch (const std::exception& e) {
     return fail(std::string("Property verification failed: ") + e.what());
@@ -4232,8 +4336,44 @@ static int runPropertyVerification(int argc, char** argv,
     return runResult.exitCode;
   }
 
-  std::unordered_set<std::string> waveformNames;
+  // A string of results.json.
+  const auto json = [](const std::string& text) {
+    std::string out = "\"";
+    for (const char character : text) {
+      const auto code = static_cast<unsigned char>(character);
+      if (character == '"' || character == '\\') {
+        out += '\\';
+        out += character;
+      } else if (code < 0x20) {
+        char escaped[8];
+        std::snprintf(escaped, sizeof(escaped), "\\u%04x", code);
+        out += escaped;
+      } else {
+        out += character;
+      }
+    }
+    return out + "\"";
+  };
+  const auto write = [](const std::filesystem::path& path,
+                        const std::string& text) {
+    std::ofstream file(path, std::ios::binary);
+    file << text;
+    file.close();
+    return !file.fail();
+  };
+  const std::string debugScript = propertyDebugScript(sources);
+  std::string entries;
+  // The folder of a property never takes the name of a file of the run.
+  std::unordered_set<std::string> waveformNames = {"run.log", "results.json"};
   for (const auto& property : result.properties) {
+    std::string entry =
+        std::string("    {\"name\": ") + json(property.name) + ", \"kind\": " +
+        json(KEPLER_FORMAL::SEC::propertyKindName(property.kind)) +
+        ", \"status\": " +
+        json(KEPLER_FORMAL::SEC::propertyStatusName(property.status));
+    if (!property.source.empty()) {
+      entry += ", \"source\": " + json(property.source);
+    }
     std::string line = std::string("Property ") + property.name + " [" +
                        KEPLER_FORMAL::SEC::propertyKindName(property.kind) + "]";
     if (!property.source.empty()) {
@@ -4245,10 +4385,12 @@ static int runPropertyVerification(int argc, char** argv,
       case PropertyStatus::Proved:
       case PropertyStatus::Unreachable:
         line += " (k = " + std::to_string(property.bound) + ")";
+        entry += ", \"k\": " + std::to_string(property.bound);
         break;
       case PropertyStatus::Failed:
       case PropertyStatus::Covered:
         line += " at cycle " + std::to_string(property.bound);
+        entry += ", \"cycle\": " + std::to_string(property.bound);
         break;
       default:
         break;
@@ -4258,10 +4400,14 @@ static int runPropertyVerification(int argc, char** argv,
                property.status == PropertyStatus::Covered)
                   ? "\n" + property.detail
                   : ": " + property.detail;
+      if (property.status != PropertyStatus::Failed &&
+          property.status != PropertyStatus::Covered) {
+        entry += ", \"reason\": " + json(property.detail);
+      }
     }
     if (!property.waveform.empty()) {
-      // One file per failed property, named after it. Names that differ only
-      // by a replaced character or by case still get a file each.
+      // One folder per failed property, named after it. Names that differ
+      // only by a replaced character or by case still get a folder each.
       std::string fileName;
       for (const char character : property.name) {
         const bool plain =
@@ -4279,15 +4425,39 @@ static int runPropertyVerification(int argc, char** argv,
       while (!waveformNames.insert(folded(fileName)).second) {
         fileName += "_";
       }
-      const auto path = waveformDirectory / (fileName + ".vcd");
-      std::ofstream file(path);
-      file << property.waveform;
-      file.close();
-      if (!file) {
-        return fail("Cannot write the waveform file " + path.string());
+      // The folder holds the waveform, a testbench that replays it on the
+      // source and a script that runs the two.
+      const auto folder = outputDirectory / fileName;
+      std::error_code ignored;
+      std::filesystem::create_directories(folder, ignored);
+      const std::pair<const char*, const std::string*> files[] = {
+          {"trace.vcd", &property.waveform},
+          {"replay.sv", &property.testbench},
+          {"debug.sh", &debugScript}};
+      for (const auto& [name, text] : files) {
+        if (!text->empty() && !write(folder / name, *text)) {
+          return fail("Cannot write the file " + (folder / name).string());
+        }
       }
-      line += "\nWaveform: " + path.string();
+      std::filesystem::permissions(
+          folder / "debug.sh",
+          std::filesystem::perms::owner_exec |
+              std::filesystem::perms::group_exec |
+              std::filesystem::perms::others_exec,
+          std::filesystem::perm_options::add, ignored);
+      auto path = folder / "trace.vcd";
+      if (!waveformDirectory.empty()) {
+        // A copy next to the waveforms of the other properties.
+        path = waveformDirectory / (fileName + ".vcd");
+        if (!write(path, property.waveform)) {
+          return fail("Cannot write the waveform file " + path.string());
+        }
+      }
+      line += "\nWaveform: " + path.string() +
+              "\nDebug: " + (folder / "debug.sh").string();
+      entry += ", \"directory\": " + json(fileName);
     }
+    entries += (entries.empty() ? "" : ",\n") + entry + "}";
     SPDLOG_INFO("{}", line);
   }
 
@@ -4333,6 +4503,27 @@ static int runPropertyVerification(int argc, char** argv,
   } else {
     runResult.status = RunStatus::Equivalent;
     runResult.exitCode = EXIT_SUCCESS;
+  }
+  // The verdict of every property, for a program to read.
+  const auto number = [](size_t value) { return std::to_string(value); };
+  const std::string report =
+      "{\n  \"format\": \"kepler-formal-results\",\n  \"version\": 1,\n"
+      "  \"tool\": {\"name\": \"kepler-formal\", \"version\": " +
+      json(std::string(KEPLER_FORMAL::KEPLER_VERSION)) + ", \"hash\": " +
+      json(std::string(KEPLER_FORMAL::KEPLER_GIT_HASH)) +
+      "},\n  \"verification\": \"fpv\",\n  \"top\": " + json(checkedTop) +
+      ",\n  \"engine\": " + json(std::string(secEngineName(engine))) +
+      ",\n  \"max_k\": " + number(maxK) + ",\n  \"exit_code\": " +
+      number(static_cast<size_t>(runResult.exitCode)) +
+      ",\n  \"summary\": {\"proved\": " + number(proved) +
+      ", \"failed\": " + number(failed) + ", \"covered\": " +
+      number(covered) + ", \"unreachable\": " + number(unreachable) +
+      ", \"assumed\": " + number(assumed) + ", \"inconclusive\": " +
+      number(inconclusive) + ", \"unsupported\": " + number(unsupported) +
+      "},\n  \"properties\": [\n" + entries + "\n  ]\n}\n";
+  if (const auto path = outputDirectory / "results.json";
+      !write(path, report)) {
+    return fail("Cannot write the file " + path.string());
   }
   return runResult.exitCode;
 }

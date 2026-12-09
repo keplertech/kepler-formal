@@ -101,6 +101,7 @@ struct Outcome {
   size_t bound = 0;
   std::string detail;
   std::string waveform;
+  std::string testbench;
 };
 
 // A waveform file: the declared signals, with their scopes, and their value
@@ -1150,7 +1151,7 @@ class PropertyCheckTests : public ::testing::Test {
     std::map<std::string, Outcome> outcomes;
     for (const auto& property : result.properties) {
       outcomes[property.name] = {property.status, property.bound, property.detail,
-                                 property.waveform};
+                                 property.waveform, property.testbench};
     }
     return outcomes;
   }
@@ -1791,6 +1792,68 @@ TEST_F(PropertyCheckTests, WaveformsShowMemoriesWordByWord) {
   EXPECT_EQ("1", dump.before("top.a_five_bad.failed", edgeOf(2)));
 }
 
+TEST_F(PropertyCheckTests, WaveformsComeWithATestbenchForTheSource) {
+  // Not without the request.
+  EXPECT_TRUE(
+      check(kCounter, resetBy("rst", true, 1)).at("a_range_bad").testbench.empty());
+
+  waveforms_ = true;
+  auto outcomes = check(kCounter, resetBy("rst", true, 1));
+  // Failed assertions only, like the waveform.
+  for (const auto& [name, outcome] : outcomes) {
+    EXPECT_EQ(outcome.status == kFailed, !outcome.testbench.empty()) << name;
+  }
+  std::string text = outcomes.at("a_range_bad").testbench;
+  const auto has = [&](const std::string& part) {
+    return text.find(part) != std::string::npos;
+  };
+  EXPECT_EQ(0u, text.find("// Written by kepler-formal.\n"
+                          "// Property a_range_bad [assert] "))
+      << text;
+  // The inputs of the top design, the clock running, the design under them.
+  EXPECT_TRUE(has("module kepler_formal_replay;\n"
+                  "  logic clk = 1'b0;\n"
+                  "  always #5 clk = ~clk;\n"
+                  "  logic rst;\n"
+                  "  logic en;\n"
+                  "  top dut(.clk(clk), .rst(rst), .en(en));\n"))
+      << text;
+  // One reset cycle. The register gets its first value after the design has
+  // run its own initial statements.
+  EXPECT_TRUE(has("    // Step 0.\n    rst = 1'b1;\n")) << text;
+  EXPECT_TRUE(has("    #1;\n    {>>{dut.cnt}} = 3'b")) << text;
+  EXPECT_TRUE(has("    // Step 1.\n    #9;\n    rst = 1'b0;\n")) << text;
+  // The failure is in step 6: the count is compared with 5 before the rising
+  // edge at 65 ns, and the run ends with the period.
+  EXPECT_TRUE(has("    // Step 6.\n    #10;\n")) << text;
+  EXPECT_FALSE(has("    // Step 7.\n")) << text;
+  EXPECT_TRUE(has("    #4;\n    begin logic [2:0] seen; seen = {>>{dut.cnt}}; "
+                  "if (seen !== 3'b101) differs(\"dut.cnt\"); end\n"))
+      << text;
+  EXPECT_TRUE(has("    #6;\n    $finish;\n  end\nendmodule\n")) << text;
+
+  // A register of an instance is named through the instance.
+  outcomes = check(kStages, resetBy("rst", true, 1));
+  text = outcomes.at("u_b/a_low_bad").testbench;
+  EXPECT_TRUE(has("  logic [1:0] in;\n  top dut(.clk(clk), .rst(rst), .in(in));\n"))
+      << text;
+  EXPECT_TRUE(has("    dut.u_a.q = 1'b")) << text;
+  EXPECT_TRUE(has("    if (dut.u_b.q !== 1'b1) differs(\"dut.u_b.q\");\n")) << text;
+
+  // A word of a memory is a word of the array of the source.
+  outcomes = check(kWords, resetBy("rst", true, 1));
+  text = outcomes.at("a_five_bad").testbench;
+  EXPECT_TRUE(has("    {>>{dut.written}} = 4'b")) << text;
+  size_t fives = 0;
+  for (size_t word = 0; word < 4; ++word) {
+    const std::string name = "dut.words[" + std::to_string(word) + "]";
+    EXPECT_TRUE(has("    " + name + " = 4'b")) << text;
+    EXPECT_TRUE(has(") differs(\"" + name + "\");\n")) << text;
+    fives += has("    if (" + name + " !== 4'b0101)") ? 1 : 0;
+  }
+  EXPECT_EQ(1u, fives) << text;
+}
+
 TEST_F(PropertyCheckTests, LivenessWaveformsMarkTheLoop) {
   waveforms_ = true;
   const auto outcomes = check(kLiveness, resetBy("rst", true, 1));
@@ -2006,4 +2069,140 @@ $end
       << many;
   EXPECT_NE(std::string::npos, many.find("\n1!\"\n")) << many;
   EXPECT_EQ(35u, waveformSampleTime(3));
+}
+
+TEST_F(PropertyCheckTests, WaveformWriterWritesATestbenchForTheSource) {
+  const CountModel made = makeCountModel();
+  using Role = WaveformSignal::Role;
+  WaveformRequest request;
+  request.top = "top";
+  request.signals = {
+      {"clk", nullptr, true, Role::Input, {}},
+      {"a", made.a, false, Role::Input, {}},
+      // Of a port declared [0:2], only bit 1 is in the model.
+      {"bus[1]", made.a, false, Role::Input, std::make_pair(0, 2)},
+      // A port whose range is not known.
+      {"wide[4]", made.low, false, Role::Input, {}},
+      // Not the names of ports: left out.
+      {"2x", made.a, false, Role::Input, {}},
+      {"p.q", made.a, false, Role::Input, {}},
+      // A register known in full, and one of which some bits are known.
+      {"u.count[0]", made.low, false, Role::Register, std::make_pair(1, 0)},
+      {"u.count[1]", made.high, false, Role::Register, std::make_pair(1, 0)},
+      {"u.part[2]", made.low, false, Role::Register, std::make_pair(7, 0)},
+      {"u.part[3]", made.high, false, Role::Register, std::make_pair(7, 0)},
+      {"u.part[5]", made.high, false, Role::Register, std::make_pair(7, 0)},
+      // Declared [0:1] and [0:3]: index 0 is the most significant bit.
+      {"up[0]", made.high, false, Role::Register, std::make_pair(0, 1)},
+      {"up[1]", made.low, false, Role::Register, std::make_pair(0, 1)},
+      {"some[1]", made.high, false, Role::Register, std::make_pair(0, 3)},
+      {"some[2]", made.low, false, Role::Register, std::make_pair(0, 3)},
+      {"flag", made.high, false, Role::Register, {}},
+      // Two words of a memory: one known in full, one bit of the other.
+      {"u.store_mem.__MEM_CELL[2][0]", made.low, false, Role::Register, {}},
+      {"u.store_mem.__MEM_CELL[2][1]", made.high, false, Role::Register, {}},
+      {"u.store_mem.__MEM_CELL[3][1]", made.high, false, Role::Register, {}},
+      // Not a name a source has.
+      {"u.9lives[0]", made.low, false, Role::Register, {}},
+      // In the waveform only.
+      {"u.v.deep", made.a, false, Role::Shown, {}},
+      {"", made.a, false, Role::Register, {}},
+  };
+  request.bad = BoolExpr::And(made.high, made.a);
+  request.comment = {"A hand-made trace."};
+  // The input is 1, 1, 0 and 1 in the four steps; the count is 0, 1, 2 and 2.
+  std::string testbench;
+  EXPECT_FALSE(buildVcd(made.model, makeCountTrace(3), request, &testbench).empty());
+  EXPECT_EQ(R"sv(// Written by kepler-formal.
+// A hand-made trace.
+//
+// Replays the trace on the source design: drives the inputs step by step,
+// starts the registers at their first values and records every signal in
+// replay.vcd. It then tells whether the registers end as in the trace.
+`timescale 1ns/1ns
+module kepler_formal_replay;
+  logic clk = 1'b0;
+  always #5 clk = ~clk;
+  logic a;
+  logic [0:2] bus;
+  logic [4:4] wide;
+  top dut(.clk(clk), .a(a), .bus(bus), .wide(wide));
+  int differences = 0;
+  task differs(input string name);
+    differences++;
+    $display("kepler-formal replay: %s differs from the trace.", name);
+  endtask
+  initial begin
+    $dumpfile("replay.vcd");
+    $dumpvars(0, kepler_formal_replay);
+    // Step 0.
+    a = 1'b1;
+    bus = 3'b010;
+    wide = 1'b0;
+    #1;
+    // 1 register bit(s) have no name in the source: they start as the simulator leaves them.
+    {>>{dut.up}} = 2'b00;
+    dut.some[1:2] = 2'b00;
+    dut.flag = 1'b0;
+    {>>{dut.u.count}} = 2'b00;
+    dut.u.part[5] = 1'b0;
+    dut.u.part[3:2] = 2'b00;
+    dut.u.store[2] = 2'b00;
+    dut.u.store[3][1] = 1'b0;
+    // Step 1.
+    #9;
+    wide = 1'b1;
+    // Step 2.
+    #10;
+    a = 1'b0;
+    bus = 3'b000;
+    wide = 1'b0;
+    // Step 3.
+    #10;
+    a = 1'b1;
+    bus = 3'b010;
+    // The last step, before the rising edge that samples it.
+    #4;
+    begin logic [1:0] seen; seen = {>>{dut.up}}; if (seen !== 2'b10) differs("dut.up"); end
+    if (dut.some[1:2] !== 2'b10) differs("dut.some[1:2]");
+    if (dut.flag !== 1'b1) differs("dut.flag");
+    begin logic [1:0] seen; seen = {>>{dut.u.count}}; if (seen !== 2'b10) differs("dut.u.count"); end
+    if (dut.u.part[5] !== 1'b1) differs("dut.u.part[5]");
+    if (dut.u.part[3:2] !== 2'b10) differs("dut.u.part[3:2]");
+    if (dut.u.store[2] !== 2'b10) differs("dut.u.store[2]");
+    if (dut.u.store[3][1] !== 1'b1) differs("dut.u.store[3][1]");
+    if (differences == 0) $display("kepler-formal replay: the simulation follows the trace.");
+    else $display("kepler-formal replay: the simulation does not follow the trace.");
+    #6;
+    $finish;
+  end
+endmodule
+)sv",
+            testbench);
+
+  // A trace that does not show the failure gets no testbench either.
+  testbench = "untouched";
+  EXPECT_EQ("", buildVcd(made.model, makeCountTrace(2), request, &testbench));
+  EXPECT_EQ("untouched", testbench);
+
+  // Nor does a top design whose name a source cannot have.
+  request.top = "top level";
+  EXPECT_FALSE(buildVcd(made.model, makeCountTrace(3), request, &testbench).empty());
+  EXPECT_EQ("", testbench);
+
+  // Without a clock the steps are still 10 ns apart, and without registers
+  // there is nothing to start or to compare.
+  request.top = "top";
+  request.signals = {{"a", made.a, false, Role::Input, {}}};
+  buildVcd(made.model, makeCountTrace(3), request, &testbench);
+  EXPECT_EQ(std::string::npos, testbench.find("always")) << testbench;
+  EXPECT_NE(std::string::npos,
+            testbench.find("    // Step 0.\n    a = 1'b1;\n    #1;\n"
+                           "    // Step 1.\n    #9;\n"
+                           "    // Step 2.\n    #10;\n    a = 1'b0;\n"
+                           "    // Step 3.\n    #10;\n    a = 1'b1;\n"
+                           "    // The last step, before the rising edge that "
+                           "samples it.\n    #4;\n"
+                           "    if (differences == 0) "))
+      << testbench;
 }

@@ -59,6 +59,10 @@ struct SequentialDesignModel {  // LCOV_EXCL_LINE
   // register correspondence (netlist flows keep net names where they rename
   // or re-cluster instances); it never takes part in a proof.
   std::unordered_map<SignalKey, std::string, SignalKeyHash> outputNetNameByKey;
+  // Range the source declares for the bus that net is a bit of: the most
+  // and the least significant index.
+  std::unordered_map<SignalKey, std::pair<int, int>, SignalKeyHash>
+      outputNetRangeByKey;
   std::unordered_map<SignalKey, BoolExpr*, SignalKeyHash> observedOutputExprByKey;
   std::unordered_map<SignalKey, BoolExpr*, SignalKeyHash> nextStateExprByStateKey;
   // Read data of asynchronously read memories: the cell addressed in the current

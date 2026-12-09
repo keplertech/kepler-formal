@@ -8773,6 +8773,149 @@ TEST_F(KeplerFormalCliTests, PropertyCheckWritesCounterexampleWaveforms) {
   std::filesystem::remove_all(scratch);
 }
 
+TEST_F(KeplerFormalCliTests, PropertyCheckWritesTheFilesOfARun) {
+  const auto scratch = makeUniqueTempDir("kepler_formal_cli_fpv_run");
+  std::ofstream(scratch / "top.sv")
+      << propertyCounter("  a_max:     assert property (n <= 2'd2);\n"
+                         "  a_low_bad: assert property (n <= 2'd1);\n"
+                         "  c_two:     cover property (n == 2'd2);\n");
+  const auto read = [](const std::filesystem::path& path) {
+    std::ifstream file(path, std::ios::binary);
+    return std::string(std::istreambuf_iterator<char>(file), {});
+  };
+  // Runs in the scratch directory, which stays for a look at the files.
+  std::string output;
+  const auto runWith = [&](const std::vector<std::string>& options) {
+    std::vector<std::string> args = {"kepler-formal", "-sv", "-v", "fpv"};
+    args.insert(args.end(), kCounterReset.begin(), kCounterReset.end());
+    args.insert(args.end(), options.begin(), options.end());
+    args.emplace_back("top.sv");
+    testing::internal::CaptureStdout();
+    StructuredRun run;
+    {
+      CurrentPathGuard currentPathGuard;
+      std::filesystem::current_path(scratch);
+      run = runStructuredWithArgs(std::move(args));
+    }
+    output = testing::internal::GetCapturedStdout();
+    return run;
+  };
+
+  // Without an option the files go to a folder of the current directory.
+  auto run = runWith({});
+  EXPECT_EQ(run.exitCode, kSecCounterexampleExitCode);
+  const std::filesystem::path named = "kepler_formal_results";
+  const auto folder = scratch / named;
+  const std::string log = read(folder / "run.log");
+  EXPECT_NE(log.find("Property a_low_bad [assert] top.sv:10: failed at cycle 2"),
+            std::string::npos)
+      << log;
+  EXPECT_NE(log.find("FPV summary: 3 properties: 1 proved, 1 failed, 1 covered"),
+            std::string::npos)
+      << log;
+  const std::string results = read(folder / "results.json");
+  EXPECT_EQ(results.find("{\n  \"format\": \"kepler-formal-results\",\n"
+                         "  \"version\": 1,\n  \"tool\": {\"name\": "
+                         "\"kepler-formal\", \"version\": \""),
+            0u)
+      << results;
+  EXPECT_NE(
+      results.find(
+          "  \"verification\": \"fpv\",\n  \"top\": \"top\",\n"
+          "  \"engine\": \"pdr\",\n  \"max_k\": 32,\n  \"exit_code\": 3,\n"
+          "  \"summary\": {\"proved\": 1, \"failed\": 1, \"covered\": 1, "
+          "\"unreachable\": 0, \"assumed\": 0, \"inconclusive\": 0, "
+          "\"unsupported\": 0},\n  \"properties\": [\n"
+          "    {\"name\": \"a_max\", \"kind\": \"assert\", \"status\": "
+          "\"proved\", \"source\": \"top.sv:9\", \"k\": "),
+      std::string::npos)
+      << results;
+  EXPECT_NE(results.find("},\n    {\"name\": \"a_low_bad\", \"kind\": \"assert\", "
+                         "\"status\": \"failed\", \"source\": \"top.sv:10\", "
+                         "\"cycle\": 2, \"directory\": \"a_low_bad\"},\n"
+                         "    {\"name\": \"c_two\", \"kind\": \"cover\", "
+                         "\"status\": \"covered\", \"source\": \"top.sv:11\", "
+                         "\"cycle\": 2}\n  ]\n}\n"),
+            std::string::npos)
+      << results;
+
+  // The failed assertion has a folder with its three files, and its result
+  // names the two to open; the other properties have none.
+  EXPECT_EQ(read(folder / "a_low_bad" / "trace.vcd")
+                .find("$version kepler-formal $end\n"),
+            0u);
+  const std::string testbench = read(folder / "a_low_bad" / "replay.sv");
+  EXPECT_NE(testbench.find("module kepler_formal_replay;\n"), std::string::npos)
+      << testbench;
+  EXPECT_NE(testbench.find("  top dut(.clk(clk), .rst(rst), .up(up));\n"),
+            std::string::npos)
+      << testbench;
+  const std::string script = read(folder / "a_low_bad" / "debug.sh");
+  EXPECT_EQ(script.find("#!/bin/sh\n"), 0u) << script;
+  // The simulator is given the testbench and the source of the run.
+  EXPECT_NE(script.find("-Mdir \"$here/replay_obj\" \"$here/replay.sv\" 'top.sv')\n"),
+            std::string::npos)
+      << script;
+#ifndef _WIN32
+  EXPECT_NE(std::filesystem::status(folder / "a_low_bad" / "debug.sh")
+                    .permissions() &
+                std::filesystem::perms::owner_exec,
+            std::filesystem::perms::none);
+#endif
+  EXPECT_NE(output.find("\nWaveform: " +
+                        (named / "a_low_bad" / "trace.vcd").string() +
+                        "\nDebug: " +
+                        (named / "a_low_bad" / "debug.sh").string() + "\n"),
+            std::string::npos)
+      << output;
+  size_t entries = 0;
+  for (const auto& entry : std::filesystem::directory_iterator(folder)) {
+    (void)entry;
+    ++entries;
+  }
+  EXPECT_EQ(entries, 3u);
+
+  // Another folder on request, made when it is missing. The waveforms also
+  // go to the directory asked for them, and the result names that copy.
+  const auto other = scratch / "new" / "out";
+  const auto waves = scratch / "waves";
+  run = runWith(
+      {"--output-dir", other.string(), "--cex-vcd-dir", waves.string()});
+  EXPECT_EQ(run.exitCode, kSecCounterexampleExitCode);
+  for (const char* file : {"run.log", "results.json", "a_low_bad/trace.vcd",
+                           "a_low_bad/replay.sv", "a_low_bad/debug.sh"}) {
+    EXPECT_TRUE(std::filesystem::is_regular_file(other / file)) << file;
+  }
+  EXPECT_EQ(read(waves / "a_low_bad.vcd"), read(other / "a_low_bad" / "trace.vcd"));
+  EXPECT_NE(output.find("\nWaveform: " + (waves / "a_low_bad.vcd").string() +
+                        "\nDebug: " +
+                        (other / "a_low_bad" / "debug.sh").string() + "\n"),
+            std::string::npos)
+      << output;
+
+  // A file in the place of the folder of a property stops the run, and so
+  // does a directory in the place of the results.
+  std::filesystem::remove_all(other);
+  std::filesystem::create_directories(other);
+  std::ofstream(other / "a_low_bad") << "in the way\n";
+  run = runWith({"--output-dir", other.string()});
+  EXPECT_EQ(run.exitCode, EXIT_FAILURE);
+  EXPECT_NE(run.result.reason.find("Cannot write the file " +
+                                   (other / "a_low_bad" / "trace.vcd").string()),
+            std::string::npos)
+      << run.result.reason;
+  std::filesystem::remove_all(other);
+  std::filesystem::create_directories(other / "results.json");
+  run = runWith({"--output-dir", other.string()});
+  EXPECT_EQ(run.exitCode, EXIT_FAILURE);
+  EXPECT_EQ(run.result.status, KEPLER_FORMAL::RunStatus::Error);
+  EXPECT_NE(run.result.reason.find("Cannot write the file " +
+                                   (other / "results.json").string()),
+            std::string::npos)
+      << run.result.reason;
+  std::filesystem::remove_all(scratch);
+}
+
 TEST_F(KeplerFormalCliTests, PropertyCheckRejectsUnusableCommandLines) {
   const std::vector<std::pair<std::string, std::string>> files = {
       {"top.sv", propertyCounter("  a_max: assert property (n <= 2'd2);\n")},
@@ -8786,6 +8929,9 @@ TEST_F(KeplerFormalCliTests, PropertyCheckRejectsUnusableCommandLines) {
       {{"top.sv", "--sec-reset-cycles", "1"}, "Invalid reset specification"},
       {{"top.sv", "-f"}, "-f requires a file list"},
       {{"top.sv", "--cex-vcd-dir"}, "--cex-vcd-dir requires a directory"},
+      {{"top.sv", "--output-dir"}, "--output-dir requires a directory"},
+      {{"--output-dir", "top.sv/out", "top.sv"},
+       "Cannot create the output directory top.sv/out"},
       // The directory cannot be made below a file.
       {{"--cex-vcd-dir", "top.sv/waves", "top.sv"},
        "Cannot create the waveform directory top.sv/waves"},

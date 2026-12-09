@@ -4,7 +4,9 @@
 #pragma once
 
 #include <cstddef>
+#include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "BoolExpr.h"
@@ -22,6 +24,14 @@ struct WaveformSignal {
   BoolExpr* value = nullptr;
   // A clock has no formula: it runs, one period per step.
   bool clock = false;
+  // What a replay on the source design does with the signal: it drives an
+  // input of the top design in every step, and it gives a register its
+  // first value.
+  enum class Role { Shown, Input, Register };
+  Role role = Role::Shown;
+  // Range the source declares for the vector of the bit: {7, 0} for
+  // "[7:0]".
+  std::optional<std::pair<int, int>> range;
 };
 
 struct WaveformRequest {
@@ -43,8 +53,15 @@ size_t waveformSampleTime(size_t step);
 // signals as the text of a value change dump (VCD, IEEE 1364-2005 clause 18).
 // The text is empty when the last step of the replay does not make `bad` 1:
 // such a waveform would not show the reported failure.
+//
+// `testbench`, when given, receives a SystemVerilog module that replays the
+// same trace on the source design, for a simulator: it drives the inputs
+// step by step, starts the registers at their first values, records every
+// signal of the design and tells whether the registers end as in the trace.
+// It stays empty when the top design has no name a source can have.
 std::string buildVcd(const SequentialDesignModel& model,
                      const KInductionResult::CounterexampleWitness& witness,
-                     const WaveformRequest& request);
+                     const WaveformRequest& request,
+                     std::string* testbench = nullptr);
 
 }  // namespace KEPLER_FORMAL::SEC

@@ -7,7 +7,9 @@
 #include <cctype>
 #include <functional>
 #include <map>
+#include <optional>
 #include <sstream>
+#include <string_view>
 #include <unordered_map>
 #include <utility>
 
@@ -189,6 +191,272 @@ void declare(const Scope& scope,
   }
 }
 
+// A name a source design can have as it is written here: identifiers joined
+// by dots, with constant indexes.
+bool isSourceName(const std::string& name) {
+  bool start = true;
+  for (const char character : name) {
+    const auto letter = static_cast<unsigned char>(character);
+    if (start ? std::isalpha(letter) == 0 && character != '_'
+              : std::isalnum(letter) == 0 &&
+                    std::string_view("_$.[]").find(character) ==
+                        std::string_view::npos) {
+      return false;
+    }
+    start = character == '.';
+  }
+  return !start;
+}
+
+// A part of the source design a testbench writes or reads at once: an input
+// port, a register, or some bits of one.
+struct Piece {
+  // "dut.u_core.count", "dut.flags[3:2]" or, for a port, its name.
+  std::string target;
+  // Written and read as a stream of bits, which is right whether the source
+  // declares one vector or an array of words.
+  bool stream = false;
+  // Sampled signals behind the bits, first bit of the value first. A bit
+  // without one is 0.
+  std::vector<std::optional<size_t>> rows;
+
+  std::string value(const std::vector<std::vector<bool>>& samples,
+                    size_t step) const {
+    std::string text = std::to_string(rows.size()) + "'b";
+    for (const auto& row : rows) {
+      text += row.has_value() && samples[*row][step] ? '1' : '0';
+    }
+    return text;
+  }
+};
+
+// Lists the registers of a scope as pieces. `array` names the array of the
+// source when the scope is a memory: its words are the words of that array.
+void listRegisters(const Scope& scope,
+                   const std::string& path,
+                   const std::string& array,
+                   const WaveformRequest& request,
+                   std::vector<Piece>& pieces,
+                   size_t& unnamed) {
+  constexpr std::string_view kWord = "__MEM_CELL";
+  for (const auto& group : scope.groups) {
+    const bool word = !array.empty() && group.name.size() > kWord.size() &&
+                      group.name.compare(0, kWord.size(), kWord) == 0 &&
+                      group.name[kWord.size()] == '[';
+    const std::string target =
+        word ? array + group.name.substr(kWord.size()) : path + "." + group.name;
+    if (!isSourceName(target)) {
+      unnamed += group.bits.size();
+      continue;
+    }
+    auto bits = group.bits;
+    std::sort(bits.begin(), bits.end(), std::greater<>());
+    if (!group.indexed) {
+      pieces.push_back({target, false, {bits.front().second}});
+      continue;
+    }
+    const auto& range = request.signals[bits.front().second].range;
+    const bool upward = range.has_value() && range->first < range->second;
+    const auto rowsOf = [&](size_t first, size_t last) {
+      std::vector<std::optional<size_t>> rows;
+      for (size_t i = first; i <= last; ++i) {
+        rows.emplace_back(bits[i].second);
+      }
+      if (upward) {
+        std::reverse(rows.begin(), rows.end());
+      }
+      return rows;
+    };
+    // Every bit the source declares is known: the vector as a whole.
+    if (range.has_value() &&
+        static_cast<long>(bits.front().first) ==
+            std::max(range->first, range->second) &&
+        static_cast<long>(bits.back().first) ==
+            std::min(range->first, range->second) &&
+        bits.size() == bits.front().first - bits.back().first + 1) {
+      pieces.push_back({target, true, rowsOf(0, bits.size() - 1)});
+      continue;
+    }
+    // Otherwise one piece per run of consecutive bits.
+    for (size_t first = 0; first < bits.size();) {
+      size_t last = first;
+      while (last + 1 < bits.size() &&
+             bits[last + 1].first + 1 == bits[last].first) {
+        ++last;
+      }
+      const std::string high = std::to_string(bits[first].first);
+      const std::string low = std::to_string(bits[last].first);
+      // A word of a memory known from bit 0 up is the word itself.
+      const bool whole = word && bits[last].first == 0 && last + 1 == bits.size() &&
+                         first == 0;
+      pieces.push_back({whole ? target
+                              : target + "[" +
+                                    (first == last ? high
+                                     : upward      ? low + ":" + high
+                                                   : high + ":" + low) +
+                                    "]",
+                        false, rowsOf(first, last)});
+      first = last + 1;
+    }
+  }
+  constexpr std::string_view kMemory = "_mem";
+  for (const auto& [name, inner] : scope.scopes) {
+    const bool memory =
+        name.size() > kMemory.size() &&
+        name.compare(name.size() - kMemory.size(), kMemory.size(), kMemory) == 0;
+    listRegisters(inner, path + "." + name,
+                  memory ? path + "." +
+                               name.substr(0, name.size() - kMemory.size())
+                         : std::string(),
+                  request, pieces, unnamed);
+  }
+}
+
+// The testbench of a replayed trace, from the values sampled in each step.
+std::string writeTestbench(const WaveformRequest& request,
+                           const std::vector<std::vector<bool>>& samples,
+                           size_t steps) {
+  if (!isSourceName(request.top) ||
+      request.top.find_first_of(".[") != std::string::npos) {
+    return {};
+  }
+  Scope inputs;
+  Scope registers;
+  for (size_t i = 0; i < request.signals.size(); ++i) {
+    const auto& signal = request.signals[i];
+    if (signal.name.empty()) {
+      continue;
+    }
+    if (signal.role == WaveformSignal::Role::Input) {
+      addSignal(inputs, signal.name, signal.clock, i);
+    } else if (signal.role == WaveformSignal::Role::Register) {
+      addSignal(registers, signal.name, false, i);
+    }
+  }
+
+  std::ostringstream out;
+  out << "// Written by kepler-formal.\n";
+  for (const auto& line : request.comment) {
+    out << "// " << line << "\n";
+  }
+  out << "//\n"
+         "// Replays the trace on the source design: drives the inputs step by "
+         "step,\n"
+         "// starts the registers at their first values and records every "
+         "signal in\n"
+         "// replay.vcd. It then tells whether the registers end as in the "
+         "trace.\n"
+         "`timescale 1ns/1ns\nmodule kepler_formal_replay;\n";
+  // The input ports, as the top design declares them.
+  std::vector<Piece> ports;
+  std::string connections;
+  for (const auto& group : inputs.groups) {
+    if (!isSourceName(group.name) ||
+        group.name.find('[') != std::string::npos) {
+      continue;
+    }
+    connections += std::string(connections.empty() ? "" : ", ") + "." +
+                   group.name + "(" + group.name + ")";
+    if (group.clock) {
+      out << "  logic " << group.name << " = 1'b0;\n  always #" << kHalfPeriod
+          << " " << group.name << " = ~" << group.name << ";\n";
+      continue;
+    }
+    Piece port{group.name, false, {}};
+    if (!group.indexed) {
+      out << "  logic " << group.name << ";\n";
+      port.rows.emplace_back(group.bits.front().second);
+    } else {
+      const auto [low, high] = std::minmax_element(
+          group.bits.begin(), group.bits.end());
+      const auto range =
+          request.signals[group.bits.front().second].range.value_or(
+              std::make_pair(static_cast<int>(high->first),
+                             static_cast<int>(low->first)));
+      out << "  logic [" << range.first << ":" << range.second << "] "
+          << group.name << ";\n";
+      for (int bit = range.first;; bit += range.first < range.second ? 1 : -1) {
+        const auto known = std::find_if(
+            group.bits.begin(), group.bits.end(), [&](const auto& entry) {
+              return static_cast<long>(entry.first) == bit;
+            });
+        port.rows.push_back(known != group.bits.end()
+                                ? std::optional<size_t>(known->second)
+                                : std::nullopt);
+        if (bit == range.second) {
+          break;
+        }
+      }
+    }
+    ports.push_back(std::move(port));
+  }
+  std::vector<Piece> state;
+  size_t unnamed = 0;
+  listRegisters(registers, "dut", {}, request, state, unnamed);
+
+  out << "  " << request.top << " dut(" << connections << ");\n"
+      << "  int differences = 0;\n"
+         "  task differs(input string name);\n"
+         "    differences++;\n"
+         "    $display(\"kepler-formal replay: %s differs from the trace.\", "
+         "name);\n"
+         "  endtask\n"
+         "  initial begin\n"
+         "    $dumpfile(\"replay.vcd\");\n"
+         "    $dumpvars(0, kepler_formal_replay);\n";
+  size_t now = 0;
+  const auto waitUntil = [&](size_t time) {
+    if (time != now) {
+      out << "    #" << time - now << ";\n";
+      now = time;
+    }
+  };
+  for (size_t step = 0; step < steps; ++step) {
+    out << "    // Step " << step << ".\n";
+    waitUntil(2 * kHalfPeriod * step);
+    for (const auto& port : ports) {
+      if (const auto value = port.value(samples, step);
+          step == 0 || value != port.value(samples, step - 1)) {
+        out << "    " << port.target << " = " << value << ";\n";
+      }
+    }
+    if (step == 0) {
+      // After the design has run its own initial statements.
+      waitUntil(1);
+      if (unnamed != 0) {
+        out << "    // " << unnamed
+            << " register bit(s) have no name in the source: they start as "
+               "the simulator leaves them.\n";
+      }
+      for (const auto& piece : state) {
+        out << "    " << (piece.stream ? "{>>{" + piece.target + "}}"
+                                       : piece.target)
+            << " = " << piece.value(samples, 0) << ";\n";
+      }
+    }
+  }
+  out << "    // The last step, before the rising edge that samples it.\n";
+  waitUntil(waveformSampleTime(steps - 1) - 1);
+  for (const auto& piece : state) {
+    const std::string value = piece.value(samples, steps - 1);
+    if (piece.stream) {
+      out << "    begin logic [" << piece.rows.size() - 1
+          << ":0] seen; seen = {>>{" << piece.target << "}}; if (seen !== "
+          << value << ") differs(\"" << piece.target << "\"); end\n";
+    } else {
+      out << "    if (" << piece.target << " !== " << value << ") differs(\""
+          << piece.target << "\");\n";
+    }
+  }
+  out << "    if (differences == 0) $display(\"kepler-formal replay: the "
+         "simulation follows the trace.\");\n"
+         "    else $display(\"kepler-formal replay: the simulation does not "
+         "follow the trace.\");\n";
+  waitUntil(2 * kHalfPeriod * steps);
+  out << "    $finish;\n  end\nendmodule\n";
+  return out.str();
+}
+
 }  // namespace
 
 size_t waveformSampleTime(size_t step) {
@@ -197,7 +465,8 @@ size_t waveformSampleTime(size_t step) {
 
 std::string buildVcd(const SequentialDesignModel& model,
                      const KInductionResult::CounterexampleWitness& witness,
-                     const WaveformRequest& request) {
+                     const WaveformRequest& request,
+                     std::string* testbench) {
   // The inputs, by the name the engines report them under.
   std::unordered_map<std::string, size_t> inputByName;
   for (const auto& key : model.environmentInputs) {
@@ -265,6 +534,9 @@ std::string buildVcd(const SequentialDesignModel& model,
   }
   if (!bad) {
     return {};
+  }
+  if (testbench != nullptr) {
+    *testbench = writeTestbench(request, samples, steps);
   }
 
   Scope root;

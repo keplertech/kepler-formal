@@ -872,12 +872,16 @@ PropertyCheckResult PropertyCheckStrategy::run(size_t maxK) const {
       }
       WaveformSignal signal;
       signal.name = name->second;
+      signal.role = WaveformSignal::Role::Input;
       // A scalar port is reported as its bit 0.
       if (const size_t size = signal.name.size();
           size > 3 && signal.name.compare(size - 3, 3, "[0]") == 0 &&
           top_->getScalarTerm(NLName(signal.name.substr(0, size - 3))) !=
               nullptr) {
         signal.name.resize(size - 3);
+      } else if (const auto* bus = top_->getBusTerm(
+                     NLName(signal.name.substr(0, signal.name.rfind('['))))) {
+        signal.range = {bus->getMSB(), bus->getLSB()};
       }
       signal.value = shown(var->second);
       signal.clock = std::find(hiddenInputNames.begin(), hiddenInputNames.end(),
@@ -901,7 +905,14 @@ PropertyCheckResult PropertyCheckStrategy::run(size_t maxK) const {
            slash = name.find('/', slash)) {
         name.replace(slash, name.compare(slash, 2, "/.") == 0 ? 2 : 1, ".");
       }
-      designSignals.push_back({std::move(name), shown(var->second), false});
+      WaveformSignal signal{std::move(name), shown(var->second), false};
+      signal.role = WaveformSignal::Role::Register;
+      if (const auto range = model.outputNetRangeByKey.find(key);
+          net != model.outputNetNameByKey.end() && !net->second.empty() &&
+          range != model.outputNetRangeByKey.end()) {
+        signal.range = range->second;
+      }
+      designSignals.push_back(std::move(signal));
     }
   }
 
@@ -1181,7 +1192,8 @@ PropertyCheckResult PropertyCheckStrategy::run(size_t maxK) const {
                                 "the last step repeats the first of them.");
     }
     if (found.witness.has_value()) {
-      failed.waveform = buildVcd(checked, *found.witness, request);
+      failed.waveform =
+          buildVcd(checked, *found.witness, request, &failed.testbench);
     }
     if (failed.waveform.empty()) {
       // LCOV_EXCL_START

@@ -32,6 +32,7 @@
 #include "SNLBusTerm.h"
 #include "SNLBusTermBit.h"
 #include "SNLDesignModeling.h"
+#include "SNLBusNet.h"
 #include "SNLBusNetBit.h"
 #include "SNLInstParameter.h"
 #include "SNLInstTerm.h"
@@ -2754,6 +2755,11 @@ void classifyBuilderBoundaryTerms(ExtractContext& ctx, SequentialDesignModel& mo
       ctx.stateBits.insert(key);
       if (auto netName = getTerminalNetDisplayName(term); !netName.empty()) {
         model.outputNetNameByKey.try_emplace(key, std::move(netName));
+        if (const auto* bit = dynamic_cast<const naja::NL::SNLBusNetBit*>(
+                term.getSnlTerm()->getNet())) {
+          model.outputNetRangeByKey.try_emplace(
+              key, bit->getBus()->getMSB(), bit->getBus()->getLSB());
+        }
       }
     } else if (term.isTopPort()) {
       ctx.environmentInputs.insert(key);
