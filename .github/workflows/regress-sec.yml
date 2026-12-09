@@ -357,7 +357,12 @@ jobs:
       env:
         CASE_GENERATOR: ${{ matrix.case.generator }}
       run: |
-        export LD_LIBRARY_PATH="${{github.workspace}}/stage/lib:${LD_LIBRARY_PATH:-}"
+        # This step runs the runner's own Python, which must load the system
+        # libraries of this runner. The bundled copies come from the build
+        # runner and can be older than this runner's Python needs, so the
+        # system directory goes first. The bundle still provides the
+        # libraries of the najaeda wheel.
+        export LD_LIBRARY_PATH="/usr/lib/$(uname -m)-linux-gnu:${{github.workspace}}/stage/lib:${LD_LIBRARY_PATH:-}"
         python3 -m pip install \
           "${{github.workspace}}"/stage/najaeda/najaeda-*.whl
         case "${CASE_GENERATOR}" in
@@ -754,21 +759,25 @@ jobs:
       run: |
         set -euo pipefail
         export LD_LIBRARY_PATH="${{github.workspace}}/stage/lib:${LD_LIBRARY_PATH:-}"
+        # The runner's own Python loads the system libraries of this runner
+        # ahead of the bundled copies, as in "Generate local regression
+        # inputs". kepler-formal keeps the bundle first.
+        python_library_path="/usr/lib/$(uname -m)-linux-gnu:${LD_LIBRARY_PATH}"
 
-        python3 -m pip install \
+        LD_LIBRARY_PATH="${python_library_path}" python3 -m pip install \
           "${{github.workspace}}"/stage/najaeda/najaeda-*.whl
 
         cleanup_negative_edit() {
           (
             cd "${{github.workspace}}/${CASE_DIR}"
-            python3 "${CASE_EDIT_SCRIPT}" --revert
+            LD_LIBRARY_PATH="${python_library_path}" python3 "${CASE_EDIT_SCRIPT}" --revert
           ) || true
         }
         trap cleanup_negative_edit EXIT
 
         (
           cd "${{github.workspace}}/${CASE_DIR}"
-          python3 "${CASE_EDIT_SCRIPT}"
+          LD_LIBRARY_PATH="${python_library_path}" python3 "${CASE_EDIT_SCRIPT}"
         )
 
         extra_args=()
