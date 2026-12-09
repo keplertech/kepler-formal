@@ -54,6 +54,7 @@ cc_binary(
         "//src/config:kepler_config",
         "//src/clauses:kepler_clauses",
         "//src/sec:kepler_sec",
+        "//src/sec:kepler_sva",
         "//src/scope:scope_extraction",
         "//src/strategies:formal_strategies",
         "//src/utils:kepler_formal_utils",

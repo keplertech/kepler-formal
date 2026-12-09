@@ -8524,3 +8524,206 @@ TEST_F(KeplerFormalCliTests, LatchOptionsReachTheCliParserAndYaml) {
   }
   std::filesystem::remove_all(directory);
 }
+
+namespace {
+
+// A counter that stops at 2, with the given property statements.
+std::string propertyCounter(const std::string& properties) {
+  return "module top(input logic clk, input logic rst, input logic up,\n"
+         "           output logic [1:0] n);\n"
+         "  always_ff @(posedge clk) begin\n"
+         "    if (rst) n <= 2'd0;\n"
+         "    else if (up && n != 2'd2) n <= n + 2'd1;\n"
+         "  end\n"
+         "  default clocking cb @(posedge clk); endclocking\n"
+         "  default disable iff (rst);\n" +
+         properties + "endmodule\n";
+}
+
+const std::vector<std::string> kCounterReset = {"--sec-reset-cycles", "1",
+                                                "--sec-reset-port", "rst=1"};
+
+// Runs `-v fpv` with the given arguments in a scratch directory that holds
+// the given files. The frontend writes its diagnostics report there.
+StructuredRun runPropertyCheck(
+    const std::vector<std::pair<std::string, std::string>>& files,
+    const std::vector<std::string>& arguments) {
+  const auto directory = makeUniqueTempDir("kepler_formal_cli_fpv");
+  for (const auto& [name, contents] : files) {
+    std::ofstream(directory / name) << contents;
+  }
+  std::vector<std::string> args = {"kepler-formal", "-sv", "-v", "fpv"};
+  args.insert(args.end(), arguments.begin(), arguments.end());
+  StructuredRun run;
+  {
+    CurrentPathGuard currentPathGuard;
+    std::filesystem::current_path(directory);
+    run = runStructuredWithArgs(std::move(args));
+  }
+  std::filesystem::remove_all(directory);
+  return run;
+}
+
+StructuredRun runPropertyCheck(const std::string& design,
+                               std::vector<std::string> options = {}) {
+  const std::vector<std::pair<std::string, std::string>> files = {
+      {"top.sv", design}};
+  options.emplace_back("top.sv");
+  return runPropertyCheck(files, options);
+}
+
+}  // namespace
+
+TEST_F(KeplerFormalCliTests, PropertyCheckReportsEveryVerdict) {
+  testing::internal::CaptureStdout();
+  const auto run = runPropertyCheck(
+      propertyCounter("  a_max:     assert property (n <= 2'd2);\n"
+                      "  a_low_bad: assert property (n <= 2'd1);\n"
+                      "  m_pause:   assume property (up |=> !up);\n"
+                      "  c_two:     cover property (n == 2'd2);\n"
+                      "  c_three:   cover property (n == 2'd3);\n"
+                      "  a_product: assert property ((n * n) <= 4'd4);\n"),
+      kCounterReset);
+  const std::string output = testing::internal::GetCapturedStdout();
+
+  // A failed assertion or an unreachable cover is a definitive failure.
+  EXPECT_EQ(run.exitCode, kSecCounterexampleExitCode);
+  EXPECT_EQ(run.result.exitCode, kSecCounterexampleExitCode);
+  EXPECT_EQ(run.result.status, KEPLER_FORMAL::RunStatus::Different);
+  EXPECT_EQ(run.result.verification, "fpv");
+  EXPECT_EQ(run.result.reason,
+            "6 properties: 1 proved, 1 failed, 1 covered, 1 unreachable, "
+            "1 assumed, 0 inconclusive, 1 unsupported");
+  // Assumptions are not counted as checked properties.
+  EXPECT_EQ(run.result.totalOutputs, 5u);
+  EXPECT_EQ(run.result.provenOutputs, 2u);
+  EXPECT_EQ(run.result.coveredOutputs, 4u);
+  EXPECT_EQ(run.result.unprovenOutputs,
+            (std::vector<std::string>{"a_low_bad", "c_three", "a_product"}));
+
+  const auto line = [&](const std::string& name) {
+    return logLineContaining(output, "Property " + name + " ");
+  };
+  const auto expectLine = [&](const std::string& name, const std::string& kind,
+                              const std::string& verdict) {
+    const std::string text = line(name);
+    EXPECT_NE(text.find("Property " + name + " [" + kind + "] top.sv:"),
+              std::string::npos)
+        << output;
+    EXPECT_NE(text.find(verdict), std::string::npos) << text;
+  };
+  expectLine("a_max", "assert", ": proved (k = ");
+  expectLine("a_low_bad", "assert", ": failed at cycle ");
+  expectLine("m_pause", "assume", ": assumed");
+  expectLine("c_two", "cover", ": covered at cycle ");
+  expectLine("c_three", "cover", ": unreachable (k = ");
+  expectLine("a_product", "assert", ": unsupported: ");
+  // A failure and a cover hit are followed by their input trace.
+  EXPECT_NE(output.find("Input trace:\n  reset cycle 0:"), std::string::npos)
+      << output;
+  EXPECT_NE(output.find("FPV reset: 1 cycle(s)"), std::string::npos);
+  EXPECT_NE(output.find("FPV reset port: rst active=1"), std::string::npos);
+  EXPECT_NE(output.find("FPV summary: 6 properties: "), std::string::npos);
+}
+
+TEST_F(KeplerFormalCliTests, PropertyCheckExitCodesFollowTheVerdicts) {
+  const std::string proved = "  a_max: assert property (n <= 2'd2);\n";
+  const std::string unsupported = "  a_product: assert property ((n * n) <= 4'd4);\n";
+
+  // Everything proved, covered or assumed.
+  auto options = kCounterReset;
+  options.insert(options.end(),
+                 {"--top", "top", "-k", "8", "--sec-engine", "pdr"});
+  auto run = runPropertyCheck(
+      propertyCounter(proved + "  m_pause: assume property (up |=> !up);\n"
+                               "  c_two: cover property (n == 2'd2);\n"),
+      options);
+  EXPECT_EQ(run.exitCode, kSecProvedExitCode);
+  EXPECT_EQ(run.result.status, KEPLER_FORMAL::RunStatus::Equivalent);
+  EXPECT_EQ(run.result.unprovenOutputs.size(), 0u);
+
+  // A result next to a property that could not be checked.
+  run = runPropertyCheck(propertyCounter(proved + unsupported), kCounterReset);
+  EXPECT_EQ(run.exitCode, kSecPartiallyProvedExitCode);
+  EXPECT_EQ(run.result.status, KEPLER_FORMAL::RunStatus::PartiallyProved);
+
+  // Not one result.
+  run = runPropertyCheck(propertyCounter(unsupported), kCounterReset);
+  EXPECT_EQ(run.exitCode, kSecInconclusiveExitCode);
+  EXPECT_EQ(run.result.status, KEPLER_FORMAL::RunStatus::Unsupported);
+
+  // One induction step neither proves nor refutes a failure a few cycles in.
+  options = kCounterReset;
+  options.insert(options.end(), {"--sec-engine", "k_induction", "--max-k", "1"});
+  run = runPropertyCheck(
+      propertyCounter("  a_low_bad: assert property (n <= 2'd1);\n"), options);
+  EXPECT_EQ(run.exitCode, kSecInconclusiveExitCode);
+  EXPECT_EQ(run.result.status, KEPLER_FORMAL::RunStatus::Inconclusive);
+  EXPECT_EQ(run.result.unprovenOutputs, std::vector<std::string>{"a_low_bad"});
+
+  // Nothing to check.
+  run = runPropertyCheck(propertyCounter(""), kCounterReset);
+  EXPECT_EQ(run.exitCode, kSecInconclusiveExitCode);
+  EXPECT_EQ(run.result.status, KEPLER_FORMAL::RunStatus::Unsupported);
+  EXPECT_EQ(run.result.reason, "no properties found");
+
+  // A design the sequential model cannot represent.
+  run = runPropertyCheck(
+      "module top(input logic clk, input logic we, input logic [1:0] wsel,\n"
+      "           input logic [1:0] wval, output logic [1:0] rval);\n"
+      "  logic [1:0] store [3:0];\n"
+      "  always_ff @(posedge clk) if (we) store[wsel] <= wval;\n"
+      "  assign rval = store[rval];\n"
+      "  a_any: assert property (@(posedge clk) we || !we);\n"
+      "endmodule\n");
+  EXPECT_EQ(run.exitCode, kSecInconclusiveExitCode);
+  EXPECT_EQ(run.result.status, KEPLER_FORMAL::RunStatus::Unsupported);
+  EXPECT_NE(run.result.reason.find("Combinational loop"), std::string::npos)
+      << run.result.reason;
+}
+
+TEST_F(KeplerFormalCliTests, PropertyCheckReadsFileListsAndTheNamedTop) {
+  const std::vector<std::pair<std::string, std::string>> files = {
+      {"first.sv",
+       "module first(input logic clk, input logic a, output logic q);\n"
+       "  always_ff @(posedge clk) q <= a;\n"
+       "  a_copy: assert property (@(posedge clk) a |=> q);\n"
+       "endmodule\n"},
+      {"second.sv",
+       "module second(input logic clk, input logic a, output logic q);\n"
+       "  always_ff @(posedge clk) q <= a;\n"
+       "  a_flip_bad: assert property (@(posedge clk) a |=> !q);\n"
+       "endmodule\n"},
+      {"sources.f", "first.sv\nsecond.sv\n"}};
+  auto run = runPropertyCheck(files, {"-f", "sources.f", "--top", "first"});
+  EXPECT_EQ(run.exitCode, kSecProvedExitCode);
+  EXPECT_EQ(run.result.reason.find("1 properties: 1 proved"), 0u) << run.result.reason;
+  run = runPropertyCheck(files, {"--top", "second", "-f", "sources.f"});
+  EXPECT_EQ(run.exitCode, kSecCounterexampleExitCode);
+  EXPECT_EQ(run.result.unprovenOutputs, std::vector<std::string>{"a_flip_bad"});
+}
+
+TEST_F(KeplerFormalCliTests, PropertyCheckRejectsUnusableCommandLines) {
+  const std::vector<std::pair<std::string, std::string>> files = {
+      {"top.sv", propertyCounter("  a_max: assert property (n <= 2'd2);\n")},
+      {"package.sv", "package only_a_package; localparam int kTwo = 2; endpackage\n"}};
+  const std::vector<std::pair<std::vector<std::string>, std::string>> cases = {
+      {{"top.sv", "--top"}, "--top requires a module name"},
+      {{"top.sv", "-k", "many"}, "Invalid -k"},
+      {{"top.sv", "--sec-engine", "guess"}, "Invalid --sec-engine"},
+      {{"top.sv", "--sec-reset-cycles", "few"}, "Invalid --sec-reset-cycles"},
+      {{"top.sv", "--sec-reset-port", "rst"}, "Invalid --sec-reset-port"},
+      {{"top.sv", "--sec-reset-cycles", "1"}, "Invalid reset specification"},
+      {{"top.sv", "-f"}, "-f requires a file list"},
+      {{"top.sv", "--compact"}, "Option --compact is not available with -v fpv"},
+      {{}, "Property verification needs SystemVerilog source files"},
+      {{"missing.sv"}, "Property verification failed"},
+      {{"package.sv"}, "No top design was found"}};
+  for (const auto& [arguments, message] : cases) {
+    const auto run = runPropertyCheck(files, arguments);
+    EXPECT_EQ(run.exitCode, EXIT_FAILURE) << message;
+    EXPECT_EQ(run.result.status, KEPLER_FORMAL::RunStatus::Error) << message;
+    EXPECT_NE(run.result.reason.find(message), std::string::npos)
+        << message << ": " << run.result.reason;
+  }
+}
