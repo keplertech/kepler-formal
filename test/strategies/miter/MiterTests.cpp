@@ -441,8 +441,9 @@ class MiterTests : public ::testing::Test {
   void TearDown() override {
     // Code here will be called immediately after each test (right
     // before the destructor).
-    // Destroy the SNL
-    naja::DNL::destroy();
+    // Destroy the SNL. destroyDnl() also starts a new DNL epoch, so truth
+    // tables cached by design address do not reach the next test's netlist.
+    KEPLER_FORMAL::destroyDnl();
     NLUniverse::get()->destroy();
     KEPLER_FORMAL::Tree2BoolExpr::iso2boolExpr_.clear();
     KEPLER_FORMAL::BoolExprCache::destroy();
@@ -2582,7 +2583,7 @@ library (sparse_dependencies) {
       });
 }
 
-TEST_F(MiterTests, Asap7StateFunctionClockGateIsOpaque) {
+TEST_F(MiterTests, Asap7StateFunctionClockGateHasLatchModel) {
   const auto libertyPath = testTempPath("asap7_issue_228.lib");
   {
     std::ofstream liberty(libertyPath);
@@ -2653,6 +2654,13 @@ library (asap7_issue_228) {
   const auto dependencies = SNLDesignModeling::getCombinatorialInputs(gclk);
   ASSERT_EQ(1u, dependencies.size());
   EXPECT_EQ(clk, *dependencies.begin());
+
+  // The statetable is a latch; GCLK reads both the clock and the latch.
+  ASSERT_TRUE(SNLDesignModeling::hasSequentialModel(icg));
+  const auto& model = SNLDesignModeling::getSequentialModel(icg);
+  EXPECT_EQ(SNLDesignModeling::SequentialModel::Kind::Latch, model.kind);
+  ASSERT_EQ(1u, model.outputs.size());
+  EXPECT_EQ(gclk, model.outputs.front().term);
 }
 
 TEST_F(MiterTests, BuildPrimaryOutputClausesDoesNotTreatWideMuxInputsAsPOs) {

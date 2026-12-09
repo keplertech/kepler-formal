@@ -116,7 +116,21 @@ new independent clock when the gate is combinational and fully modelable.
 A clock-gate latch in the gating cone is reduced by the latch abstraction in
 [sec-latch-support.md](sec-latch-support.md): open while the clock is
 low, it is a wire when the state samples, so the gate's enable becomes the latch
-data input. Latches the abstraction does not cover stay opaque.
+data input. A latch open while the clock is high in front of falling-edge
+state, as in an OR-gated falling-edge clock, is a wire for the same reason.
+Latches the abstraction does not cover stay opaque.
+
+The clock-enable form of a gated clock is the published equivalent model for
+a clock-gated flip-flop (Savoj, Berthelot, Mishchenko, Brayton, "Sequential
+equivalence checking for clock-gated circuits", IWLS 2012, section 3; Dai,
+Khoo, Brayton, "Sequential equivalence checking of clock-gated circuits", DAC
+2015, section 2.2). With `F` the clock pin formula and `F(0)`, `F(1)` its
+values for the clock low and high, the pin rises with the clock when
+`!F(0) & F(1)` and rises as the clock falls when `F(0) & !F(1)`. These are
+the directed Boolean derivatives of `F` by the clock (Tucker, "A Transition
+Calculus for Boolean Functions", Virginia Tech, 1974, definitions 2-2.1 and
+2-2.2; applied to a gated flip-flop clock in Tapia, "Development of Boolean
+calculus and its applications", NASA Contractor Report 163802, 1980). A formula for which both or neither can hold is not classified.
 
 ## Complex Clock Trees
 
