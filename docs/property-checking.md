@@ -42,6 +42,9 @@ A property is supported when it is a safety property on one clock, or uses
 `s_eventually` as described below. Anything else is reported as `unsupported`
 with the reason; it is never dropped and never counted as proved.
 
+Each form is explained, with the monitor it becomes, in
+[Property Forms](property-forms.md).
+
 | Part | Supported |
 | --- | --- |
 | Statements | `assert property`, `assume property` and `cover property` written as module items. The label is the property name; without a label the name is the kind and the line, for example `assert_line42`. Action blocks are ignored. |
