@@ -10,6 +10,9 @@
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <regex>
+#include <set>
+#include <sstream>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -27,6 +30,7 @@
 #include "Tree2BoolExpr.h"
 #include "property/PropertyCheckStrategy.h"
 #include "property/PropertyExpression.h"
+#include "property/PropertyWaveform.h"
 #include "property/SvaPropertyTranslator.h"
 
 using namespace KEPLER_FORMAL;
@@ -96,7 +100,76 @@ struct Outcome {
   PropertyStatus status = PropertyStatus::Unsupported;
   size_t bound = 0;
   std::string detail;
+  std::string waveform;
 };
+
+// A waveform file: the declared signals, with their scopes, and their value
+// changes.
+struct Dump {
+  std::set<std::string> names;
+  std::map<std::string, std::vector<std::pair<size_t, std::string>>> changes;
+  size_t end = 0;
+
+  // The value a clock edge at `time` samples: the last change before it.
+  std::string before(const std::string& name, size_t time) const {
+    std::string value = "?";
+    if (const auto found = changes.find(name); found != changes.end()) {
+      for (const auto& [at, bits] : found->second) {
+        if (at < time) {
+          value = bits;
+        }
+      }
+    }
+    return value;
+  }
+};
+
+Dump readVcd(const std::string& text) {
+  Dump dump;
+  std::map<std::string, std::string> nameByCode;
+  std::vector<std::string> scopes;
+  std::istringstream lines(text);
+  std::string line;
+  size_t time = 0;
+  bool comment = false;
+  while (std::getline(lines, line)) {
+    std::istringstream words(line);
+    std::string word;
+    words >> word;
+    if (comment || word == "$comment") {
+      comment = word != "$end";
+    } else if (word == "$scope") {
+      words >> word >> word;
+      scopes.push_back(word);
+    } else if (word == "$upscope") {
+      scopes.pop_back();
+    } else if (word == "$var") {
+      std::string code;
+      std::string name;
+      words >> word >> word >> code >> word;
+      for (const auto& scope : scopes) {
+        name += scope + ".";
+      }
+      name += word;
+      while (words >> word && word != "$end") {
+        name += " " + word;
+      }
+      nameByCode[code] = name;
+      dump.names.insert(name);
+    } else if (word[0] == '#') {
+      time = std::stoul(word.substr(1));
+      dump.end = time;
+    } else if (word[0] == 'b') {
+      std::string code;
+      words >> code;
+      dump.changes[nameByCode.at(code)].emplace_back(time, word.substr(1));
+    } else if (word[0] == '0' || word[0] == '1') {
+      dump.changes[nameByCode.at(word.substr(1))].emplace_back(time,
+                                                              word.substr(0, 1));
+    }
+  }
+  return dump;
+}
 
 using Expected = std::map<std::string, PropertyStatus>;
 
@@ -136,6 +209,37 @@ module top(input logic clk, input logic rst, input logic en, output logic [2:0] 
   c_limit: cover property (@(posedge clk) disable iff (rst) cnt == 3'd5);
   // Unreachable cover.
   c_never: cover property (@(posedge clk) disable iff (rst) cnt == 3'd7);
+endmodule
+)sv";
+
+const char* kStages = R"sv(
+// Two registers in instances of one module; each may take the value 1.
+module stage(input logic clk, input logic rst, input logic d, output logic q);
+  always_ff @(posedge clk) q <= rst ? 1'b0 : d;
+  a_low_bad: assert property (@(posedge clk) disable iff (rst) !q);
+endmodule
+
+module top(input logic clk, input logic rst, input logic [1:0] in, output logic [1:0] out);
+  stage u_a(.clk, .rst, .d(in[0]), .q(out[0]));
+  stage u_b(.clk, .rst, .d(in[1]), .q(out[1]));
+endmodule
+)sv";
+
+const char* kWords = R"sv(
+// Four words written by address. A read of a written word may give 5.
+module top(input logic clk, input logic rst, input logic we, input logic [1:0] wa,
+           input logic [1:0] ra, input logic [3:0] wd, output logic [3:0] rd);
+  logic [3:0] words [0:3];
+  logic [3:0] written;
+  always_ff @(posedge clk) begin
+    if (rst) written <= 4'd0;
+    else if (we) begin
+      words[wa] <= wd;
+      written[wa] <= 1'b1;
+    end
+  end
+  assign rd = words[ra];
+  a_five_bad: assert property (@(posedge clk) disable iff (rst) written[ra] |-> rd != 4'd5);
 endmodule
 )sv";
 
@@ -1036,6 +1140,7 @@ class PropertyCheckTests : public ::testing::Test {
                                        size_t maxK = 32) {
     PropertyCheckStrategy strategy(load(text), makeSvaPropertyTranslator(),
                                    Config::SolverType::KISSAT, engine, reset);
+    strategy.setWaveforms(waveforms_);
     const auto result = strategy.run(maxK);
     if (error != nullptr) {
       *error = result.error;
@@ -1044,7 +1149,8 @@ class PropertyCheckTests : public ::testing::Test {
     }
     std::map<std::string, Outcome> outcomes;
     for (const auto& property : result.properties) {
-      outcomes[property.name] = {property.status, property.bound, property.detail};
+      outcomes[property.name] = {property.status, property.bound, property.detail,
+                                 property.waveform};
     }
     return outcomes;
   }
@@ -1085,6 +1191,8 @@ class PropertyCheckTests : public ::testing::Test {
   }
 
   size_t counter_ = 0;
+  // Asks every check for the waveforms of its failed assertions.
+  bool waveforms_ = false;
 };
 
 TEST_F(PropertyCheckTests, CounterInvariantsImplicationsAndCovers) {
@@ -1552,4 +1660,350 @@ TEST_F(PropertyCheckTests, DiagnosticOutputNamesEveryCompiledProperty) {
       << diagnostics;
   EXPECT_NE(std::string::npos, diagnostics.find("FPV diag: property=c_nine kind=cover"))
       << diagnostics;
+}
+
+namespace {
+
+// Time of the rising clock edge that samples a step of a waveform.
+size_t edgeOf(size_t step) {
+  return 10 * step + 5;
+}
+
+}  // namespace
+
+TEST_F(PropertyCheckTests, FailedAssertionsGetAWaveformOnRequest) {
+  // Not without the request.
+  EXPECT_TRUE(
+      check(kCounter, resetBy("rst", true, 1)).at("a_range_bad").waveform.empty());
+
+  waveforms_ = true;
+  for (const auto engine :
+       {SecEngine::Pdr, SecEngine::KInduction, SecEngine::Imc}) {
+    const auto outcomes = check(kCounter, resetBy("rst", true, 1), engine);
+    // Failed assertions only: no proof and no cover.
+    for (const auto& [name, outcome] : outcomes) {
+      EXPECT_EQ(outcome.status == kFailed, !outcome.waveform.empty()) << name;
+    }
+    const auto& failure = outcomes.at("a_range_bad");
+    ASSERT_EQ(kFailed, failure.status);
+    ASSERT_EQ(5u, failure.bound);
+    const auto& text = failure.waveform;
+    EXPECT_EQ(0u, text.find("$version kepler-formal $end\n$comment\n"
+                            "  Property a_range_bad [assert] "))
+        << text;
+    EXPECT_NE(std::string::npos, text.find(": failed at cycle 5.\n"
+                                           "  The first 1 clock period(s) are "
+                                           "the reset cycles; cycle 0 follows "
+                                           "them.\n"))
+        << text;
+    EXPECT_NE(std::string::npos,
+              text.find("  The rising edge at 65 ns samples the last step.\n"
+                        "$end\n$timescale 1ns $end\n$scope module top $end\n"))
+        << text;
+
+    const Dump dump = readVcd(text);
+    // The clock, the inputs, the register as one vector and the marker.
+    EXPECT_EQ((std::set<std::string>{"top.clk", "top.rst", "top.en",
+                                     "top.cnt [2:0]", "top.a_range_bad.failed"}),
+              dump.names)
+        << text;
+    // One reset cycle, then the counter goes from 0 to 5 while en is 1; the
+    // assertion fails in the step where it is 5.
+    EXPECT_EQ("1", dump.before("top.rst", edgeOf(0)));
+    const char* const counts[] = {"000", "001", "010", "011", "100", "101"};
+    for (size_t cycle = 0; cycle <= 5; ++cycle) {
+      const size_t edge = edgeOf(cycle + 1);
+      EXPECT_EQ("0", dump.before("top.rst", edge)) << cycle;
+      EXPECT_EQ(counts[cycle], dump.before("top.cnt [2:0]", edge)) << cycle;
+      EXPECT_EQ(cycle == 5 ? "1" : "0",
+                dump.before("top.a_range_bad.failed", edge))
+          << cycle;
+      if (cycle < 5) {
+        EXPECT_EQ("1", dump.before("top.en", edge)) << cycle;
+      }
+      // The clock is low before its rising edge and high after it.
+      EXPECT_EQ("0", dump.before("top.clk", edge)) << cycle;
+      EXPECT_EQ("1", dump.before("top.clk", edge + 5)) << cycle;
+    }
+    EXPECT_EQ(edgeOf(6) + 5, dump.end);
+  }
+}
+
+TEST_F(PropertyCheckTests, WaveformsFollowTheHierarchy) {
+  waveforms_ = true;
+  const auto outcomes = check(kStages, resetBy("rst", true, 1));
+  expectStatuses(outcomes, {{"u_a/a_low_bad", kFailed}, {"u_b/a_low_bad", kFailed}});
+  const auto& failure = outcomes.at("u_b/a_low_bad");
+  ASSERT_EQ(1u, failure.bound);
+  const Dump dump = readVcd(failure.waveform);
+  // Both registers, each in the scope of its instance; of the property, the
+  // nets it reads and its marker. The input is one vector.
+  EXPECT_EQ((std::set<std::string>{"top.clk", "top.rst", "top.in [1:0]",
+                                   "top.u_a.q", "top.u_b.q", "top.u_b.clk",
+                                   "top.u_b.rst", "top.u_b.a_low_bad.failed"}),
+            dump.names)
+      << failure.waveform;
+  // Cycle 0 loads the 1 that cycle 1 shows.
+  EXPECT_EQ('1', dump.before("top.in [1:0]", edgeOf(1)).front());
+  EXPECT_EQ("0", dump.before("top.u_b.q", edgeOf(1)));
+  EXPECT_EQ("1", dump.before("top.u_b.q", edgeOf(2)));
+  EXPECT_EQ("0", dump.before("top.u_b.a_low_bad.failed", edgeOf(1)));
+  EXPECT_EQ("1", dump.before("top.u_b.a_low_bad.failed", edgeOf(2)));
+  // Inside the instance the reset and the clock are the ones of the top.
+  for (size_t step = 0; step <= 2; ++step) {
+    EXPECT_EQ(dump.before("top.rst", edgeOf(step)),
+              dump.before("top.u_b.rst", edgeOf(step)))
+        << step;
+    EXPECT_EQ("0", dump.before("top.u_b.clk", edgeOf(step))) << step;
+    EXPECT_EQ("1", dump.before("top.u_b.clk", edgeOf(step) + 5)) << step;
+  }
+}
+
+TEST_F(PropertyCheckTests, WaveformsShowMemoriesWordByWord) {
+  waveforms_ = true;
+  const auto outcomes = check(kWords, resetBy("rst", true, 1));
+  const auto& failure = outcomes.at("a_five_bad");
+  ASSERT_EQ(kFailed, failure.status);
+  ASSERT_EQ(1u, failure.bound);
+  const Dump dump = readVcd(failure.waveform);
+  // The four words are four vectors in the scope of the memory.
+  const std::regex wordName(R"(^(top\.[^. /]+\.[^. \[/]+)\[([0-3])\] \[3:0\]$)");
+  std::string cell;
+  size_t words = 0;
+  for (const auto& name : dump.names) {
+    EXPECT_EQ(std::string::npos, name.find('/')) << name;
+    std::smatch match;
+    if (std::regex_match(name, match, wordName)) {
+      cell = match[1];
+      ++words;
+    }
+  }
+  ASSERT_EQ(4u, words) << failure.waveform;
+  // Cycle 0 writes 5 into the word that cycle 1 reads.
+  EXPECT_EQ("1", dump.before("top.we", edgeOf(1)));
+  EXPECT_EQ("0101", dump.before("top.wd [3:0]", edgeOf(1)));
+  const std::string address = dump.before("top.wa [1:0]", edgeOf(1));
+  EXPECT_EQ(address, dump.before("top.ra [1:0]", edgeOf(2)));
+  const std::string word =
+      cell + "[" + std::to_string(std::stoul(address, nullptr, 2)) + "] [3:0]";
+  EXPECT_EQ("0101", dump.before(word, edgeOf(2))) << word;
+  EXPECT_EQ("0101", dump.before("top.rd [3:0]", edgeOf(2)));
+  EXPECT_EQ("1", dump.before("top.a_five_bad.failed", edgeOf(2)));
+}
+
+TEST_F(PropertyCheckTests, LivenessWaveformsMarkTheLoop) {
+  waveforms_ = true;
+  const auto outcomes = check(kLiveness, resetBy("rst", true, 1));
+  // Proved liveness properties and assumptions get none.
+  EXPECT_TRUE(outcomes.at("l_tick").waveform.empty());
+  EXPECT_TRUE(outcomes.at("m_release").waveform.empty());
+  const auto& failure = outcomes.at("l_go_bad");
+  ASSERT_EQ(kFailed, failure.status);
+  EXPECT_NE(std::string::npos,
+            failure.waveform.find("  The steps where `loop` is 1 go on "
+                                  "forever: the last step repeats the first "
+                                  "of them.\n"))
+      << failure.waveform;
+  const Dump dump = readVcd(failure.waveform);
+  EXPECT_EQ(1u, dump.names.count("top.l_go_bad.failed"));
+  EXPECT_EQ(1u, dump.names.count("top.l_go_bad.loop"));
+  EXPECT_EQ(1u, dump.names.count("top.div [1:0]"));
+  // The text names the loop as "cycle <last> repeats cycle <first>".
+  const std::string marker = " repeats cycle ";
+  const auto position = failure.detail.find(marker);
+  ASSERT_NE(std::string::npos, position) << failure.detail;
+  const size_t first = std::stoul(failure.detail.substr(position + marker.size()));
+  const size_t last = failure.bound;
+  ASSERT_LT(first, last);
+  // One reset cycle comes before cycle 0.
+  for (size_t cycle = 0; cycle <= last; ++cycle) {
+    const size_t edge = edgeOf(cycle + 1);
+    EXPECT_EQ(cycle >= first ? "1" : "0", dump.before("top.l_go_bad.loop", edge))
+        << cycle;
+    EXPECT_EQ(cycle == last ? "1" : "0", dump.before("top.l_go_bad.failed", edge))
+        << cycle;
+    if (cycle >= first) {
+      // In the loop go stays low.
+      EXPECT_EQ("0", dump.before("top.go", edge)) << cycle;
+    }
+  }
+  // The last step repeats the first step of the loop.
+  for (const char* name : {"top.div [1:0]", "top.left [1:0]", "top.busy"}) {
+    EXPECT_EQ(dump.before(name, edgeOf(first + 1)), dump.before(name, edgeOf(last + 1)))
+        << name;
+  }
+  // A safety failure of the same design has no loop.
+  EXPECT_EQ(std::string::npos, outcomes.at("a_done_bad").waveform.find("loop"));
+}
+
+namespace {
+
+// A hand-made model: a two-bit count of the steps where the input is 1.
+struct CountModel {
+  SequentialDesignModel model;
+  BoolExpr* a = nullptr;
+  BoolExpr* low = nullptr;
+  BoolExpr* high = nullptr;
+};
+
+CountModel makeCountModel() {
+  CountModel made;
+  const SignalKey inputKey{{1}, {0}};
+  const SignalKey namelessKey{{2}, {0}};
+  const SignalKey lowKey{{3}, {0}};
+  const SignalKey highKey{{4}, {0}};
+  made.a = BoolExpr::Var(2);
+  made.low = BoolExpr::Var(4);
+  made.high = BoolExpr::Var(5);
+  auto& model = made.model;
+  model.environmentInputs = {inputKey, namelessKey};
+  model.stateBits = {lowKey, highKey};
+  model.inputVarByKey = {{inputKey, 2}, {namelessKey, 3}, {lowKey, 4}, {highKey, 5}};
+  // An input without a name cannot be driven by a trace.
+  model.displayNameByKey = {{inputKey, "a[0]"}};
+  BoolExpr* carry = BoolExpr::And(made.low, made.a);
+  model.nextStateExprByStateKey = {
+      {lowKey, BoolExpr::Xor(made.low, made.a)},
+      {highKey, BoolExpr::Or(BoolExpr::And(made.high, BoolExpr::Not(carry)),
+                             BoolExpr::And(BoolExpr::Not(made.high), carry))}};
+  // `high` has no initial value: it starts at 0.
+  model.initialStateValueByKey = {{lowKey, false}};
+  return made;
+}
+
+// The input is 1 in the steps 0, 1 and 3; step 2 is not in the trace.
+KInductionResult::CounterexampleWitness makeCountTrace(size_t lastStep) {
+  KInductionResult::CounterexampleWitness witness;
+  witness.badFrame = lastStep;
+  witness.inputTrace = {{0, {{"a[0]", true}}},
+                        {1, {{"a[0]", true}, {"no_such_input", true}}},
+                        {3, {{"a[0]", true}}},
+                        {7, {{"a[0]", true}}}};
+  return witness;
+}
+
+}  // namespace
+
+TEST_F(PropertyCheckTests, WaveformWriterLaysOutScopesVectorsAndTime) {
+  const CountModel made = makeCountModel();
+  WaveformRequest request;
+  request.top = "top level";
+  request.signals = {
+      {"clk", nullptr, true},
+      {"a", made.a, false},
+      {"u.count[0]", made.low, false},
+      {"u.count[1]", made.high, false},
+      // Bit 3 is apart from the bits 1 and 0; its variable is not in the model.
+      {"u.count[3]", BoolExpr::Var(99), false},
+      // A scalar next to the vector of the same name.
+      {"u.count", BoolExpr::createTrue(), false},
+      {"u.v.deep", BoolExpr::Not(made.a), false},
+      // A name that is already there, and no name at all.
+      {"a", made.low, false},
+      {"", made.low, false},
+  };
+  request.bad = BoolExpr::And(made.high, made.a);
+  request.comment = {"A hand-made trace."};
+  // The count is 0, 1, 2 and 2 in the four steps.
+  EXPECT_EQ(R"vcd($version kepler-formal $end
+$comment
+  A hand-made trace.
+  One clock period is one step. A rising clock edge samples the values shown before it.
+  The rising edge at 35 ns samples the last step.
+$end
+$timescale 1ns $end
+$scope module top_level $end
+$var wire 1 ! clk $end
+$var wire 1 " a $end
+$scope module u $end
+$var wire 1 # count [3] $end
+$var wire 2 $ count [1:0] $end
+$var wire 1 % count $end
+$scope module v $end
+$var wire 1 & deep $end
+$upscope $end
+$upscope $end
+$upscope $end
+$enddefinitions $end
+#0
+$dumpvars
+0!
+1"
+0#
+b00 $
+1%
+0&
+$end
+#5
+1!
+b01 $
+#10
+0!
+#15
+1!
+0"
+b10 $
+1&
+#20
+0!
+#25
+1!
+1"
+0&
+#30
+0!
+#35
+1!
+#40
+0!
+)vcd",
+            buildVcd(made.model, makeCountTrace(3), request));
+
+  // Step 2 does not make `bad` 1: a trace that ends there shows no failure.
+  EXPECT_EQ("", buildVcd(made.model, makeCountTrace(2), request));
+
+  // Without a clock the signals still change every 10 ns.
+  request.top = "top";
+  request.signals = {{"a", made.a, false}, {"u.count[0]", made.low, false}};
+  request.comment.clear();
+  EXPECT_EQ(R"vcd($version kepler-formal $end
+$comment
+  One clock period is one step. A rising clock edge samples the values shown before it.
+  The rising edge at 35 ns samples the last step.
+$end
+$timescale 1ns $end
+$scope module top $end
+$var wire 1 ! a $end
+$scope module u $end
+$var wire 1 " count [0] $end
+$upscope $end
+$upscope $end
+$enddefinitions $end
+#0
+$dumpvars
+1!
+0"
+$end
+#5
+1"
+#15
+0!
+0"
+#25
+1!
+#35
+#40
+)vcd",
+            buildVcd(made.model, makeCountTrace(3), request));
+
+  // Past 94 variables the identifier codes take a second character.
+  request.signals.clear();
+  for (size_t i = 0; i < 100; ++i) {
+    request.signals.push_back({"s" + std::to_string(i), made.a, false});
+  }
+  const std::string many = buildVcd(made.model, makeCountTrace(3), request);
+  EXPECT_NE(std::string::npos, many.find("$var wire 1 ~ s93 $end\n$var wire 1 !\" s94 $end\n"))
+      << many;
+  EXPECT_NE(std::string::npos, many.find("\n1!\"\n")) << many;
+  EXPECT_EQ(35u, waveformSampleTime(3));
 }

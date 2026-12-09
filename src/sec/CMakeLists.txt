@@ -25,6 +25,7 @@ add_library(kepler_sec STATIC
     strategy/SequentialEquivalenceStrategy.cpp
     property/PropertyCheckStrategy.cpp
     property/PropertyExpression.cpp
+    property/PropertyWaveform.cpp
 )
 
 target_include_directories(kepler_sec PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})

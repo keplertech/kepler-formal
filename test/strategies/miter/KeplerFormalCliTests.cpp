@@ -8703,6 +8703,76 @@ TEST_F(KeplerFormalCliTests, PropertyCheckReadsFileListsAndTheNamedTop) {
   EXPECT_EQ(run.result.unprovenOutputs, std::vector<std::string>{"a_flip_bad"});
 }
 
+TEST_F(KeplerFormalCliTests, PropertyCheckWritesCounterexampleWaveforms) {
+  const std::string design =
+      "module stage(input logic clk, input logic rst, input logic d,\n"
+      "             output logic q);\n"
+      "  always_ff @(posedge clk) q <= rst ? 1'b0 : d;\n"
+      "  a_low: assert property (@(posedge clk) disable iff (rst) !q);\n"
+      "endmodule\n"
+      "module top(input logic clk, input logic rst, input logic d,\n"
+      "           output logic q);\n"
+      "  stage u_s(.clk, .rst, .d, .q);\n"
+      "  default clocking cb @(posedge clk); endclocking\n"
+      "  default disable iff (rst);\n"
+      "  a_low:  assert property (!q);\n"
+      "  a_Low:  assert property (!q);\n"
+      "  a_copy: assert property (d |=> q);\n"
+      "  c_high: cover property (q);\n"
+      "endmodule\n";
+  const auto scratch = makeUniqueTempDir("kepler_formal_cli_fpv_waves");
+  const auto directory = scratch / "new" / "waves";
+  auto options = kCounterReset;
+  options.insert(options.end(), {"--cex-vcd-dir", directory.string()});
+  testing::internal::CaptureStdout();
+  auto run = runPropertyCheck(design, options);
+  const std::string output = testing::internal::GetCapturedStdout();
+  EXPECT_EQ(run.exitCode, kSecCounterexampleExitCode);
+  EXPECT_EQ(run.result.reason.find("5 properties: 1 proved, 3 failed, 1 covered"),
+            0u)
+      << run.result.reason;
+
+  // One file per failed assertion, in a directory that did not exist, and
+  // each result names its file. The levels of a hierarchical name are joined
+  // by a dot; names that differ by case only still get a file each.
+  std::vector<std::string> written;
+  for (const auto& entry : std::filesystem::directory_iterator(directory)) {
+    const std::string name = entry.path().filename().string();
+    EXPECT_NE(output.find("\nWaveform: " + (directory / name).string() + "\n"),
+              std::string::npos)
+        << name << "\n" << output;
+    std::string firstLine;
+    std::ifstream file(entry.path());
+    std::getline(file, firstLine);
+    EXPECT_EQ(firstLine, "$version kepler-formal $end") << name;
+    std::string lowered = name;
+    std::transform(lowered.begin(), lowered.end(), lowered.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    written.push_back(lowered);
+  }
+  std::sort(written.begin(), written.end());
+  EXPECT_EQ(written, (std::vector<std::string>{"a_low.vcd", "a_low_.vcd",
+                                               "u_s.a_low.vcd"}));
+  size_t named = 0;
+  for (auto at = output.find("Waveform: "); at != std::string::npos;
+       at = output.find("Waveform: ", at + 1)) {
+    ++named;
+  }
+  EXPECT_EQ(named, 3u) << output;
+
+  // A file that cannot be written stops the run.
+  std::filesystem::remove_all(directory);
+  std::filesystem::create_directories(directory / "a_low.vcd");
+  run = runPropertyCheck(design, options);
+  EXPECT_EQ(run.exitCode, EXIT_FAILURE);
+  EXPECT_EQ(run.result.status, KEPLER_FORMAL::RunStatus::Error);
+  EXPECT_NE(run.result.reason.find("Cannot write the waveform file " +
+                                   (directory / "a_low.vcd").string()),
+            std::string::npos)
+      << run.result.reason;
+  std::filesystem::remove_all(scratch);
+}
+
 TEST_F(KeplerFormalCliTests, PropertyCheckRejectsUnusableCommandLines) {
   const std::vector<std::pair<std::string, std::string>> files = {
       {"top.sv", propertyCounter("  a_max: assert property (n <= 2'd2);\n")},
@@ -8715,6 +8785,10 @@ TEST_F(KeplerFormalCliTests, PropertyCheckRejectsUnusableCommandLines) {
       {{"top.sv", "--sec-reset-port", "rst"}, "Invalid --sec-reset-port"},
       {{"top.sv", "--sec-reset-cycles", "1"}, "Invalid reset specification"},
       {{"top.sv", "-f"}, "-f requires a file list"},
+      {{"top.sv", "--cex-vcd-dir"}, "--cex-vcd-dir requires a directory"},
+      // The directory cannot be made below a file.
+      {{"--cex-vcd-dir", "top.sv/waves", "top.sv"},
+       "Cannot create the waveform directory top.sv/waves"},
       {{"top.sv", "--compact"}, "Option --compact is not available with -v fpv"},
       {{}, "Property verification needs SystemVerilog source files"},
       {{"missing.sv"}, "Property verification failed"},

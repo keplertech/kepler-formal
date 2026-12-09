@@ -94,7 +94,7 @@ static void print_usage(const char* prog) {
       "[--cex-report <file>] [--dump-btor2 <file>] [--dump-only] (BTOR2 export requires SEC) | "
       "-systemverilog/-sv -v fpv [--top <name>] [-f <flist>] [-k <max-k>] "
       "[--sec-engine <k_induction|imc|pdr>] [--sec-reset-cycles <n>] "
-      "[--sec-reset-port <name=0|1>...] <file...>",
+      "[--sec-reset-port <name=0|1>...] [--cex-vcd-dir <dir>] <file...>",
       prog);
 // LCOV_EXCL_START
 }
@@ -4061,6 +4061,7 @@ static int runPropertyVerification(int argc, char** argv,
   bool resetExplicit = false;
   std::optional<std::string> topName;
   std::vector<std::filesystem::path> sources;
+  std::filesystem::path waveformDirectory;
   for (int i = 1; i < argc; ++i) {
     const std::string arg(argv[i]);
     const auto value = [&](std::string& out) {
@@ -4118,6 +4119,13 @@ static int runPropertyVerification(int argc, char** argv,
       resetExplicit = true;
       continue;
     }
+    if (arg == "--cex-vcd-dir") {
+      if (!value(token) || token.empty()) {
+        return fail("--cex-vcd-dir requires a directory");
+      }
+      waveformDirectory = token;
+      continue;
+    }
     if (arg == "-f") {
       if (!value(token)) {
         return fail("-f requires a file list");
@@ -4138,6 +4146,14 @@ static int runPropertyVerification(int argc, char** argv,
     std::string error;
     if (!validateSecResetSpec(resetSpec, error)) {
       return fail("Invalid reset specification: " + error);
+    }
+  }
+  if (!waveformDirectory.empty()) {
+    std::error_code error;
+    std::filesystem::create_directories(waveformDirectory, error);
+    if (!std::filesystem::is_directory(waveformDirectory, error)) {
+      return fail("Cannot create the waveform directory " +
+                  waveformDirectory.string());
     }
   }
 
@@ -4195,6 +4211,7 @@ static int runPropertyVerification(int argc, char** argv,
     KEPLER_FORMAL::SEC::PropertyCheckStrategy strategy(
         top, KEPLER_FORMAL::SEC::makeSvaPropertyTranslator(),
         KEPLER_FORMAL::Config::getSolverType(), engine, resetSpec);
+    strategy.setWaveforms(!waveformDirectory.empty());
     result = strategy.run(maxK);
   } catch (const std::exception& e) {
     return fail(std::string("Property verification failed: ") + e.what());
@@ -4215,6 +4232,7 @@ static int runPropertyVerification(int argc, char** argv,
     return runResult.exitCode;
   }
 
+  std::unordered_set<std::string> waveformNames;
   for (const auto& property : result.properties) {
     std::string line = std::string("Property ") + property.name + " [" +
                        KEPLER_FORMAL::SEC::propertyKindName(property.kind) + "]";
@@ -4240,6 +4258,35 @@ static int runPropertyVerification(int argc, char** argv,
                property.status == PropertyStatus::Covered)
                   ? "\n" + property.detail
                   : ": " + property.detail;
+    }
+    if (!property.waveform.empty()) {
+      // One file per failed property, named after it. Names that differ only
+      // by a replaced character or by case still get a file each.
+      std::string fileName;
+      for (const char character : property.name) {
+        const bool plain =
+            std::isalnum(static_cast<unsigned char>(character)) != 0 ||
+            character == '_' || character == '-' || character == '.';
+        fileName += plain ? character : character == '/' ? '.' : '_';
+      }
+      const auto folded = [](std::string text) {
+        std::transform(text.begin(), text.end(), text.begin(),
+                       [](unsigned char character) {
+                         return static_cast<char>(std::tolower(character));
+                       });
+        return text;
+      };
+      while (!waveformNames.insert(folded(fileName)).second) {
+        fileName += "_";
+      }
+      const auto path = waveformDirectory / (fileName + ".vcd");
+      std::ofstream file(path);
+      file << property.waveform;
+      file.close();
+      if (!file) {
+        return fail("Cannot write the waveform file " + path.string());
+      }
+      line += "\nWaveform: " + path.string();
     }
     SPDLOG_INFO("{}", line);
   }

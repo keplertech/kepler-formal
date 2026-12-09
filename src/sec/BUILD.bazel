@@ -40,6 +40,7 @@ cc_library(
         "proof/TransitionExprResolver.cpp",
         "property/PropertyCheckStrategy.cpp",
         "property/PropertyExpression.cpp",
+        "property/PropertyWaveform.cpp",
         "strategy/SequentialEquivalenceStrategy.cpp",
     ],
     hdrs = [
@@ -71,6 +72,7 @@ cc_library(
         "property/BoolExprOps.h",
         "property/PropertyCheckStrategy.h",
         "property/PropertyExpression.h",
+        "property/PropertyWaveform.h",
         "strategy/SequentialEquivalenceStrategy.h",
     ],
     includes = [

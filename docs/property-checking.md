@@ -28,6 +28,7 @@ kepler-formal -sv -v fpv \
 | `--sec-engine <engine>` | `pdr` | `pdr`, `k_induction` or `imc`. |
 | `--sec-reset-cycles <n>` | none | Number of cycles the reset ports are held active. |
 | `--sec-reset-port <name=0\|1>` | none | A reset input and its active value. Repeatable. |
+| `--cex-vcd-dir <dir>` | none | Writes the counterexample of every failed assertion as a waveform file in `<dir>`. See [Counterexample waveforms](#counterexample-waveforms). |
 
 The reset flags are the ones of SEC, with the same syntax. Other flags are not
 accepted with `-v fpv`, and the mode is not available yet from a YAML
@@ -147,6 +148,39 @@ listed.
 If an assumption is unsupported it is not applied. Proofs stay valid, since
 they then cover more behaviours; a `failed` or `covered` trace carries a note
 that it may break that assumption.
+
+### Counterexample waveforms
+
+With `--cex-vcd-dir <dir>`, every failed assertion also gets a waveform file
+in `<dir>`, and its result ends with the line `Waveform: <file>`. The
+directory is created when it is missing. The file is named after the property,
+with `.` between the levels of a hierarchical name, for example
+`u_core.a_next_bad.vcd`.
+
+The file is a value change dump (VCD), the text format of the Verilog standard
+that every waveform viewer reads. The tool writes it from its own model: it
+replays the trace step by step, from the initial values and with the input
+values of the trace, and records the value of each signal in each step. No
+simulator runs. A file is written only when the replay ends in the reported
+failure.
+
+| In the file | Content |
+| --- | --- |
+| Clock | One period per step. It starts low and rises in the middle of the period. |
+| Inputs | The values of the trace. A reset port has the values of the reset sequence. |
+| Registers | Every register of the design, under the name of its signal and in the scope of its module. |
+| Signals of the property | The signals the property reads, registers or not. |
+| `failed` | In a scope named after the property: 1 in the step where the property fails. |
+| `loop` | Next to `failed`, for a liveness failure only: 1 in the steps that go on forever. |
+
+Bits of one signal are shown as a vector. A memory is shown word by word, in
+a scope named after it. Every signal changes at a rising clock edge, and an
+edge samples the values shown before it. Steps are 10 ns long and the first
+rising edge is at 5 ns, so with two reset cycles, cycle 4 is sampled at
+65 ns. The header of the file gives the time of the failing edge.
+
+Combinational signals the property does not read are not in the file. A cover
+gets no file.
 
 | Exit code | Meaning |
 | --- | --- |
