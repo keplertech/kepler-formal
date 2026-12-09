@@ -46,6 +46,7 @@
 #include "pdr/PDREngine.h"
 #include "proof/DualRailEncoding.h"
 #include "proof/TransitionExprResolver.h"
+#include "property/PropertyWaveform.h"
 #include "../../sat/SATSolverWrapper.h"
 
 namespace KEPLER_FORMAL::SEC {
@@ -4331,6 +4332,17 @@ SequentialEquivalenceResult SequentialEquivalenceStrategy::runExtractedModels(
       result.reason = formatCounterexampleWitness(
           {KInductionStatus::Different, result.bound, result.witness}, model0,
           model1, top0_, top1_);
+    }
+    if (waveform_ && result.status == SequentialEquivalenceStatus::Different &&
+        result.witness.has_value()) {
+      ComparisonWaveformRequest request;
+      request.designs = {{{&model0, top0_}, {&model1, top1_}}};
+      request.comparedOutputs = aligned.outputs.names;
+      for (const auto& port : resetSpec_.ports) {
+        request.resetPorts.emplace_back(port.name, port.activeValue);
+      }
+      result.waveform =
+          buildComparisonVcd(request, *result.witness, &result.testbench);
     }
     return result;
   };

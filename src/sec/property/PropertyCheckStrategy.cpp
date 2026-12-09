@@ -870,20 +870,9 @@ PropertyCheckResult PropertyCheckStrategy::run(size_t maxK) const {
           name == model.displayNameByKey.end()) {
         continue;  // LCOV_EXCL_LINE
       }
-      WaveformSignal signal;
-      signal.name = name->second;
+      WaveformSignal signal =
+          portSignal(top_, name->second, shown(var->second));
       signal.role = WaveformSignal::Role::Input;
-      // A scalar port is reported as its bit 0.
-      if (const size_t size = signal.name.size();
-          size > 3 && signal.name.compare(size - 3, 3, "[0]") == 0 &&
-          top_->getScalarTerm(NLName(signal.name.substr(0, size - 3))) !=
-              nullptr) {
-        signal.name.resize(size - 3);
-      } else if (const auto* bus = top_->getBusTerm(
-                     NLName(signal.name.substr(0, signal.name.rfind('['))))) {
-        signal.range = {bus->getMSB(), bus->getLSB()};
-      }
-      signal.value = shown(var->second);
       signal.clock = std::find(hiddenInputNames.begin(), hiddenInputNames.end(),
                                name->second) != hiddenInputNames.end();
       designSignals.push_back(std::move(signal));
@@ -893,26 +882,8 @@ PropertyCheckResult PropertyCheckStrategy::run(size_t maxK) const {
       if (var == base.inputVarByKey.end()) {
         continue;  // LCOV_EXCL_LINE
       }
-      // The output net carries the source name of an RTL register.
-      const auto net = model.outputNetNameByKey.find(key);
-      std::string name =
-          net != model.outputNetNameByKey.end() && !net->second.empty()
-              ? net->second
-              : base.displayNameByKey[key];
-      // A memory cell is named after the path of its instance, which is
-      // written with slashes: "u_core/store/.cell".
-      for (auto slash = name.find('/'); slash != std::string::npos;
-           slash = name.find('/', slash)) {
-        name.replace(slash, name.compare(slash, 2, "/.") == 0 ? 2 : 1, ".");
-      }
-      WaveformSignal signal{std::move(name), shown(var->second), false};
-      signal.role = WaveformSignal::Role::Register;
-      if (const auto range = model.outputNetRangeByKey.find(key);
-          net != model.outputNetNameByKey.end() && !net->second.empty() &&
-          range != model.outputNetRangeByKey.end()) {
-        signal.range = range->second;
-      }
-      designSignals.push_back(std::move(signal));
+      designSignals.push_back(
+          registerSignal(model, key, shown(var->second)));
     }
   }
 

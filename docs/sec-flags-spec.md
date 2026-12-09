@@ -121,6 +121,8 @@ liberty_files:
 | `--sec-reset-port <name=0\|1>` | `sec_reset.ports` | omitted | Repeatable reset port assignment | Adds a top-level reset input and asserted value. Repeat for multiple reset ports. |
 | `--dump-btor2 <file>` | `btor2_export: true`, `btor2_export_path: <file>` | disabled; YAML path `miter.btor2` when enabled | Non-empty file path | Writes the prepared bit-level equivalence obligation before solving. Includes both designs, startup/reset semantics, and the mismatch property for covered outputs. |
 | `--dump-only` | `dump_only: true` | `false` | boolean | Stops after BTOR2 export. Requires export to be enabled. Success is an export result, not a proof verdict. |
+| `--output-dir <dir>` | `output_dir: <dir>` | `kepler_formal_results` | Non-empty directory path | Folder that receives the files of the run. See [Files Of A Run](#files-of-a-run). |
+| `--export-schematic-trace <bool>` | `export_schematic_trace: <bool>` | `false` | `true`, `false`, `1`, `0` | Writes the [schematic trace](cex-report.md#schematic-trace) of a difference into the folder of the counterexample. |
 | `--compact` | `compact_mode: true` | `false` | boolean | Enables compact SEC extraction: design 1 is extracted and released before design 2 is loaded; identical SEC inputs can reuse the extracted design 1 model. |
 | `--set-as-boundary <design1-path> <design2-path>` | `set_as_boundary: [[design1_path, design2_path], ...]` | omitted | Repeatable paired top-relative leaf-instance paths | Treats each paired leaf instance as a verification boundary. The underscore spelling `--set_as_boundary` is accepted as a compatibility alias. |
 | `--report-skipped-pos` | `report_skipped_pos: true` | `false` | boolean | Enables skipped-output reporting and writes SEC boundary reporting when entries exist. |
@@ -214,6 +216,58 @@ reinterpreted.
 
 User-defined boundaries cannot currently be combined with scope extraction or
 scope cleaning.
+
+## Files Of A Run
+
+Every SEC run writes its verdict into one folder: `kepler_formal_results` in
+the current directory, or the folder `--output-dir <dir>` names. The folder is
+created when it is missing. The log, the skipped-output reports and the
+counterexample report stay where they are. LEC has no such folder.
+
+```text
+kepler_formal_results/
+  results.json            the verdict of the run
+  cex/                    only when the designs differ
+    trace.vcd             the counterexample as a waveform of both designs
+    replay.sv             a testbench that replays it on the two sources
+    debug.sh              a script that runs the testbench and opens the waveform
+    schematic_trace.json  only with --export-schematic-trace true
+```
+
+`results.json` gives the status, the engine, the encoding, the bound, the exit
+code and the counts of the outputs: total, checked, proved and skipped. For a
+difference it also gives the cycle and the outputs that differ, with the value
+of each in the two designs, and the folder of the counterexample.
+
+`trace.vcd` shows the two designs side by side, under the scopes `design1`
+and `design2`: the inputs, which take the same values in both, the registers
+and the outputs, one clock period per cycle. The reset cycles of the run come
+first. A register its design gives no first value starts unknown, and an
+unknown value is shown as `x`. Example: with one reset cycle and a difference
+at cycle 2 the waveform has four clock periods, and the outputs part in the
+last one.
+
+`replay.sv` holds both designs, driven by the same inputs. It gives the
+registers the first values the trace knows and, in the last cycle, compares
+the registers and the compared outputs with the trace, on the bits the trace
+knows. `debug.sh` takes no argument. It builds the testbench with Verilator,
+each design in a library of its own so that the two may use the same module
+names, runs it and opens the waveform of the simulation in the viewer
+`KEPLER_FORMAL_WAVEFORM_VIEWER` names, or else in `surfer` or `gtkwave`.
+Verilator and the viewer are separate programs, started only by the script.
+Without Verilator, without a testbench, or when the simulation does not follow
+the trace, the script opens `trace.vcd`.
+
+The testbench is written when both designs are SystemVerilog sources, every
+input of the comparison is a port of its top design, and the two designs
+declare their ports alike. A netlist, a VHDL or Python design, a compact run
+and a run with boundaries get the waveform and the script only.
+
+The log names what to open in two lines, `Waveform: <file>` and
+`Debug: <file>`. A folder left by an earlier run is not removed. Two runs at
+the same time in one directory need a folder each. When the folder cannot be
+written, a run without `--output-dir` warns and keeps its verdict, like a run
+that cannot write its log; with `--output-dir` it stops with an error.
 
 ## Bounds And Results
 

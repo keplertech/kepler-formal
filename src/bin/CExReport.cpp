@@ -422,9 +422,11 @@ void writeCExReport(const CExReportOptions& options,
     entry["values"]["candidate"] = mismatch.design1Value ? "1" : "0";
     report["mismatches"].push_back(entry);
   }
-  report["items"] = diagnosis(candidate, options.boundaries, 1, witness);
-  report["reference_items"] =
-      diagnosis(reference, options.boundaries, 0, witness);
+  if (options.schematicItems) {
+    report["items"] = diagnosis(candidate, options.boundaries, 1, witness);
+    report["reference_items"] =
+        diagnosis(reference, options.boundaries, 0, witness);
+  }
   std::ostringstream json;
   emitJson(json, report);
   if (!json.good())

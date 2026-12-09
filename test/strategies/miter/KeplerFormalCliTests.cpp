@@ -8916,6 +8916,266 @@ TEST_F(KeplerFormalCliTests, PropertyCheckWritesTheFilesOfARun) {
   std::filesystem::remove_all(scratch);
 }
 
+TEST_F(KeplerFormalCliTests, SecWritesTheFilesOfARun) {
+  const auto scratch = makeUniqueTempDir("kepler_formal_cli_sec_run");
+  // An accumulator with a reset. The designs use the same module names; the
+  // lossy one drops a sum, and one declares an input the other way round.
+  const auto design = [](const std::string& sum, const std::string& range) {
+    return "module stage(input logic [3:0] a, input logic [3:0] b,\n"
+           "             output logic [3:0] y);\n"
+           "  assign y = " +
+           sum +
+           ";\nendmodule\n"
+           "module top(input logic clk, input logic rst, input logic en,\n"
+           "           input logic " +
+           range +
+           " d, output logic [3:0] q);\n"
+           "  logic [3:0] acc;\n"
+           "  logic [3:0] sum;\n"
+           "  stage u_stage(.a(acc), .b(d), .y(sum));\n"
+           "  always_ff @(posedge clk) begin\n"
+           "    if (rst) acc <= 4'd0;\n"
+           "    else if (en) acc <= sum;\n"
+           "  end\n"
+           "  assign q = acc;\n"
+           "endmodule\n";
+  };
+  const std::string lossy = "(a == 4'd6 && b == 4'd3) ? 4'd0 : a + b";
+  std::ofstream(scratch / "exact.sv") << design("a + b", "[3:0]");
+  std::ofstream(scratch / "lossy.sv") << design(lossy, "[3:0]");
+  std::ofstream(scratch / "turned.sv") << design(lossy, "[0:3]");
+  // A pair that one step of induction does not decide.
+  std::ofstream(scratch / "low.sv")
+      << "module top(input clk, output y); assign y=0; endmodule\n";
+  std::ofstream(scratch / "late.sv")
+      << "module top(input clk, output y); reg [1:0] q=0;\n"
+         "  always @(posedge clk) q<={q[0],1'b1}; assign y=q[1]; endmodule\n";
+  const auto read = [](const std::filesystem::path& path) {
+    std::ifstream file(path, std::ios::binary);
+    return std::string(std::istreambuf_iterator<char>(file), {});
+  };
+  // Runs in the scratch directory.
+  std::string output;
+  const auto runWith = [&](std::vector<std::string> args) {
+    args.insert(args.begin(), "kepler-formal");
+    testing::internal::CaptureStdout();
+    StructuredRun run;
+    {
+      CurrentPathGuard currentPathGuard;
+      std::filesystem::current_path(scratch);
+      run = runStructuredWithArgs(std::move(args));
+    }
+    output = testing::internal::GetCapturedStdout();
+    return run;
+  };
+  const auto compare = [&](const std::string& second,
+                           const std::vector<std::string>& before,
+                           const std::vector<std::string>& after) {
+    std::vector<std::string> args = before;
+    for (const char* arg :
+         {"-sv", "-v", "sec", "--sec-reset-cycles", "1", "--sec-reset-port",
+          "rst=1", "--design1", "exact.sv", "--design2"}) {
+      args.emplace_back(arg);
+    }
+    args.push_back(second);
+    args.insert(args.end(), after.begin(), after.end());
+    return runWith(std::move(args));
+  };
+
+  // Without an option the files go to a folder of the current directory.
+  auto run = compare("lossy.sv", {}, {});
+  EXPECT_EQ(run.exitCode, kSecCounterexampleExitCode);
+  const std::filesystem::path named = "kepler_formal_results";
+  const auto folder = scratch / named;
+  std::string results = read(folder / "results.json");
+  EXPECT_EQ(results.find("{\n  \"format\": \"kepler-formal-results\",\n"
+                         "  \"version\": 1,\n  \"tool\": {\"name\": "
+                         "\"kepler-formal\", \"version\": \""),
+            0u)
+      << results;
+  EXPECT_NE(results.find(
+                "  \"verification\": \"sec\",\n  \"engine\": \"pdr\",\n"
+                "  \"encoding\": \"dual_rail_steady\",\n  \"max_k\": 32,\n"
+                "  \"exit_code\": 3,\n  \"status\": \"different\",\n"
+                "  \"cycle\": 2,\n  \"outputs\": {\"total\": 4, \"checked\": "
+                "4, \"proved\": 0, \"skipped\": 0},\n  \"mismatches\": [\n"
+                "    {\"output\": \"q["),
+            std::string::npos)
+      << results;
+  EXPECT_NE(results.find("\"design1\": 1, \"design2\": 0}\n  ],\n"
+                         "  \"directory\": \"cex\"\n}\n"),
+            std::string::npos)
+      << results;
+
+  // The counterexample has a folder with its three files, and the log names
+  // the two to open.
+  const std::string trace = read(folder / "cex" / "trace.vcd");
+  EXPECT_EQ(trace.find("$version kepler-formal $end\n$comment\n"
+                       "  The two designs differ at cycle 2. design1 is the "
+                       "first design of the run and design2 the second.\n"),
+            0u)
+      << trace;
+  for (const char* text :
+       {"  The first 1 clock period(s) are the reset cycles; cycle 0 follows "
+        "them.\n",
+        "$scope module design1 $end\n", "$scope module design2 $end\n",
+        " d [3:0] $end\n", " acc [3:0] $end\n", " q [3:0] $end\n"}) {
+    EXPECT_NE(trace.find(text), std::string::npos) << text << "\n" << trace;
+  }
+  const std::string testbench = read(folder / "cex" / "replay.sv");
+  for (const char* text :
+       {"// Replays the trace on the two source designs: drives the inputs "
+        "step by step,\n",
+        "  top design1(.clk(clk), .rst(rst), .en(en), .d(d));\n"
+        "  top design2(.clk(clk), .rst(rst), .en(en), .d(d));\n",
+        // The two accumulators end apart.
+        "seen = {>>{design1.acc}}; if (seen !== 4'b1001) "
+        "differs(\"design1.acc\");",
+        "seen = {>>{design2.acc}}; if (seen !== 4'b0000) "
+        "differs(\"design2.acc\");",
+        "seen = {>>{design2.q}}; if (seen !== 4'b0000) "
+        "differs(\"design2.q\");",
+        "endmodule\n\n"
+        "// Each design is compiled into a library of its own, so the two "
+        "may use the\n// same module names.\n"
+        "config kepler_formal_replay_pair;\n"
+        "  design kepler_formal_replay;\n"
+        "  instance kepler_formal_replay.design1 liblist design1;\n"
+        "  instance kepler_formal_replay.design2 liblist design2;\n"
+        "endconfig\n"}) {
+    EXPECT_NE(testbench.find(text), std::string::npos)
+        << text << "\n"
+        << testbench;
+  }
+  std::string script = read(folder / "cex" / "debug.sh");
+  EXPECT_EQ(script.find("#!/bin/sh\n# Written by kepler-formal next to the "
+                        "counterexample of a comparison.\n"),
+            0u)
+      << script;
+  // The simulator is given a library per design, then the testbench.
+  for (const char* text :
+       {"--top-module kepler_formal_replay_pair \\\n",
+        "-Mdir \"$here/replay_obj\" -work design1 'exact.sv' -work design2 "
+        "'lossy.sv' -work work \"$here/replay.sv\")\n",
+        "./replay_obj/Vkepler_formal_replay_pair "}) {
+    EXPECT_NE(script.find(text), std::string::npos) << text << "\n" << script;
+  }
+#ifndef _WIN32
+  EXPECT_NE(std::filesystem::status(folder / "cex" / "debug.sh").permissions() &
+                std::filesystem::perms::owner_exec,
+            std::filesystem::perms::none);
+#endif
+  EXPECT_NE(output.find("Waveform: " + (named / "cex" / "trace.vcd").string() +
+                        "\n"),
+            std::string::npos)
+      << output;
+  EXPECT_NE(
+      output.find("Debug: " + (named / "cex" / "debug.sh").string() + "\n"),
+      std::string::npos)
+      << output;
+  EXPECT_FALSE(std::filesystem::exists(folder / "cex" / "schematic_trace.json"));
+
+  // Another folder on request, made when it is missing. Two designs that
+  // declare a port differently get no testbench: the script then has nothing
+  // to simulate and opens the waveform of the trace.
+  const auto other = scratch / "new" / "out";
+  run = compare("turned.sv", {"--output-dir", other.string()}, {});
+  EXPECT_EQ(run.exitCode, kSecCounterexampleExitCode);
+  EXPECT_EQ(read(other / "cex" / "trace.vcd")
+                .find("$version kepler-formal $end\n"),
+            0u);
+  EXPECT_FALSE(std::filesystem::exists(other / "cex" / "replay.sv"));
+  script = read(other / "cex" / "debug.sh");
+  EXPECT_NE(script.find("-Mdir \"$here/replay_obj\")\n"), std::string::npos)
+      << script;
+  EXPECT_NE(output.find("Debug: " + (other / "cex" / "debug.sh").string() +
+                        "\n"),
+            std::string::npos)
+      << output;
+  // Nor do designs that are not kept after their models are extracted.
+  std::filesystem::remove_all(other);
+  run = compare("lossy.sv", {}, {"--compact", "--output-dir", other.string()});
+  EXPECT_EQ(run.exitCode, kSecCounterexampleExitCode);
+  EXPECT_TRUE(std::filesystem::is_regular_file(other / "cex" / "trace.vcd"));
+  EXPECT_FALSE(std::filesystem::exists(other / "cex" / "replay.sv"));
+
+  // The schematic items come with their own switch only: in the folder of
+  // the counterexample, and not in the report.
+  std::filesystem::remove_all(other);
+  run = compare("lossy.sv", {},
+                {"--output-dir", other.string(), "--cex-report", "report.json",
+                 "--export-schematic-trace", "true"});
+  EXPECT_EQ(run.exitCode, kSecCounterexampleExitCode);
+  const std::string schematic = read(other / "cex" / "schematic_trace.json");
+  EXPECT_NE(schematic.find("\"items\""), std::string::npos) << schematic;
+  EXPECT_NE(schematic.find("\"reference_items\""), std::string::npos)
+      << schematic;
+  const std::string report = read(scratch / "report.json");
+  EXPECT_NE(report.find("\"mismatches\""), std::string::npos) << report;
+  EXPECT_EQ(report.find("items\""), std::string::npos) << report;
+  EXPECT_TRUE(std::filesystem::is_regular_file(other / "cex" / "replay.sv"));
+
+  // A run without a difference writes its verdict only.
+  std::filesystem::remove_all(other);
+  run = compare("exact.sv", {}, {"--output-dir", other.string()});
+  EXPECT_EQ(run.exitCode, kSecProvedExitCode);
+  results = read(other / "results.json");
+  EXPECT_NE(results.find("  \"exit_code\": 0,\n  \"status\": \"equivalent\",\n"
+                         "  \"k\": "),
+            std::string::npos)
+      << results;
+  EXPECT_NE(results.find(",\n  \"outputs\": {\"total\": 4, \"checked\": 4, "
+                         "\"proved\": 4, \"skipped\": 0}\n}\n"),
+            std::string::npos)
+      << results;
+  EXPECT_FALSE(std::filesystem::exists(other / "cex"));
+  EXPECT_EQ(output.find("Waveform: "), std::string::npos) << output;
+  run = runWith({"-sv", "-v", "sec", "-k", "1", "--sec-engine", "k_induction",
+                 "--design1", "low.sv", "--design2", "late.sv", "--output-dir",
+                 other.string()});
+  EXPECT_EQ(run.exitCode, kSecInconclusiveExitCode);
+  results = read(other / "results.json");
+  EXPECT_NE(results.find("  \"engine\": \"k_induction\",\n"), std::string::npos)
+      << results;
+  EXPECT_NE(results.find("  \"max_k\": 1,\n  \"exit_code\": 2,\n"
+                         "  \"status\": \"inconclusive\",\n  \"reason\": \""),
+            std::string::npos)
+      << results;
+
+  // A directory in the place of a file of the folder asked for stops the
+  // run.
+  std::filesystem::remove_all(other);
+  std::filesystem::create_directories(other / "results.json");
+  run = compare("lossy.sv", {"--output-dir", other.string()}, {});
+  EXPECT_EQ(run.exitCode, EXIT_FAILURE);
+  EXPECT_EQ(run.result.status, KEPLER_FORMAL::RunStatus::Error);
+  EXPECT_NE(run.result.reason.find("Cannot write the file " +
+                                   (other / "results.json").string()),
+            std::string::npos)
+      << run.result.reason;
+
+  // The folder nobody named is not worth the verdict: when it cannot be
+  // written, the run warns and ends as it would have.
+  std::filesystem::remove_all(folder);
+  std::ofstream(folder) << "in the way\n";
+  run = compare("lossy.sv", {}, {});
+  EXPECT_EQ(run.exitCode, kSecCounterexampleExitCode);
+  EXPECT_NE(output.find("Cannot write the file " +
+                        (named / "cex" / "trace.vcd").string()),
+            std::string::npos)
+      << output;
+  EXPECT_EQ(output.find("Waveform: "), std::string::npos) << output;
+
+  // The folder needs a name, and it belongs to SEC.
+  EXPECT_EQ(runWith({"--output-dir"}).exitCode, EXIT_FAILURE);
+  EXPECT_EQ(compare("lossy.sv", {}, {"--output-dir"}).exitCode, EXIT_FAILURE);
+  EXPECT_EQ(runWith({"-verilog", "--output-dir", other.string(), "--design1",
+                     "low.sv", "--design2", "low.sv"})
+                .exitCode,
+            EXIT_FAILURE);
+  std::filesystem::remove_all(scratch);
+}
+
 TEST_F(KeplerFormalCliTests, PropertyCheckRejectsUnusableCommandLines) {
   const std::vector<std::pair<std::string, std::string>> files = {
       {"top.sv", propertyCounter("  a_max: assert property (n <= 2'd2);\n")},

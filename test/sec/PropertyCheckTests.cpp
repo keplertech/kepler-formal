@@ -164,7 +164,7 @@ Dump readVcd(const std::string& text) {
       std::string code;
       words >> code;
       dump.changes[nameByCode.at(code)].emplace_back(time, word.substr(1));
-    } else if (word[0] == '0' || word[0] == '1') {
+    } else if (word[0] == '0' || word[0] == '1' || word[0] == 'x') {
       dump.changes[nameByCode.at(word.substr(1))].emplace_back(time,
                                                               word.substr(0, 1));
     }
@@ -2205,4 +2205,125 @@ endmodule
                            "samples it.\n    #4;\n"
                            "    if (differences == 0) "))
       << testbench;
+}
+
+namespace {
+
+// A hand-made design for a comparison: the register `r`, which the input
+// `rst` clears and which takes the input `d` otherwise, and the register
+// `hold`, which nothing ever writes. Nine outputs `y` show `r`, inverted on
+// request, and the output `z` shows `hold`.
+SequentialDesignModel makeClearedModel(bool inverted) {
+  SequentialDesignModel model;
+  const SignalKey rstKey{{1}, {0}};
+  const SignalKey dKey{{2}, {0}};
+  const SignalKey regKey{{3}, {0}};
+  const SignalKey holdKey{{4}, {0}};
+  BoolExpr* reg = BoolExpr::Var(4);
+  BoolExpr* hold = BoolExpr::Var(5);
+  model.environmentInputs = {rstKey, dKey};
+  model.stateBits = {regKey, holdKey};
+  model.inputVarByKey = {{rstKey, 2}, {dKey, 3}, {regKey, 4}, {holdKey, 5}};
+  model.displayNameByKey = {{rstKey, "rst[0]"},
+                            {dKey, "d[0]"},
+                            {regKey, "r"},
+                            {holdKey, "hold"}};
+  model.nextStateExprByStateKey = {
+      {regKey, BoolExpr::And(BoolExpr::Not(BoolExpr::Var(2)), BoolExpr::Var(3))},
+      {holdKey, hold}};
+  for (size_t bit = 0; bit < 10; ++bit) {
+    const SignalKey key{{10 + bit}, {0}};
+    model.allObservedOutputs.push_back(key);
+    model.displayNameByKey[key] =
+        bit == 9 ? "z[0]" : "y[" + std::to_string(bit) + "]";
+    model.observedOutputExprByKey[key] =
+        bit == 9 ? hold : inverted ? BoolExpr::Not(reg) : reg;
+  }
+  return model;
+}
+
+}  // namespace
+
+TEST_F(PropertyCheckTests, ComparisonWaveformShowsTheTwoDesigns) {
+  const SequentialDesignModel first = makeClearedModel(false);
+  const SequentialDesignModel second = makeClearedModel(true);
+  ComparisonWaveformRequest request;
+  request.designs = {{{&first, nullptr}, {&second, nullptr}}};
+  for (size_t bit = 0; bit < 9; ++bit) {
+    request.comparedOutputs.push_back("y[" + std::to_string(bit) + "]");
+  }
+  request.comparedOutputs.push_back("z[0]");
+  request.resetPorts = {{"rst", true}};
+
+  // One reset cycle, then the cycle of the difference. The reset port is
+  // held active through the reset cycle and released after it, whatever the
+  // trace says of it.
+  KInductionResult::CounterexampleWitness witness;
+  witness.badFrame = 0;
+  witness.resetInputTrace = {{0, {{"rst[0]", false}, {"d[0]", true}}}};
+  witness.inputTrace = {{0, {{"rst[0]", true}, {"d[0]", true}}},
+                        {3, {{"d[0]", false}}}};
+  for (const auto& output : request.comparedOutputs) {
+    if (output != "z[0]") {
+      witness.outputMismatches.push_back({output, false, true});
+    }
+  }
+  std::string testbench = "untouched";
+  const std::string vcd = buildComparisonVcd(request, witness, &testbench);
+  // Without the elaborated designs there is no testbench.
+  EXPECT_EQ("untouched", testbench);
+  EXPECT_EQ(vcd.find("$version kepler-formal $end\n$comment\n"
+                     "  The two designs differ at cycle 0. design1 is the "
+                     "first design of the run and design2 the second.\n"
+                     "  Output y[0] is 0 in design1 and 1 in design2.\n"),
+            0u)
+      << vcd;
+  EXPECT_NE(vcd.find("  Output y[7] is 0 in design1 and 1 in design2.\n"
+                     "  And 1 more output bit(s) differ.\n"
+                     "  The first 1 clock period(s) are the reset cycles; "
+                     "cycle 0 follows them.\n"
+                     "  x is a value that is not known: a register starts as "
+                     "x when the design gives it no first value.\n"),
+            std::string::npos)
+      << vcd;
+  const Dump dump = readVcd(vcd);
+  EXPECT_EQ((std::set<std::string>{
+                "design1.rst [0]", "design1.d [0]", "design1.r", "design1.hold",
+                "design1.y [8:0]", "design1.z [0]", "design2.rst [0]",
+                "design2.d [0]", "design2.r", "design2.hold", "design2.y [8:0]",
+                "design2.z [0]"}),
+            dump.names);
+  // The reset cycle: the registers are not known yet.
+  EXPECT_EQ("1", dump.before("design1.rst [0]", edgeOf(0)));
+  EXPECT_EQ("x", dump.before("design1.r", edgeOf(0)));
+  EXPECT_EQ("xxxxxxxxx", dump.before("design2.y [8:0]", edgeOf(0)));
+  // The cycle of the difference: the reset has cleared `r` in both designs.
+  EXPECT_EQ("0", dump.before("design2.rst [0]", edgeOf(1)));
+  EXPECT_EQ("0", dump.before("design1.r", edgeOf(1)));
+  EXPECT_EQ("000000000", dump.before("design1.y [8:0]", edgeOf(1)));
+  EXPECT_EQ("111111111", dump.before("design2.y [8:0]", edgeOf(1)));
+  EXPECT_EQ("x", dump.before("design1.hold", edgeOf(1)));
+  EXPECT_EQ("x", dump.before("design2.z [0]", edgeOf(1)));
+
+  // A trace that names no output is shown when a compared output differs.
+  witness.outputMismatches.clear();
+  EXPECT_FALSE(buildComparisonVcd(request, witness).empty());
+  request.comparedOutputs = {"z[0]"};
+  EXPECT_EQ("", buildComparisonVcd(request, witness));
+
+  // Without reset cycles the inputs follow the trace: here it clears `r`
+  // itself, so the designs differ one cycle later. No waveform is written
+  // for values the replay does not show.
+  request.comparedOutputs = {"y[0]"};
+  witness.resetInputTrace.clear();
+  witness.badFrame = 1;
+  witness.inputTrace = {{0, {{"rst[0]", true}}}, {1, {{"d[0]", true}}}};
+  witness.outputMismatches = {{"y[0]", false, true}};
+  const std::string later = buildComparisonVcd(request, witness);
+  EXPECT_EQ(later.find("reset cycles"), std::string::npos) << later;
+  EXPECT_EQ("111111111", readVcd(later).before("design2.y [8:0]", edgeOf(1)));
+  witness.outputMismatches = {{"y[0]", true, false}};
+  EXPECT_EQ("", buildComparisonVcd(request, witness));
+  witness.outputMismatches = {{"no_such_output", false, true}};
+  EXPECT_EQ("", buildComparisonVcd(request, witness));
 }
