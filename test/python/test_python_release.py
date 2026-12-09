@@ -18,11 +18,11 @@ SPEC.loader.exec_module(release)
 
 METADATA = '''# Keep unrelated metadata and commands intact.
 [build-system]
-requires = ["scikit-build-core>=0.11.3,<0.12", "najaeda==0.8.4"]
+requires = ["scikit-build-core>=0.11.3,<0.12", "najaeda==0.8.5"]
 
 [project]
 name = "kepler-formal"
-dependencies = ["najaeda==0.8.4"]
+dependencies = ["najaeda==0.8.5"]
 dynamic = ["version"]
 
 [tool.scikit-build.cmake.define]
@@ -93,8 +93,8 @@ class PythonReleaseTest(unittest.TestCase):
         self.assertEqual("0.5.0", self._validate())
 
     def test_mismatched_or_unsupported_provider_pins_do_not_modify_checkout(self):
-        for text in (METADATA.replace("najaeda==0.8.4", "najaeda==0.7.24", 1),
-                     METADATA.replace("najaeda==0.8.4", "najaeda>=0.8.4")):
+        for text in (METADATA.replace("najaeda==0.8.5", "najaeda==0.7.24", 1),
+                     METADATA.replace("najaeda==0.8.5", "najaeda>=0.8.5")):
             with self.subTest(text=text):
                 self.metadata.write_text(text, encoding="utf-8")
                 with self.assertRaisesRegex(ValueError, "supported provider"):
