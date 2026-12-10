@@ -212,9 +212,14 @@ Below, `p`, `p1` and `p2` are properties, `s` is a sequence, `b`, `b1` and
 | `if (b) p1 else p2` | `p1` holds when `b` is 1 in the `start` step, `p2` when it is 0. The `else` part may be left out. | `p1` starts where `start` is 1 and `b` is 1, `p2` where `start` is 1 and `b` is 0. |
 | `nexttime p` | `p` holds from the next step. | One register delays `start` by a step. |
 | `nexttime [N] p` | `p` holds from `N` steps later. | A chain of `N` registers. |
+| `s_nexttime p`, `s_nexttime [N] p` | The same as `nexttime`. The strong form adds that the later step exists, and a trace of the model never ends. | The registers of `nexttime`. |
 | `always p` | `p` holds from the `start` step and from every later step. | One register that goes to 1 at the first `start` and stays there. `p` starts in every step from then on. |
+| `always [M:N] p` | `p` holds from each of the steps `M` to `N` after the `start` step. | A chain of `N` registers delays `start`. `p` starts in every step where one of the stages `M` to `N` is 1. |
+| `always [M:$] p` | `p` holds from every step that is `M` steps or more after the `start` step. | `M` registers delay `start`. One more goes to 1 with the last of them and stays there. `p` starts in every step from then on. |
+| `s_always [M:N] p` | The same as `always [M:N] p`. The strong form adds that every step of the range exists. | The same registers. |
 | `b1 until b2` | `b1` is 1 in every step before the first step where `b2` is 1. `b2` need not come. | One register says that an attempt is waiting. A `start` sets it; it stays while `b1` is 1 and `b2` is 0. It fails where an attempt starts or waits, and both `b1` and `b2` are 0. |
 | `b1 until_with b2` | `b1` is 1 in every step up to the first step where `b2` is 1, that step included. | The same register. It fails where an attempt starts or waits, and `b1` is 0. |
+| `eventually [M:N] b`, `s_eventually [M:N] b` | `b` is 1 in one of the steps `M` to `N` after the `start` step. The two forms differ only on a trace that ends inside the range, and no trace ends. | The monitor of the delay window `##[M:N] b` on the right of an implication. It fails at the deadline, when `b` was 0 in every step of the window. |
 
 | Assertion | Result | Registers |
 | --- | --- | --- |
@@ -227,12 +232,23 @@ Below, `p`, `p1` and `p2` are properties, `s` is a sequence, `b`, `b1` and
 | `if (launch) nexttime run else nexttime (t != 3'd1)` | proved | 2 |
 | `launch \|-> nexttime run` | proved | 1 |
 | `launch \|-> nexttime [3] (t == 3'd3)` | proved | 3 |
+| `launch \|-> s_nexttime run` | proved | 1 |
 | `launch \|-> always (t <= 3'd4)` | proved | 1 |
 | `launch \|=> always run` | failed at cycle 5 | 2 |
+| `launch \|-> always [1:4] run` | proved | 4 |
+| `launch \|-> always [1:5] run` | failed at cycle 5 | 5 |
+| `launch \|-> s_always [1:4] run` | proved | 4 |
+| `launch \|-> always [5:$] !run` | failed at cycle 6 | 6 |
 | `launch \|=> run until (t == 3'd4)` | proved | 2 |
 | `launch \|=> (t == 3'd1) until (t == 3'd4)` | failed at cycle 2 | 2 |
 | `launch \|=> run until_with (t == 3'd4)` | proved | 2 |
 | `launch \|=> (t != 3'd4) until_with (t == 3'd4)` | failed at cycle 4 | 2 |
+| `launch \|-> eventually [1:5] !run` | proved | 9 |
+| `launch \|-> s_eventually [1:4] !run` | failed at cycle 4 | 7 |
+
+`always [1:5] run` fails five steps after the launch, where the run is over.
+`always [5:$] !run` fails at cycle 6: a new launch in cycle 5 starts a run.
+`s_eventually [1:4] !run` fails at its deadline, like the window `##[1:4] !run`.
 
 A named `property` or `sequence` adds no logic. The frontend puts the body of
 the declaration in the place of its name, with the arguments filled in, and
@@ -264,6 +280,8 @@ and start none.
 | `s_eventually b` | The trigger is 1 in every step: `b` must come again and again. |
 | `s \|-> s_eventually b` | The trigger is the match of `s`: after each match, `b` must come. |
 | `s \|=> s_eventually b` | The same, with one register that delays the match by a step. |
+| `s_eventually [M:$] b` | The trigger is `start`, delayed by `M` registers: `b` must come `M` steps after the `start` step, or later. |
+| `b1 s_until b2`, `b1 s_until_with b2` | The monitor of the weak form checks `b1`. The obligation adds that `b2` comes: its trigger is `start` and its target is `b2`. |
 
 An assertion with an obligation is checked in two parts:
 
@@ -287,10 +305,25 @@ How the search for the loop is made a proof is in step 8 of
 
 The last one fails with a loop where `go` stays at 0.
 
+The strong `until` forms and an unbounded range are checked the same way:
+
+| Assertion | Result | Registers |
+| --- | --- | --- |
+| `launch \|-> s_eventually [2:$] !run` | proved | 2 |
+| `launch \|=> run s_until !run` | proved | 2 |
+| `launch \|=> run s_until_with (t == 3'd4)` | proved | 2 |
+| `(t == 3'd0) until run` | proved | 1 |
+| `(t == 3'd0) s_until run` | failed at cycle 2 | 1 |
+
+The last two differ only in strength. The weak form is proved. The strong form
+fails with a loop where `go` stays at 0: the run never comes.
+
 An `assume` takes the two forms `s_eventually b` and
 `b1 |-> s_eventually b2`. Its obligation removes the infinite traces that
 leave it unmet. It is used for the second part above only: safety assertions
-and covers are checked without it.
+and covers are checked without it. The strong `until` forms and a range
+`[M:$]` are not accepted in an `assume`: their obligation comes with monitor
+registers.
 
 The assumption `assume property (s_eventually go)` makes `go` come again and
 again:

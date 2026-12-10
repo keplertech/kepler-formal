@@ -55,12 +55,12 @@ Each form is explained, with the monitor it becomes, in
 | Expressions | Packed signals of the module, constants and parameters; logical, bitwise and reduction operators; `==`, `!=`, `<`, `<=`, `>`, `>=`; `+`, `-`; shifts; `?:`; `inside`; concatenation and replication; bit selects, part selects with constant bounds and packed structure fields; `$past(x)`, `$past(x, n)`, `$rose`, `$fell`, `$stable`, `$changed`, `$onehot`, `$onehot0`, `$countones`, `$isunknown`, `$sampled`, `$signed`, `$unsigned`. Widths and signs follow the SystemVerilog rules. |
 | Sequences on the left of `\|->` or `\|=>` | Boolean, `##N`, `##[M:N]`, `##[M:$]`, `[*N]`, `[*M:N]`, `[*M:$]`, `[->N]`, `[->M:N]`, `or`. |
 | Sequences on the right | Boolean, `##N`, `[*N]`, and one final delay window `##[M:N] expr`. |
-| Properties | Boolean, `seq \|-> prop`, `seq \|=> prop`, `not seq`, `and`, `if`/`else`, `nexttime`, `nexttime [N]`, `always`, weak `until` and `until_with` on Boolean operands. Named `property` and `sequence` declarations with arguments. |
-| Liveness | `s_eventually expr` on a Boolean, alone or on the right of an implication, in an `assert`. In an `assume`, the forms `s_eventually expr` and `expr \|-> s_eventually expr`. |
+| Properties | Boolean, `seq \|-> prop`, `seq \|=> prop`, `not seq`, `and`, `if`/`else`, `nexttime` and `s_nexttime`, also with `[N]`, `always`, `always [M:N]`, `always [M:$]`, `s_always [M:N]`, `eventually [M:N]` and `s_eventually [M:N]` on a Boolean, weak `until` and `until_with` on Boolean operands. Named `property` and `sequence` declarations with arguments. |
+| Liveness | `s_eventually expr` and `s_eventually [M:$] expr` on a Boolean, `s_until` and `s_until_with` on Boolean operands, alone or on the right of an implication, in an `assert`. In an `assume`, the forms `s_eventually expr` and `expr \|-> s_eventually expr`. |
 | Covers | Sequences. |
 
-Not supported yet: the other liveness forms (`s_eventually` with a range or
-on a sequence, `s_until`, `s_always`, `s_nexttime`, `strong`), negedge
+Not supported yet: the other liveness forms (`s_eventually` on a sequence,
+`strong` of a sequence, the strong `until` forms in an `assume`), negedge
 clocks, clocks with `iff`, more than one clock in a property, local
 variables, `intersect`, `within`, `throughout`, `first_match`, nonconsecutive
 repetition, a delay range that is not the last element of a consequent,
@@ -128,7 +128,7 @@ Input trace:
   cycle 4: go[0]=0, hold[0]=1
   cycle 5: go[0]=0, hold[0]=1
 Loop: cycle 5 repeats cycle 1, so cycles 1 to 4 go on forever.
-Property l_until [assert] forms.sv:8: unsupported: `s_until` is a liveness obligation, which is not supported yet
+Property l_strong [assert] forms.sv:8: unsupported: `strong` is a liveness obligation, which is not supported yet
 ```
 
 | Status | Meaning |
