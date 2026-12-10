@@ -38,6 +38,8 @@ struct CExReportOptions {
   BoundaryPairs boundaries;
   size_t resetCycles = 0;
   std::vector<std::pair<std::string, bool>> resetPorts;
+  // Adds the schematic items of the two designs to the report.
+  bool schematicItems = false;
 };
 // Capture the frontend's resolved files and preprocessor options, then release
 // the temporary live AST link. Generated command files and stubs are excluded.

@@ -114,6 +114,12 @@ struct SequentialEquivalenceResult {  // LCOV_EXCL_LINE
   std::vector<ExtractedBoundaryReportEntry> extractedBoundaryReports;
   SequentialEquivalenceResetReport resetReport;
   std::optional<KInductionResult::CounterexampleWitness> witness;
+  // With a difference, when a waveform was asked for: the counterexample
+  // replayed on the two designs as a value change dump, and a SystemVerilog
+  // testbench that replays it on the two source designs. Each is empty when
+  // it could not be written.
+  std::string waveform;
+  std::string testbench;
 
   double outputCoveragePercent() const {
     if (totalOutputs == 0) {
@@ -146,6 +152,9 @@ class SequentialEquivalenceStrategy {
   void setCompleteCounterexample(bool enabled) {
     completeCounterexample_ = enabled;
   }
+  // Asks for the counterexample of a difference as a waveform of the two
+  // designs.
+  void setWaveform(bool enabled) { waveform_ = enabled; }
   void setBoundaryPairs(const BoundaryPairs& pairs) { boundaryPairs_ = pairs; }
   void setInternalRelationOptions(InternalRelationOptions options) {
     internalRelationOptions_ = options;
@@ -165,6 +174,7 @@ class SequentialEquivalenceStrategy {
   Btor2ExportOptions exportOptions_;
   BoundaryPairs boundaryPairs_;
   bool completeCounterexample_ = false;
+  bool waveform_ = false;
   InternalRelationOptions internalRelationOptions_;
 };
 

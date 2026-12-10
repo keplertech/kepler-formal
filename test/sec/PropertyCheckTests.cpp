@@ -10,6 +10,9 @@
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <regex>
+#include <set>
+#include <sstream>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -27,6 +30,7 @@
 #include "Tree2BoolExpr.h"
 #include "property/PropertyCheckStrategy.h"
 #include "property/PropertyExpression.h"
+#include "property/PropertyWaveform.h"
 #include "property/SvaPropertyTranslator.h"
 
 using namespace KEPLER_FORMAL;
@@ -96,7 +100,77 @@ struct Outcome {
   PropertyStatus status = PropertyStatus::Unsupported;
   size_t bound = 0;
   std::string detail;
+  std::string waveform;
+  std::string testbench;
 };
+
+// A waveform file: the declared signals, with their scopes, and their value
+// changes.
+struct Dump {
+  std::set<std::string> names;
+  std::map<std::string, std::vector<std::pair<size_t, std::string>>> changes;
+  size_t end = 0;
+
+  // The value a clock edge at `time` samples: the last change before it.
+  std::string before(const std::string& name, size_t time) const {
+    std::string value = "?";
+    if (const auto found = changes.find(name); found != changes.end()) {
+      for (const auto& [at, bits] : found->second) {
+        if (at < time) {
+          value = bits;
+        }
+      }
+    }
+    return value;
+  }
+};
+
+Dump readVcd(const std::string& text) {
+  Dump dump;
+  std::map<std::string, std::string> nameByCode;
+  std::vector<std::string> scopes;
+  std::istringstream lines(text);
+  std::string line;
+  size_t time = 0;
+  bool comment = false;
+  while (std::getline(lines, line)) {
+    std::istringstream words(line);
+    std::string word;
+    words >> word;
+    if (comment || word == "$comment") {
+      comment = word != "$end";
+    } else if (word == "$scope") {
+      words >> word >> word;
+      scopes.push_back(word);
+    } else if (word == "$upscope") {
+      scopes.pop_back();
+    } else if (word == "$var") {
+      std::string code;
+      std::string name;
+      words >> word >> word >> code >> word;
+      for (const auto& scope : scopes) {
+        name += scope + ".";
+      }
+      name += word;
+      while (words >> word && word != "$end") {
+        name += " " + word;
+      }
+      nameByCode[code] = name;
+      dump.names.insert(name);
+    } else if (word[0] == '#') {
+      time = std::stoul(word.substr(1));
+      dump.end = time;
+    } else if (word[0] == 'b') {
+      std::string code;
+      words >> code;
+      dump.changes[nameByCode.at(code)].emplace_back(time, word.substr(1));
+    } else if (word[0] == '0' || word[0] == '1' || word[0] == 'x') {
+      dump.changes[nameByCode.at(word.substr(1))].emplace_back(time,
+                                                              word.substr(0, 1));
+    }
+  }
+  return dump;
+}
 
 using Expected = std::map<std::string, PropertyStatus>;
 
@@ -136,6 +210,37 @@ module top(input logic clk, input logic rst, input logic en, output logic [2:0] 
   c_limit: cover property (@(posedge clk) disable iff (rst) cnt == 3'd5);
   // Unreachable cover.
   c_never: cover property (@(posedge clk) disable iff (rst) cnt == 3'd7);
+endmodule
+)sv";
+
+const char* kStages = R"sv(
+// Two registers in instances of one module; each may take the value 1.
+module stage(input logic clk, input logic rst, input logic d, output logic q);
+  always_ff @(posedge clk) q <= rst ? 1'b0 : d;
+  a_low_bad: assert property (@(posedge clk) disable iff (rst) !q);
+endmodule
+
+module top(input logic clk, input logic rst, input logic [1:0] in, output logic [1:0] out);
+  stage u_a(.clk, .rst, .d(in[0]), .q(out[0]));
+  stage u_b(.clk, .rst, .d(in[1]), .q(out[1]));
+endmodule
+)sv";
+
+const char* kWords = R"sv(
+// Four words written by address. A read of a written word may give 5.
+module top(input logic clk, input logic rst, input logic we, input logic [1:0] wa,
+           input logic [1:0] ra, input logic [3:0] wd, output logic [3:0] rd);
+  logic [3:0] words [0:3];
+  logic [3:0] written;
+  always_ff @(posedge clk) begin
+    if (rst) written <= 4'd0;
+    else if (we) begin
+      words[wa] <= wd;
+      written[wa] <= 1'b1;
+    end
+  end
+  assign rd = words[ra];
+  a_five_bad: assert property (@(posedge clk) disable iff (rst) written[ra] |-> rd != 4'd5);
 endmodule
 )sv";
 
@@ -1036,6 +1141,7 @@ class PropertyCheckTests : public ::testing::Test {
                                        size_t maxK = 32) {
     PropertyCheckStrategy strategy(load(text), makeSvaPropertyTranslator(),
                                    Config::SolverType::KISSAT, engine, reset);
+    strategy.setWaveforms(waveforms_);
     const auto result = strategy.run(maxK);
     if (error != nullptr) {
       *error = result.error;
@@ -1044,7 +1150,8 @@ class PropertyCheckTests : public ::testing::Test {
     }
     std::map<std::string, Outcome> outcomes;
     for (const auto& property : result.properties) {
-      outcomes[property.name] = {property.status, property.bound, property.detail};
+      outcomes[property.name] = {property.status, property.bound, property.detail,
+                                 property.waveform, property.testbench};
     }
     return outcomes;
   }
@@ -1085,6 +1192,8 @@ class PropertyCheckTests : public ::testing::Test {
   }
 
   size_t counter_ = 0;
+  // Asks every check for the waveforms of its failed assertions.
+  bool waveforms_ = false;
 };
 
 TEST_F(PropertyCheckTests, CounterInvariantsImplicationsAndCovers) {
@@ -1552,4 +1661,669 @@ TEST_F(PropertyCheckTests, DiagnosticOutputNamesEveryCompiledProperty) {
       << diagnostics;
   EXPECT_NE(std::string::npos, diagnostics.find("FPV diag: property=c_nine kind=cover"))
       << diagnostics;
+}
+
+namespace {
+
+// Time of the rising clock edge that samples a step of a waveform.
+size_t edgeOf(size_t step) {
+  return 10 * step + 5;
+}
+
+}  // namespace
+
+TEST_F(PropertyCheckTests, FailedAssertionsGetAWaveformOnRequest) {
+  // Not without the request.
+  EXPECT_TRUE(
+      check(kCounter, resetBy("rst", true, 1)).at("a_range_bad").waveform.empty());
+
+  waveforms_ = true;
+  for (const auto engine :
+       {SecEngine::Pdr, SecEngine::KInduction, SecEngine::Imc}) {
+    const auto outcomes = check(kCounter, resetBy("rst", true, 1), engine);
+    // Failed assertions only: no proof and no cover.
+    for (const auto& [name, outcome] : outcomes) {
+      EXPECT_EQ(outcome.status == kFailed, !outcome.waveform.empty()) << name;
+    }
+    const auto& failure = outcomes.at("a_range_bad");
+    ASSERT_EQ(kFailed, failure.status);
+    ASSERT_EQ(5u, failure.bound);
+    const auto& text = failure.waveform;
+    EXPECT_EQ(0u, text.find("$version kepler-formal $end\n$comment\n"
+                            "  Property a_range_bad [assert] "))
+        << text;
+    EXPECT_NE(std::string::npos, text.find(": failed at cycle 5.\n"
+                                           "  The first 1 clock period(s) are "
+                                           "the reset cycles; cycle 0 follows "
+                                           "them.\n"))
+        << text;
+    EXPECT_NE(std::string::npos,
+              text.find("  The rising edge at 65 ns samples the last step.\n"
+                        "$end\n$timescale 1ns $end\n$scope module top $end\n"))
+        << text;
+
+    const Dump dump = readVcd(text);
+    // The clock, the inputs, the register as one vector and the marker.
+    EXPECT_EQ((std::set<std::string>{"top.clk", "top.rst", "top.en",
+                                     "top.cnt [2:0]", "top.a_range_bad.failed"}),
+              dump.names)
+        << text;
+    // One reset cycle, then the counter goes from 0 to 5 while en is 1; the
+    // assertion fails in the step where it is 5.
+    EXPECT_EQ("1", dump.before("top.rst", edgeOf(0)));
+    const char* const counts[] = {"000", "001", "010", "011", "100", "101"};
+    for (size_t cycle = 0; cycle <= 5; ++cycle) {
+      const size_t edge = edgeOf(cycle + 1);
+      EXPECT_EQ("0", dump.before("top.rst", edge)) << cycle;
+      EXPECT_EQ(counts[cycle], dump.before("top.cnt [2:0]", edge)) << cycle;
+      EXPECT_EQ(cycle == 5 ? "1" : "0",
+                dump.before("top.a_range_bad.failed", edge))
+          << cycle;
+      if (cycle < 5) {
+        EXPECT_EQ("1", dump.before("top.en", edge)) << cycle;
+      }
+      // The clock is low before its rising edge and high after it.
+      EXPECT_EQ("0", dump.before("top.clk", edge)) << cycle;
+      EXPECT_EQ("1", dump.before("top.clk", edge + 5)) << cycle;
+    }
+    EXPECT_EQ(edgeOf(6) + 5, dump.end);
+  }
+}
+
+TEST_F(PropertyCheckTests, WaveformsFollowTheHierarchy) {
+  waveforms_ = true;
+  const auto outcomes = check(kStages, resetBy("rst", true, 1));
+  expectStatuses(outcomes, {{"u_a/a_low_bad", kFailed}, {"u_b/a_low_bad", kFailed}});
+  const auto& failure = outcomes.at("u_b/a_low_bad");
+  ASSERT_EQ(1u, failure.bound);
+  const Dump dump = readVcd(failure.waveform);
+  // Both registers, each in the scope of its instance; of the property, the
+  // nets it reads and its marker. The input is one vector.
+  EXPECT_EQ((std::set<std::string>{"top.clk", "top.rst", "top.in [1:0]",
+                                   "top.u_a.q", "top.u_b.q", "top.u_b.clk",
+                                   "top.u_b.rst", "top.u_b.a_low_bad.failed"}),
+            dump.names)
+      << failure.waveform;
+  // Cycle 0 loads the 1 that cycle 1 shows.
+  EXPECT_EQ('1', dump.before("top.in [1:0]", edgeOf(1)).front());
+  EXPECT_EQ("0", dump.before("top.u_b.q", edgeOf(1)));
+  EXPECT_EQ("1", dump.before("top.u_b.q", edgeOf(2)));
+  EXPECT_EQ("0", dump.before("top.u_b.a_low_bad.failed", edgeOf(1)));
+  EXPECT_EQ("1", dump.before("top.u_b.a_low_bad.failed", edgeOf(2)));
+  // Inside the instance the reset and the clock are the ones of the top.
+  for (size_t step = 0; step <= 2; ++step) {
+    EXPECT_EQ(dump.before("top.rst", edgeOf(step)),
+              dump.before("top.u_b.rst", edgeOf(step)))
+        << step;
+    EXPECT_EQ("0", dump.before("top.u_b.clk", edgeOf(step))) << step;
+    EXPECT_EQ("1", dump.before("top.u_b.clk", edgeOf(step) + 5)) << step;
+  }
+}
+
+TEST_F(PropertyCheckTests, WaveformsShowMemoriesWordByWord) {
+  waveforms_ = true;
+  const auto outcomes = check(kWords, resetBy("rst", true, 1));
+  const auto& failure = outcomes.at("a_five_bad");
+  ASSERT_EQ(kFailed, failure.status);
+  ASSERT_EQ(1u, failure.bound);
+  const Dump dump = readVcd(failure.waveform);
+  // The four words are four vectors in the scope of the memory.
+  const std::regex wordName(R"(^(top\.[^. /]+\.[^. \[/]+)\[([0-3])\] \[3:0\]$)");
+  std::string cell;
+  size_t words = 0;
+  for (const auto& name : dump.names) {
+    EXPECT_EQ(std::string::npos, name.find('/')) << name;
+    std::smatch match;
+    if (std::regex_match(name, match, wordName)) {
+      cell = match[1];
+      ++words;
+    }
+  }
+  ASSERT_EQ(4u, words) << failure.waveform;
+  // Cycle 0 writes 5 into the word that cycle 1 reads.
+  EXPECT_EQ("1", dump.before("top.we", edgeOf(1)));
+  EXPECT_EQ("0101", dump.before("top.wd [3:0]", edgeOf(1)));
+  const std::string address = dump.before("top.wa [1:0]", edgeOf(1));
+  EXPECT_EQ(address, dump.before("top.ra [1:0]", edgeOf(2)));
+  const std::string word =
+      cell + "[" + std::to_string(std::stoul(address, nullptr, 2)) + "] [3:0]";
+  EXPECT_EQ("0101", dump.before(word, edgeOf(2))) << word;
+  EXPECT_EQ("0101", dump.before("top.rd [3:0]", edgeOf(2)));
+  EXPECT_EQ("1", dump.before("top.a_five_bad.failed", edgeOf(2)));
+}
+
+TEST_F(PropertyCheckTests, WaveformsComeWithATestbenchForTheSource) {
+  // Not without the request.
+  EXPECT_TRUE(
+      check(kCounter, resetBy("rst", true, 1)).at("a_range_bad").testbench.empty());
+
+  waveforms_ = true;
+  auto outcomes = check(kCounter, resetBy("rst", true, 1));
+  // Failed assertions only, like the waveform.
+  for (const auto& [name, outcome] : outcomes) {
+    EXPECT_EQ(outcome.status == kFailed, !outcome.testbench.empty()) << name;
+  }
+  std::string text = outcomes.at("a_range_bad").testbench;
+  const auto has = [&](const std::string& part) {
+    return text.find(part) != std::string::npos;
+  };
+  EXPECT_EQ(0u, text.find("// Written by kepler-formal.\n"
+                          "// Property a_range_bad [assert] "))
+      << text;
+  // The inputs of the top design, the clock running, the design under them.
+  EXPECT_TRUE(has("module kepler_formal_replay;\n"
+                  "  logic clk = 1'b0;\n"
+                  "  always #5 clk = ~clk;\n"
+                  "  logic rst;\n"
+                  "  logic en;\n"
+                  "  top dut(.clk(clk), .rst(rst), .en(en));\n"))
+      << text;
+  // One reset cycle. The register gets its first value after the design has
+  // run its own initial statements.
+  EXPECT_TRUE(has("    // Step 0.\n    rst = 1'b1;\n")) << text;
+  EXPECT_TRUE(has("    #1;\n    {>>{dut.cnt}} = 3'b")) << text;
+  EXPECT_TRUE(has("    // Step 1.\n    #9;\n    rst = 1'b0;\n")) << text;
+  // The failure is in step 6: the count is compared with 5 before the rising
+  // edge at 65 ns, and the run ends with the period.
+  EXPECT_TRUE(has("    // Step 6.\n    #10;\n")) << text;
+  EXPECT_FALSE(has("    // Step 7.\n")) << text;
+  EXPECT_TRUE(has("    #4;\n    begin logic [2:0] seen; seen = {>>{dut.cnt}}; "
+                  "if (seen !== 3'b101) differs(\"dut.cnt\"); end\n"))
+      << text;
+  EXPECT_TRUE(has("    #6;\n    $finish;\n  end\nendmodule\n")) << text;
+
+  // A register of an instance is named through the instance.
+  outcomes = check(kStages, resetBy("rst", true, 1));
+  text = outcomes.at("u_b/a_low_bad").testbench;
+  EXPECT_TRUE(has("  logic [1:0] in;\n  top dut(.clk(clk), .rst(rst), .in(in));\n"))
+      << text;
+  EXPECT_TRUE(has("    dut.u_a.q = 1'b")) << text;
+  EXPECT_TRUE(has("    if (dut.u_b.q !== 1'b1) differs(\"dut.u_b.q\");\n")) << text;
+
+  // A word of a memory is a word of the array of the source.
+  outcomes = check(kWords, resetBy("rst", true, 1));
+  text = outcomes.at("a_five_bad").testbench;
+  EXPECT_TRUE(has("    {>>{dut.written}} = 4'b")) << text;
+  size_t fives = 0;
+  for (size_t word = 0; word < 4; ++word) {
+    const std::string name = "dut.words[" + std::to_string(word) + "]";
+    EXPECT_TRUE(has("    " + name + " = 4'b")) << text;
+    EXPECT_TRUE(has(") differs(\"" + name + "\");\n")) << text;
+    fives += has("    if (" + name + " !== 4'b0101)") ? 1 : 0;
+  }
+  EXPECT_EQ(1u, fives) << text;
+}
+
+TEST_F(PropertyCheckTests, LivenessWaveformsMarkTheLoop) {
+  waveforms_ = true;
+  const auto outcomes = check(kLiveness, resetBy("rst", true, 1));
+  // Proved liveness properties and assumptions get none.
+  EXPECT_TRUE(outcomes.at("l_tick").waveform.empty());
+  EXPECT_TRUE(outcomes.at("m_release").waveform.empty());
+  const auto& failure = outcomes.at("l_go_bad");
+  ASSERT_EQ(kFailed, failure.status);
+  EXPECT_NE(std::string::npos,
+            failure.waveform.find("  The steps where `loop` is 1 go on "
+                                  "forever: the last step repeats the first "
+                                  "of them.\n"))
+      << failure.waveform;
+  const Dump dump = readVcd(failure.waveform);
+  EXPECT_EQ(1u, dump.names.count("top.l_go_bad.failed"));
+  EXPECT_EQ(1u, dump.names.count("top.l_go_bad.loop"));
+  EXPECT_EQ(1u, dump.names.count("top.div [1:0]"));
+  // The text names the loop as "cycle <last> repeats cycle <first>".
+  const std::string marker = " repeats cycle ";
+  const auto position = failure.detail.find(marker);
+  ASSERT_NE(std::string::npos, position) << failure.detail;
+  const size_t first = std::stoul(failure.detail.substr(position + marker.size()));
+  const size_t last = failure.bound;
+  ASSERT_LT(first, last);
+  // One reset cycle comes before cycle 0.
+  for (size_t cycle = 0; cycle <= last; ++cycle) {
+    const size_t edge = edgeOf(cycle + 1);
+    EXPECT_EQ(cycle >= first ? "1" : "0", dump.before("top.l_go_bad.loop", edge))
+        << cycle;
+    EXPECT_EQ(cycle == last ? "1" : "0", dump.before("top.l_go_bad.failed", edge))
+        << cycle;
+    if (cycle >= first) {
+      // In the loop go stays low.
+      EXPECT_EQ("0", dump.before("top.go", edge)) << cycle;
+    }
+  }
+  // The last step repeats the first step of the loop.
+  for (const char* name : {"top.div [1:0]", "top.left [1:0]", "top.busy"}) {
+    EXPECT_EQ(dump.before(name, edgeOf(first + 1)), dump.before(name, edgeOf(last + 1)))
+        << name;
+  }
+  // A safety failure of the same design has no loop.
+  EXPECT_EQ(std::string::npos, outcomes.at("a_done_bad").waveform.find("loop"));
+}
+
+namespace {
+
+// A hand-made model: a two-bit count of the steps where the input is 1.
+struct CountModel {
+  SequentialDesignModel model;
+  BoolExpr* a = nullptr;
+  BoolExpr* low = nullptr;
+  BoolExpr* high = nullptr;
+};
+
+CountModel makeCountModel() {
+  CountModel made;
+  const SignalKey inputKey{{1}, {0}};
+  const SignalKey namelessKey{{2}, {0}};
+  const SignalKey lowKey{{3}, {0}};
+  const SignalKey highKey{{4}, {0}};
+  made.a = BoolExpr::Var(2);
+  made.low = BoolExpr::Var(4);
+  made.high = BoolExpr::Var(5);
+  auto& model = made.model;
+  model.environmentInputs = {inputKey, namelessKey};
+  model.stateBits = {lowKey, highKey};
+  model.inputVarByKey = {{inputKey, 2}, {namelessKey, 3}, {lowKey, 4}, {highKey, 5}};
+  // An input without a name cannot be driven by a trace.
+  model.displayNameByKey = {{inputKey, "a[0]"}};
+  BoolExpr* carry = BoolExpr::And(made.low, made.a);
+  model.nextStateExprByStateKey = {
+      {lowKey, BoolExpr::Xor(made.low, made.a)},
+      {highKey, BoolExpr::Or(BoolExpr::And(made.high, BoolExpr::Not(carry)),
+                             BoolExpr::And(BoolExpr::Not(made.high), carry))}};
+  // `high` has no initial value: it starts at 0.
+  model.initialStateValueByKey = {{lowKey, false}};
+  return made;
+}
+
+// The input is 1 in the steps 0, 1 and 3; step 2 is not in the trace.
+KInductionResult::CounterexampleWitness makeCountTrace(size_t lastStep) {
+  KInductionResult::CounterexampleWitness witness;
+  witness.badFrame = lastStep;
+  witness.inputTrace = {{0, {{"a[0]", true}}},
+                        {1, {{"a[0]", true}, {"no_such_input", true}}},
+                        {3, {{"a[0]", true}}},
+                        {7, {{"a[0]", true}}}};
+  return witness;
+}
+
+}  // namespace
+
+TEST_F(PropertyCheckTests, WaveformWriterLaysOutScopesVectorsAndTime) {
+  const CountModel made = makeCountModel();
+  WaveformRequest request;
+  request.top = "top level";
+  request.signals = {
+      {"clk", nullptr, true},
+      {"a", made.a, false},
+      {"u.count[0]", made.low, false},
+      {"u.count[1]", made.high, false},
+      // Bit 3 is apart from the bits 1 and 0; its variable is not in the model.
+      {"u.count[3]", BoolExpr::Var(99), false},
+      // A scalar next to the vector of the same name.
+      {"u.count", BoolExpr::createTrue(), false},
+      {"u.v.deep", BoolExpr::Not(made.a), false},
+      // A name that is already there, and no name at all.
+      {"a", made.low, false},
+      {"", made.low, false},
+  };
+  request.bad = BoolExpr::And(made.high, made.a);
+  request.comment = {"A hand-made trace."};
+  // The count is 0, 1, 2 and 2 in the four steps.
+  EXPECT_EQ(R"vcd($version kepler-formal $end
+$comment
+  A hand-made trace.
+  One clock period is one step. A rising clock edge samples the values shown before it.
+  The rising edge at 35 ns samples the last step.
+$end
+$timescale 1ns $end
+$scope module top_level $end
+$var wire 1 ! clk $end
+$var wire 1 " a $end
+$scope module u $end
+$var wire 1 # count [3] $end
+$var wire 2 $ count [1:0] $end
+$var wire 1 % count $end
+$scope module v $end
+$var wire 1 & deep $end
+$upscope $end
+$upscope $end
+$upscope $end
+$enddefinitions $end
+#0
+$dumpvars
+0!
+1"
+0#
+b00 $
+1%
+0&
+$end
+#5
+1!
+b01 $
+#10
+0!
+#15
+1!
+0"
+b10 $
+1&
+#20
+0!
+#25
+1!
+1"
+0&
+#30
+0!
+#35
+1!
+#40
+0!
+)vcd",
+            buildVcd(made.model, makeCountTrace(3), request));
+
+  // Step 2 does not make `bad` 1: a trace that ends there shows no failure.
+  EXPECT_EQ("", buildVcd(made.model, makeCountTrace(2), request));
+
+  // Without a clock the signals still change every 10 ns.
+  request.top = "top";
+  request.signals = {{"a", made.a, false}, {"u.count[0]", made.low, false}};
+  request.comment.clear();
+  EXPECT_EQ(R"vcd($version kepler-formal $end
+$comment
+  One clock period is one step. A rising clock edge samples the values shown before it.
+  The rising edge at 35 ns samples the last step.
+$end
+$timescale 1ns $end
+$scope module top $end
+$var wire 1 ! a $end
+$scope module u $end
+$var wire 1 " count [0] $end
+$upscope $end
+$upscope $end
+$enddefinitions $end
+#0
+$dumpvars
+1!
+0"
+$end
+#5
+1"
+#15
+0!
+0"
+#25
+1!
+#35
+#40
+)vcd",
+            buildVcd(made.model, makeCountTrace(3), request));
+
+  // Past 94 variables the identifier codes take a second character.
+  request.signals.clear();
+  for (size_t i = 0; i < 100; ++i) {
+    request.signals.push_back({"s" + std::to_string(i), made.a, false});
+  }
+  const std::string many = buildVcd(made.model, makeCountTrace(3), request);
+  EXPECT_NE(std::string::npos, many.find("$var wire 1 ~ s93 $end\n$var wire 1 !\" s94 $end\n"))
+      << many;
+  EXPECT_NE(std::string::npos, many.find("\n1!\"\n")) << many;
+  EXPECT_EQ(35u, waveformSampleTime(3));
+}
+
+TEST_F(PropertyCheckTests, WaveformWriterWritesATestbenchForTheSource) {
+  const CountModel made = makeCountModel();
+  using Role = WaveformSignal::Role;
+  WaveformRequest request;
+  request.top = "top";
+  request.signals = {
+      {"clk", nullptr, true, Role::Input, {}},
+      {"a", made.a, false, Role::Input, {}},
+      // Of a port declared [0:2], only bit 1 is in the model.
+      {"bus[1]", made.a, false, Role::Input, std::make_pair(0, 2)},
+      // A port whose range is not known.
+      {"wide[4]", made.low, false, Role::Input, {}},
+      // Not the names of ports: left out.
+      {"2x", made.a, false, Role::Input, {}},
+      {"p.q", made.a, false, Role::Input, {}},
+      // A register known in full, and one of which some bits are known.
+      {"u.count[0]", made.low, false, Role::Register, std::make_pair(1, 0)},
+      {"u.count[1]", made.high, false, Role::Register, std::make_pair(1, 0)},
+      {"u.part[2]", made.low, false, Role::Register, std::make_pair(7, 0)},
+      {"u.part[3]", made.high, false, Role::Register, std::make_pair(7, 0)},
+      {"u.part[5]", made.high, false, Role::Register, std::make_pair(7, 0)},
+      // Declared [0:1] and [0:3]: index 0 is the most significant bit.
+      {"up[0]", made.high, false, Role::Register, std::make_pair(0, 1)},
+      {"up[1]", made.low, false, Role::Register, std::make_pair(0, 1)},
+      {"some[1]", made.high, false, Role::Register, std::make_pair(0, 3)},
+      {"some[2]", made.low, false, Role::Register, std::make_pair(0, 3)},
+      {"flag", made.high, false, Role::Register, {}},
+      // Two words of a memory: one known in full, one bit of the other.
+      {"u.store_mem.__MEM_CELL[2][0]", made.low, false, Role::Register, {}},
+      {"u.store_mem.__MEM_CELL[2][1]", made.high, false, Role::Register, {}},
+      {"u.store_mem.__MEM_CELL[3][1]", made.high, false, Role::Register, {}},
+      // Not a name a source has.
+      {"u.9lives[0]", made.low, false, Role::Register, {}},
+      // In the waveform only.
+      {"u.v.deep", made.a, false, Role::Shown, {}},
+      {"", made.a, false, Role::Register, {}},
+  };
+  request.bad = BoolExpr::And(made.high, made.a);
+  request.comment = {"A hand-made trace."};
+  // The input is 1, 1, 0 and 1 in the four steps; the count is 0, 1, 2 and 2.
+  std::string testbench;
+  EXPECT_FALSE(buildVcd(made.model, makeCountTrace(3), request, &testbench).empty());
+  EXPECT_EQ(R"sv(// Written by kepler-formal.
+// A hand-made trace.
+//
+// Replays the trace on the source design: drives the inputs step by step,
+// starts the registers at their first values and records every signal in
+// replay.vcd. It then tells whether the registers end as in the trace.
+`timescale 1ns/1ns
+module kepler_formal_replay;
+  logic clk = 1'b0;
+  always #5 clk = ~clk;
+  logic a;
+  logic [0:2] bus;
+  logic [4:4] wide;
+  top dut(.clk(clk), .a(a), .bus(bus), .wide(wide));
+  int differences = 0;
+  task differs(input string name);
+    differences++;
+    $display("kepler-formal replay: %s differs from the trace.", name);
+  endtask
+  initial begin
+    $dumpfile("replay.vcd");
+    $dumpvars(0, kepler_formal_replay);
+    // Step 0.
+    a = 1'b1;
+    bus = 3'b010;
+    wide = 1'b0;
+    #1;
+    // 1 register bit(s) have no name in the source: they start as the simulator leaves them.
+    {>>{dut.up}} = 2'b00;
+    dut.some[1:2] = 2'b00;
+    dut.flag = 1'b0;
+    {>>{dut.u.count}} = 2'b00;
+    dut.u.part[5] = 1'b0;
+    dut.u.part[3:2] = 2'b00;
+    dut.u.store[2] = 2'b00;
+    dut.u.store[3][1] = 1'b0;
+    // Step 1.
+    #9;
+    wide = 1'b1;
+    // Step 2.
+    #10;
+    a = 1'b0;
+    bus = 3'b000;
+    wide = 1'b0;
+    // Step 3.
+    #10;
+    a = 1'b1;
+    bus = 3'b010;
+    // The last step, before the rising edge that samples it.
+    #4;
+    begin logic [1:0] seen; seen = {>>{dut.up}}; if (seen !== 2'b10) differs("dut.up"); end
+    if (dut.some[1:2] !== 2'b10) differs("dut.some[1:2]");
+    if (dut.flag !== 1'b1) differs("dut.flag");
+    begin logic [1:0] seen; seen = {>>{dut.u.count}}; if (seen !== 2'b10) differs("dut.u.count"); end
+    if (dut.u.part[5] !== 1'b1) differs("dut.u.part[5]");
+    if (dut.u.part[3:2] !== 2'b10) differs("dut.u.part[3:2]");
+    if (dut.u.store[2] !== 2'b10) differs("dut.u.store[2]");
+    if (dut.u.store[3][1] !== 1'b1) differs("dut.u.store[3][1]");
+    if (differences == 0) $display("kepler-formal replay: the simulation follows the trace.");
+    else $display("kepler-formal replay: the simulation does not follow the trace.");
+    #6;
+    $finish;
+  end
+endmodule
+)sv",
+            testbench);
+
+  // A trace that does not show the failure gets no testbench either.
+  testbench = "untouched";
+  EXPECT_EQ("", buildVcd(made.model, makeCountTrace(2), request, &testbench));
+  EXPECT_EQ("untouched", testbench);
+
+  // Nor does a top design whose name a source cannot have.
+  request.top = "top level";
+  EXPECT_FALSE(buildVcd(made.model, makeCountTrace(3), request, &testbench).empty());
+  EXPECT_EQ("", testbench);
+
+  // Without a clock the steps are still 10 ns apart, and without registers
+  // there is nothing to start or to compare.
+  request.top = "top";
+  request.signals = {{"a", made.a, false, Role::Input, {}}};
+  buildVcd(made.model, makeCountTrace(3), request, &testbench);
+  EXPECT_EQ(std::string::npos, testbench.find("always")) << testbench;
+  EXPECT_NE(std::string::npos,
+            testbench.find("    // Step 0.\n    a = 1'b1;\n    #1;\n"
+                           "    // Step 1.\n    #9;\n"
+                           "    // Step 2.\n    #10;\n    a = 1'b0;\n"
+                           "    // Step 3.\n    #10;\n    a = 1'b1;\n"
+                           "    // The last step, before the rising edge that "
+                           "samples it.\n    #4;\n"
+                           "    if (differences == 0) "))
+      << testbench;
+}
+
+namespace {
+
+// A hand-made design for a comparison: the register `r`, which the input
+// `rst` clears and which takes the input `d` otherwise, and the register
+// `hold`, which nothing ever writes. Nine outputs `y` show `r`, inverted on
+// request, and the output `z` shows `hold`.
+SequentialDesignModel makeClearedModel(bool inverted) {
+  SequentialDesignModel model;
+  const SignalKey rstKey{{1}, {0}};
+  const SignalKey dKey{{2}, {0}};
+  const SignalKey regKey{{3}, {0}};
+  const SignalKey holdKey{{4}, {0}};
+  BoolExpr* reg = BoolExpr::Var(4);
+  BoolExpr* hold = BoolExpr::Var(5);
+  model.environmentInputs = {rstKey, dKey};
+  model.stateBits = {regKey, holdKey};
+  model.inputVarByKey = {{rstKey, 2}, {dKey, 3}, {regKey, 4}, {holdKey, 5}};
+  model.displayNameByKey = {{rstKey, "rst[0]"},
+                            {dKey, "d[0]"},
+                            {regKey, "r"},
+                            {holdKey, "hold"}};
+  model.nextStateExprByStateKey = {
+      {regKey, BoolExpr::And(BoolExpr::Not(BoolExpr::Var(2)), BoolExpr::Var(3))},
+      {holdKey, hold}};
+  for (size_t bit = 0; bit < 10; ++bit) {
+    const SignalKey key{{10 + bit}, {0}};
+    model.allObservedOutputs.push_back(key);
+    model.displayNameByKey[key] =
+        bit == 9 ? "z[0]" : "y[" + std::to_string(bit) + "]";
+    model.observedOutputExprByKey[key] =
+        bit == 9 ? hold : inverted ? BoolExpr::Not(reg) : reg;
+  }
+  return model;
+}
+
+}  // namespace
+
+TEST_F(PropertyCheckTests, ComparisonWaveformShowsTheTwoDesigns) {
+  const SequentialDesignModel first = makeClearedModel(false);
+  const SequentialDesignModel second = makeClearedModel(true);
+  ComparisonWaveformRequest request;
+  request.designs = {{{&first, nullptr}, {&second, nullptr}}};
+  for (size_t bit = 0; bit < 9; ++bit) {
+    request.comparedOutputs.push_back("y[" + std::to_string(bit) + "]");
+  }
+  request.comparedOutputs.push_back("z[0]");
+  request.resetPorts = {{"rst", true}};
+
+  // One reset cycle, then the cycle of the difference. The reset port is
+  // held active through the reset cycle and released after it, whatever the
+  // trace says of it.
+  KInductionResult::CounterexampleWitness witness;
+  witness.badFrame = 0;
+  witness.resetInputTrace = {{0, {{"rst[0]", false}, {"d[0]", true}}}};
+  witness.inputTrace = {{0, {{"rst[0]", true}, {"d[0]", true}}},
+                        {3, {{"d[0]", false}}}};
+  for (const auto& output : request.comparedOutputs) {
+    if (output != "z[0]") {
+      witness.outputMismatches.push_back({output, false, true});
+    }
+  }
+  std::string testbench = "untouched";
+  const std::string vcd = buildComparisonVcd(request, witness, &testbench);
+  // Without the elaborated designs there is no testbench.
+  EXPECT_EQ("untouched", testbench);
+  EXPECT_EQ(vcd.find("$version kepler-formal $end\n$comment\n"
+                     "  The two designs differ at cycle 0. design1 is the "
+                     "first design of the run and design2 the second.\n"
+                     "  Output y[0] is 0 in design1 and 1 in design2.\n"),
+            0u)
+      << vcd;
+  EXPECT_NE(vcd.find("  Output y[7] is 0 in design1 and 1 in design2.\n"
+                     "  And 1 more output bit(s) differ.\n"
+                     "  The first 1 clock period(s) are the reset cycles; "
+                     "cycle 0 follows them.\n"
+                     "  x is a value that is not known: a register starts as "
+                     "x when the design gives it no first value.\n"),
+            std::string::npos)
+      << vcd;
+  const Dump dump = readVcd(vcd);
+  EXPECT_EQ((std::set<std::string>{
+                "design1.rst [0]", "design1.d [0]", "design1.r", "design1.hold",
+                "design1.y [8:0]", "design1.z [0]", "design2.rst [0]",
+                "design2.d [0]", "design2.r", "design2.hold", "design2.y [8:0]",
+                "design2.z [0]"}),
+            dump.names);
+  // The reset cycle: the registers are not known yet.
+  EXPECT_EQ("1", dump.before("design1.rst [0]", edgeOf(0)));
+  EXPECT_EQ("x", dump.before("design1.r", edgeOf(0)));
+  EXPECT_EQ("xxxxxxxxx", dump.before("design2.y [8:0]", edgeOf(0)));
+  // The cycle of the difference: the reset has cleared `r` in both designs.
+  EXPECT_EQ("0", dump.before("design2.rst [0]", edgeOf(1)));
+  EXPECT_EQ("0", dump.before("design1.r", edgeOf(1)));
+  EXPECT_EQ("000000000", dump.before("design1.y [8:0]", edgeOf(1)));
+  EXPECT_EQ("111111111", dump.before("design2.y [8:0]", edgeOf(1)));
+  EXPECT_EQ("x", dump.before("design1.hold", edgeOf(1)));
+  EXPECT_EQ("x", dump.before("design2.z [0]", edgeOf(1)));
+
+  // A trace that names no output is shown when a compared output differs.
+  witness.outputMismatches.clear();
+  EXPECT_FALSE(buildComparisonVcd(request, witness).empty());
+  request.comparedOutputs = {"z[0]"};
+  EXPECT_EQ("", buildComparisonVcd(request, witness));
+
+  // Without reset cycles the inputs follow the trace: here it clears `r`
+  // itself, so the designs differ one cycle later. No waveform is written
+  // for values the replay does not show.
+  request.comparedOutputs = {"y[0]"};
+  witness.resetInputTrace.clear();
+  witness.badFrame = 1;
+  witness.inputTrace = {{0, {{"rst[0]", true}}}, {1, {{"d[0]", true}}}};
+  witness.outputMismatches = {{"y[0]", false, true}};
+  const std::string later = buildComparisonVcd(request, witness);
+  EXPECT_EQ(later.find("reset cycles"), std::string::npos) << later;
+  EXPECT_EQ("111111111", readVcd(later).before("design2.y [8:0]", edgeOf(1)));
+  witness.outputMismatches = {{"y[0]", true, false}};
+  EXPECT_EQ("", buildComparisonVcd(request, witness));
+  witness.outputMismatches = {{"no_such_output", false, true}};
+  EXPECT_EQ("", buildComparisonVcd(request, witness));
 }

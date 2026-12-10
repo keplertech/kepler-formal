@@ -16,14 +16,18 @@
 
 #include "BoolExpr.h"
 #include "NLDB0.h"
+#include "SNLBusNetBit.h"
 #include "SNLBusTerm.h"
+#include "SNLBusTermBit.h"
 #include "SNLDesign.h"
+#include "SNLInstTerm.h"
 #include "SNLInstance.h"
 #include "SNLRTLInfos.h"
 #include "clocks/SecClockModel.h"
 #include "model/SequentialDesignModel.h"
 #include "property/BoolExprOps.h"
 #include "property/PropertyExpression.h"
+#include "property/PropertyWaveform.h"
 
 namespace KEPLER_FORMAL::SEC {
 
@@ -186,6 +190,8 @@ struct PreparedProperty {
   // Liveness part, already restricted to the steps where the property is
   // active.
   std::vector<PropertyObligation> obligations;
+  // The nets the property reads, for a waveform.
+  std::vector<WaveformSignal> signals;
 };
 
 // Every state bit of a checked model has an initial value: the engines then
@@ -674,6 +680,37 @@ PropertyCheckResult PropertyCheckStrategy::run(size_t maxK) const {
       unsupported(problem);
       continue;
     }
+    if (waveforms_) {
+      // The nets on the data pins, named in the module that holds the
+      // property.
+      std::string scope = site.displayName.substr(
+          0, site.displayName.size() -
+                 site.instance->getName().getString().size());
+      std::replace(scope.begin(), scope.end(), '/', '.');
+      const auto* data = NLDB0::getFormalPropertyData(site.instance->getModel());
+      for (size_t bit = 0; bit < site.width; ++bit) {
+        const auto* net =
+            site.instance
+                ->getInstTerm(data->getBit(static_cast<naja::NL::NLID::Bit>(bit)))
+                ->getNet();
+        if (net == nullptr || net->getName().getString().empty()) {
+          continue;
+        }
+        std::string name = scope + net->getName().getString();
+        if (const auto* busBit =
+                dynamic_cast<const naja::NL::SNLBusNetBit*>(net)) {
+          name += "[" + std::to_string(busBit->getBit()) + "]";
+        }
+        // A net that carries the clock runs like the clock.
+        BoolExpr* value = request.data[bit];
+        const bool clock =
+            value->getOp() == Op::VAR &&
+            std::find(model.clockCarrierVarIDs.begin(),
+                      model.clockCarrierVarIDs.end(),
+                      value->getId()) != model.clockCarrierVarIDs.end();
+        property.signals.push_back({std::move(name), value, clock});
+      }
+    }
     // A past value starts free, like a register without initial value, and is
     // sampled in every step: neither reset nor disable stops it.
     request.previous = [&](BoolExpr* bit) {
@@ -817,6 +854,39 @@ PropertyCheckResult PropertyCheckStrategy::run(size_t maxK) const {
     addState(base, state, false);
   }
 
+  // Design part of a waveform: the clock, the inputs, the reset ports as the
+  // reset sequence drives them, and the registers.
+  std::vector<WaveformSignal> designSignals;
+  if (waveforms_) {
+    const auto shown = [&](size_t var) {
+      const auto replaced = replacements.find(var);
+      return replaced != replacements.end() ? replaced->second
+                                            : BoolExpr::Var(var);
+    };
+    for (const auto& key : model.environmentInputs) {
+      const auto var = model.inputVarByKey.find(key);
+      const auto name = model.displayNameByKey.find(key);
+      if (var == model.inputVarByKey.end() ||
+          name == model.displayNameByKey.end()) {
+        continue;  // LCOV_EXCL_LINE
+      }
+      WaveformSignal signal =
+          portSignal(top_, name->second, shown(var->second));
+      signal.role = WaveformSignal::Role::Input;
+      signal.clock = std::find(hiddenInputNames.begin(), hiddenInputNames.end(),
+                               name->second) != hiddenInputNames.end();
+      designSignals.push_back(std::move(signal));
+    }
+    for (const auto& key : model.stateBits) {
+      const auto var = base.inputVarByKey.find(key);
+      if (var == base.inputVarByKey.end()) {
+        continue;  // LCOV_EXCL_LINE
+      }
+      designSignals.push_back(
+          registerSignal(model, key, shown(var->second)));
+    }
+  }
+
   BoolExpr* assumptionViolated = constFalse();
   size_t unsupportedAssumptions = 0;
   // Liveness assumptions restrict the infinite traces, so they bear on the
@@ -941,6 +1011,8 @@ PropertyCheckResult PropertyCheckStrategy::run(size_t maxK) const {
     BoolExpr* bad = nullptr;
     // Input that marks the first cycle of the loop in a trace.
     std::string loopStartName;
+    // 1 from the first cycle of the loop on.
+    BoolExpr* inLoop = nullptr;
     std::vector<std::string> hiddenNames;
   };
   const auto addLivenessCheck =
@@ -1033,6 +1105,7 @@ PropertyCheckResult PropertyCheckStrategy::run(size_t maxK) const {
         MonitorState saved = newState("__kepler_loop_saved[0]", nullptr);
         BoolExpr* isSaved = BoolExpr::Var(saved.var);
         saved.next = orExpr(isSaved, save);
+        check.inLoop = saved.next;
         BoolExpr* record = andExpr(save, notExpr(isSaved));
         BoolExpr* looped = isSaved;
         for (size_t i = 0; i < recorded.size(); ++i) {
@@ -1059,6 +1132,47 @@ PropertyCheckResult PropertyCheckStrategy::run(size_t maxK) const {
         addState(candidate, saved, false);
         return check;
       };
+
+  // Adds the trace of a failed check as a waveform: the design signals, the
+  // nets the property reads, and a marker of the failing step.
+  const auto addWaveform = [&](const SequentialDesignModel& checked,
+                               const SequentialEquivalenceResult& found,
+                               PropertyResult& failed,
+                               const std::vector<WaveformSignal>& read,
+                               BoolExpr* bad, BoolExpr* loop) {
+    WaveformRequest request;
+    request.top = top_->getName().getString();
+    request.signals = designSignals;
+    request.signals.insert(request.signals.end(), read.begin(), read.end());
+    std::string scope = failed.name;
+    std::replace(scope.begin(), scope.end(), '/', '.');
+    request.signals.push_back({scope + ".failed", bad, false});
+    request.bad = bad;
+    request.comment.push_back(
+        "Property " + failed.name + " [" + propertyKindName(failed.kind) + "]" +
+        (failed.source.empty() ? "" : " " + failed.source) +
+        ": failed at cycle " + std::to_string(failed.bound) + ".");
+    if (resetCycles != 0) {
+      request.comment.push_back("The first " + std::to_string(resetCycles) +
+                                " clock period(s) are the reset cycles; "
+                                "cycle 0 follows them.");
+    }
+    if (loop != nullptr) {
+      request.signals.push_back({scope + ".loop", loop, false});
+      request.comment.push_back("The steps where `loop` is 1 go on forever: "
+                                "the last step repeats the first of them.");
+    }
+    if (found.witness.has_value()) {
+      failed.waveform =
+          buildVcd(checked, *found.witness, request, &failed.testbench);
+    }
+    if (failed.waveform.empty()) {
+      // LCOV_EXCL_START
+      failed.detail += "\nNote: no waveform, the trace could not be replayed "
+                       "on the model.";
+      // LCOV_EXCL_STOP
+    }
+  };
 
   for (size_t index = 0; index < prepared.size(); ++index) {
     auto& property = prepared[index];
@@ -1107,6 +1221,10 @@ PropertyCheckResult PropertyCheckStrategy::run(size_t maxK) const {
               " liveness assumption(s) apply to liveness assertions only, so "
               "this trace may break them.";
         }
+        if (waveforms_ && !isCover) {
+          addWaveform(candidate, sec, property.result, property.signals, bad,
+                      nullptr);
+        }
         break;
       case SequentialEquivalenceStatus::Unsupported:
         property.result.status = PropertyStatus::Unsupported;
@@ -1154,6 +1272,10 @@ PropertyCheckResult PropertyCheckStrategy::run(size_t maxK) const {
               " to " + std::to_string(last - 1) + " go on forever.";
         }
         property.result.detail += unsupportedAssumptionNote;
+        if (waveforms_) {
+          addWaveform(candidate, live, property.result, property.signals,
+                      check.bad, check.inLoop);
+        }
         break;
       }
       case SequentialEquivalenceStatus::Unsupported:

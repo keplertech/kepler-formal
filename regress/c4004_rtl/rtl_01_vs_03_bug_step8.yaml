@@ -15,5 +15,8 @@ sec_reset:
 signal_correspondence_step: 8
 log_level: info
 
-# Inspect with naja-schematic --diagnosis after an expect-different run.
+# Inspect with naja-schematic --diagnosis after an expect-different run: the
+# schematic trace is cex/schematic_trace.json in the output folder.
 cex_report: regress-output/c4004_rtl_01_vs_03_bug_step8.cex.json
+export_schematic_trace: true
+output_dir: regress-output/c4004_rtl_01_vs_03_bug_step8

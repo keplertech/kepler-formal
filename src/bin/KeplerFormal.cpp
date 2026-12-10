@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <algorithm>
 #include <string>
@@ -65,6 +66,46 @@ static const char* kSkippedMultiClockDomainPOReport =
 static const char* kSkippedOpaqueCellPOReport =
     "skipped_opaque_cells_pos.txt";
 
+// A string of a JSON file.
+static std::string jsonString(const std::string& text) {
+  std::string out = "\"";
+  for (const char character : text) {
+    const auto code = static_cast<unsigned char>(character);
+    if (character == '"' || character == '\\') {
+      out += '\\';
+      out += character;
+    } else if (code < 0x20) {
+      char escaped[8];
+      std::snprintf(escaped, sizeof(escaped), "\\u%04x", code);
+      out += escaped;
+    } else {
+      out += character;
+    }
+  }
+  return out + "\"";
+}
+
+// Writes a file of a run folder. False when it could not be written.
+static bool writeFile(const std::filesystem::path& path,
+                      const std::string& text) {
+  std::ofstream file(path, std::ios::binary);
+  file << text;
+  file.close();
+  return !file.fail();
+}
+
+// An argument of a shell command line.
+static std::string shellQuoted(const std::string& text) {
+  std::string out = "'";
+  for (const char character : text) {
+    out += character == '\'' ? std::string("'\\''")
+                             : std::string(1, character);
+  }
+  return out + "'";
+}
+
+static std::string replayDebugScript(const std::string& files, bool pair);
+
 // LCOV_EXCL_START
 static void print_usage(const char* prog) {
   SPDLOG_INFO(
@@ -91,10 +132,11 @@ static void print_usage(const char* prog) {
       "[--allow-boundary-mismatch] [--ignore-unconnected-ports <true|false>] [--compact] "
       "[--set-as-boundary <design1-path> <design2-path>]... "
       "[--report-skipped-pos] [--latch-abstraction <true|false>] [--data-latch-model <true|false>] "
-      "[--cex-report <file>] [--dump-btor2 <file>] [--dump-only] (BTOR2 export requires SEC) | "
+      "[--cex-report <file>] [--export-schematic-trace <true|false>] [--output-dir <dir>] [--dump-btor2 <file>] [--dump-only] (BTOR2 export and --output-dir require SEC) | "
       "-systemverilog/-sv -v fpv [--top <name>] [-f <flist>] [-k <max-k>] "
       "[--sec-engine <k_induction|imc|pdr>] [--sec-reset-cycles <n>] "
-      "[--sec-reset-port <name=0|1>...] <file...>",
+      "[--sec-reset-port <name=0|1>...] [--output-dir <dir>] "
+      "[--cex-vcd-dir <dir>] <file...>",
       prog);
 // LCOV_EXCL_START
 }
@@ -519,6 +561,8 @@ static bool validateConfigKeys(const YAML::Node& cfg) {
       "signal_correspondence_step",
       "sec_reset",
       "cex_report",
+      "export_schematic_trace",
+      "output_dir",
       "btor2_export",
       "btor2_export_path",
       "dump_only",
@@ -1382,6 +1426,10 @@ static int KeplerFormalMainImpl(
   std::vector<std::string> libertyFiles;
   std::vector<std::string> pythonFiles;
   std::string cexReportPath;
+  bool exportSchematicTrace = false;
+  // Folder of the files of a SEC run.
+  std::string outputDirectory = "kepler_formal_results";
+  bool outputDirectoryExplicit = false;
   std::array<KEPLER_FORMAL::CExDesign, 2> cexElaboration;
   std::string logLevel = "info";
   VerificationMode verificationMode = VerificationMode::LEC;
@@ -1502,6 +1550,19 @@ static int KeplerFormalMainImpl(
             return EXIT_FAILURE;
           }
           cexReportPath = cfg["cex_report"].as<std::string>();
+        }
+        if (cfg["export_schematic_trace"] &&
+            cfg["export_schematic_trace"].IsScalar()) {
+          exportSchematicTrace = cfg["export_schematic_trace"].as<bool>();
+        }
+        if (cfg["output_dir"]) {
+          if (!cfg["output_dir"].IsScalar() ||
+              cfg["output_dir"].as<std::string>().empty()) {
+            SPDLOG_CRITICAL("output_dir must be a non-empty directory path");
+            return EXIT_FAILURE;
+          }
+          outputDirectory = cfg["output_dir"].as<std::string>();
+          outputDirectoryExplicit = true;
         }
 
         if (cfg["verification"]) {
@@ -1831,6 +1892,17 @@ static int KeplerFormalMainImpl(
         parseStart += 2;
         continue;
       }
+      if (arg == "--output-dir") {
+        if (parseStart + 1 >= argc ||
+            std::string(argv[parseStart + 1]).empty()) {
+          SPDLOG_CRITICAL("--output-dir requires a directory");
+          return EXIT_FAILURE;
+        }
+        outputDirectory = argv[parseStart + 1];
+        outputDirectoryExplicit = true;
+        parseStart += 2;
+        continue;
+      }
       std::string btor2ExportError;
       const auto exportArgument = btor2ExportConfig.parseArgument(
           argc, argv, parseStart, btor2ExportError);
@@ -1963,7 +2035,8 @@ static int KeplerFormalMainImpl(
         continue;
       }
       if (arg == "--latch-abstraction" || arg == "--data-latch-model" ||
-          arg == "--ignore-unconnected-ports") {
+          arg == "--ignore-unconnected-ports" ||
+          arg == "--export-schematic-trace") {
         if (parseStart + 1 >= argc) {
           SPDLOG_CRITICAL("Missing boolean value after {}", arg);
           return EXIT_FAILURE;
@@ -1971,6 +2044,7 @@ static int KeplerFormalMainImpl(
         bool& value =
             arg == "--latch-abstraction" ? latchAbstraction
             : arg == "--data-latch-model" ? dataLatchModel
+            : arg == "--export-schematic-trace" ? exportSchematicTrace
             : ignoreUnconnectedPorts;
         std::string error;
         if (!parseBooleanToken(argv[parseStart + 1], arg, value, error)) {
@@ -2102,6 +2176,15 @@ static int KeplerFormalMainImpl(
         cexReportPath = argv[++i];
         continue;
       }
+      if (arg == "--output-dir") {
+        if (i + 1 >= argc || std::string(argv[i + 1]).empty()) {
+          SPDLOG_CRITICAL("--output-dir requires a directory");
+          return EXIT_FAILURE;
+        }
+        outputDirectory = argv[++i];
+        outputDirectoryExplicit = true;
+        continue;
+      }
       std::string btor2ExportError;
       const auto exportArgument = btor2ExportConfig.parseArgument(
           argc, argv, i, btor2ExportError);
@@ -2220,7 +2303,8 @@ static int KeplerFormalMainImpl(
         continue;
       }
       if (arg == "--latch-abstraction" || arg == "--data-latch-model" ||
-          arg == "--ignore-unconnected-ports") {
+          arg == "--ignore-unconnected-ports" ||
+          arg == "--export-schematic-trace") {
         if (i + 1 >= argc) {
           SPDLOG_CRITICAL("Missing boolean value after {}", arg);
           return EXIT_FAILURE;
@@ -2228,6 +2312,7 @@ static int KeplerFormalMainImpl(
         bool& value =
             arg == "--latch-abstraction" ? latchAbstraction
             : arg == "--data-latch-model" ? dataLatchModel
+            : arg == "--export-schematic-trace" ? exportSchematicTrace
             : ignoreUnconnectedPorts;
         std::string error;
         if (!parseBooleanToken(argv[i + 1], arg, value, error)) {
@@ -2639,6 +2724,11 @@ static int KeplerFormalMainImpl(
     return EXIT_FAILURE;
     // LCOV_EXCL_STOP
   }
+  if (verificationMode == VerificationMode::LEC && outputDirectoryExplicit) {
+    SPDLOG_CRITICAL(
+        "output_dir/--output-dir is only supported with SEC verification");
+    return EXIT_FAILURE;
+  }
   if (verificationMode == VerificationMode::LEC && secEncodingExplicit) {
     // LCOV_EXCL_START
     SPDLOG_CRITICAL("sec_encoding/--sec-encoding is only supported with SEC verification");  // LCOV_EXCL_LINE
@@ -2827,17 +2917,25 @@ static int KeplerFormalMainImpl(
       }
     }
   }
-  if (!cexReportPath.empty()) {
+  // The report and the schematic trace are written from the same complete
+  // counterexample, on the elaborated designs.
+  const bool counterexampleFiles =
+      !cexReportPath.empty() || exportSchematicTrace;
+  if (counterexampleFiles) {
+    const char* option =
+        cexReportPath.empty() ? "--export-schematic-trace" : "--cex-report";
     if (useScopes || cleanScopes) {
       SPDLOG_CRITICAL(
-          "--cex-report requires whole-design verification without scope "
-          "cleaning");
+          "{} requires whole-design verification without scope "
+          "cleaning",
+          option);
       return EXIT_FAILURE;
     }
     if (compactMode) {
       SPDLOG_INFO(
           "Retaining elaborated designs for counterexample diagnosis "
-          "(--cex-report).");
+          "({}).",
+          option);
       compactMode = false;
     }
   }
@@ -2889,7 +2987,28 @@ static int KeplerFormalMainImpl(
     return options;
   };
 
-  auto emitSecResult =
+  // Writes what was asked for about a difference: the counterexample report,
+  // and the schematic trace, the report with the schematic items, into
+  // `schematicFolder`.
+  const auto writeCounterexampleFiles =
+      [&](const KEPLER_FORMAL::SEC::KInductionResult::CounterexampleWitness&
+              witness,
+          naja::NL::SNLDesign* reference, naja::NL::SNLDesign* candidate,
+          const std::filesystem::path& schematicFolder) {
+        if (!cexReportPath.empty()) {
+          KEPLER_FORMAL::writeCExReport(cexOptions(), witness, reference,
+                                        candidate);
+        }
+        if (exportSchematicTrace) {
+          auto options = cexOptions();
+          options.path = schematicFolder / "schematic_trace.json";
+          options.schematicItems = true;
+          KEPLER_FORMAL::writeCExReport(options, witness, reference,
+                                        candidate);
+        }
+      };
+
+  auto reportSecResult =
       [&](const KEPLER_FORMAL::SEC::SequentialEquivalenceResult& result) {
         if (runResult != nullptr) {
           runResult->bound = result.bound;
@@ -3076,6 +3195,148 @@ static int KeplerFormalMainImpl(
         }
       };
 
+  // The files of a SEC run: the verdict in results.json and, for a
+  // difference, the counterexample under cex/ as a waveform of the two
+  // designs, with a testbench and a script that replay it on the sources.
+  auto emitSecResult =
+      [&](const KEPLER_FORMAL::SEC::SequentialEquivalenceResult& result) {
+        using KEPLER_FORMAL::SEC::SequentialEquivalenceStatus;
+        const int exitCode = reportSecResult(result);
+        const std::filesystem::path folder = outputDirectory;
+        const std::filesystem::path cex = folder / "cex";
+        const bool different =
+            result.status == SequentialEquivalenceStatus::Different;
+        const bool proved =
+            result.status == SequentialEquivalenceStatus::Equivalent ||
+            result.status == SequentialEquivalenceStatus::PartiallyProved;
+        const bool traced = different && !result.waveform.empty();
+        std::vector<std::pair<std::filesystem::path, std::string>> files;
+        if (traced) {
+          // The testbench holds the two designs: it needs both as
+          // SystemVerilog sources. Each design is compiled into a library of
+          // its own, before the testbench that names the two libraries.
+          const bool replayed =
+              !result.testbench.empty() &&
+              designFormat(0) == FormatType::SYSTEMVERILOG &&
+              designFormat(1) == FormatType::SYSTEMVERILOG;
+          std::string sources;
+          for (int side = 0; replayed && side < 2; ++side) {
+            const auto& options = side == 0 ? systemVerilogOptions.design0
+                                            : systemVerilogOptions.design1;
+            sources += side == 0 ? " -work design1" : " -work design2";
+            if (options.flist) {
+              sources += " -f " + shellQuoted(*options.flist);
+            }
+            for (const auto& file :
+                 side == 0 ? designInputs.design0 : designInputs.design1) {
+              sources += " " + shellQuoted(file);
+            }
+          }
+          files.emplace_back(cex / "trace.vcd", result.waveform);
+          if (replayed) {
+            sources += " -work work \"$here/replay.sv\"";
+            files.emplace_back(cex / "replay.sv", result.testbench);
+          }
+          files.emplace_back(cex / "debug.sh",
+                             replayDebugScript(sources, true));
+        }
+
+        const auto number = [](size_t value) { return std::to_string(value); };
+        const char* status =
+            result.status == SequentialEquivalenceStatus::Equivalent
+                ? "equivalent"
+            : result.status == SequentialEquivalenceStatus::PartiallyProved
+                ? "partially_proved"
+            : different ? "different"
+            : result.status == SequentialEquivalenceStatus::Inconclusive
+                ? "inconclusive"
+            : result.status == SequentialEquivalenceStatus::Exported
+                ? "exported"
+                : "unsupported";
+        std::string report =
+            "{\n  \"format\": \"kepler-formal-results\",\n  \"version\": 1,\n"
+            "  \"tool\": {\"name\": \"kepler-formal\", \"version\": " +
+            jsonString(std::string(KEPLER_FORMAL::KEPLER_VERSION)) +
+            ", \"hash\": " +
+            jsonString(std::string(KEPLER_FORMAL::KEPLER_GIT_HASH)) +
+            "},\n  \"verification\": \"sec\",\n  \"engine\": " +
+            jsonString(secEngineName(secEngine)) + ",\n  \"encoding\": " +
+            jsonString(secEncodingName(secEncoding)) + ",\n  \"max_k\": " +
+            number(secMaxK) + ",\n  \"exit_code\": " +
+            number(static_cast<size_t>(exitCode)) + ",\n  \"status\": " +
+            jsonString(status);
+        if (different) {
+          report += ",\n  \"cycle\": " + number(result.bound);
+        } else if (proved) {
+          report += ",\n  \"k\": " + number(result.bound);
+        }
+        if (!different && !result.reason.empty()) {
+          report += ",\n  \"reason\": " + jsonString(result.reason);
+        }
+        report +=
+            ",\n  \"outputs\": {\"total\": " + number(result.totalOutputs) +
+            ", \"checked\": " + number(result.coveredOutputs) +
+            ", \"proved\": " +
+            number(result.proofProgress.has_value()
+                       ? result.proofProgress->provenOutputs
+                       : proved ? result.coveredOutputs : 0) +
+            ", \"skipped\": " + number(result.skippedObservedOutputs.size()) +
+            "}";
+        if (different && result.witness.has_value()) {
+          report += ",\n  \"mismatches\": [";
+          for (const auto& mismatch : result.witness->outputMismatches) {
+            report += std::string(report.back() == '[' ? "\n" : ",\n") +
+                      "    {\"output\": " + jsonString(mismatch.signal) +
+                      ", \"design1\": " + (mismatch.design0Value ? "1" : "0") +
+                      ", \"design2\": " + (mismatch.design1Value ? "1" : "0") +
+                      "}";
+          }
+          report += report.back() == '[' ? "]" : "\n  ]";
+        }
+        if (traced || (different && exportSchematicTrace)) {
+          report += ",\n  \"directory\": \"cex\"";
+        }
+        files.emplace_back(folder / "results.json", report + "\n}\n");
+
+        std::error_code ignored;
+        std::filesystem::create_directories(traced ? cex : folder, ignored);
+        for (const auto& [path, text] : files) {
+          if (!writeFile(path, text)) {
+            const std::string message =
+                "Cannot write the file " + path.string();
+            if (!outputDirectoryExplicit) {
+              // Like the log, the folder nobody asked for is not worth the
+              // verdict of the run.
+              SPDLOG_WARN("{}", message);
+              return exitCode;
+            }
+            SPDLOG_CRITICAL("{}", message);
+            if (runResult != nullptr) {
+              runResult->status = KEPLER_FORMAL::RunStatus::Error;
+              runResult->reason = message;
+            }
+            return EXIT_FAILURE;
+          }
+        }
+        if (traced) {
+          std::filesystem::permissions(
+              cex / "debug.sh",
+              std::filesystem::perms::owner_exec |
+                  std::filesystem::perms::group_exec |
+                  std::filesystem::perms::others_exec,
+              std::filesystem::perm_options::add, ignored);
+          SPDLOG_INFO("Waveform: {}", (cex / "trace.vcd").string());
+          SPDLOG_INFO("Debug: {}", (cex / "debug.sh").string());
+        } else if (different) {
+          // LCOV_EXCL_START
+          SPDLOG_INFO(
+              "No waveform: the counterexample could not be replayed on the "
+              "two designs.");
+          // LCOV_EXCL_STOP
+        }
+        return exitCode;
+      };
+
   // --------------------------------------------------------------------------
   // 2. Load two netlists via Cap’n Proto (or via VRL constructor)
   // --------------------------------------------------------------------------
@@ -3221,9 +3482,9 @@ static int KeplerFormalMainImpl(
           try {
             // LCOV_EXCL_START
             SNLSVConstructor::ConstructOptions constructOptions;
-            constructOptions.keepASTLink = !cexReportPath.empty();
+            constructOptions.keepASTLink = counterexampleFiles;
             constructor.construct(svInputPaths, constructOptions);
-            if (!cexReportPath.empty()) {
+            if (counterexampleFiles) {
               KEPLER_FORMAL::captureCExSystemVerilogInputs(
                   cexElaboration[designIndex], designLibrary, temporaryFiles);
             }
@@ -3504,6 +3765,7 @@ static int KeplerFormalMainImpl(
               secResetSpec,
               btor2ExportConfig.options());
           strategy.setInternalRelationOptions(internalRelationOptions);
+          strategy.setWaveform(true);
           return emitSecResult(
               strategy.runExtractedModels(model0, model0, secMaxK));
               // LCOV_EXCL_STOP
@@ -3533,6 +3795,7 @@ static int KeplerFormalMainImpl(
             secResetSpec,
             btor2ExportConfig.options());
         strategy.setInternalRelationOptions(internalRelationOptions);
+        strategy.setWaveform(true);
         return emitSecResult(
             strategy.runExtractedModels(model0, model1, secMaxK));
       // LCOV_EXCL_START
@@ -3606,9 +3869,9 @@ static int KeplerFormalMainImpl(
         try {
           // LCOV_EXCL_START
           SNLSVConstructor::ConstructOptions constructOptions;
-          constructOptions.keepASTLink = !cexReportPath.empty();
+          constructOptions.keepASTLink = counterexampleFiles;
           constructor.construct(svInputPaths, constructOptions);
-          if (!cexReportPath.empty()) {
+          if (counterexampleFiles) {
             KEPLER_FORMAL::captureCExSystemVerilogInputs(
                 cexElaboration[0], designLibrary, temporaryFiles);
           }
@@ -3756,9 +4019,9 @@ static int KeplerFormalMainImpl(
         try {
           // LCOV_EXCL_START
           SNLSVConstructor::ConstructOptions constructOptions;
-          constructOptions.keepASTLink = !cexReportPath.empty();
+          constructOptions.keepASTLink = counterexampleFiles;
           constructor.construct(svInputPaths, constructOptions);
-          if (!cexReportPath.empty()) {
+          if (counterexampleFiles) {
             KEPLER_FORMAL::captureCExSystemVerilogInputs(
                 cexElaboration[1], designLibrary, temporaryFiles);
           }
@@ -3858,17 +4121,19 @@ static int KeplerFormalMainImpl(
           secResetSpec,
           btor2ExportConfig.options());
       strategy.setInternalRelationOptions(internalRelationOptions);
+      strategy.setWaveform(true);
       strategy.setBoundaryPairs(boundaryPairs);
-      strategy.setCompleteCounterexample(!cexReportPath.empty());
+      strategy.setCompleteCounterexample(counterexampleFiles);
       const auto result = strategy.run(secMaxK);
-      if (!cexReportPath.empty() &&
+      if (counterexampleFiles &&
           result.status ==
               KEPLER_FORMAL::SEC::SequentialEquivalenceStatus::Different) {
         if (!result.witness)
           throw std::runtime_error(
               "SEC found a difference without a concrete report witness");
-        KEPLER_FORMAL::writeCExReport(cexOptions(), *result.witness, top0,
-                                      top1);
+        writeCounterexampleFiles(*result.witness, top0, top1,
+                                 std::filesystem::path(outputDirectory) /
+                                     "cex");
       }
       return emitSecResult(result);
       // LCOV_EXCL_STOP
@@ -3969,10 +4234,10 @@ static int KeplerFormalMainImpl(
         const std::string outPath = dumpPoCnfPath.empty() ? "po_cnfs" : dumpPoCnfPath;
         MiterS.setPoCnfDump(true, outPath);
       }
-      MiterS.setCollectCounterexample(!cexReportPath.empty());
+      MiterS.setCollectCounterexample(counterexampleFiles);
       MiterS.init();
       const bool equivalent = MiterS.run(compactMode);
-      if (!equivalent && !cexReportPath.empty()) {
+      if (!equivalent && counterexampleFiles) {
         const auto& found = MiterS.getCounterexample();
         if (!found)
           throw std::runtime_error(
@@ -3984,7 +4249,9 @@ static int KeplerFormalMainImpl(
         for (const auto& mismatch : found->mismatches)
           witness.outputMismatches.push_back(
               {mismatch.signal, mismatch.reference, mismatch.candidate});
-        KEPLER_FORMAL::writeCExReport(cexOptions(), witness, top0, top1);
+        // LEC has no run folder: its schematic trace goes to the current
+        // folder, like its log.
+        writeCounterexampleFiles(witness, top0, top1, {});
       }
 
       if (runResult != nullptr) {
@@ -4034,6 +4301,83 @@ static bool isPropertyVerificationRequest(int argc, char** argv) {
   return false;
 }
 
+// The script written next to a trace: it replays the trace on the sources
+// with a simulator and opens a waveform viewer. The two are separate
+// programs, started only when the user runs the script. `files` are the
+// arguments that name the testbench and the sources to the simulator. The
+// two designs of a comparison are replayed together.
+static std::string replayDebugScript(const std::string& files, bool pair) {
+  const std::string top =
+      pair ? "kepler_formal_replay_pair" : "kepler_formal_replay";
+  return std::string("#!/bin/sh\n# Written by kepler-formal next to ") +
+         (pair ? "the counterexample of a comparison.\n"
+               : "the trace of a failed property.\n") +
+         "#\n"
+         "# Replays the trace on " +
+         (pair ? "the two designs" : "the design") +
+         " with Verilator (replay.sv) and "
+         "opens the\n"
+         "# waveform of " +
+         (pair ? "both designs" : "the whole design") +
+         ", replay.vcd. Without Verilator, or "
+         "when the\n"
+         "# simulation does not follow the trace, it opens trace.vcd, the "
+         "waveform\n"
+         "# kepler-formal wrote itself.\n"
+         "#\n"
+         "# The viewer is the command in KEPLER_FORMAL_WAVEFORM_VIEWER, or "
+         "else surfer\n"
+         "# or gtkwave, whichever is installed.\n"
+         "here=$(cd \"$(dirname \"$0\")\" && pwd) || exit 1\n"
+         "wave=\"$here/trace.vcd\"\n"
+         "if [ ! -f \"$here/replay.sv\" ]; then\n"
+         "  echo \"No testbench was written for this trace: showing "
+         "trace.vcd.\"\n"
+         "elif ! command -v verilator > /dev/null 2>&1; then\n"
+         "  echo \"Verilator was not found: showing trace.vcd.\"\n"
+         "else\n"
+         "  build() {\n"
+         "    (cd " +
+         shellQuoted(std::filesystem::current_path().string()) +
+         " &&\n"
+         "       verilator --binary --trace --trace-max-array 4096 "
+         "--trace-max-width 4096 \\\n"
+         "         -Wno-fatal \"$@\" --top-module " +
+         top +
+         " \\\n"
+         "         -Mdir \"$here/replay_obj\"" +
+         files +
+         ")\n"
+         "  }\n"
+         "  # The simulator checks the assertions too when it can read all "
+         "of them;\n"
+         "  # otherwise it leaves them out.\n"
+         "  { build || build --bbox-unsup --no-assert; } > "
+         "\"$here/replay.log\" 2>&1 &&\n"
+         "    (cd \"$here\" && ./replay_obj/V" +
+         top +
+         " "
+         "+verilator+error+limit+1000000) \\\n"
+         "      >> \"$here/replay.log\" 2>&1\n"
+         "  if grep -q '^kepler-formal replay: the simulation follows the "
+         "trace' \"$here/replay.log\"; then\n"
+         "    wave=\"$here/replay.vcd\"\n"
+         "  else\n"
+         "    echo \"The simulation did not follow the trace (see "
+         "$here/replay.log): showing trace.vcd.\"\n"
+         "  fi\n"
+         "fi\n"
+         "if [ -n \"$KEPLER_FORMAL_WAVEFORM_VIEWER\" ]; then\n"
+         "  exec $KEPLER_FORMAL_WAVEFORM_VIEWER \"$wave\"\n"
+         "fi\n"
+         "for viewer in surfer gtkwave; do\n"
+         "  if command -v \"$viewer\" > /dev/null 2>&1; then\n"
+         "    exec \"$viewer\" \"$wave\"\n"
+         "  fi\n"
+         "done\n"
+         "echo \"Waveform: $wave\"\n";
+}
+
 static int runPropertyVerification(int argc, char** argv,
                                    KEPLER_FORMAL::RunResult& runResult) {
   using KEPLER_FORMAL::RunStatus;
@@ -4045,7 +4389,7 @@ static int runPropertyVerification(int argc, char** argv,
   runResult.inputFormat = "SYSTEMVERILOG";
   configureMainLogger("info", false, "");
   // The SystemVerilog frontend installs its own logger while it runs.
-  const auto mainLogger = spdlog::default_logger();
+  auto mainLogger = spdlog::default_logger();
   const auto fail = [&](const std::string& message) {
     spdlog::set_default_logger(mainLogger);
     SPDLOG_CRITICAL("{}", message);
@@ -4061,6 +4405,8 @@ static int runPropertyVerification(int argc, char** argv,
   bool resetExplicit = false;
   std::optional<std::string> topName;
   std::vector<std::filesystem::path> sources;
+  std::filesystem::path outputDirectory = "kepler_formal_results";
+  std::filesystem::path waveformDirectory;
   for (int i = 1; i < argc; ++i) {
     const std::string arg(argv[i]);
     const auto value = [&](std::string& out) {
@@ -4118,6 +4464,20 @@ static int runPropertyVerification(int argc, char** argv,
       resetExplicit = true;
       continue;
     }
+    if (arg == "--output-dir") {
+      if (!value(token) || token.empty()) {
+        return fail("--output-dir requires a directory");
+      }
+      outputDirectory = token;
+      continue;
+    }
+    if (arg == "--cex-vcd-dir") {
+      if (!value(token) || token.empty()) {
+        return fail("--cex-vcd-dir requires a directory");
+      }
+      waveformDirectory = token;
+      continue;
+    }
     if (arg == "-f") {
       if (!value(token)) {
         return fail("-f requires a file list");
@@ -4140,6 +4500,29 @@ static int runPropertyVerification(int argc, char** argv,
       return fail("Invalid reset specification: " + error);
     }
   }
+  if (!waveformDirectory.empty()) {
+    std::error_code error;
+    std::filesystem::create_directories(waveformDirectory, error);
+    if (!std::filesystem::is_directory(waveformDirectory, error)) {
+      return fail("Cannot create the waveform directory " +
+                  waveformDirectory.string());
+    }
+  }
+  {
+    std::error_code error;
+    std::filesystem::create_directories(outputDirectory, error);
+    if (!std::filesystem::is_directory(outputDirectory, error)) {
+      return fail("Cannot create the output directory " +
+                  outputDirectory.string());
+    }
+  }
+  // From here on the log is also written in the output directory. The file
+  // is closed when the run ends.
+  configureMainLogger("info", true, (outputDirectory / "run.log").string());
+  mainLogger = spdlog::default_logger();
+  struct LogFileGuard {
+    ~LogFileGuard() { configureMainLogger("info", false, ""); }
+  } logFileGuard;
 
   SPDLOG_INFO("KEPLER FORMAL: Run.");
   SPDLOG_INFO("Input format: SYSTEMVERILOG");
@@ -4167,6 +4550,7 @@ static int runPropertyVerification(int argc, char** argv,
   } cleanupGuard{cleanupNajaState};
 
   KEPLER_FORMAL::SEC::PropertyCheckResult result;
+  std::string checkedTop;
   try {
     NLUniverse::create();
     auto* db = NLDB::create(NLUniverse::get());
@@ -4191,10 +4575,12 @@ static int runPropertyVerification(int argc, char** argv,
     }
     db->setTopDesign(top);
     SPDLOG_INFO("Found top design: {}", top->getString());
+    checkedTop = top->getName().getString();
 
     KEPLER_FORMAL::SEC::PropertyCheckStrategy strategy(
         top, KEPLER_FORMAL::SEC::makeSvaPropertyTranslator(),
         KEPLER_FORMAL::Config::getSolverType(), engine, resetSpec);
+    strategy.setWaveforms(true);
     result = strategy.run(maxK);
   } catch (const std::exception& e) {
     return fail(std::string("Property verification failed: ") + e.what());
@@ -4215,7 +4601,25 @@ static int runPropertyVerification(int argc, char** argv,
     return runResult.exitCode;
   }
 
+  const auto json = jsonString;
+  const auto write = writeFile;
+  std::string sourceArguments = " \"$here/replay.sv\"";
+  for (const auto& source : sources) {
+    sourceArguments += " " + shellQuoted(source.string());
+  }
+  const std::string debugScript = replayDebugScript(sourceArguments, false);
+  std::string entries;
+  // The folder of a property never takes the name of a file of the run.
+  std::unordered_set<std::string> waveformNames = {"run.log", "results.json"};
   for (const auto& property : result.properties) {
+    std::string entry =
+        std::string("    {\"name\": ") + json(property.name) + ", \"kind\": " +
+        json(KEPLER_FORMAL::SEC::propertyKindName(property.kind)) +
+        ", \"status\": " +
+        json(KEPLER_FORMAL::SEC::propertyStatusName(property.status));
+    if (!property.source.empty()) {
+      entry += ", \"source\": " + json(property.source);
+    }
     std::string line = std::string("Property ") + property.name + " [" +
                        KEPLER_FORMAL::SEC::propertyKindName(property.kind) + "]";
     if (!property.source.empty()) {
@@ -4227,10 +4631,12 @@ static int runPropertyVerification(int argc, char** argv,
       case PropertyStatus::Proved:
       case PropertyStatus::Unreachable:
         line += " (k = " + std::to_string(property.bound) + ")";
+        entry += ", \"k\": " + std::to_string(property.bound);
         break;
       case PropertyStatus::Failed:
       case PropertyStatus::Covered:
         line += " at cycle " + std::to_string(property.bound);
+        entry += ", \"cycle\": " + std::to_string(property.bound);
         break;
       default:
         break;
@@ -4240,7 +4646,64 @@ static int runPropertyVerification(int argc, char** argv,
                property.status == PropertyStatus::Covered)
                   ? "\n" + property.detail
                   : ": " + property.detail;
+      if (property.status != PropertyStatus::Failed &&
+          property.status != PropertyStatus::Covered) {
+        entry += ", \"reason\": " + json(property.detail);
+      }
     }
+    if (!property.waveform.empty()) {
+      // One folder per failed property, named after it. Names that differ
+      // only by a replaced character or by case still get a folder each.
+      std::string fileName;
+      for (const char character : property.name) {
+        const bool plain =
+            std::isalnum(static_cast<unsigned char>(character)) != 0 ||
+            character == '_' || character == '-' || character == '.';
+        fileName += plain ? character : character == '/' ? '.' : '_';
+      }
+      const auto folded = [](std::string text) {
+        std::transform(text.begin(), text.end(), text.begin(),
+                       [](unsigned char character) {
+                         return static_cast<char>(std::tolower(character));
+                       });
+        return text;
+      };
+      while (!waveformNames.insert(folded(fileName)).second) {
+        fileName += "_";
+      }
+      // The folder holds the waveform, a testbench that replays it on the
+      // source and a script that runs the two.
+      const auto folder = outputDirectory / fileName;
+      std::error_code ignored;
+      std::filesystem::create_directories(folder, ignored);
+      const std::pair<const char*, const std::string*> files[] = {
+          {"trace.vcd", &property.waveform},
+          {"replay.sv", &property.testbench},
+          {"debug.sh", &debugScript}};
+      for (const auto& [name, text] : files) {
+        if (!text->empty() && !write(folder / name, *text)) {
+          return fail("Cannot write the file " + (folder / name).string());
+        }
+      }
+      std::filesystem::permissions(
+          folder / "debug.sh",
+          std::filesystem::perms::owner_exec |
+              std::filesystem::perms::group_exec |
+              std::filesystem::perms::others_exec,
+          std::filesystem::perm_options::add, ignored);
+      auto path = folder / "trace.vcd";
+      if (!waveformDirectory.empty()) {
+        // A copy next to the waveforms of the other properties.
+        path = waveformDirectory / (fileName + ".vcd");
+        if (!write(path, property.waveform)) {
+          return fail("Cannot write the waveform file " + path.string());
+        }
+      }
+      line += "\nWaveform: " + path.string() +
+              "\nDebug: " + (folder / "debug.sh").string();
+      entry += ", \"directory\": " + json(fileName);
+    }
+    entries += (entries.empty() ? "" : ",\n") + entry + "}";
     SPDLOG_INFO("{}", line);
   }
 
@@ -4286,6 +4749,27 @@ static int runPropertyVerification(int argc, char** argv,
   } else {
     runResult.status = RunStatus::Equivalent;
     runResult.exitCode = EXIT_SUCCESS;
+  }
+  // The verdict of every property, for a program to read.
+  const auto number = [](size_t value) { return std::to_string(value); };
+  const std::string report =
+      "{\n  \"format\": \"kepler-formal-results\",\n  \"version\": 1,\n"
+      "  \"tool\": {\"name\": \"kepler-formal\", \"version\": " +
+      json(std::string(KEPLER_FORMAL::KEPLER_VERSION)) + ", \"hash\": " +
+      json(std::string(KEPLER_FORMAL::KEPLER_GIT_HASH)) +
+      "},\n  \"verification\": \"fpv\",\n  \"top\": " + json(checkedTop) +
+      ",\n  \"engine\": " + json(std::string(secEngineName(engine))) +
+      ",\n  \"max_k\": " + number(maxK) + ",\n  \"exit_code\": " +
+      number(static_cast<size_t>(runResult.exitCode)) +
+      ",\n  \"summary\": {\"proved\": " + number(proved) +
+      ", \"failed\": " + number(failed) + ", \"covered\": " +
+      number(covered) + ", \"unreachable\": " + number(unreachable) +
+      ", \"assumed\": " + number(assumed) + ", \"inconclusive\": " +
+      number(inconclusive) + ", \"unsupported\": " + number(unsupported) +
+      "},\n  \"properties\": [\n" + entries + "\n  ]\n}\n";
+  if (const auto path = outputDirectory / "results.json";
+      !write(path, report)) {
+    return fail("Cannot write the file " + path.string());
   }
   return runResult.exitCode;
 }

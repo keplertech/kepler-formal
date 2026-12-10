@@ -45,6 +45,16 @@ contains:
   full checked-output cone after finding a difference, so the trace and all
   listed values belong to one SAT assignment. Outputs excluded from SEC
   coverage are outside this report.
+
+## Schematic trace
+
+The report holds no schematic items. `--export-schematic-trace true` (YAML
+`export_schematic_trace: true`) writes them in a file of their own, the
+schematic trace: the report above with two more fields. SEC writes it as
+`cex/schematic_trace.json` in the [folder of the run](sec-flags-spec.md#files-of-a-run),
+LEC as `schematic_trace.json` in the current directory. It needs no
+`--cex-report`.
+
 - `items`: candidate diagnosis items; `reference_items`: reference diagnosis items.
   Each carries an `id_path` of instance IDs, matching `path` names (`""` at an
   anonymous level), `term_id`, `terminal`, and `bit`. Differing outputs have
@@ -60,17 +70,17 @@ IDs. IDs alone are not portable across different elaborations. A `term_id` ident
 the model reached by `id_path`; `bit` selects a bus bit. A top-level pin has an
 empty `id_path` and `path`.
 
-The `items` array follows naja-schematic's diagnosis format. A report can be
-passed as `--diagnosis counterexample.json` when opening the recorded candidate,
-or to `naja_schematic.diagnosis_response(report)` in Python. To inspect the
-reference, use `reference_items` with the reference elaboration.
+The `items` array follows naja-schematic's diagnosis format. A schematic trace
+can be passed as `--diagnosis schematic_trace.json` when opening the recorded
+candidate, or to `naja_schematic.diagnosis_response(report)` in Python. To
+inspect the reference, use `reference_items` with the reference elaboration.
 
-Report generation retains the elaborated designs, so a requested `--compact`
-run logs that it is retaining them. Scoped verification and scope cleaning are
-rejected with `--cex-report`, since their transformed object IDs would not
-identify the recorded whole design.
+Both files retain the elaborated designs, so a requested `--compact` run logs
+that it is retaining them. Scoped verification and scope cleaning are rejected
+with `--cex-report` and with `--export-schematic-trace`, since their
+transformed object IDs would not identify the recorded whole design.
 
 The C4004 regression `regress/c4004_rtl/rtl_01_vs_03_bug_step8.yaml` enables a
-report in `regress-output/`; the normal regression runner supplies SEC mode and
+report and a schematic trace in `regress-output/`; the normal regression runner supplies SEC mode and
 its engine settings. With `engine=pdr sec-encoding=dual_rail_steady max-k=16`,
 the counterexample first differs at cycle 8.

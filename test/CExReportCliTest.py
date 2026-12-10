@@ -20,6 +20,7 @@ class CExReportCliTest(unittest.TestCase):
         self.reference = self.folder / "reference.v"
         self.candidate = self.folder / "candidate.v"
         self.report = self.folder / "report.json"
+        self.run_folder = self.folder / "kepler_formal_results"
 
     def run_cli(self, *args, expected=3):
         run = subprocess.run([BINARY, *map(str, args)], cwd=self.folder,
@@ -32,14 +33,18 @@ class CExReportCliTest(unittest.TestCase):
         self.reference.write_text(reference)
         self.candidate.write_text(candidate)
 
-    def read_report(self):
-        report = json.loads(self.report.read_text())
+    def read_report(self, schematic=None):
+        """Checks a report, or the schematic trace: the report with the items."""
+        report = json.loads((schematic or self.report).read_text())
         self.assertEqual(report["format"], "kepler-formal-cex")
         self.assertEqual(report["version"], 1)
         self.assertEqual(report["verdict"], "different")
         self.assertEqual([d["role"] for d in report["designs"]],
                          ["reference", "candidate"])
         for key in ("items", "reference_items"):
+            if not schematic:
+                self.assertNotIn(key, report)
+                continue
             self.assertTrue(report[key])
             for item in report[key]:
                 self.assertEqual(len(item["id_path"]), len(item["path"]))
@@ -139,14 +144,58 @@ class CExReportCliTest(unittest.TestCase):
             prefix + "module top(input [1:0] a, output [1:0] y); ram u_ram(.DIN(~a),.DOUT(y)); endmodule\n")
         self.run_cli("-sv", "-v", "sec", "--design1", self.reference,
                      "--design2", self.candidate, "--set-as-boundary", "u_ram", "u_ram",
-                     "--cex-report", self.report)
-        report = self.read_report()
+                     "--export-schematic-trace", "true")
+        report = self.read_report(self.run_folder / "cex" / "schematic_trace.json")
         errors = [i for i in report["items"] if i["severity"] == "error"]
         self.assertTrue(errors)
         for item in errors:
             self.assertEqual(item["path"], ["u_ram"])
             self.assertEqual(item["terminal"], "DIN")
             self.assertIn(item["bit"], (0, 1))
+
+    def test_schematic_trace_only_with_its_switch(self):
+        self.write_pair("module top(input a, output y); assign y=a; endmodule\n",
+                        "module top(input a, output y); assign y=~a; endmodule\n")
+        sec = ("-sv", "-v", "sec", "--design1", self.reference, "--design2", self.candidate)
+        schematic = self.run_folder / "cex" / "schematic_trace.json"
+        self.run_cli(*sec, "--cex-report", self.report)
+        self.read_report()
+        self.assertFalse(schematic.exists())
+        # SEC: next to the waveform of the counterexample, with or without a report.
+        self.run_cli(*sec, "--cex-report", self.report, "--export-schematic-trace", "true")
+        self.read_report()
+        self.read_report(schematic)
+        results = json.loads((self.run_folder / "results.json").read_text())
+        self.assertEqual((results["verification"], results["status"], results["directory"]),
+                         ("sec", "different", "cex"))
+        schematic.unlink()
+        config = self.folder / "run.yaml"
+        config.write_text(f"format: systemverilog\nverification: sec\noutput_dir: out\n"
+                          f"export_schematic_trace: true\n"
+                          f"input_paths: [{self.reference}, {self.candidate}]\n")
+        self.run_cli("--config", config)
+        self.read_report(self.folder / "out" / "cex" / "schematic_trace.json")
+        self.assertTrue((self.folder / "out" / "cex" / "trace.vcd").is_file())
+        # LEC has no run folder: the file goes to the current folder.
+        self.write_pair("module top(input a, output y); assign y=1'b1; endmodule\n",
+                        "module top(input a, output y); assign y=1'b0; endmodule\n")
+        lec = ("-verilog", "--design1", self.reference, "--design2", self.candidate)
+        self.run_cli(*lec, "--export-schematic-trace", "true", expected=0)
+        self.assertEqual(self.read_report(self.folder / "schematic_trace.json")["engine"], "lec")
+        # An equivalent run writes none, and a run on scopes cannot write one.
+        (self.folder / "schematic_trace.json").unlink()
+        self.candidate.write_text(self.reference.read_text())
+        self.run_cli(*lec, "--export-schematic-trace", "true", expected=0)
+        self.assertFalse((self.folder / "schematic_trace.json").exists())
+        for key, option in (("export_schematic_trace: true", "--export-schematic-trace"),
+                            (f"cex_report: {self.report}", "--cex-report")):
+            config.write_text(f"format: verilog\nuse_scopes: true\n{key}\n"
+                              f"input_paths: [{self.reference}, {self.candidate}]\n")
+            run = self.run_cli("--config", config, expected=1)
+            self.assertIn(option + " requires whole-design verification", run.stdout)
+        config.write_text("verification: sec\noutput_dir: []\n")
+        self.assertIn("output_dir must be a non-empty directory path",
+                      self.run_cli("--config", config, expected=1).stdout)
 
     def test_yaml_compact_and_no_file_on_equivalence(self):
         self.write_pair("module top(output y); assign y=1'b1; endmodule\n",

@@ -49,6 +49,12 @@ struct PropertyResult {
   size_t bound = 0;
   // Reason for an unsupported or inconclusive result, or the input trace.
   std::string detail;
+  // Counterexample of a failed assertion as the text of a VCD file. Filled on
+  // request only.
+  std::string waveform;
+  // With the waveform: a SystemVerilog testbench that replays the same trace
+  // on the source design.
+  std::string testbench;
 };
 
 struct PropertyCheckResult {
@@ -108,6 +114,9 @@ class PropertyCheckStrategy {
       SecEngine engine = SecEngine::Pdr,
       SecResetSpec resetSpec = {});
 
+  // Asks for the counterexample of every failed assertion as a waveform.
+  void setWaveforms(bool enabled) { waveforms_ = enabled; }
+
   PropertyCheckResult run(size_t maxK) const;
 
  private:
@@ -116,6 +125,7 @@ class PropertyCheckStrategy {
   KEPLER_FORMAL::Config::SolverType solverType_;
   SecEngine engine_;
   SecResetSpec resetSpec_;
+  bool waveforms_ = false;
 };
 
 }  // namespace KEPLER_FORMAL::SEC

@@ -28,6 +28,8 @@ kepler-formal -sv -v fpv \
 | `--sec-engine <engine>` | `pdr` | `pdr`, `k_induction` or `imc`. |
 | `--sec-reset-cycles <n>` | none | Number of cycles the reset ports are held active. |
 | `--sec-reset-port <name=0\|1>` | none | A reset input and its active value. Repeatable. |
+| `--output-dir <dir>` | `kepler_formal_results` | Folder that receives the files of the run. See [Files of a run](#files-of-a-run). |
+| `--cex-vcd-dir <dir>` | none | Also writes the waveform of every failed assertion into `<dir>`, as one flat set of files. See [Counterexample waveforms](#counterexample-waveforms). |
 
 The reset flags are the ones of SEC, with the same syntax. Other flags are not
 accepted with `-v fpv`, and the mode is not available yet from a YAML
@@ -147,6 +149,86 @@ listed.
 If an assumption is unsupported it is not applied. Proofs stay valid, since
 they then cover more behaviours; a `failed` or `covered` trace carries a note
 that it may break that assumption.
+
+### Files of a run
+
+Every run writes its files into one folder: `kepler_formal_results` in the
+current directory, or the folder `--output-dir <dir>` names. The folder is
+created when it is missing.
+
+```text
+kepler_formal_results/
+  run.log            the log of the run
+  results.json       the verdict of every property
+  u_core.a_next_bad/ one folder per failed assertion
+    trace.vcd        the counterexample as a waveform
+    replay.sv        a testbench that replays it on the source
+    debug.sh         a script that runs the testbench and opens the waveform
+```
+
+`results.json` gives, for every property, its name, kind, source line and
+status, the cycle of a failure or of a cover hit, the bound of a proof, the
+reason of an inconclusive or unsupported result, and the folder of a failed
+assertion. It also gives the exit code and the counts of the summary.
+
+The folder of a failed assertion is named after the property, with `.`
+between the levels of a hierarchical name. The result of the property ends
+with two lines that name what to open: `Waveform: <file>` and
+`Debug: <file>`. A proved property and a cover get no folder. A folder left
+by an earlier run is not removed.
+
+`debug.sh` takes no argument. It simulates the source with the testbench
+and opens the waveform of the whole design, every signal of every module:
+
+1. The testbench drives the inputs with the values of the trace, step by
+   step, and gives every register the value it has at the start of the
+   trace.
+2. The simulator runs the source of the design itself, and records every
+   signal. It checks the assertions of the source too, when it can read all
+   of them, and reports the ones that fail.
+3. Before the last clock edge the testbench compares every register with the
+   trace, and tells whether the simulation followed it.
+
+The simulator is [Verilator](https://verilator.org) and the viewer is the
+command in the environment variable `KEPLER_FORMAL_WAVEFORM_VIEWER`, or else
+`surfer` or `gtkwave`, whichever is installed. Both are separate programs
+that the script starts; kepler-formal contains neither and starts neither
+itself. When Verilator is not installed, cannot read the source, or does not
+follow the trace, the script says so and opens `trace.vcd` instead. The
+script names the source files as the run was given them, so it works as long
+as they stay in place.
+
+### Counterexample waveforms
+
+`trace.vcd` is the counterexample of a failed assertion as a waveform. With
+`--cex-vcd-dir <dir>`, a copy of every waveform also goes to `<dir>`, which
+is created when it is missing; the copy is named after the property, for
+example `u_core.a_next_bad.vcd`, and the result names it.
+
+The file is a value change dump (VCD), the text format of the Verilog standard
+that every waveform viewer reads. The tool writes it from its own model: it
+replays the trace step by step, from the initial values and with the input
+values of the trace, and records the value of each signal in each step. No
+simulator runs. A file is written only when the replay ends in the reported
+failure.
+
+| In the file | Content |
+| --- | --- |
+| Clock | One period per step. It starts low and rises in the middle of the period. |
+| Inputs | The values of the trace. A reset port has the values of the reset sequence. |
+| Registers | Every register of the design, under the name of its signal and in the scope of its module. |
+| Signals of the property | The signals the property reads, registers or not. |
+| `failed` | In a scope named after the property: 1 in the step where the property fails. |
+| `loop` | Next to `failed`, for a liveness failure only: 1 in the steps that go on forever. |
+
+Bits of one signal are shown as a vector. A memory is shown word by word, in
+a scope named after it. Every signal changes at a rising clock edge, and an
+edge samples the values shown before it. Steps are 10 ns long and the first
+rising edge is at 5 ns, so with two reset cycles, cycle 4 is sampled at
+65 ns. The header of the file gives the time of the failing edge.
+
+Combinational signals the property does not read are not in the file. A cover
+gets no file.
 
 | Exit code | Meaning |
 | --- | --- |
