@@ -41,8 +41,9 @@ Without reset flags, `imc` finds failures but leaves every other property
 ## Supported properties
 
 A property is supported when it is a safety property on one clock, or uses
-`s_eventually` as described below. Anything else is reported as `unsupported`
-with the reason; it is never dropped and never counted as proved.
+one of the liveness forms listed below. Anything else is reported as
+`unsupported` with the reason; it is never dropped and never counted as
+proved.
 
 Each form is explained, with the monitor it becomes, in
 [Property Forms](property-forms.md).
@@ -52,22 +53,26 @@ Each form is explained, with the monitor it becomes, in
 | Statements | `assert property`, `assume property` and `cover property` written as module items. The label is the property name; without a label the name is the kind and the line, for example `assert_line42`. Action blocks are ignored. |
 | Clock | `@(posedge clk)` on the design clock, written in the property or taken from `default clocking`. |
 | Disable | `disable iff (expr)` and `default disable iff`. |
-| Expressions | Packed signals of the module, constants and parameters; logical, bitwise and reduction operators; `==`, `!=`, `<`, `<=`, `>`, `>=`; `+`, `-`; shifts; `?:`; `inside`; concatenation and replication; bit selects, part selects with constant bounds and packed structure fields; `$past(x)`, `$past(x, n)`, `$rose`, `$fell`, `$stable`, `$changed`, `$onehot`, `$onehot0`, `$countones`, `$isunknown`, `$sampled`, `$signed`, `$unsigned`. Widths and signs follow the SystemVerilog rules. |
-| Sequences on the left of `\|->` or `\|=>` | Boolean, `##N`, `##[M:N]`, `##[M:$]`, `[*N]`, `[*M:N]`, `[*M:$]`, `[->N]`, `[->M:N]`, `or`. |
-| Sequences on the right | Boolean, `##N`, `[*N]`, and one final delay window `##[M:N] expr`. |
-| Properties | Boolean, `seq \|-> prop`, `seq \|=> prop`, `not seq`, `and`, `if`/`else`, `nexttime` and `s_nexttime`, also with `[N]`, `always`, `always [M:N]`, `always [M:$]`, `s_always [M:N]`, `eventually [M:N]` and `s_eventually [M:N]` on a Boolean, weak `until` and `until_with` on Boolean operands. Named `property` and `sequence` declarations with arguments. |
-| Liveness | `s_eventually expr` and `s_eventually [M:$] expr` on a Boolean, `s_until` and `s_until_with` on Boolean operands, alone or on the right of an implication, in an `assert`. In an `assume`, the forms `s_eventually expr` and `expr \|-> s_eventually expr`. |
+| Expressions | Packed signals of the module, constants and parameters; logical, bitwise and reduction operators; `==`, `!=`, `==?`, `!=?`, `<`, `<=`, `>`, `>=`; `+`, `-`, `*`, and `/` and `%` by a constant that is not zero; shifts; `?:`; `inside`, also with wildcard bits; concatenation and replication; bit selects, part selects with constant bounds or with a variable base that stays inside the vector, and packed structure fields; `$past(x)`, `$past(x, n)`, `$past(x, n, enable)`, `$rose`, `$fell`, `$stable`, `$changed`, `$onehot`, `$onehot0`, `$countones`, `$isunknown`, `$sampled`, `$signed`, `$unsigned`. Widths and signs follow the SystemVerilog rules. |
+| Sequences on the left of `\|->` or `\|=>` | Boolean, `##N`, `##[M:N]`, `##[M:$]`, `[*N]`, `[*M:N]`, `[*M:$]`, `[->N]`, `[->M:N]`, `[=N]`, `[=M:N]`, `or`, `throughout`. |
+| Sequences on the right | Boolean, `##N`, `[*N]`, and one final delay window `##[M:N] expr`, also inside `strong(...)` or `weak(...)`. |
+| Properties | Boolean, `seq \|-> prop`, `seq \|=> prop`, `not seq`, `and`, `or` with a Boolean on one side, `implies` with a Boolean on the left, `if`/`else`, `case`, `nexttime` and `s_nexttime`, also with `[N]`, `always`, `always [M:N]`, `always [M:$]`, `s_always [M:N]`, `eventually [M:N]` and `s_eventually [M:N]` on a Boolean or on a sequence of fixed length, weak `until` and `until_with` on Boolean operands. Named `property` and `sequence` declarations with arguments. |
+| Liveness | `s_eventually` and `s_eventually [M:$]` on a Boolean or on a sequence of fixed length, `strong(...)` of a sequence that ends in `##[M:$] expr`, `s_until` and `s_until_with` on Boolean operands, alone or on the right of an implication, in an `assert`. In an `assume`, the forms `s_eventually expr` and `expr \|-> s_eventually expr`. |
 | Covers | Sequences. |
 
-Not supported yet: the other liveness forms (`s_eventually` on a sequence,
-`strong` of a sequence, the strong `until` forms in an `assume`), negedge
-clocks, clocks with `iff`, more than one clock in a property, local
-variables, `intersect`, `within`, `throughout`, `first_match`, nonconsecutive
-repetition, a delay range that is not the last element of a consequent,
-`accept_on` and `reject_on`, covers of implications, and in expressions:
-multiplication, division, modulo and power of signals, part selects with a
-variable bound, an index that can fall outside its vector, and constants with
-unknown bits.
+Not supported yet: the other liveness forms (`s_eventually` on a sequence
+whose matches differ in length, a strong sequence or a strong `until` form in
+an `assume`), negedge clocks, clocks with `iff`, more than one clock in a
+property, local variables, `intersect`, `within`, `first_match`, `throughout`
+and the repetitions `[->N]` and `[=N]` on the right of an implication, the
+unbounded repetitions `[->M:$]` and `[=M:$]`, a delay range that is not the
+last element of a consequent, `or` and `implies` between two properties that
+are not Booleans, `iff` of properties, `accept_on` and `reject_on`, covers of
+implications, and in expressions: the power operator, a multiplication,
+division or modulo wider than 64 bits, a division or modulo by a signal or by
+zero, `$past` with its own clock, an index or a part select that can fall
+outside its vector, and constants with unknown bits outside a wildcard
+comparison.
 
 The frontend stops the whole run, with the source position, on a form it
 cannot keep: a concurrent assertion inside procedural code, `restrict
@@ -128,7 +133,7 @@ Input trace:
   cycle 4: go[0]=0, hold[0]=1
   cycle 5: go[0]=0, hold[0]=1
 Loop: cycle 5 repeats cycle 1, so cycles 1 to 4 go on forever.
-Property l_strong [assert] forms.sv:8: unsupported: `strong` is a liveness obligation, which is not supported yet
+Property l_vary [assert] forms.sv:8: unsupported: s_eventually is supported on a Boolean operand or a sequence of fixed length only
 ```
 
 | Status | Meaning |

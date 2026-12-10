@@ -72,9 +72,10 @@ struct PropertyTranslationRequest {
   const naja::NL::SNLInstance* instance = nullptr;
   // Value in the current step of every DATA bit of the instance, bit 0 first.
   std::vector<BoolExpr*> data;
-  // Value `bit` had in the previous step. Each call adds one history register
-  // that runs in every step, whatever the reset or disable condition.
-  std::function<BoolExpr*(BoolExpr* bit)> previous;
+  // Value `bit` had in the last earlier step where `enable` was 1. Each call
+  // adds one history register that runs in every step, whatever the reset or
+  // disable condition.
+  std::function<BoolExpr*(BoolExpr* bit, BoolExpr* enable)> previous;
 };
 
 // A captured property reduced to logic over its DATA bits.

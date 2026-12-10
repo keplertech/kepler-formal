@@ -101,14 +101,19 @@ look at earlier steps.
 | `!`, `&&`, `\|\|`, `->`, `<->` | One gate on the conditions. |
 | `~`, `&`, `\|`, `^`, `~^` and the reduction operators | One gate per bit, or one chain of gates over the bits. |
 | `==`, `!=` | One comparison per bit, then the AND of all. `===` and `!==` are the same, since values are two-valued. |
+| `==?`, `!=?` | The comparison of `==`, without the bits where the constant on the right is `x`, `z` or `?`. |
 | `<`, `<=`, `>`, `>=` | A comparator, built from the low bit up. It is signed when both operands are signed. |
 | `+`, `-`, unary `-` | A ripple-carry adder. A subtraction adds the inverted operand with a carry of 1. |
+| `*` | A shift-and-add multiplier: one adder for each bit of the right operand that is not a constant 0. Operands of up to 64 bits. |
+| `/`, `%` by a constant that is not zero | A divider: one comparison and one subtraction per bit, from the top bit down. Signed operands are divided as magnitudes: the quotient is cut toward zero and the remainder has the sign of the left operand. Operands of up to 64 bits. |
 | `<<`, `>>`, `<<<`, `>>>` | A constant amount only moves the bits. A variable amount takes one multiplexer stage per bit of the amount. `>>>` of a signed value fills with the sign bit. |
 | `?:` | One multiplexer per bit. |
-| `inside` | One equality per value and two comparisons per range, then the OR of all. |
+| `inside` | One equality per value and two comparisons per range, then the OR of all. A value with `x`, `z` or `?` bits is compared like `==?`. |
 | Concatenation, replication, constant bit and part selects, fields of a packed structure | A choice of bits: no logic. |
 | A select with a variable index | A multiplexer over the elements. Every value that the index can take must name an element. |
+| A part select with a variable base, `x[i +: W]` or `x[i -: W]` | A multiplexer over the positions that the base can take. Each of them must keep the select inside the vector. The positions are bounded from the bits of the base that are constant. |
 | `$past(x)`, `$past(x, n)` | The value of `x` one step earlier, or `n` steps earlier: `n` history registers per bit of `x`. |
+| `$past(x, n, e)` | The value of `x` in the `n`-th earlier step where `e` was 1. The same history registers: each one keeps its value in a step where `e` is 0. |
 | `$rose(x)`, `$fell(x)` | The low bit of `x` is 1 and was 0 one step earlier, or the reverse. One history register. |
 | `$stable(x)`, `$changed(x)` | Every bit of `x` has the value it had one step earlier, or not. One history register per bit. |
 | `$onehot(x)`, `$onehot0(x)` | Exactly one bit of `x` is 1, or at most one. |
@@ -130,11 +135,22 @@ register.
 | `$fell(run) \|-> $past(t) == 3'd4` | proved | 0 |
 | `(t == 3'd0 && !go) \|=> $stable(t)` | proved | 1 |
 | `run \|=> $changed(t)` | proved | 1 |
+| `(t * 2) == (t + t)` | proved | 0 |
+| `(t == 3'd4) \|-> (t / 3'd2 == 3'd2 && t % 3'd3 == 3'd1)` | proved | 0 |
+| `(t ==? 3'b1??) \|-> (t == 3'd4)` | proved | 0 |
+| `t inside {3'b0??, 3'd4}` | proved | 0 |
+| `(t == 3'd4) \|-> t[go +: 2] == {go, 1'b0}` | proved | 0 |
+| `run \|-> $past(t, 1, !run) == 3'd0` | proved | 0 |
+| `run \|-> $past(t) == 3'd0` | failed at cycle 2 | 0 |
 
 The third example has nine history registers: three steps back for each of the
 three bits of `t`. The fifth one needs the two reset steps. With the reset
 held for one step, it fails at cycle 0: `t` is arbitrary before the reset, and
 the history registers still hold that value in the first checked step.
+
+The last two differ by the gate. With `!run` as its gate, `$past` reads `t` in
+the last step before the run, where it is 0. Without a gate it reads the step
+before, which is inside the run from its second step on.
 
 ## Sequences on the left of an implication
 
@@ -153,6 +169,8 @@ are sequences, `M` and `N` are constants.
 | `b[*M:$]` | `b` is 1 in `M` consecutive steps or more. There is a match in each step from the `M`-th on. | `M` registers: `M - 1` as above, and one that stays at 1 while `b` stays at 1. |
 | `b[->N]` | The `N`-th step where `b` is 1. Before each of them, `b` may be 0 in any number of steps. | Two registers per occurrence. One waits while `b` is 0. One passes the match on by a step, to begin the wait for the next occurrence. |
 | `b[->M:N]` | The same, for each of the occurrences `M` to `N`. | The same registers, for `N` occurrences. The match is taken from the occurrences `M` to `N`. |
+| `b[=N]`, `b[=M:N]` | The match of `b[->N]` or `b[->M:N]`, and each step after it for as long as `b` stays at 0. | The registers of the goto form, and one more that keeps the match while `b` is 0. |
+| `b throughout s` | `s` matches, and `b` is 1 in every step of that match. | The detector of `s`, with no register added. Its `start` and every read of its registers go through an AND with `b`: an attempt is dropped in the first step where `b` is 0. |
 | `s1 or s2` | `s1` matches or `s2` matches. | Both detectors, with the same `start`. The match is the OR of the two. |
 
 | Assertion | Result | Registers |
@@ -167,8 +185,19 @@ are sequences, `M` and `N` are constants.
 | `launch ##1 (t[0])[->2] \|-> t == 3'd3` | proved | 5 |
 | `launch ##1 (t[0])[->1:2] \|-> t inside {3'd1, 3'd3}` | proved | 5 |
 | `(launch ##1 run) or (launch ##2 run) \|-> t <= 3'd2` | proved | 3 |
+| `launch ##1 (t[0])[=2] \|-> !(t inside {3'd1, 3'd2})` | proved | 6 |
+| `launch ##1 (t[0])[=2] \|-> t >= 3'd3` | failed at cycle 5 | 6 |
+| `(!go throughout (run[*4] ##1 1'b1)) \|=> !run` | proved | 5 |
+| `run[*4] ##1 1'b1 \|=> !run` | failed at cycle 6 | 5 |
 
-In the fourth and fifth rows, one of the registers is the one of `|=>`.
+In the fourth and fifth rows and in the last two, one of the registers is the
+one of `|=>`.
+
+The match of `(t[0])[=2]` begins where `t` is 3 and goes on while `t` is even:
+through the last step of the run and the idle steps after it, where `t` is 0.
+That is where `t >= 3'd3` fails. The last row fails because a `go` in the idle
+step after a run starts a new run. In the row above it, `throughout` keeps
+only the matches where `go` stays at 0.
 
 ## Sequences on the right of an implication
 
@@ -183,7 +212,8 @@ rules a match out. Below, an element `e` is a Boolean `b` or a repetition
 | `##N e` | `N` steps after the element before it, or after `start` for the first element, when `e` does not hold. | A chain of `N` registers follows the attempt. |
 | `b[*N]` | In the first of the `N` steps where `b` is 0. | `N - 1` registers follow the attempt. |
 | `##[M:N] b`, as the last element | At the deadline, `N` steps after the element before it, when `b` was 0 in every step of the window. | `N` registers carry the attempt to its deadline. `N - M` more record that `b` was 0 in the steps just before. |
-| `##[M:$] b`, as the last element | Never. A sequence on the right is weak, and no finite trace shows that `b` will not come. | Nothing. To require that `b` comes, use `s_eventually`. |
+| `##[M:$] b`, as the last element | Never. A sequence on the right is weak, and no finite trace shows that `b` will not come. | Nothing. To require that `b` comes, write the sequence in `strong(...)` or use `s_eventually`. |
+| `strong(s)`, `weak(s)` | Like `s`. A trace of the model never ends, so the strong form asks more only when `s` ends in `##[M:$] b`: then `b` must come. | The monitor of `s`. For that open window, the strong form adds an obligation (see [Liveness](#liveness)). |
 
 | Assertion | Result | Registers |
 | --- | --- | --- |
@@ -193,9 +223,11 @@ rules a match out. Below, an element `e` is a Boolean `b` or a repetition
 | `launch \|-> ##[4:6] !run` | proved | 8 |
 | `launch \|-> ##[1:4] !run` | failed at cycle 4 | 7 |
 | `launch \|-> ##[1:$] !go` | proved | 0 |
+| `launch \|-> strong(##1 run ##3 run ##1 !run)` | proved | 5 |
 
-The fifth one fails at its deadline, four steps after the launch. The last one
-is proved although `go` may stay at 1 for ever: it is weak.
+The fifth one fails at its deadline, four steps after the launch. The sixth
+one is proved although `go` may stay at 1 for ever: it is weak. The last one
+has the monitor of the first: every step of a bounded sequence exists.
 
 ## Property operators
 
@@ -209,7 +241,10 @@ Below, `p`, `p1` and `p2` are properties, `s` is a sequence, `b`, `b1` and
 | `s \|=> p` | Each time `s` matches, `p` holds from the next step. | One register delays the match of `s` by a step. |
 | `not s` | No attempt of the sequence `s` matches. | The match detector of `s`. A match is the failure. |
 | `p1 and p2` | Both hold. | Both monitors, with the same `start`. The failure is the OR of the two. |
+| `b or p`, `p or b` | `b` is 1 in the `start` step, or `p` holds. | `p` starts where `start` is 1 and `b` is 0. No register of its own. |
+| `b implies p` | `p` holds when `b` is 1 in the `start` step. | `p` starts where `start` is 1 and `b` is 1. |
 | `if (b) p1 else p2` | `p1` holds when `b` is 1 in the `start` step, `p2` when it is 0. The `else` part may be left out. | `p1` starts where `start` is 1 and `b` is 1, `p2` where `start` is 1 and `b` is 0. |
+| `case (e) v1: p1; v2, v3: p2; default: p3; endcase` | The property of the first item with a value equal to `e` holds. When no value is equal it is the `default` one, and nothing is asked if there is none. | A chain of `if` and `else`, in the order of the items. The values are compared as in a case statement: at the width of the widest expression, signed only when all of them are. An expression narrower than that must be a signal, a select, a concatenation, a function call or a number. |
 | `nexttime p` | `p` holds from the next step. | One register delays `start` by a step. |
 | `nexttime [N] p` | `p` holds from `N` steps later. | A chain of `N` registers. |
 | `s_nexttime p`, `s_nexttime [N] p` | The same as `nexttime`. The strong form adds that the later step exists, and a trace of the model never ends. | The registers of `nexttime`. |
@@ -220,6 +255,7 @@ Below, `p`, `p1` and `p2` are properties, `s` is a sequence, `b`, `b1` and
 | `b1 until b2` | `b1` is 1 in every step before the first step where `b2` is 1. `b2` need not come. | One register says that an attempt is waiting. A `start` sets it; it stays while `b1` is 1 and `b2` is 0. It fails where an attempt starts or waits, and both `b1` and `b2` are 0. |
 | `b1 until_with b2` | `b1` is 1 in every step up to the first step where `b2` is 1, that step included. | The same register. It fails where an attempt starts or waits, and `b1` is 0. |
 | `eventually [M:N] b`, `s_eventually [M:N] b` | `b` is 1 in one of the steps `M` to `N` after the `start` step. The two forms differ only on a trace that ends inside the range, and no trace ends. | The monitor of the delay window `##[M:N] b` on the right of an implication. It fails at the deadline, when `b` was 0 in every step of the window. |
+| `eventually [M:N] s`, `s_eventually [M:N] s`, for a sequence `s` whose matches all have one length | A match of `s` begins in one of the steps `M` to `N` after the `start` step. | The match detector of `s`, started in every step, then the monitor of the window above. A match is seen in the step where it ends, so the window is moved later by the length of `s`. |
 
 | Assertion | Result | Registers |
 | --- | --- | --- |
@@ -245,10 +281,20 @@ Below, `p`, `p1` and `p2` are properties, `s` is a sequence, `b`, `b1` and
 | `launch \|=> (t != 3'd4) until_with (t == 3'd4)` | failed at cycle 4 | 2 |
 | `launch \|-> eventually [1:5] !run` | proved | 9 |
 | `launch \|-> s_eventually [1:4] !run` | failed at cycle 4 | 7 |
+| `(t != 3'd4) or nexttime !run` | proved | 1 |
+| `!go or nexttime run` | failed at cycle 5 | 1 |
+| `launch implies nexttime run` | proved | 1 |
+| `case (t) 3'd0: go \|=> run; 3'd4: nexttime !run; default: nexttime run; endcase` | proved | 3 |
+| `launch \|-> s_eventually [1:4] (run ##1 !run)` | proved | 9 |
+| `launch \|-> eventually [1:3] (run ##1 !run)` | failed at cycle 4 | 7 |
 
 `always [1:5] run` fails five steps after the launch, where the run is over.
 `always [5:$] !run` fails at cycle 6: a new launch in cycle 5 starts a run.
 `s_eventually [1:4] !run` fails at its deadline, like the window `##[1:4] !run`.
+`!go or nexttime run` fails at cycle 5: a `go` in the last step of a run
+starts nothing. The sequence `run ##1 !run` begins in the last step of a run,
+four steps after the launch. That is one step too late for the range `[1:3]`,
+whose monitor fails in the step where a match begun at its end would end.
 
 A named `property` or `sequence` adds no logic. The frontend puts the body of
 the declaration in the place of its name, with the arguments filled in, and
@@ -282,6 +328,8 @@ and start none.
 | `s \|=> s_eventually b` | The same, with one register that delays the match by a step. |
 | `s_eventually [M:$] b` | The trigger is `start`, delayed by `M` registers: `b` must come `M` steps after the `start` step, or later. |
 | `b1 s_until b2`, `b1 s_until_with b2` | The monitor of the weak form checks `b1`. The obligation adds that `b2` comes: its trigger is `start` and its target is `b2`. |
+| `s_eventually s`, `s_eventually [M:$] s`, for a sequence `s` whose matches all have one length | The target is the match of `s`, detected with `start` at 1 in every step. The trigger is `start`, delayed by `M` and by the length of `s`: a match counts only if it began at the `start` step or later. |
+| `strong(s)`, when `s` ends in `##[M:$] b` | The monitor of the weak sequence checks the elements before the window. The obligation adds that `b` comes: its trigger is the attempt, delayed to the first step of the window, and its target is `b`. |
 
 An assertion with an obligation is checked in two parts:
 
@@ -318,12 +366,26 @@ The strong `until` forms and an unbounded range are checked the same way:
 The last two differ only in strength. The weak form is proved. The strong form
 fails with a loop where `go` stays at 0: the run never comes.
 
+So are a sequence under `s_eventually` and a strong sequence that ends in an
+open window:
+
+| Assertion | Result | Registers |
+| --- | --- | --- |
+| `launch \|-> s_eventually (run ##1 !run)` | proved | 2 |
+| `s_eventually (launch ##1 run)` | failed at cycle 2 | 2 |
+| `launch \|-> strong(##[1:$] !run)` | proved | 1 |
+| `launch \|-> strong(##[1:$] !go)` | failed at cycle 6 | 1 |
+
+The second one fails with a loop where `go` stays at 0. The last one is the
+strong form of `launch |-> ##[1:$] !go`, which is proved as a weak sequence:
+it fails with a loop where `go` stays at 1.
+
 An `assume` takes the two forms `s_eventually b` and
 `b1 |-> s_eventually b2`. Its obligation removes the infinite traces that
 leave it unmet. It is used for the second part above only: safety assertions
-and covers are checked without it. The strong `until` forms and a range
-`[M:$]` are not accepted in an `assume`: their obligation comes with monitor
-registers.
+and covers are checked without it. The strong `until` forms, a range `[M:$]`,
+a sequence under `s_eventually` and a strong sequence are not accepted in an
+`assume`: their obligation comes with monitor registers.
 
 The assumption `assume property (s_eventually go)` makes `go` come again and
 again:
@@ -344,6 +406,7 @@ never matches, and that is not a hit.
 | `launch ##1 run[*4] ##1 !run` | covered at cycle 5 | 5 |
 | `launch ##5 run` | unreachable | 5 |
 | `launch ##[1:$] launch` | covered at cycle 5 | 2 |
+| `!go throughout (run[*4])` | covered at cycle 4 | 3 |
 
 ## Other forms
 

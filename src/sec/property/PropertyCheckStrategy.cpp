@@ -712,12 +712,11 @@ PropertyCheckResult PropertyCheckStrategy::run(size_t maxK) const {
       }
     }
     // A past value starts free, like a register without initial value, and is
-    // sampled in every step: neither reset nor disable stops it.
-    request.previous = [&](BoolExpr* bit) {
+    // sampled in every enabled step: neither reset nor disable stops it.
+    request.previous = [&](BoolExpr* bit, BoolExpr* enable) {
       MonitorState state;
       state.key = propertyStateKey(syntheticStateCount);
       state.var = nextVar++;
-      state.next = bit;
       state.displayName = "__kepler_property_state_" +
                           std::to_string(syntheticStateCount) + "[0]";
       ++syntheticStateCount;
@@ -730,6 +729,8 @@ PropertyCheckResult PropertyCheckStrategy::run(size_t maxK) const {
       BoolExpr* value =
           orExpr(andExpr(started, BoolExpr::Var(state.var)),
                  andExpr(notExpr(started), BoolExpr::Var(input.var)));
+      // In a step that is not enabled the register keeps the value it shows.
+      state.next = orExpr(andExpr(enable, bit), andExpr(notExpr(enable), value));
       initialInputs.push_back(std::move(input));
       property.history.push_back(std::move(state));
       return value;

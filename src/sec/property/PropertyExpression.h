@@ -5,6 +5,7 @@
 
 #include <cstddef>
 #include <functional>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -66,9 +67,10 @@ struct CompiledProperty {
 // monitor bit per delay stage, so overlapping attempts share the bits. A
 // sequence on the right of an implication is supported when its failure is
 // decided without tracking alternatives: exact delays, plus a final bounded
-// delay window. Liveness comes from `s_eventually` and the strong `until`
-// forms on Booleans, returned as obligations. Everything else is reported
-// through unsupportedReason, never approximated.
+// delay window. Liveness comes from `s_eventually`, from the strong `until`
+// forms on Booleans and from a strong sequence that ends in an open delay
+// window, returned as obligations. Everything else is reported through
+// unsupportedReason, never approximated.
 class PropertyCompiler {
  public:
   using VarAllocator = std::function<size_t()>;
@@ -88,14 +90,18 @@ class PropertyCompiler {
   BoolExpr* leaf(const PropertyTerm& term) const;
   bool isBoolean(const PropertyTerm& term) const;
   BoolExpr* boolean(const PropertyTerm& term) const;
+  std::optional<size_t> fixedLength(const PropertyTerm& sequence) const;
 
+  BoolExpr* state(size_t var) const;
   BoolExpr* delayOne(BoolExpr* signal);
   BoolExpr* delayExact(BoolExpr* signal, size_t steps);
   BoolExpr* delayWindow(BoolExpr* signal, size_t low, size_t high, bool unbounded);
 
   BoolExpr* matchSequence(const PropertyTerm& sequence, BoolExpr* start);
   BoolExpr* failProperty(const PropertyTerm& property, BoolExpr* start);
-  BoolExpr* failSequence(const PropertyTerm& sequence, BoolExpr* start);
+  BoolExpr* failSequence(const PropertyTerm& sequence, BoolExpr* start,
+                         bool strong = false);
+  BoolExpr* failWindow(BoolExpr* start, size_t low, size_t high, BoolExpr* value);
 
   CompiledProperty finish(BoolExpr* signal);
 
@@ -103,6 +109,8 @@ class PropertyCompiler {
   VarAllocator allocateVar_;
   std::vector<PropertyMonitorBit> monitor_;
   std::vector<PropertyObligation> obligations_;
+  // What `throughout` requires in every step of the match being compiled.
+  BoolExpr* guard_ = BoolExpr::createTrue();
 };
 
 }  // namespace KEPLER_FORMAL::SEC

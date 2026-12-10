@@ -5,9 +5,11 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <map>
 #include <optional>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "NLDB0.h"
@@ -62,6 +64,8 @@ struct Unsupported {
 // logic or history.
 constexpr size_t kMaxWidth = 4096;
 constexpr int64_t kMaxPastTicks = 4096;
+// A multiplier or a divider grows with the square of its width.
+constexpr size_t kMaxArithmeticWidth = 64;
 
 BoolExpr* orReduce(const Bits& bits) {
   BoolExpr* result = constFalse();
@@ -142,6 +146,76 @@ BoolExpr* lessThan(const Bits& a, const Bits& b, bool isSigned) {
   return less;
 }
 
+// The low bits of a * b, by shift and add. They are the same for signed and
+// for unsigned operands of that width.
+Bits multiplyBits(const Bits& a, const Bits& b) {
+  Bits product(a.size(), constFalse());
+  for (size_t i = 0; i < b.size(); ++i) {
+    if (b[i] == constFalse()) {
+      continue;
+    }
+    Bits addend(a.size(), constFalse());
+    for (size_t j = 0; i + j < a.size(); ++j) {
+      addend[i + j] = andExpr(a[j], b[i]);
+    }
+    product = addBits(product, addend, constFalse());
+  }
+  return product;
+}
+
+// -bits when `negative`, bits otherwise.
+Bits negateIf(Bits bits, BoolExpr* negative) {
+  for (auto& bit : bits) {
+    bit = xorExpr(bit, negative);
+  }
+  return addBits(bits, Bits(bits.size(), constFalse()), negative);
+}
+
+// Quotient or remainder of a / b for a divisor that is not zero. The division
+// truncates toward zero and the remainder takes the sign of the dividend, as
+// SystemVerilog defines them.
+Bits divideBits(Bits a, Bits b, bool isSigned, bool remainder) {
+  BoolExpr* negativeA = isSigned ? a.back() : constFalse();
+  BoolExpr* negativeB = isSigned ? b.back() : constFalse();
+  a = negateIf(std::move(a), negativeA);
+  b = negateIf(std::move(b), negativeB);
+  const size_t width = a.size();
+  // One more bit holds the rest while the next bit of the dividend comes in.
+  const Bits divisor = resize(b, width + 1, false);
+  Bits quotient(width, constFalse());
+  Bits rest(width, constFalse());
+  for (size_t step = width; step-- > 0;) {
+    Bits shifted(width + 1);
+    shifted[0] = a[step];
+    std::copy(rest.begin(), rest.end(), shifted.begin() + 1);
+    quotient[step] = notExpr(lessThan(shifted, divisor, false));
+    const Bits reduced = addBits(shifted, invert(divisor), constTrue());
+    for (size_t i = 0; i < width; ++i) {
+      rest[i] = muxBit(quotient[step], reduced[i], shifted[i]);
+    }
+  }
+  return remainder ? negateIf(std::move(rest), negativeA)
+                   : negateIf(std::move(quotient), xorExpr(negativeA, negativeB));
+}
+
+// True when the value of `expr`, extended afterwards, is what evaluating it
+// at a greater width gives: no operator in it wraps at its own width.
+bool keepsValueWhenWidened(const Expression& expr) {
+  switch (expr.kind) {
+    case ExpressionKind::NamedValue:
+    case ExpressionKind::IntegerLiteral:
+    case ExpressionKind::ElementSelect:
+    case ExpressionKind::RangeSelect:
+    case ExpressionKind::MemberAccess:
+    case ExpressionKind::Concatenation:
+    case ExpressionKind::Replication:
+    case ExpressionKind::Call:
+      return true;
+    default:
+      return false;
+  }
+}
+
 Bits shiftBy(const Bits& value, size_t distance, bool left, BoolExpr* fill) {
   Bits shifted(value.size(), fill);
   for (size_t i = 0; i < value.size(); ++i) {
@@ -164,7 +238,7 @@ class ExpressionCompiler {
   ExpressionCompiler(const slang::ast::Scope& scope,
                      std::string bodyPrefix,
                      std::unordered_map<std::string, Bits> signals,
-                     const std::function<BoolExpr*(BoolExpr*)>& previous)
+                     const std::function<BoolExpr*(BoolExpr*, BoolExpr*)>& previous)
       : astContext_(scope, slang::ast::LookupLocation::max),
         bodyPrefix_(std::move(bodyPrefix)),
         signals_(std::move(signals)),
@@ -193,6 +267,14 @@ class ExpressionCompiler {
 
   // A Boolean operand is true when its value is not zero.
   BoolExpr* truth(const Expression& expr) { return orReduce(compile(expr)); }
+
+  // a == b with both operands brought to `width` bits, extended by their sign
+  // only when `isSigned`.
+  BoolExpr* equalAt(const Expression& a, const Expression& b, size_t width,
+                    bool isSigned) {
+    return equalBits(resize(compile(a), width, isSigned),
+                     resize(compile(b), width, isSigned));
+  }
 
  private:
   // The value of an expression that does not depend on any signal.
@@ -389,6 +471,18 @@ class ExpressionCompiler {
         return shift(expr, false,
                      expr.type->isSigned() ? value.back() : constFalse());
       }
+      case BinaryOperator::WildcardEquality:
+      case BinaryOperator::WildcardInequality:
+        // An unknown bit of a constant right side matches anything. Without
+        // one the comparison is the plain one below.
+        if (const auto pattern = constant(expr.right());
+            pattern && pattern->hasUnknown()) {
+          BoolExpr* matched = matchesPattern(compile(expr.left()), *pattern);
+          return bit(expr.op == BinaryOperator::WildcardEquality
+                         ? matched
+                         : notExpr(matched));
+        }
+        break;
       default:
         break;
     }
@@ -433,9 +527,11 @@ class ExpressionCompiler {
       // Values are two-valued, so case equality is plain equality.
       case BinaryOperator::Equality:
       case BinaryOperator::CaseEquality:
+      case BinaryOperator::WildcardEquality:
         return bit(equalBits(left, right));
       case BinaryOperator::Inequality:
       case BinaryOperator::CaseInequality:
+      case BinaryOperator::WildcardInequality:
         return bit(notExpr(equalBits(left, right)));
       case BinaryOperator::LessThan:
         return bit(lessThan(left, right, isSigned));
@@ -445,10 +541,49 @@ class ExpressionCompiler {
         return bit(notExpr(lessThan(right, left, isSigned)));
       case BinaryOperator::GreaterThanEqual:
         return bit(notExpr(lessThan(left, right, isSigned)));
+      case BinaryOperator::Multiply:
+      case BinaryOperator::Divide:
+      case BinaryOperator::Mod: {
+        if (common > kMaxArithmeticWidth) {
+          throw Unsupported{"a multiplication, division or modulo wider than " +
+                            std::to_string(kMaxArithmeticWidth) + " bits"};
+        }
+        if (expr.op == BinaryOperator::Multiply) {
+          return resize(multiplyBits(left, right), width, isSigned);
+        }
+        // A division by zero has no known result, so the divisor must be a
+        // constant that is not zero.
+        const bool constantDivisor =
+            std::all_of(right.begin(), right.end(), [](BoolExpr* value) {
+              return value == constTrue() || value == constFalse();
+            });
+        if (!constantDivisor || orReduce(right) == constFalse()) {
+          throw Unsupported{"division or modulo by a value that is not a "
+                            "nonzero constant"};
+        }
+        return resize(divideBits(std::move(left), std::move(right), isSigned,
+                                 expr.op == BinaryOperator::Mod),
+                      width, isSigned);
+      }
       default:
-        throw Unsupported{"multiplication, division, modulo, power or a "
-                          "wildcard comparison of signals"};
+        throw Unsupported{"the power operator on signals"};
     }
+  }
+
+  // value ==? pattern: an unknown bit of the constant matches anything. Both
+  // have the one width slang gave the comparison.
+  static BoolExpr* matchesPattern(const Bits& value, const slang::SVInt& pattern) {
+    if (pattern.getBitWidth() != value.size()) {
+      throw Unsupported{"a wildcard comparison of unresolved width"};  // LCOV_EXCL_LINE
+    }
+    BoolExpr* result = constTrue();
+    for (size_t i = 0; i < value.size(); ++i) {
+      const slang::logic_t bit = pattern[static_cast<int32_t>(i)];
+      if (!bit.isUnknown()) {
+        result = andExpr(result, bit.value == 1 ? value[i] : notExpr(value[i]));
+      }
+    }
+    return result;
   }
 
   Bits shift(const slang::ast::BinaryExpression& expr, bool left, BoolExpr* fill) {
@@ -497,6 +632,12 @@ class ExpressionCompiler {
     BoolExpr* result = constFalse();
     for (const auto* item : expr.rangeList()) {
       if (item->kind != ExpressionKind::ValueRange) {
+        // A set value is compared as by ==?.
+        if (const auto pattern = constant(*item);
+            pattern && pattern->hasUnknown()) {
+          result = orExpr(result, matchesPattern(left, *pattern));
+          continue;
+        }
         const Pair pair = widen(*item);
         result = orExpr(result, equalBits(pair.value, pair.other));
         continue;
@@ -594,37 +735,92 @@ class ExpressionCompiler {
     if (!valueType.isIntegral() || !valueType.hasFixedRange()) {
       throw Unsupported{"a part select on a value that is not packed"};
     }
+    const auto kind = expr.getSelectionKind();
     const auto first = constantInt(expr.left());
     const auto second = constantInt(expr.right());
-    if (!first || !second) {
-      throw Unsupported{"a part select with a variable bound"};
-    }
-    int64_t last = *second;
-    if (expr.getSelectionKind() == slang::ast::RangeSelectionKind::IndexedUp) {
-      last = *first + *second - 1;
-    } else if (expr.getSelectionKind() ==
-               slang::ast::RangeSelectionKind::IndexedDown) {
-      last = *first - *second + 1;
+    // Only the base of an indexed select may vary.
+    if (!second || (!first && kind == slang::ast::RangeSelectionKind::Simple)) {
+      throw Unsupported{"a part select with a variable bound"};  // LCOV_EXCL_LINE
     }
     const Bits value = compile(expr.value());
     const auto range = valueType.getFixedRange();
     const size_t elementWidth = value.size() / range.width();
-    const auto a = elementOffset(range, *first);
-    const auto b = elementOffset(range, last);
-    if (!a || !b || std::min(*a, *b) * elementWidth + width > value.size()) {
-      throw Unsupported{"a part select outside its vector"};
+    // The bits selected when the first bound is `start`; nothing when the
+    // select leaves the vector.
+    const auto slice = [&](int64_t start) -> std::optional<Bits> {
+      int64_t last = *second;
+      if (kind == slang::ast::RangeSelectionKind::IndexedUp) {
+        last = start + *second - 1;
+      } else if (kind == slang::ast::RangeSelectionKind::IndexedDown) {
+        last = start - *second + 1;
+      }
+      const auto a = elementOffset(range, start);
+      const auto b = elementOffset(range, last);
+      if (!a || !b || std::min(*a, *b) * elementWidth + width > value.size()) {
+        return std::nullopt;
+      }
+      const size_t low = std::min(*a, *b) * elementWidth;
+      return Bits(value.begin() + low, value.begin() + low + width);
+    };
+    if (first) {
+      const auto bits = slice(*first);
+      if (!bits) {
+        throw Unsupported{"a part select outside its vector"};
+      }
+      return *bits;
     }
-    const size_t low = std::min(*a, *b) * elementWidth;
-    return Bits(value.begin() + low, value.begin() + low + width);
+    // A read outside the vector is unknown, so every value the base can take
+    // must keep the select inside.
+    const Bits base = compile(expr.left());
+    const bool baseSigned = expr.left().type->isSigned();
+    const auto reached = reach(base, baseSigned);
+    if (!reached || !slice(reached->first) || !slice(reached->second)) {
+      throw Unsupported{"a part select that can fall outside its vector"};
+    }
+    Bits result(width, constFalse());
+    for (int64_t start = reached->first; start <= reached->second; ++start) {
+      BoolExpr* selected = equalsConstant(base, start, baseSigned);
+      if (selected == constFalse()) {
+        continue;
+      }
+      const Bits bits = *slice(start);
+      for (size_t i = 0; i < width; ++i) {
+        result[i] = orExpr(result[i], andExpr(selected, bits[i]));
+      }
+    }
+    return result;
   }
 
-  // The value `bit` had at the previous tick of the property clock.
-  BoolExpr* previous(BoolExpr* bit) {
-    const auto found = previousByBit_.find(bit);
+  // The least and the greatest value an index can take, read from its
+  // constant bits. Nothing when it may be negative or reaches no vector.
+  static std::optional<std::pair<int64_t, int64_t>> reach(const Bits& bits,
+                                                          bool isSigned) {
+    int64_t low = 0;
+    int64_t high = 0;
+    for (size_t i = 0; i < bits.size(); ++i) {
+      if (bits[i] == constFalse()) {
+        continue;
+      }
+      if (i >= 30 || (isSigned && i + 1 == bits.size())) {
+        return std::nullopt;
+      }
+      high += int64_t{1} << i;
+      if (bits[i] == constTrue()) {
+        low += int64_t{1} << i;
+      }
+    }
+    return std::make_pair(low, high);
+  }
+
+  // The value `bit` had at the last earlier tick of the property clock where
+  // `enable` held.
+  BoolExpr* previous(BoolExpr* bit, BoolExpr* enable = constTrue()) {
+    const auto key = std::make_pair(bit, enable);
+    const auto found = previousByBit_.find(key);
     if (found != previousByBit_.end()) {
       return found->second;
     }
-    return previousByBit_.emplace(bit, previous_(bit)).first->second;
+    return previousByBit_.emplace(key, previous_(bit, enable)).first->second;
   }
 
   Bits call(const slang::ast::CallExpression& expr, size_t width) {
@@ -644,8 +840,8 @@ class ExpressionCompiler {
     const Expression& argument = *arguments[0];
 
     if (name == "$past") {
-      if (present(2) || present(3)) {
-        throw Unsupported{"$past with a gating expression or its own clock"};
+      if (present(3)) {
+        throw Unsupported{"$past with its own clock"};
       }
       int64_t ticks = 1;
       if (present(1)) {
@@ -655,10 +851,12 @@ class ExpressionCompiler {
         }
         ticks = *count;
       }
+      // With a gating expression only the ticks where it holds count.
+      BoolExpr* enable = present(2) ? truth(*arguments[2]) : constTrue();
       Bits bits = compile(argument);
       for (int64_t tick = 0; tick < ticks; ++tick) {
         for (auto& value : bits) {
-          value = previous(value);
+          value = previous(value, enable);
         }
       }
       return resize(std::move(bits), width, argument.type->isSigned());
@@ -716,8 +914,8 @@ class ExpressionCompiler {
   slang::ast::ASTContext astContext_;
   std::string bodyPrefix_;
   std::unordered_map<std::string, Bits> signals_;
-  const std::function<BoolExpr*(BoolExpr*)>& previous_;
-  std::unordered_map<BoolExpr*, BoolExpr*> previousByBit_;
+  const std::function<BoolExpr*(BoolExpr*, BoolExpr*)>& previous_;
+  std::map<std::pair<BoolExpr*, BoolExpr*>, BoolExpr*> previousByBit_;
 };
 
 std::string formatRange(const slang::ast::SequenceRange& range) {
@@ -749,8 +947,9 @@ class Transcriber {
 
   std::vector<BoolExpr*> leaves;
 
-  std::string leaf(const Expression& expr) {
-    BoolExpr* value = compiler_.truth(expr);
+  std::string leaf(const Expression& expr) { return leaf(compiler_.truth(expr)); }
+
+  std::string leaf(BoolExpr* value) {
     const auto found = std::find(leaves.begin(), leaves.end(), value);
     const auto index = static_cast<size_t>(found - leaves.begin());
     if (found == leaves.end()) {
@@ -874,8 +1073,47 @@ class Transcriber {
         }
         return result + ")";
       }
-      case AssertionExprKind::Case:
-        throw Unsupported{"a case property"};
+      case AssertionExprKind::Case: {
+        // The first item that equals the case expression selects its
+        // property: a chain of if and else. As in a case statement, every
+        // expression is compared at the width of the widest one, signed only
+        // when all are.
+        const auto& selection = expr.as<slang::ast::CaseAssertionExpr>();
+        std::vector<const Expression*> compared{&selection.expr};
+        for (const auto& group : selection.items) {
+          compared.insert(compared.end(), group.expressions.begin(),
+                          group.expressions.end());
+        }
+        size_t width = 0;
+        bool isSigned = true;
+        for (const auto* operand : compared) {
+          width = std::max<size_t>(width, operand->type->getBitWidth());
+          isSigned = isSigned && operand->type->isSigned();
+        }
+        for (const auto* operand : compared) {
+          // Each expression was sized on its own. A narrower one is extended
+          // here, which is right only for a value no operator has cut.
+          if (operand->type->getBitWidth() != width &&
+              !keepsValueWhenWidened(*operand)) {
+            throw Unsupported{"a case property whose expressions differ in "
+                              "width, where the narrower one is not a plain "
+                              "value"};
+          }
+        }
+        std::string result;
+        for (const auto& group : selection.items) {
+          BoolExpr* selected = constFalse();
+          for (const auto* item : group.expressions) {
+            selected = orExpr(selected, compiler_.equalAt(selection.expr, *item,
+                                                          width, isSigned));
+          }
+          result += "(if " + leaf(selected) + " " + transcribe(*group.body) + " ";
+        }
+        if (selection.defaultCase != nullptr) {
+          result += transcribe(*selection.defaultCase);
+        }
+        return result + std::string(selection.items.size(), ')');
+      }
       case AssertionExprKind::Invalid:
         break;
     }
