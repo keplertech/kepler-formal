@@ -231,10 +231,53 @@ module top(input logic clk, input logic rst, input logic a, output logic q);
   default clocking cb @(posedge clk); endclocking
   default disable iff (rst);
   m_next:  assume property (a |=> s_eventually !a);        // liveness assumption behind a delay
-  l_range: assert property (s_eventually [1:3] q);         // range
+  m_from:  assume property (s_eventually [2:$] !a);        // the same delay, written as a range
   l_seq:   assert property (a |-> s_eventually (q ##1 q)); // not a Boolean
-  l_until: assert property (a |-> q s_until a);            // another liveness operator
+  m_until: assume property (a |-> q s_until !a);           // liveness assumption with a monitor
   l_q:     assert property (a |=> s_eventually q);         // true
+endmodule
+)sv";
+
+const char* kStrongForms = R"sv(
+// A go starts a run of five steps: t counts 0 to 4. A hold freezes the run.
+module top(input logic clk, input logic rst, input logic go, input logic hold,
+           output logic run, output logic [2:0] t);
+  always_ff @(posedge clk) begin
+    if (rst) begin
+      run <= 1'b0;
+      t <= 3'd0;
+    end else if (!run) begin
+      if (go) begin
+        run <= 1'b1;
+        t <= 3'd0;
+      end
+    end else if (!hold) begin
+      if (t == 3'd4) run <= 1'b0;
+      else t <= t + 3'd1;
+    end
+  end
+  wire launch = go && !run;
+
+  default clocking cb @(posedge clk); endclocking
+  default disable iff (rst);
+
+  // A trace never ends, so a strong nexttime or a strong bounded range asks
+  // no more than the weak one.
+  n_strong:      assert property (launch |-> s_nexttime run);                 // true
+  n_strong_bad:  assert property (launch |-> s_nexttime [2] (t == 3'd1));     // false: a hold keeps t at 0
+  w_always:      assert property (launch |-> s_always [1:5] run);             // true: a run lasts five steps or more
+  w_always_bad:  assert property (launch |-> always [1:6] run);               // false: it may end after five
+  w_open:        assert property (launch |-> always [1:$] (t <= 3'd4));       // true
+  w_open_bad:    assert property (launch |-> always [6:$] !run);              // false
+  w_within:      assert property (launch |-> s_eventually [1:2] run);         // true
+  w_within_bad:  assert property (launch |-> eventually [1:6] !run);          // false: a hold makes the run longer
+  // Liveness.
+  m_release:     assume property (hold |-> s_eventually !hold);               // a hold is always released
+  l_until:       assert property (launch |=> run s_until !run);               // true only under m_release
+  l_until_with:  assert property (launch |=> run s_until_with (t == 3'd4));   // true only under m_release
+  l_until_bad:   assert property (launch |=> (t == 3'd0) s_until !run);       // false in its safety part
+  l_later:       assert property (launch |-> s_eventually [3:$] !run);        // true only under m_release
+  l_later_bad:   assert property (launch |-> s_eventually [3:$] (t == 3'd0)); // false: no new run need come
 endmodule
 )sv";
 
@@ -576,6 +619,10 @@ module top(input logic clk, input logic rst, input logic kick, input logic [1:0]
   t_named:      assert property (after(fire));                         // true
   t_weak:       assert property (fire |=> weak(p ##1 p));              // true
   t_seq_or:     assert property ((fire ##1 p) or (fire ##2 p) |-> p);  // true
+  t_snext:      assert property (fire |-> s_nexttime p);               // true
+  t_salways:    assert property (fire |-> s_always [1:2] p);           // true
+  t_eventually: assert property (fire |-> eventually [1:2] p);         // true
+  t_suntil:     assert property (fire |=> p s_until !p);               // true: the pulse ends
   for (genvar k = 0; k < 2; k++) begin : g
     t_bit:      assert property (v[k] || !v[k]);                       // true, once per bit
   end
@@ -585,15 +632,11 @@ module top(input logic clk, input logic rst, input logic kick, input logic [1:0]
   u_local:      assert property (with_local(fire));
   u_seq_local:  assert property (fire |-> kept);
   u_recursive:  assert property (again(p));
-  u_snext:      assert property (fire |-> s_nexttime p);
-  u_salways:    assert property (fire |-> s_always [1:2] p);
-  u_eventually: assert property (fire |-> eventually [1:2] p);
   u_or:         assert property ((fire |=> p) or (fire |=> !p));
   u_intersect:  assert property ((fire ##2 p) intersect (fire ##1 p ##1 p) |-> p);
   u_throughout: assert property (fire |=> p throughout (p ##1 p));
   u_within:     assert property (fire |=> (p ##1 p) within (p ##1 p));
   u_iff:        assert property ((fire |=> p) iff (fire |=> p));
-  u_suntil:     assert property (fire |=> p s_until_with !p);
   u_implies:    assert property ((fire |=> p) implies (fire |=> p));
   u_follow:     assert property (fire #-# p);
   u_follow_n:   assert property (fire #=# p);
@@ -773,6 +816,10 @@ TEST_F(PropertyExpressionTests, ImplicationDelaysAndExactSequences) {
   // nexttime [2]
   EXPECT_EQ("00100", violations("(implies (leaf 0) (nexttime 2 2 (leaf 1)))",
                                 {"10000", "11011"}));
+  // s_nexttime is nexttime: a trace never ends.
+  EXPECT_EQ("0100", violations("(implies (leaf 0) (s_nexttime (leaf 1)))", {"1010", "0001"}));
+  EXPECT_EQ("00100", violations("(implies (leaf 0) (s_nexttime 2 2 (leaf 1)))",
+                                {"10000", "11011"}));
 }
 
 TEST_F(PropertyExpressionTests, BoundedWindowFailsAtItsDeadline) {
@@ -788,6 +835,19 @@ TEST_F(PropertyExpressionTests, BoundedWindowFailsAtItsDeadline) {
   // A weak unbounded wait can never be violated.
   EXPECT_EQ("000000", violations("(implies (leaf 0) (concat (1 $ (leaf 1))))",
                                  {"100000", "000000"}));
+  // eventually [1:3] b and s_eventually [1:3] b are that window.
+  for (const char* op : {"eventually", "s_eventually"}) {
+    const std::string ranged = std::string("(implies (leaf 0) (") + op + " 1 3 (leaf 1)))";
+    EXPECT_EQ("000100", violations(ranged, {"100000", "000000"})) << op;
+    EXPECT_EQ("000000", violations(ranged, {"100000", "000100"})) << op;
+    EXPECT_EQ("000001", violations(ranged, {"101000", "010000"})) << op;
+    EXPECT_TRUE(compile(ranged, 2).obligations.empty()) << op;
+  }
+  // A range of one step is an exact delay, and [0:0] is the operand itself.
+  EXPECT_EQ("00100", violations("(implies (leaf 0) (s_eventually 2 2 (leaf 1)))",
+                                {"10000", "11011"}));
+  EXPECT_EQ("1000", violations("(implies (leaf 0) (s_eventually 0 0 (leaf 1)))",
+                               {"1100", "0100"}));
 }
 
 TEST_F(PropertyExpressionTests, AntecedentSequencesMatchEveryAlternative) {
@@ -825,6 +885,37 @@ TEST_F(PropertyExpressionTests, UntilAndAlways) {
   // a |-> always b: b must hold from the start step on.
   EXPECT_EQ("00011", violations("(implies (leaf 0) (always (leaf 1)))",
                                 {"01000", "01100"}));
+  // a |-> always [1:2] b: b must hold one step and two steps after a.
+  const char* ranged = "(implies (leaf 0) (always 1 2 (leaf 1)))";
+  EXPECT_EQ("00000", violations(ranged, {"10000", "01100"}));
+  EXPECT_EQ("00100", violations(ranged, {"10000", "01000"}));
+  EXPECT_EQ("01000", violations(ranged, {"10000", "10111"}));
+  // Overlapping attempts share the two registers.
+  EXPECT_EQ("00010", violations(ranged, {"11000", "01100"}));
+  EXPECT_EQ(2u, compile(ranged, 2).monitor.size());
+  // The strong form is the same: every step of the range exists.
+  EXPECT_EQ("00100", violations("(implies (leaf 0) (s_always 1 2 (leaf 1)))",
+                                {"10000", "01000"}));
+  // a |-> always [2:$] b: from two steps after a on.
+  EXPECT_EQ("00101", violations("(implies (leaf 0) (always 2 $ (leaf 1)))",
+                                {"10000", "00010"}));
+
+  // The strong until forms keep the monitor and add that the right side comes.
+  const char* strongUntil = "(implies (leaf 0) (s_until (leaf 1) (leaf 2)))";
+  EXPECT_EQ("00100", violations(strongUntil, {"10000", "11000", "00000"}));
+  EXPECT_EQ("00000", violations(strongUntil, {"10000", "11000", "00100"}));
+  auto compiled = compile(strongUntil, 3);
+  ASSERT_EQ(1u, compiled.obligations.size());
+  EXPECT_EQ(BoolExpr::Var(kLeafVarBase), compiled.obligations[0].trigger);
+  EXPECT_EQ(BoolExpr::Var(kLeafVarBase + 2), compiled.obligations[0].target);
+  EXPECT_EQ(1u, compiled.monitor.size());
+  compiled = compile("(implies (leaf 0) (s_until_with (leaf 1) (leaf 2)))", 3);
+  EXPECT_EQ("00100", simulate(compiled, {"10000", "11000", "00100"}));
+  EXPECT_EQ("00000", simulate(compiled, {"10000", "11100", "00100"}));
+  ASSERT_EQ(1u, compiled.obligations.size());
+  EXPECT_EQ(BoolExpr::Var(kLeafVarBase + 2), compiled.obligations[0].target);
+  EXPECT_TRUE(compile(until, 3).obligations.empty());
+  EXPECT_TRUE(compile(untilWith, 3).obligations.empty());
 }
 
 TEST_F(PropertyExpressionTests, CoverReportsSequenceMatches) {
@@ -855,8 +946,15 @@ TEST_F(PropertyExpressionTests, StrongEventuallyBecomesAnObligation) {
   EXPECT_EQ(1u, compiled.obligations.size());
   EXPECT_TRUE(compile("(implies (leaf 0) (leaf 1))", 2).obligations.empty());
 
-  EXPECT_NE(std::string::npos,
-            unsupportedReason("(s_eventually 1 3 (leaf 0))", 1).find("range"));
+  // a |-> s_eventually [2:$] b: the obligation starts two steps later.
+  compiled = compile("(implies (leaf 0) (s_eventually 2 $ (leaf 1)))", 2);
+  ASSERT_TRUE(compiled.supported()) << compiled.unsupportedReason;
+  EXPECT_EQ("0000", simulate(compiled, {"1100", "0000"}));
+  ASSERT_EQ(2u, compiled.monitor.size());
+  ASSERT_EQ(1u, compiled.obligations.size());
+  EXPECT_EQ(BoolExpr::Var(compiled.monitor[1].var), compiled.obligations[0].trigger);
+  EXPECT_EQ(BoolExpr::Var(kLeafVarBase + 1), compiled.obligations[0].target);
+
   EXPECT_NE(std::string::npos,
             unsupportedReason("(s_eventually (concat (0 0 (leaf 0)) (1 1 (leaf 1))))", 2)
                 .find("Boolean operand"));
@@ -866,8 +964,8 @@ TEST_F(PropertyExpressionTests, StrongEventuallyBecomesAnObligation) {
 
 TEST_F(PropertyExpressionTests, ReportsWhatItCannotCompile) {
   EXPECT_NE(std::string::npos,
-            unsupportedReason("(implies (leaf 0) (s_until (leaf 1) (leaf 0)))", 2)
-                .find("liveness"));
+            unsupportedReason("(implies (leaf 0) (s_until (concat (1 1 (leaf 1))) (leaf 0)))", 2)
+                .find("Boolean operands"));
   EXPECT_NE(std::string::npos,
             unsupportedReason("(implies (leaf 0) (strong (concat (1 1 (leaf 1)))))", 2)
                 .find("liveness"));
@@ -975,7 +1073,14 @@ TEST_F(PropertyExpressionTests, RefusesMalformedAndUnsupportedTerms) {
       {"(implies (leaf 0) (repeat consecutive 1 2 (leaf 1)))", "repetition range"},
       {"(implies (leaf 0) (repeat goto 1 1 (leaf 1)))", "this sequence form"},
       {"(nexttime 1 2 (leaf 0))", "nexttime with a range"},
-      {"(always 1 2 (leaf 0))", "always with a range"},
+      {"(always x 2 (leaf 0))", ": always range"},
+      {"(always 0 5000 (leaf 0))", "delay window wider"},
+      {"(s_eventually x 3 (leaf 0))", ": s_eventually range"},
+      {"(s_eventually 1 (leaf 0))", ": s_eventually"},
+      // The weak form has a bounded range.
+      {"(eventually (leaf 0))", ": eventually range"},
+      {"(eventually 1 $ (leaf 0))", ": eventually range"},
+      {"(eventually 1 2 (concat (1 1 (leaf 0))))", "eventually is supported on a Boolean"},
   };
   for (const auto& entry : cases) {
     const auto reason = unsupportedReason(entry.term, 2, entry.cover);
@@ -1252,14 +1357,54 @@ TEST_F(PropertyCheckTests, InterpolationEngineFindsLivenessFailures) {
 TEST_F(PropertyCheckTests, LivenessFormsOutsideTheSubset) {
   const auto outcomes = check(kLivenessForms, resetBy("rst", true, 1));
   expectStatuses(outcomes, {{"m_next", kUnsupported},
-                            {"l_range", kUnsupported},
+                            {"m_from", kUnsupported},
                             {"l_seq", kUnsupported},
-                            {"l_until", kUnsupported},
+                            {"m_until", kUnsupported},
                             {"l_q", kProved}});
-  EXPECT_NE(std::string::npos, outcomes.at("m_next").detail.find("liveness assumption"));
-  EXPECT_NE(std::string::npos, outcomes.at("l_range").detail.find("range"));
+  // An assumed obligation that needs a monitor register is refused.
+  for (const char* name : {"m_next", "m_from", "m_until"}) {
+    EXPECT_NE(std::string::npos, outcomes.at(name).detail.find("liveness assumption"))
+        << name;
+  }
   EXPECT_NE(std::string::npos, outcomes.at("l_seq").detail.find("Boolean operand"));
-  EXPECT_NE(std::string::npos, outcomes.at("l_until").detail.find("s_until"));
+}
+
+TEST_F(PropertyCheckTests, StrongAndRangedForms) {
+  const auto outcomes = check(kStrongForms, resetBy("rst", true, 1));
+  expectStatuses(outcomes, {{"n_strong", kProved},
+                            {"n_strong_bad", kFailed},
+                            {"w_always", kProved},
+                            {"w_always_bad", kFailed},
+                            {"w_open", kProved},
+                            {"w_open_bad", kFailed},
+                            {"w_within", kProved},
+                            {"w_within_bad", kFailed},
+                            {"m_release", kAssumed},
+                            {"l_until", kProved},
+                            {"l_until_with", kProved},
+                            {"l_until_bad", kFailed},
+                            {"l_later", kProved},
+                            {"l_later_bad", kFailed}});
+  // A bounded range fails in a step. So does the safety part of a strong
+  // until. Only an unmet obligation ends in a loop.
+  EXPECT_EQ(std::string::npos, outcomes.at("w_within_bad").detail.find("Loop:"));
+  EXPECT_EQ(std::string::npos, outcomes.at("l_until_bad").detail.find("Loop:"));
+  EXPECT_NE(std::string::npos, outcomes.at("l_later_bad").detail.find("Loop: cycle "));
+
+  // Without the assumption a hold may last for ever.
+  std::string unconstrained = kStrongForms;
+  const std::string keyword = "m_release:     assume";
+  const auto position = unconstrained.find(keyword);
+  ASSERT_NE(std::string::npos, position);
+  unconstrained.replace(position, keyword.size(), "m_release:     cover ");
+  const auto free = check(unconstrained, resetBy("rst", true, 1));
+  for (const char* name : {"l_until", "l_until_with", "l_later"}) {
+    EXPECT_EQ(kFailed, free.at(name).status) << name;
+    EXPECT_NE(std::string::npos, free.at(name).detail.find("Loop: cycle ")) << name;
+    EXPECT_NE(std::string::npos, free.at(name).detail.find("hold[0]=1")) << name;
+  }
+  EXPECT_EQ(kProved, free.at("w_always").status);
+  EXPECT_EQ(kProved, free.at("n_strong").status);
 }
 
 TEST_F(PropertyCheckTests, HierarchyAndUnsupportedForms) {
@@ -1428,15 +1573,11 @@ TEST_F(PropertyCheckTests, TemporalFormsAndClockingEvents) {
                                 {"u_local", "local variables"},
                                 {"u_seq_local", "local variables"},
                                 {"u_recursive", "recursive property"},
-                                {"u_snext", "`s_nexttime`"},
-                                {"u_salways", "`s_always`"},
-                                {"u_eventually", "`eventually`"},
                                 {"u_or", "disjunction of properties"},
                                 {"u_intersect", "`intersect`"},
                                 {"u_throughout", "`throughout`"},
                                 {"u_within", "`within`"},
                                 {"u_iff", "Boolean operands only"},
-                                {"u_suntil", "`s_until_with`"},
                                 {"u_implies", "Boolean operands only"},
                                 {"u_follow", "`followed_by`"},
                                 {"u_follow_n", "`followed_by_next`"},

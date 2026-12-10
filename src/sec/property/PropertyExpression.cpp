@@ -558,7 +558,8 @@ BoolExpr* PropertyCompiler::failProperty(const PropertyTerm& property,
     }
     return fail;
   }
-  if (op == "nexttime") {
+  // A trace of the model never ends, so the strong form asks no more.
+  if (op == "nexttime" || op == "s_nexttime") {
     if (operandCount == 1) {
       return failProperty(property.items[1], delayOne(start));
     }
@@ -569,9 +570,17 @@ BoolExpr* PropertyCompiler::failProperty(const PropertyTerm& property,
     }
     return failProperty(property.items[3], delayExact(start, range->low));
   }
-  if (op == "always") {
+  if (op == "always" || op == "s_always") {
     if (operandCount != 1) {
-      throw Unsupported{"always with a range is not supported yet"};
+      // Every step of the range starts an attempt of the operand.
+      requireOperands(3);
+      const auto range = parseRange(property.items[1], property.items[2]);
+      if (!range) {
+        malformed("always range");
+      }
+      return failProperty(property.items[3],
+                          delayWindow(start, range->low, range->high,
+                                      range->unbounded));
     }
     // The operand must hold from the start on: keep the attempt alive.
     const size_t var = allocateVar_();
@@ -579,7 +588,8 @@ BoolExpr* PropertyCompiler::failProperty(const PropertyTerm& property,
     monitor_.push_back({var, active});
     return failProperty(property.items[1], active);
   }
-  if (op == "until" || op == "until_with") {
+  if (op == "until" || op == "until_with" || op == "s_until" ||
+      op == "s_until_with") {
     requireOperands(2);
     requireBooleans("until");
     BoolExpr* hold = boolean(property.items[1]);
@@ -588,7 +598,11 @@ BoolExpr* PropertyCompiler::failProperty(const PropertyTerm& property,
     BoolExpr* active = orExpr(start, BoolExpr::Var(var));
     // Keep waiting while the left side holds and the right side has not.
     monitor_.push_back({var, andExpr(active, andExpr(hold, notExpr(release)))});
-    if (op == "until_with") {
+    if (op == "s_until" || op == "s_until_with") {
+      // The strong forms also require the right side to come.
+      obligations_.push_back({start, release});
+    }
+    if (op == "until_with" || op == "s_until_with") {
       return andExpr(active, notExpr(hold));
     }
     return andExpr(active, andExpr(notExpr(hold), notExpr(release)));
@@ -597,19 +611,39 @@ BoolExpr* PropertyCompiler::failProperty(const PropertyTerm& property,
     requireBooleans(op == "or" ? "a disjunction of properties"
                                : "this property operator");
   }
-  if (op == "s_eventually") {
-    if (operandCount != 1) {
-      throw Unsupported{"s_eventually with a range is not supported yet"};
+  if (op == "s_eventually" || op == "eventually") {
+    const bool ranged = operandCount == 3;
+    if (!ranged) {
+      requireOperands(1);
     }
-    if (!isBoolean(property.items[1])) {
-      throw Unsupported{"s_eventually is supported on a Boolean operand only"};
+    const auto& operand = property.items.back();
+    if (!isBoolean(operand)) {
+      throw Unsupported{op + " is supported on a Boolean operand only"};
     }
-    // No finite trace violates it: the caller gets an obligation instead.
-    obligations_.push_back({start, boolean(property.items[1])});
+    // Without a range the operand may come in any step from the start on.
+    // The weak form always has a bounded range.
+    const auto range = ranged
+                           ? parseRange(property.items[1], property.items[2])
+                           : std::optional<Range>(Range{0, 0, true});
+    if (!range || (op == "eventually" && range->unbounded)) {
+      malformed(op + " range");
+    }
+    if (!range->unbounded) {
+      // This is the delay window of a consequent, `##[low:high] b`: it fails
+      // when the window passes without the operand.
+      PropertyTerm window;
+      window.items.resize(2);
+      window.items[0].isAtom = true;
+      window.items[0].atom = "concat";
+      window.items[1].items = {property.items[1], property.items[2], operand};
+      return failSequence(window, start);
+    }
+    // No finite trace violates it: the caller gets an obligation instead,
+    // which begins `low` steps after the start.
+    obligations_.push_back({delayExact(start, range->low), boolean(operand)});
     return constFalse();
   }
-  if (op == "s_until" || op == "s_until_with" || op == "eventually" ||
-      op == "s_always" || op == "s_nexttime" || op == "strong") {
+  if (op == "strong") {
     throw Unsupported{"`" + op + "` is a liveness obligation, which is not "
                       "supported yet"};
   }

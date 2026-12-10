@@ -66,9 +66,9 @@ struct CompiledProperty {
 // monitor bit per delay stage, so overlapping attempts share the bits. A
 // sequence on the right of an implication is supported when its failure is
 // decided without tracking alternatives: exact delays, plus a final bounded
-// delay window. The one liveness form is `s_eventually` of a Boolean, returned
-// as an obligation. Everything else is reported through unsupportedReason,
-// never approximated.
+// delay window. Liveness comes from `s_eventually` and the strong `until`
+// forms on Booleans, returned as obligations. Everything else is reported
+// through unsupportedReason, never approximated.
 class PropertyCompiler {
  public:
   using VarAllocator = std::function<size_t()>;
