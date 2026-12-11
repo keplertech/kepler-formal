@@ -16,7 +16,7 @@ and its monitors reuse theirs.
 | --- | --- | --- |
 | [1. Atoms](#class-1-atoms) | Boolean expressions over the signals, with the values of earlier steps (`$past`, `$rose` and the like). | The signals of the design. |
 | [2. First building blocks](#class-2-first-building-blocks) | `b` as a property, `nexttime`, `\|->`, `and`, `always`, `until`, `s_eventually`. | Atoms. Each block brings one piece of monitor logic. |
-| [3. Properties built on the first blocks](#class-3-properties-built-on-the-first-blocks) | `\|=>`, `nexttime [N]`, `always [M:N]`, `until_with`, `or`, `implies`, `if`, `case`. | The blocks of class 2, combined. |
+| [3. Properties built on the first blocks](#class-3-properties-built-on-the-first-blocks) | `\|=>`, `nexttime [N]`, `always [M:N]`, `until_with`, `or`, `implies`, `iff`, `if`, `case`. | The blocks of class 2, combined. |
 | [4. Sequences](#class-4-sequences) | Delays `##N`, repetitions `[*N]`, `[->N]`, `[=N]`, `throughout`, `or`. Then the forms that take a sequence: an implication with a sequence on its left, `not`, `eventually [M:N]`, `triggered`. | Atoms, and the delay register of class 2. |
 | [5. Strong forms](#class-5-strong-forms) | `s_nexttime`, `s_always`, `s_until`, `strong(s)`, and `s_eventually` with a range, on a sequence or on `always`. | A weak form of classes 2 to 4, and the obligation of `s_eventually`. |
 | [6. Operators around a property](#class-6-operators-around-a-property) | The clock, `disable iff`, `accept_on`, `reject_on`, named declarations, and the statements `assert`, `assume`, `cover`. | Any property of the classes before. |
@@ -114,7 +114,7 @@ earlier steps. Values are two-valued: no bit is `x` or `z`.
 | `==`, `!=` | The two values are equal on every bit, or not. `===` and `!==` say the same, since values are two-valued. | One comparison per bit, then the AND of all. |
 | `==?`, `!=?` | Equal, or not, on the bits where the constant on the right is not `x`, `z` or `?`. | The comparison of `==`, without those bits. |
 | `<`, `<=`, `>`, `>=` | The order of the two values. It is signed when both operands are signed. | A comparator, built from the low bit up. |
-| `+`, `-`, unary `-` | Sum, difference and negation, at the width of the expression. | A ripple-carry adder. A subtraction adds the inverted operand with a carry of 1. |
+| `+`, `-`, unary `-` and unary `+` | Sum, difference and negation, at the width of the expression. Unary `+` is the value itself. | A ripple-carry adder. A subtraction adds the inverted operand with a carry of 1. |
 | `*` | The product, at the width of the expression. | A shift-and-add multiplier: one adder for each bit of the right operand that is not a constant 0. Operands of up to 64 bits. |
 | `**` with a constant exponent that is not negative | The product of as many copies of the left operand as the exponent says. The exponent 0 gives 1. The width is the one of the left operand in its context. | A chain of multipliers: one squaring for each bit of the exponent above its lowest, and one product for each bit that is 1. Up to 64 bits. |
 | `/`, `%` by a constant that is not zero | The quotient, cut toward zero, and the remainder, which has the sign of the left operand. | A divider: one comparison and one subtraction per bit, from the top bit down. Signed operands are divided as magnitudes. Operands of up to 64 bits. |
@@ -122,6 +122,8 @@ earlier steps. Values are two-valued: no bit is `x` or `z`.
 | `?:` | The second operand when the condition is true, the third when it is false. | One multiplexer per bit. |
 | `inside` | The value is equal to one of the listed values, or lies in one of the listed ranges. A listed value with `x`, `z` or `?` bits is compared like `==?`. | One equality per value and two comparisons per range, then the OR of all. |
 | Concatenation, replication, constant bit and part selects, fields of a packed structure | The chosen bits, in the order written. | A choice of bits: no logic. |
+| A cast to a size, to a sign or to a packed type: `4'(x)`, `signed'(x)`, `unsigned'(x)`, `int'(x)` | The value of `x`, cut or extended to the new width and read with the new sign. An extension copies the sign bit when `x` is signed, and adds zeros when it is not. | A choice of bits: no logic. |
+| A `min:typ:max` expression, `(a:b:c)` | The middle value, `b`. | The logic of `b`. |
 | A select with a variable index | The element that the index names. Every value that the index can take must name an element. | A multiplexer over the elements. |
 | A part select with a variable base, `x[i +: W]` or `x[i -: W]` | As many bits as the width says, from the position that the base gives, upward or downward. Each position that the base can take must keep the select inside the vector. | A multiplexer over the positions that the base can take. The positions are bounded from the bits of the base that are constant. |
 | `$past(x)`, `$past(x, n)` | The value that `x` had one step earlier, or `n` steps earlier. | `n` history registers per bit of `x`. |
@@ -241,6 +243,7 @@ blocks. Its monitor is made of their pieces.
 | `always [M:$] p` | Same as `nexttime [M] always p`: `p` holds from every step that is `M` steps or more after the `start` step. | `M` registers delay `start`. One more goes to 1 with the last of them and stays there. `p` starts in every step from then on. |
 | `b or p`, `p or b` | Same as `!b \|-> p`: `b` is 1 in the `start` step, or `p` holds. | `p` starts where `start` is 1 and `b` is 0. No register of its own. |
 | `b implies p` | Same as `b \|-> p`. | `p` starts where `start` is 1 and `b` is 1. |
+| `b1 iff b2` | Same as the Boolean `b1 <-> b2`: `b1` and `b2` have the same value in the `start` step. | The check on that Boolean: no register. |
 | `if (b) p1 else p2` | Same as `(b \|-> p1) and (!b \|-> p2)`: `p1` holds when `b` is 1 in the `start` step, `p2` when it is 0. The `else` part may be left out. | `p1` starts where `start` is 1 and `b` is 1, `p2` where `start` is 1 and `b` is 0. |
 | `case (e) v1: p1; v2, v3: p2; default: p3; endcase` | Same as `if (e == v1) p1 else if (e == v2 \|\| e == v3) p2 else p3`: the property of the first item with a value equal to `e` holds. When no value is equal it is the `default` one, and nothing is asked if there is none. | That chain of `if` and `else`. The values are compared as in a case statement: at the width of the widest expression, signed only when all of them are. An expression narrower than that must be a signal, a select, a concatenation, a function call or a number. |
 | `b1 until_with b2` | Same as `b1 until (b1 && b2)`: `b1` is 1 in every step from the `start` step up to the first step where `b2` is 1, that step included. | The register that waits. It fails where an attempt starts or waits, and `b1` is 0. |
@@ -259,6 +262,7 @@ blocks. Its monitor is made of their pieces.
 | `(t != 3'd4) or nexttime !run` | proved | 1 |
 | `!go or nexttime run` | failed at cycle 5 | 1 |
 | `launch implies nexttime run` | proved | 1 |
+| `(t == 3'd0) iff !run` | proved | 0 |
 | `if (launch) nexttime run else nexttime (t != 3'd1)` | proved | 2 |
 | `case (t) 3'd0: go \|=> run; 3'd4: nexttime !run; default: nexttime run; endcase` | proved | 3 |
 | `launch \|=> run until (t == 3'd4)` | proved | 2 |
@@ -626,6 +630,25 @@ of `s1` for one attempt, every one of them would have to be followed.
 | `!go throughout (run[*4])` | covered at cycle 4 | 3 |
 | `launch \|=> run[*4]` | covered at cycle 4 | 4 |
 | `launch \|=> !run` | unreachable | 1 |
+
+## Limits
+
+Beyond these sizes a property is `unsupported`, with the reason. Each limit is
+for one operator: `a |-> ##4096 b ##4096 c` is accepted.
+
+| What | Limit |
+| --- | --- |
+| A delay `##N`, the count of `nexttime [N]`, the depth `n` of `$past(x, n)` | 4096 steps. |
+| A repetition count, and each bound of a repetition range | 4096. |
+| A window `##[M:N]` on the left of an implication, a range `[M:N]` of `always` or `s_always` | `M` is at most 4096, and so is `N - M`. |
+| A window `##[M:N]` on the right of an implication, a range `[M:N]` of `eventually` or `s_eventually` | `N` is at most 4096. On a sequence, so is `N` plus the length of the sequence. |
+| An open window or range, `[M:$]` | `M` is at most 4096. For `s_eventually [M:$]` on a sequence, so is `M` plus the length of the sequence. |
+| A value | 4096 bits. The operands of `*`, `**`, `/` and `%`: 64 bits. |
+
+The length of a sequence is the number of steps from its first step to its
+last: 1 for `a ##1 b`.
+
+The reset window is at most 4096 steps too. A longer one stops the run.
 
 ## Other forms
 
