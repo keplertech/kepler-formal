@@ -238,11 +238,21 @@ class ExpressionCompiler {
   ExpressionCompiler(const slang::ast::Scope& scope,
                      std::string bodyPrefix,
                      std::unordered_map<std::string, Bits> signals,
-                     const std::function<BoolExpr*(BoolExpr*, BoolExpr*)>& previous)
+                     const PropertyTranslationRequest& request)
       : astContext_(scope, slang::ast::LookupLocation::max),
         bodyPrefix_(std::move(bodyPrefix)),
         signals_(std::move(signals)),
-        previous_(previous) {}
+        previous_(request.previous),
+        endpoint_(request.endpoint) {}
+
+  // From here on the operands are those of the property itself, sampled at
+  // the ticks of its clocking event: the steps where `gate` holds.
+  void enterBody(const slang::ast::SignalEventControl& event, BoolExpr* gate) {
+    event_ = &event;
+    gate_ = gate;
+  }
+
+  bool readsHistory() const { return !previousByBit_.empty(); }
 
   Bits compile(const Expression& expr) {
     if (expr.kind == ExpressionKind::MinTypMax) {
@@ -471,6 +481,8 @@ class ExpressionCompiler {
         return shift(expr, false,
                      expr.type->isSigned() ? value.back() : constFalse());
       }
+      case BinaryOperator::Power:
+        return power(expr, width);
       case BinaryOperator::WildcardEquality:
       case BinaryOperator::WildcardInequality:
         // An unknown bit of a constant right side matches anything. Without
@@ -566,8 +578,36 @@ class ExpressionCompiler {
                       width, isSigned);
       }
       default:
-        throw Unsupported{"the power operator on signals"};
+        throw Unsupported{"a binary operator that is not supported yet"};  // LCOV_EXCL_LINE
     }
+  }
+
+  // base ** exponent for a constant exponent that is not negative: repeated
+  // multiplication at the width of the base, which is the width of the
+  // result. Any other exponent needs the rules for a negative power and for a
+  // result without a value.
+  Bits power(const slang::ast::BinaryExpression& expr, size_t width) {
+    const auto exponent = constantInt(expr.right());
+    if (!exponent || *exponent < 0) {
+      throw Unsupported{"the power operator with an exponent that is not a "
+                        "constant, or is negative"};
+    }
+    if (width > kMaxArithmeticWidth) {
+      throw Unsupported{"a power wider than " +
+                        std::to_string(kMaxArithmeticWidth) + " bits"};
+    }
+    Bits square = resize(compile(expr.left()), width, expr.type->isSigned());
+    Bits result(width, constFalse());
+    result.front() = constTrue();
+    for (auto rest = static_cast<uint64_t>(*exponent); rest != 0; rest >>= 1) {
+      if ((rest & 1) != 0) {
+        result = multiplyBits(result, square);
+      }
+      if (rest != 1) {
+        square = multiplyBits(square, square);
+      }
+    }
+    return result;
   }
 
   // value ==? pattern: an unknown bit of the constant matches anything. Both
@@ -815,6 +855,7 @@ class ExpressionCompiler {
   // The value `bit` had at the last earlier tick of the property clock where
   // `enable` held.
   BoolExpr* previous(BoolExpr* bit, BoolExpr* enable = constTrue()) {
+    enable = andExpr(enable, gate_);
     const auto key = std::make_pair(bit, enable);
     const auto found = previousByBit_.find(key);
     if (found != previousByBit_.end()) {
@@ -908,14 +949,36 @@ class ExpressionCompiler {
     if (name == "$signed" || name == "$unsigned" || name == "$sampled") {
       return resize(compile(argument), width, argument.type->isSigned());
     }
+    if (name == "triggered") {
+      return bit(endpoint(argument));
+    }
     throw Unsupported{"the system function `" + name + "`"};
+  }
+
+  BoolExpr* endpoint(const Expression& sequence);
+
+  // Whether `clocking` is the clocking event of the property, written again.
+  bool isPropertyClock(const slang::ast::TimingControl& clocking) {
+    if (clocking.kind != slang::ast::TimingControlKind::SignalEvent) {
+      return false;
+    }
+    const auto& event = clocking.as<slang::ast::SignalEventControl>();
+    return event.edge == event_->edge && event.iffCondition == nullptr &&
+           event_->iffCondition == nullptr &&
+           compile(event.expr) == compile(event_->expr);
   }
 
   slang::ast::ASTContext astContext_;
   std::string bodyPrefix_;
   std::unordered_map<std::string, Bits> signals_;
   const std::function<BoolExpr*(BoolExpr*, BoolExpr*)>& previous_;
+  const std::function<BoolExpr*(const std::string&, const std::vector<BoolExpr*>&,
+                                std::string&)>& endpoint_;
   std::map<std::pair<BoolExpr*, BoolExpr*>, BoolExpr*> previousByBit_;
+  // The clocking event of the property and its gate, once its body is being
+  // compiled.
+  const slang::ast::SignalEventControl* event_ = nullptr;
+  BoolExpr* gate_ = constTrue();
 };
 
 std::string formatRange(const slang::ast::SequenceRange& range) {
@@ -1124,6 +1187,44 @@ class Transcriber {
   ExpressionCompiler& compiler_;
 };
 
+// seq.triggered: 1 in a step where a match of the sequence ends, whenever it
+// began. The sequence is followed from every tick of the property clock on.
+BoolExpr* ExpressionCompiler::endpoint(const Expression& sequence) {
+  if (event_ == nullptr) {
+    // A clock or a disable condition does not take the clock of the property.
+    throw Unsupported{"`triggered` outside the body of the property"};
+  }
+  if (sequence.kind != ExpressionKind::AssertionInstance) {
+    throw Unsupported{"`triggered` on something else than a named sequence"};  // LCOV_EXCL_LINE
+  }
+  const auto& instance = sequence.as<slang::ast::AssertionInstanceExpression>();
+  if (!instance.localVars.empty()) {
+    throw Unsupported{"local variables in sequences and properties"};
+  }
+  const AssertionExpr* body = &instance.body;
+  if (body->kind == AssertionExprKind::Clocking) {
+    const auto& clocked = body->as<slang::ast::ClockingAssertionExpr>();
+    if (!isPropertyClock(clocked.clocking)) {
+      throw Unsupported{"`triggered` on a sequence with another clocking event "
+                        "than the property"};
+    }
+    body = &clocked.expr;
+  }
+  Transcriber transcriber(*this);
+  std::string expression = transcriber.transcribe(*body);
+  if (gate_ != constTrue()) {
+    expression = "(clock_iff " + transcriber.leaf(gate_) + " " + expression + ")";
+  }
+  std::string problem = "no detector is available";
+  BoolExpr* value =
+      endpoint_ ? endpoint_(expression, transcriber.leaves, problem) : nullptr;
+  if (value == nullptr) {
+    throw Unsupported{"`triggered` on a sequence that cannot be followed: " +
+                      problem};
+  }
+  return value;
+}
+
 // The assertion statement of a module-level assertion item.
 const slang::ast::ConcurrentAssertionStatement* findAssertion(
     const slang::ast::Statement& body) {
@@ -1181,7 +1282,7 @@ TranslatedProperty translate(const PropertyTranslationRequest& request) {
                            request.data.begin() + binding.offset + binding.width));
     }
     ExpressionCompiler compiler(*scope, std::move(bodyPrefix), std::move(signals),
-                                request.previous);
+                                request);
 
     // Peel what only selects the clock and the disable condition, through
     // named properties.
@@ -1231,9 +1332,6 @@ TranslatedProperty translate(const PropertyTranslationRequest& request) {
       throw Unsupported{"a clocking event that is not one posedge or negedge"};
     }
     const auto& event = clocking->as<slang::ast::SignalEventControl>();
-    if (event.iffCondition != nullptr) {
-      throw Unsupported{"a clocking event with an iff condition"};
-    }
     if (event.edge != slang::ast::EdgeKind::PosEdge &&
         event.edge != slang::ast::EdgeKind::NegEdge) {
       throw Unsupported{"a clocking event that is not one posedge or negedge"};
@@ -1246,14 +1344,29 @@ TranslatedProperty translate(const PropertyTranslationRequest& request) {
     result.clock = event.edge == slang::ast::EdgeKind::PosEdge
                        ? clock.front()
                        : notExpr(clock.front());
+    // With `iff` the clock ticks only in the steps where the condition holds.
+    BoolExpr* gate = event.iffCondition != nullptr
+                         ? compiler.truth(*event.iffCondition)
+                         : constTrue();
 
     if (disable == nullptr) {
       disable = compilation.getDefaultDisable(*scope);
     }
     result.disable = disable != nullptr ? compiler.truth(*disable) : constFalse();
+    // A past value is the one of the last tick, which neither the condition
+    // of the clock nor a disable condition under it can count.
+    if (gate != constTrue() && compiler.readsHistory()) {
+      throw Unsupported{"a past value in the iff condition of a clocking event, "
+                        "or in a disable condition under one"};
+    }
 
+    compiler.enterBody(event, gate);
     Transcriber transcriber(compiler);
     result.expression = transcriber.transcribe(*body);
+    if (gate != constTrue()) {
+      result.expression = "(clock_iff " + transcriber.leaf(gate) + " " +
+                          result.expression + ")";
+    }
     result.leaves = std::move(transcriber.leaves);
   } catch (const Unsupported& unsupported) {
     result = TranslatedProperty{};

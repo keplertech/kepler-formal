@@ -128,6 +128,24 @@ std::string firstStepsWithoutAMatch(const std::string& starts,
   return result;
 }
 
+// Expects the two terms to be violated in the same steps, on pseudo-random
+// waves of four leaves. A fifth leaf is 1 in every step.
+void expectSameViolations(const std::string& form, const std::string& expansion) {
+  unsigned seed = 24680u;
+  for (int round = 0; round < 200; ++round) {
+    std::vector<std::string> waves(5, std::string(14, '1'));
+    for (size_t leaf = 0; leaf < 4; ++leaf) {
+      for (auto& value : waves[leaf]) {
+        seed = seed * 1664525u + 1013904223u;
+        value = ((seed >> 16) & 1u) != 0 ? '1' : '0';
+      }
+    }
+    ASSERT_EQ(violations(expansion, waves), violations(form, waves))
+        << form << " on " << waves[0] << " " << waves[1] << " " << waves[2] << " "
+        << waves[3];
+  }
+}
+
 struct Outcome {
   PropertyStatus status = PropertyStatus::Unsupported;
   size_t bound = 0;
@@ -468,6 +486,11 @@ module top(input logic clk, input logic rst, output logic [2:0] cnt);
   // A disabled step where the failure would be does drop the attempt.
   d_early:    assert property (disable iff (rst || cnt == 3'd1)
                                (cnt == 3'd0) |-> eventually [1:1] ((cnt == 3'd7) ##3 1'b1));
+  // An accept condition is too late, or in time, in the same two steps.
+  d_accept:   assert property (disable iff (rst) (cnt == 3'd0) |->
+                               accept_on (cnt == 3'd3) eventually [1:1] ((cnt == 3'd7) ##3 1'b1));
+  d_accepted: assert property (disable iff (rst) (cnt == 3'd0) |->
+                               accept_on (cnt == 3'd1) eventually [1:1] ((cnt == 3'd7) ##3 1'b1));
 endmodule
 )sv";
 
@@ -642,7 +665,9 @@ module top(input logic clk, input logic rst, input logic [1:0] v, input logic go
   // Covers.
   c_seq:         cover property (start ##4 run ##1 !run);               // covered
   c_seq_bad:     cover property (start ##5 run);                        // unreachable
-  c_impl:        cover property (start |-> run);                        // unsupported: implication
+  c_impl:        cover property (start |-> run);                        // unreachable: run is low when start holds
+  c_impl_next:   cover property (start |=> run);                        // covered: both sides match
+  c_impl_range:  cover property (start ##[1:2] run |-> run);            // unsupported: a left side of two lengths
   // $past with a depth, $stable, $changed, $fell.
   a_past3:       assert property ((t == 3'd4) |-> $past(t, 3) == 3'd1); // true
   a_past3_bad:   assert property ((t == 3'd4) |-> $past(t, 3) == 3'd2); // false
@@ -768,11 +793,19 @@ module top(input logic clk, input logic en,
   x_case_bad:   assert property (case (sh) 2'd1: sh == 2'd0; default: 1'b1; endcase); // false
   x_case_zext:  assert property (case (s) 8'hFF: 1'b0; default: 1'b1; endcase); // true: s is zero-extended
   x_case_sext:  assert property (case (s) 8'shFF: s == -1; default: s != -1; endcase); // true
+  // A power with a constant exponent is a repeated product, at the width of
+  // its left side in its context.
+  x_pow:        assert property ((a ** 2) == (a * a));                      // true
+  x_pow3:       assert property ((w ** 3) == (w * w * w) && (a ** 0) == 4'd1); // true
+  x_pow_signed: assert property ((s ** 2) >= 0);                            // true: computed at 32 bits
+  x_pow_bad:    assert property ((a ** 2) >= a);                            // false: 4 squared wraps to 0
   // Not translated.
   x_case_op:    assert property (case (a + b) 8'd0: 1'b1; default: 1'b1; endcase); // unsupported: a sum cut at 4 bits
   x_div_var:    assert property ((a / b) <= a);                             // unsupported: b may be 0
   x_mul_wide:   assert property (({w, w, w, w, w, w, w, w, w} * 72'd3) != 72'd1); // unsupported: 72 bits
-  x_pow:        assert property ((a ** 2) == (a * a));                      // unsupported
+  x_pow_var:    assert property ((4'd2 ** sh) != 4'd3);                     // unsupported: the exponent varies
+  x_pow_neg:    assert property ((a ** -1) != 4'd2);                        // unsupported: a negative exponent
+  x_pow_wide:   assert property (({w, w, w, w, w, w, w, w, w} ** 2) != 72'd3); // unsupported: 72 bits
   x_index_wide: assert property (a[w[2:0]] || !a[w[2:0]]);                  // unsupported: index up to 7
 endmodule
 )sv";
@@ -888,11 +921,13 @@ module top(input logic clk, input logic rst, input logic kick, input logic [1:0]
   u_follow:     assert property (fire #-# p);
   u_follow_n:   assert property (fire #=# p);
   u_first:      assert property (first_match(fire ##[1:2] p) |-> p);
-  u_accept:     assert property (accept_on (rst) fire |=> p);
-  u_reject:     assert property (sync_reject_on (rst) fire |=> p);
+  u_accept:     assert property (accept_on (rst) fire |=> p);          // true now: the abort operators are supported
+  u_reject:     assert property (sync_reject_on (rst) fire |=> p);     // true now
+  u_reject_live: assert property (reject_on (rst) fire |=> s_eventually !p);
   // Clocking events other than one edge of the design clock.
   u_two_clocks: assert property (fire |=> @(posedge clk) p);
-  u_iff_clock:  assert property (@(posedge clk iff kick) n != 2'd3);
+  u_iff_clock:  assert property (@(posedge clk iff kick) n != 2'd3);   // true now: such a clock is supported
+  u_iff_strong: assert property (@(posedge clk iff kick) fire |-> s_nexttime p);
   u_any_edge:   assert property (@(clk) n != 2'd3);
   u_or_events:  assert property (@(posedge clk or posedge rst) n != 2'd3);
   u_wide_clock: assert property (@(posedge v) n != 2'd3);
@@ -923,6 +958,164 @@ module top(input logic clk, input logic rst, input logic take, input logic [1:0]
   h_older:     assert property (n == 2'd2 |-> $past(d, 2, take) == older);   // true
   h_free_bad:  assert property ($past(d, 1, take) == last);                  // false: no sample before the first take
   h_plain_bad: assert property (n >= 2'd1 |-> $past(d) == last);             // false: the last step need not be a take
+endmodule
+)sv";
+
+const char* kMoreForms = R"sv(
+// t counts 0 to 7 and wraps. n counts the steps where a held, up to 3.
+// first marks the first step after reset. done sets once and stays.
+module top(input logic clk, input logic rst, input logic a, input logic b,
+           output logic [2:0] t, output logic [1:0] n,
+           output logic q, output logic first, output logic done);
+  always_ff @(posedge clk) begin
+    if (rst) begin
+      t <= 3'd0;
+      n <= 2'd0;
+      q <= 1'b0;
+      first <= 1'b1;
+      done <= 1'b0;
+    end else begin
+      t <= t + 3'd1;
+      if (a && n != 2'd3) n <= n + 2'd1;
+      q <= a;
+      first <= 1'b0;
+      if (t == 3'd5) done <= 1'b1;
+    end
+  end
+
+  default clocking cb @(posedge clk); endclocking
+  default disable iff (rst);
+
+  sequence s_pair; a ##1 b; endsequence
+  sequence s_clocked; @(posedge clk) a ##1 b; endsequence
+  sequence s_falling; @(negedge clk) a ##1 b; endsequence
+  sequence s_events; @(posedge clk or posedge rst) a ##1 b; endsequence
+  sequence s_both; (a ##1 b) intersect (b ##1 a); endsequence
+  sequence s_var; logic v; (a, v = b) ##1 (b == v); endsequence
+
+  // accept_on ends an attempt as a success, reject_on as a failure, in the
+  // step where the condition holds. The check of ##2 comes when t is 3.
+  ab_accept:           assert property ((t == 3'd1) |-> accept_on (t == 3'd3) (##2 (t == 3'd4)));      // true: accepted in the step of the check
+  ab_accept_late_bad:  assert property ((t == 3'd1) |-> accept_on (t == 3'd4) (##2 (t == 3'd4)));      // false: one step too late
+  ab_accept_sync:      assert property ((t == 3'd1) |-> sync_accept_on (t == 3'd2) (##2 (t == 3'd4))); // true
+  ab_reject:           assert property ((t == 3'd1) |-> reject_on (t == 3'd5) (##2 (t == 3'd3)));      // true: nothing is under way by then
+  ab_reject_bad:       assert property ((t == 3'd1) |-> reject_on (t == 3'd2) (##2 (t == 3'd3)));      // false: rejected while waiting
+  ab_reject_same_bad:  assert property ((t == 3'd1) |-> sync_reject_on (t == 3'd3) (##2 (t == 3'd3))); // false: rejected in the step of the check
+  ab_reject_start_bad: assert property (reject_on (t == 3'd3) ((t == 3'd1) |-> ##2 (t == 3'd3)));      // false: an attempt begins in every step
+  // The outer one wins when both conditions hold in one step.
+  ab_nested:           assert property ((t == 3'd1) |-> accept_on (t == 3'd2) reject_on (t == 3'd2) (##2 (t == 3'd7))); // true
+  ab_nested_bad:       assert property ((t == 3'd1) |-> reject_on (t == 3'd2) accept_on (t == 3'd2) (##2 (t == 3'd7))); // false
+  // An accepted attempt owes nothing more.
+  ab_live:             assert property (accept_on (t == 3'd4) s_eventually (a && b));                  // true
+  ab_live_bad:         assert property (accept_on (a) s_eventually (a && b));                          // false: a may stay low
+  ab_reject_live:      assert property (reject_on (b) s_eventually q);                                 // unsupported
+  ab_reject_open:      assert property (a |-> reject_on (b) (##[1:$] q));                              // unsupported
+  ab_reject_seq:       assert property (a |-> reject_on (b) eventually [1:3] (a ##1 q));               // unsupported
+
+  // Repetition without an upper bound, from the first step on. n is the
+  // number of earlier steps with a.
+  rp_goto:             assert property ((first ##0 a[->2:$]) |-> (n >= 2'd1));  // true
+  rp_goto_bad:         assert property ((first ##0 a[->2:$]) |-> (n == 2'd1));  // false: the third a matches too
+  rp_goto_exact:       assert property ((first ##0 a[->2]) |-> (n == 2'd1));    // true: the second a only
+  rp_goto_a:           assert property ((first ##0 a[->2:$]) |-> a);            // true: a match ends on an a
+  rp_nonconsec:        assert property ((first ##0 a[=2:$]) |-> (n >= 2'd1));   // true
+  rp_nonconsec_bad:    assert property ((first ##0 a[=2:$]) |-> a);             // false: the match lasts after the second a
+  rp_not:              assert property (not (first ##1 a[->1:$]));              // unsupported
+
+  // until with a property or a sequence on its left: it is due in every
+  // step before the right side holds, here while t is 2 to 5.
+  un_prop:             assert property ((t == 3'd2) |-> ((nexttime (t != 3'd7)) until (t == 3'd6)));      // true
+  un_prop_with_bad:    assert property ((t == 3'd2) |-> ((nexttime (t != 3'd7)) until_with (t == 3'd6))); // false: due when t is 6 too
+  un_prop_bad:         assert property ((t == 3'd2) |-> ((nexttime (t != 3'd6)) until (t == 3'd6)));      // false
+  un_seq:              assert property ((t == 3'd2) |-> ((1'b1 ##1 (t != 3'd7)) until (t == 3'd6)));      // true
+  un_strong:           assert property ((t == 3'd2) |-> ((nexttime (t != 3'd7)) s_until (t == 3'd6)));    // true
+  un_strong_bad:       assert property ((t == 3'd2) |-> ((nexttime 1'b1) s_until (a && b)));              // false: a && b need not come
+  un_right:            assert property (a until (b ##1 q));                                               // unsupported
+
+  // From some step on, for good.
+  ps_done:             assert property (s_eventually always done);                  // true
+  ps_after:            assert property ((t == 3'd1) |-> s_eventually always done);  // true
+  ps_from:             assert property (s_eventually [2:$] always done);            // true
+  ps_bad:              assert property (s_eventually always (t != 3'd0));           // false: t comes back to 0 for ever
+  ps_q_bad:            assert property (s_eventually always q);                     // false: a may keep toggling
+  ps_accept:           assert property (accept_on (t == 3'd4) s_eventually always (t == 3'd0)); // true
+  ps_range:            assert property (s_eventually [1:3] always done);            // unsupported
+  ps_assumed:          assume property (s_eventually always (a || !a));             // unsupported
+
+  // The end point of a named sequence: 1 in the step where a match ends.
+  tr_end:              assert property (s_pair.triggered |-> $past(a));     // true
+  tr_end_bad:          assert property (s_pair.triggered |-> a);            // false
+  tr_cover:            cover property (s_pair.triggered ##1 s_pair.triggered); // covered
+  tr_clocked:          assert property (s_clocked.triggered |-> $past(a));  // true: the clock of the property, written again
+  tr_falling:          assert property (s_falling.triggered |-> $past(a));  // unsupported
+  tr_events:           assert property (s_events.triggered |-> $past(a));   // unsupported
+  tr_both:             assert property (s_both.triggered |-> b);            // unsupported
+  tr_var:              assert property (s_var.triggered |-> b);             // unsupported
+  tr_disable:          assert property (disable iff (s_pair.triggered) a |-> a); // unsupported
+  tr_assumed:          assume property (s_pair.triggered |-> s_eventually (a || !a)); // unsupported
+
+  // A cover of an implication counts the attempts where both sides match.
+  cv_impl:             cover property (a |-> q);                 // covered
+  cv_next:             cover property (a |=> q);                 // covered
+  cv_never:            cover property (a |=> !q);                // unreachable: q follows a
+  cv_seq:              cover property (a ##1 a |-> q ##1 q);     // covered
+  cv_range:            cover property ((a ##[1:2] b) |-> q);     // unsupported
+  cv_prop:             cover property (a |-> (nexttime q));      // unsupported
+endmodule
+)sv";
+
+const char* kGatedClock = R"sv(
+// g counts the steps where en holds: the ticks of a clock with `iff en`.
+module top(input logic clk, input logic rst, input logic a, input logic b, input logic en,
+           output logic [1:0] g, output logic q);
+  always_ff @(posedge clk) begin
+    if (rst) begin
+      g <= 2'd0;
+      q <= 1'b0;
+    end else begin
+      if (en) g <= g + 2'd1;
+      q <= a;
+    end
+  end
+
+  default disable iff (rst);
+  sequence two_ticks; (g == 2'd0) ##2 (g == 2'd2); endsequence
+
+  m_en:           assume property (@(posedge clk) s_eventually en);                          // en keeps coming
+  // Delays, windows and past values count ticks.
+  ck_step:        assert property (@(posedge clk iff en) (g == 2'd0) |=> (g == 2'd1));       // true
+  ck_step_bad:    assert property (@(posedge clk) (g == 2'd0) |=> (g == 2'd1));              // false: a step without en
+  ck_past:        assert property (@(posedge clk iff en) (g == 2'd2) |-> ($past(g) == 2'd1)); // true
+  ck_past_bad:    assert property (@(posedge clk iff en) (g == 2'd2) |-> ($past(g) == 2'd2)); // false
+  ck_seq:         assert property (@(posedge clk iff en) (g == 2'd0) ##1 1'b1 |=> (g == 2'd2)); // true
+  ck_window:      assert property (@(posedge clk iff en) (g == 2'd0) |-> ##[1:2] (g == 2'd2)); // true
+  ck_window_bad:  assert property (@(posedge clk iff en) (g == 2'd0) |-> ##[1:2] (g == 2'd3)); // false
+  ck_cover:       cover property (@(posedge clk iff en) (g == 2'd0) ##2 (g == 2'd2));        // covered
+  ck_cover_never: cover property (@(posedge clk iff en) (g == 2'd0) ##1 (g == 2'd0));        // unreachable
+  // The end point of a sequence is followed from tick to tick as well.
+  ck_end:         assert property (@(posedge clk iff en) (g == 2'd2) |-> two_ticks.triggered); // true
+  ck_end_bad:     assert property (@(posedge clk) (g == 2'd2) |-> two_ticks.triggered);      // false: a step without en
+  // What is awaited has to come at a tick.
+  ck_live:        assert property (@(posedge clk iff en) s_eventually (g == 2'd3));          // true only under m_en
+  ck_live_bad:    assert property (@(posedge clk iff en) s_eventually (g == 2'd3 && a));     // false: a may stay low
+  ck_until:       assert property (@(posedge clk iff en) (g == 2'd0) |-> ((g != 2'd3) s_until (g == 2'd3))); // true only under m_en
+  // An abort condition of the sync form is seen at the ticks.
+  ck_sync_abort:  assert property (@(posedge clk iff en) sync_accept_on (g == 2'd1) ((g == 2'd0) |=> (g == 2'd3))); // true
+  // A strong operator also asks for the ticks it waits for, and an abort
+  // condition of the other form is seen between ticks.
+  ck_strong:      assert property (@(posedge clk iff en) a |-> s_nexttime q);                // unsupported
+  ck_always:      assert property (@(posedge clk iff en) a |-> s_always [1:2] q);            // unsupported
+  ck_seq_strong:  assert property (@(posedge clk iff en) a |-> strong(##1 q));               // unsupported
+  ck_within:      assert property (@(posedge clk iff en) a |-> s_eventually [1:2] q);        // unsupported
+  ck_stays:       assert property (@(posedge clk iff en) s_eventually always q);             // unsupported
+  ck_not:         assert property (@(posedge clk iff en) not (a ##1 b));                     // unsupported
+  ck_abort:       assert property (@(posedge clk iff en) accept_on (b) (a |=> q));           // unsupported
+  // A past value has no tick to count in the condition of the clock, nor in
+  // a disable condition under it.
+  ck_past_gate:   assert property (@(posedge clk iff $past(en)) a |-> a);                    // unsupported
+  ck_past_off:    assert property (@(posedge clk iff en) disable iff ($rose(b)) a |-> a);    // unsupported
+  // A condition that is always true gates nothing.
+  ck_plain:       assert property (@(posedge clk iff 1'b1) a |=> q);                         // true
 endmodule
 )sv";
 
@@ -1191,8 +1384,26 @@ TEST_F(PropertyExpressionTests, CoverReportsSequenceMatches) {
   auto compiled = compile("(concat (0 0 (leaf 0)) (1 1 (leaf 1)))", 2, true);
   ASSERT_TRUE(compiled.supported());
   EXPECT_EQ("0100", simulate(compiled, {"1010", "0100"}));
+  // An implication counts where both sides match: its left side alone is no
+  // hit.
+  compiled = compile("(implies (leaf 0) (leaf 1))", 2, true);
+  ASSERT_TRUE(compiled.supported()) << compiled.unsupportedReason;
+  EXPECT_EQ("0100", simulate(compiled, {"1100", "0110"}));
+  // a ##1 a |=> b ##1 b.
+  compiled = compile(
+      "(implies_next (concat (0 0 (leaf 0)) (1 1 (leaf 0))) (concat (0 0 (leaf 1)) (1 1 (leaf 1))))",
+      2, true);
+  ASSERT_TRUE(compiled.supported()) << compiled.unsupportedReason;
+  EXPECT_EQ("00010", simulate(compiled, {"11000", "00110"}));
+  EXPECT_EQ("00000", simulate(compiled, {"11000", "00100"}));
+  // A left side with several matches for one start would need every one of
+  // them to be followed, and the right side has to be a sequence.
   EXPECT_NE(std::string::npos,
-            unsupportedReason("(implies (leaf 0) (leaf 1))", 2, true).find("sequences only"));
+            unsupportedReason("(implies (concat (0 0 (leaf 0)) (1 2 (leaf 0))) (leaf 1))", 2, true)
+                .find("left side of fixed length"));
+  EXPECT_NE(std::string::npos,
+            unsupportedReason("(implies (leaf 0) (nexttime (leaf 1)))", 2, true)
+                .find("sequence on the right"));
 }
 
 TEST_F(PropertyExpressionTests, StrongEventuallyBecomesAnObligation) {
@@ -1510,9 +1721,11 @@ TEST_F(PropertyExpressionTests, NewSequenceFormsMatchTheirExpansions) {
 }
 
 TEST_F(PropertyExpressionTests, ReportsWhatItCannotCompile) {
+  // A sequence on the left of until is supported; one on its right is not.
+  EXPECT_EQ("", unsupportedReason("(implies (leaf 0) (s_until (concat (1 1 (leaf 1))) (leaf 0)))", 2));
   EXPECT_NE(std::string::npos,
-            unsupportedReason("(implies (leaf 0) (s_until (concat (1 1 (leaf 1))) (leaf 0)))", 2)
-                .find("Boolean operands"));
+            unsupportedReason("(implies (leaf 0) (s_until (leaf 0) (concat (1 1 (leaf 1)))))", 2)
+                .find("Boolean right side"));
   EXPECT_NE(std::string::npos,
             unsupportedReason(
                 "(implies (leaf 0) (concat (1 2 (leaf 1)) (1 1 (leaf 0))))", 2)
@@ -1608,8 +1821,9 @@ TEST_F(PropertyExpressionTests, RefusesMalformedAndUnsupportedTerms) {
        "not a Boolean"},
       {"(implies (repeat consecutive 5000 5000 (leaf 0)) (leaf 1))",
        "repetition count above"},
-      {"(implies (repeat goto 1 $ (leaf 0)) (leaf 1))", "unbounded goto"},
-      {"(implies (repeat nonconsecutive 1 $ (leaf 0)) (leaf 1))", "nonconsecutive"},
+      {"(not (repeat goto 1 $ (leaf 0)))", "without an upper bound"},
+      {"(not (concat (0 0 (leaf 0)) (1 1 (repeat nonconsecutive 1 $ (leaf 1)))))",
+       "without an upper bound"},
       {"(implies (repeat sideways 1 1 (leaf 0)) (leaf 1))", ": repeat kind"},
       {"(implies (throughout (concat (1 1 (leaf 0))) (leaf 1)) (leaf 0))", ": throughout"},
       {"(implies (leaf 0) (repeat consecutive 0 0 (leaf 1)))", "this repetition count"},
@@ -1624,12 +1838,323 @@ TEST_F(PropertyExpressionTests, RefusesMalformedAndUnsupportedTerms) {
       {"(eventually (leaf 0))", ": eventually range"},
       {"(eventually 1 $ (leaf 0))", ": eventually range"},
       {"(eventually 1 2 (concat (1 2 (leaf 0))))", "eventually is supported on a Boolean"},
+      {"(implies (leaf 0) (concat (1 5000 (leaf 1))))", "delay longer"},
+      // Abort operators.
+      {"(accept_on (leaf 0))", ": accept_on"},
+      {"(accept_on (concat (1 1 (leaf 0))) (leaf 1))", ": abort condition"},
+      {"(reject_on (leaf 0) (s_eventually (leaf 1)))", "liveness part"},
+      {"(reject_on (leaf 0) (implies (leaf 1) (s_until (leaf 1) (leaf 0))))", "liveness part"},
+      {"(implies (leaf 0) (reject_on (leaf 1) (concat (1 $ (leaf 0)))))", "upper bound"},
+      {"(reject_on (leaf 0) (eventually 1 2 (concat (0 0 (leaf 1)) (1 1 (leaf 1)))))",
+       "under `reject_on`"},
+      // until, and s_eventually on always.
+      {"(until (leaf 0) (concat (1 1 (leaf 1))))", "Boolean right side"},
+      {"(s_eventually 1 3 (always (leaf 0)))", "bounded range"},
+      {"(s_eventually (always (concat (1 1 (leaf 0)))))", "`always` of a Boolean"},
+      {"(eventually 1 3 (always (leaf 0)))", "eventually is supported on a Boolean"},
+      // Under a clock with an iff condition.
+      {"(clock_iff (leaf 0) (s_nexttime (leaf 1)))", "`s_nexttime` is not supported under"},
+      {"(clock_iff (leaf 0) (s_always 1 2 (leaf 1)))", "`s_always` is not supported under"},
+      {"(clock_iff (leaf 0) (strong (concat (1 1 (leaf 1)))))", "a strong sequence"},
+      {"(clock_iff (leaf 0) (s_eventually 1 2 (leaf 1)))", "this form of `s_eventually`"},
+      {"(clock_iff (leaf 0) (s_eventually 1 $ (leaf 1)))", "this form of `s_eventually`"},
+      {"(clock_iff (leaf 0) (s_eventually (always (leaf 1))))", "this form of `s_eventually`"},
+      {"(clock_iff (leaf 0) (not (concat (0 0 (leaf 1)) (1 1 (leaf 1)))))",
+       "`not` of a sequence"},
+      {"(clock_iff (leaf 0) (accept_on (leaf 1) (leaf 0)))", "`accept_on` is not supported under"},
+      {"(clock_iff (leaf 0) (reject_on (leaf 1) (leaf 0)))", "`reject_on` is not supported under"},
+      // The gate belongs to the whole property.
+      {"(implies (leaf 0) (clock_iff (leaf 1) (leaf 0)))", "`clock_iff`"},
+      {"(clock_iff (concat (1 1 (leaf 0))) (leaf 1))", "`clock_iff`"},
   };
   for (const auto& entry : cases) {
     const auto reason = unsupportedReason(entry.term, 2, entry.cover);
     EXPECT_NE(std::string::npos, reason.find(entry.reason))
         << entry.term << ": " << reason;
   }
+}
+
+TEST_F(PropertyExpressionTests, AbortOperators) {
+  // a |-> accept_on(c) (##2 b): a c while the attempt waits, or in the step
+  // of its check, ends it as a success. One step later it comes too late.
+  const char* accept = "(implies (leaf 0) (accept_on (leaf 2) (concat (2 2 (leaf 1)))))";
+  EXPECT_EQ("00100", violations(accept, {"10000", "00000", "00000"}));
+  EXPECT_EQ("00000", violations(accept, {"10000", "00000", "01000"}));
+  EXPECT_EQ("00000", violations(accept, {"10000", "00000", "00100"}));
+  EXPECT_EQ("00100", violations(accept, {"10000", "00000", "00010"}));
+  // A c in the step of a: nothing is asked.
+  EXPECT_EQ("00000", violations(accept, {"10000", "00000", "10000"}));
+
+  // The same with reject_on: a c while the attempt is under way fails it,
+  // also in the step where it begins and in the step where it would succeed.
+  const char* reject = "(implies (leaf 0) (reject_on (leaf 2) (concat (2 2 (leaf 1)))))";
+  EXPECT_EQ("00000", violations(reject, {"10000", "00100", "00000"}));
+  EXPECT_EQ("01000", violations(reject, {"10000", "00100", "01000"}));
+  EXPECT_EQ("00100", violations(reject, {"10000", "00100", "00100"}));
+  EXPECT_EQ("00000", violations(reject, {"10000", "00100", "00010"}));
+  EXPECT_EQ("10000", violations(reject, {"10000", "00100", "10000"}));
+  // Without a there is no attempt to reject.
+  EXPECT_EQ("00000", violations(reject, {"00000", "00000", "11111"}));
+
+  // a |-> reject_on(c) ##[1:3] b: once b came nothing is under way.
+  const char* window = "(implies (leaf 0) (reject_on (leaf 2) (concat (1 3 (leaf 1)))))";
+  EXPECT_EQ("0000000", violations(window, {"1000000", "0100000", "0010000"}));
+  EXPECT_EQ("0010000", violations(window, {"1000000", "0001000", "0010000"}));
+  EXPECT_EQ("0100000", violations(window, {"1000000", "0100000", "0100000"}));
+  EXPECT_EQ("0001000", violations(window, {"1000000", "0000000", "0000000"}));
+  // a ##1 b[->2] |-> reject_on(c) d: the wait for b on the left is not under
+  // the reject_on, and no monitor bit is left behind the second b.
+  const char* afterWait =
+      "(implies (concat (0 0 (leaf 0)) (1 1 (repeat goto 2 2 (leaf 1)))) "
+      "(reject_on (leaf 2) (leaf 3)))";
+  EXPECT_EQ("000000", violations(afterWait, {"100000", "010100", "001010", "000100"}));
+  EXPECT_EQ("000100", violations(afterWait, {"100000", "010100", "000100", "000100"}));
+  EXPECT_EQ(3u, compile("(implies (repeat goto 2 2 (leaf 0)) (leaf 1))", 2).monitor.size());
+
+  const std::string a = "(leaf 0)";
+  const std::string b = "(leaf 1)";
+  const std::string c = "(leaf 2)";
+  const std::string d = "(leaf 3)";
+  const auto no = [](const std::string& x) { return "(not " + x + ")"; };
+  const auto both = [](const std::string& x, const std::string& y) {
+    return "(and " + x + " " + y + ")";
+  };
+  const auto either = [](const std::string& x, const std::string& y) {
+    return "(or " + x + " " + y + ")";
+  };
+  const auto next = [](const std::string& x, const std::string& y) {
+    return "(implies_next " + x + " " + y + ")";
+  };
+  // accept_on(c) (a |=> b): an a outside c asks for b or c in the next step.
+  expectSameViolations("(accept_on " + c + " " + next(a, b) + ")",
+                       next(both(a, no(c)), either(b, c)));
+  // reject_on(c) (a |=> b): no c may come, in the next step either.
+  expectSameViolations("(reject_on " + c + " " + next(a, b) + ")",
+                       both(no(c), next(both(a, no(c)), both(b, no(c)))));
+  // With every step a tick the sync forms are the same.
+  expectSameViolations("(sync_accept_on " + c + " " + next(a, b) + ")",
+                       "(accept_on " + c + " " + next(a, b) + ")");
+  expectSameViolations("(sync_reject_on " + c + " " + next(a, b) + ")",
+                       "(reject_on " + c + " " + next(a, b) + ")");
+  // The outer operator wins when both conditions hold in one step.
+  expectSameViolations(
+      "(accept_on " + c + " (reject_on " + d + " " + next(a, b) + "))",
+      either(c, both(no(d), next(both(a, both(no(c), no(d))), either(c, both(b, no(d)))))));
+  expectSameViolations(
+      "(reject_on " + d + " (accept_on " + c + " " + next(a, b) + "))",
+      both(no(d), next(both(a, both(no(c), no(d))), both(no(d), either(c, b)))));
+  // a |-> always b under each: b is due in the steps from a on that come
+  // before a c. With accept_on the first c ends it; with reject_on that step
+  // fails.
+  const std::string before =
+      "(concat (0 0 " + a + ") (0 0 (repeat consecutive 1 $ " + no(c) + ")))";
+  const std::string firstC = "(concat (0 0 " + a + ") (0 0 (repeat goto 1 1 " + c + ")))";
+  expectSameViolations("(implies " + a + " (accept_on " + c + " (always " + b + ")))",
+                       "(implies " + before + " " + b + ")");
+  expectSameViolations("(implies " + a + " (reject_on " + c + " (always " + b + ")))",
+                       both("(implies " + before + " " + b + ")",
+                            "(implies " + firstC + " (not (leaf 4)))"));
+
+  // A window on a sequence under accept_on: a c after the step that settles
+  // the failure comes too late. With one step to begin in, eventually [1:1] s
+  // is the sequence ##1 s.
+  expectSameViolations(
+      "(implies " + a + " (accept_on " + c + " (eventually 1 1 (concat (0 0 " + b +
+          ") (2 2 " + d + ")))))",
+      "(implies " + a + " (accept_on " + c + " (concat (1 1 " + b + ") (2 2 " + d +
+          "))))");
+
+  // An accepted attempt owes nothing more: its target is met by c too.
+  auto compiled = compile("(accept_on (leaf 1) (s_eventually (leaf 0)))", 2);
+  ASSERT_TRUE(compiled.supported()) << compiled.unsupportedReason;
+  ASSERT_EQ(1u, compiled.obligations.size());
+  const auto value = [](BoolExpr* expr, bool first, bool second) {
+    return expr->evaluate({{kLeafVarBase, first}, {kLeafVarBase + 1, second}});
+  };
+  EXPECT_TRUE(value(compiled.obligations[0].trigger, false, false));
+  EXPECT_FALSE(value(compiled.obligations[0].trigger, false, true));
+  EXPECT_FALSE(value(compiled.obligations[0].target, false, false));
+  EXPECT_TRUE(value(compiled.obligations[0].target, true, false));
+  EXPECT_TRUE(value(compiled.obligations[0].target, false, true));
+}
+
+TEST_F(PropertyExpressionTests, ClockWithAnIffCondition) {
+  // @(clk iff g) a |=> b: b is due at the next step where g holds.
+  const char* gated = "(clock_iff (leaf 2) (implies_next (leaf 0) (leaf 1)))";
+  EXPECT_EQ("0000000", violations(gated, {"1000000", "0000100", "1000100"}));
+  EXPECT_EQ("0000100", violations(gated, {"1000000", "0100000", "1000100"}));
+  // An a outside a tick starts nothing.
+  EXPECT_EQ("0000000", violations(gated, {"0100000", "0000000", "1000100"}));
+  // A Boolean is checked at the ticks only.
+  EXPECT_EQ("0010", violations("(clock_iff (leaf 1) (leaf 0))", {"0101", "0011"}));
+  // A cover counts ticks too: a ##1 b.
+  auto compiled = compile("(clock_iff (leaf 2) (concat (0 0 (leaf 0)) (1 1 (leaf 1))))", 3, true);
+  ASSERT_TRUE(compiled.supported()) << compiled.unsupportedReason;
+  EXPECT_EQ("0001", simulate(compiled, {"1000", "0001", "1001"}));
+  EXPECT_EQ("0000", simulate(compiled, {"1000", "0001", "1011"}));
+
+  const std::string a = "(leaf 0)";
+  const std::string b = "(leaf 1)";
+  const std::string c = "(leaf 2)";
+  const std::string g = "(leaf 3)";
+  const std::string ag = "(and " + a + " " + g + ")";
+  // The n-th next step where g holds.
+  const auto ticks = [&](int count) {
+    return "(1 1 (repeat goto " + std::to_string(count) + " " + std::to_string(count) + " " +
+           g + "))";
+  };
+  const auto under = [&](const std::string& property) {
+    return "(clock_iff " + g + " " + property + ")";
+  };
+  // a |=> b and a |-> ##2 b.
+  expectSameViolations(under("(implies_next " + a + " " + b + ")"),
+                       "(implies (concat (0 0 " + ag + ") " + ticks(1) + ") " + b + ")");
+  expectSameViolations(under("(implies " + a + " (concat (2 2 " + b + ")))"),
+                       "(implies (concat (0 0 " + ag + ") " + ticks(2) + ") " + b + ")");
+  // a |-> ##[1:2] b: it fails at the second tick, when b was false at both.
+  expectSameViolations(under("(implies " + a + " (concat (1 2 " + b + ")))"),
+                       "(implies (concat (0 0 " + ag + ") " + ticks(1) + " (0 0 (not " + b +
+                           ")) " + ticks(1) + ") " + b + ")");
+  // a ##1 c |-> b: the left side waits for its ticks as well.
+  expectSameViolations(under("(implies (concat (0 0 " + a + ") (1 1 " + c + ")) " + b + ")"),
+                       "(implies (concat (0 0 " + ag + ") " + ticks(1) + " (0 0 " + c + ")) " +
+                           b + ")");
+  // a |-> (b until c), and always.
+  expectSameViolations(
+      under("(implies " + a + " (until " + b + " " + c + "))"),
+      "(implies " + ag + " (until (or (not " + g + ") " + b + ") (and " + g + " " + c + ")))");
+  expectSameViolations(under("(implies " + a + " (always " + b + "))"),
+                       "(implies " + ag + " (always (or (not " + g + ") " + b + ")))");
+  // sync_accept_on(c) (a |=> b): c counts at a tick only.
+  expectSameViolations(
+      under("(sync_accept_on " + c + " (implies_next " + a + " " + b + "))"),
+      "(implies (concat (0 0 (and " + ag + " (not " + c + "))) " + ticks(1) + ") (or " + b +
+          " " + c + "))");
+
+  // What is awaited has to come at a tick.
+  compiled = compile("(clock_iff (leaf 1) (s_eventually (leaf 0)))", 2);
+  ASSERT_TRUE(compiled.supported()) << compiled.unsupportedReason;
+  ASSERT_EQ(1u, compiled.obligations.size());
+  const auto value = [](BoolExpr* expr, bool first, bool second) {
+    return expr->evaluate({{kLeafVarBase, first}, {kLeafVarBase + 1, second}});
+  };
+  EXPECT_TRUE(value(compiled.obligations[0].trigger, false, true));
+  EXPECT_FALSE(value(compiled.obligations[0].trigger, true, false));
+  EXPECT_TRUE(value(compiled.obligations[0].target, true, true));
+  EXPECT_FALSE(value(compiled.obligations[0].target, true, false));
+  // A gate that is always true is no gate.
+  size_t nextVar = kMonitorVarBase;
+  PropertyCompiler compiler({BoolExpr::Var(kLeafVarBase), BoolExpr::createTrue()},
+                            [&nextVar]() { return nextVar++; });
+  compiled = compiler.compileViolation(
+      parsePropertyTerm("(clock_iff (leaf 1) (implies (leaf 0) (s_nexttime (leaf 0))))"));
+  EXPECT_TRUE(compiled.supported()) << compiled.unsupportedReason;
+}
+
+TEST_F(PropertyExpressionTests, RepetitionWithoutAnUpperBound) {
+  // s ##0 a[->2:$] |-> b: the second a after s ends a match, and so does
+  // every later one.
+  const auto from = [](const std::string& repetition) {
+    return "(implies (concat (0 0 (leaf 2)) (0 0 " + repetition + ")) (leaf 1))";
+  };
+  const std::vector<std::string> waves = {"0110101", "0000000", "1000000"};
+  EXPECT_EQ("0010000", violations(from("(repeat goto 2 2 (leaf 0))"), waves));
+  EXPECT_EQ("0010100", violations(from("(repeat goto 2 3 (leaf 0))"), waves));
+  EXPECT_EQ("0010101", violations(from("(repeat goto 2 $ (leaf 0))"), waves));
+  // The nonconsecutive match lasts through every step after the second a.
+  EXPECT_EQ("0011111", violations(from("(repeat nonconsecutive 2 $ (leaf 0))"), waves));
+  // An attempt begins in every step: here every a ends a match.
+  EXPECT_EQ("0110101", violations("(implies (repeat goto 1 $ (leaf 0)) (leaf 1))",
+                                  {"0110101", "0000000"}));
+  EXPECT_EQ("0111111", violations("(implies (repeat nonconsecutive 1 $ (leaf 0)) (leaf 1))",
+                                  {"0110101", "0000000"}));
+
+  const std::string a = "(leaf 0)";
+  const std::string b = "(leaf 1)";
+  const std::string one = "(leaf 4)";
+  const auto property = [&](const std::string& left) {
+    return "(implies " + left + " " + b + ")";
+  };
+  // a[->1:$] is ##[0:$] a, and a[->2:$] is a[->1] ##[1:$] a.
+  expectSameViolations(property("(repeat goto 1 $ " + a + ")"),
+                       property("(concat (0 $ " + a + "))"));
+  expectSameViolations(property("(repeat goto 2 $ " + a + ")"),
+                       property("(concat (0 0 (repeat goto 1 1 " + a + ")) (1 $ " + a + "))"));
+  // a[=2:$] is a[->2] ##[0:$] 1.
+  expectSameViolations(
+      property("(repeat nonconsecutive 2 $ " + a + ")"),
+      property("(concat (0 0 (repeat goto 2 2 " + a + ")) (0 $ " + one + "))"));
+  // More follows the repetition: a[->2:$] ##1 c.
+  expectSameViolations(
+      property("(concat (0 0 (repeat goto 2 $ " + a + ")) (1 1 (leaf 2)))"),
+      property("(concat (0 0 (repeat goto 1 1 " + a + ")) (1 $ " + a + ") (1 1 (leaf 2)))"));
+}
+
+TEST_F(PropertyExpressionTests, UntilWithAPropertyOnItsLeft) {
+  // a |-> ((nexttime b) until c): b is due one step after every step before
+  // c.
+  const char* until = "(implies (leaf 0) (until (nexttime (leaf 1)) (leaf 2)))";
+  EXPECT_EQ("000000", violations(until, {"100000", "011100", "000100"}));
+  EXPECT_EQ("001000", violations(until, {"100000", "010100", "000100"}));
+  EXPECT_EQ("000100", violations(until, {"100000", "011000", "000100"}));
+  // until_with: in the step of c too.
+  const char* untilWith = "(implies (leaf 0) (until_with (nexttime (leaf 1)) (leaf 2)))";
+  EXPECT_EQ("000010", violations(untilWith, {"100000", "011100", "000100"}));
+  EXPECT_EQ("000000", violations(untilWith, {"100000", "011110", "000100"}));
+  // The strong forms add that c comes.
+  auto compiled = compile("(implies (leaf 0) (s_until (nexttime (leaf 1)) (leaf 2)))", 3);
+  ASSERT_TRUE(compiled.supported()) << compiled.unsupportedReason;
+  EXPECT_EQ("001000", simulate(compiled, {"100000", "010100", "000100"}));
+  ASSERT_EQ(1u, compiled.obligations.size());
+  EXPECT_EQ(BoolExpr::Var(kLeafVarBase), compiled.obligations[0].trigger);
+  EXPECT_EQ(BoolExpr::Var(kLeafVarBase + 2), compiled.obligations[0].target);
+  EXPECT_TRUE(compile(until, 3).obligations.empty());
+
+  const std::string a = "(leaf 0)";
+  const std::string c = "(leaf 2)";
+  const std::string one = "(leaf 4)";
+  // The steps where the left side is due: a ##0 (!c)[*1:$], and for
+  // until_with the step of a and the step after each of those.
+  const std::string before = "(concat (0 0 " + a + ") (0 0 (repeat consecutive 1 $ (not " + c + "))))";
+  const std::string after = "(concat (0 0 " + a + ") (0 0 (repeat consecutive 1 $ (not " + c +
+                            "))) (1 1 " + one + "))";
+  for (const std::string left :
+       {"(nexttime (leaf 1))", "(concat (1 1 (leaf 1)))", "(implies_next (leaf 3) (leaf 1))"}) {
+    expectSameViolations("(implies " + a + " (until " + left + " " + c + "))",
+                         "(implies " + before + " " + left + ")");
+    expectSameViolations("(implies " + a + " (until_with " + left + " " + c + "))",
+                         "(and (implies " + a + " " + left + ") (implies " + after + " " + left +
+                             "))");
+  }
+}
+
+TEST_F(PropertyExpressionTests, EventuallyAlwaysIsAnObligationThatMayStay) {
+  // a |-> s_eventually always b: no step meets it and no step violates it;
+  // what meets it is that b stays.
+  auto compiled = compile("(implies (leaf 0) (s_eventually (always (leaf 1))))", 2);
+  ASSERT_TRUE(compiled.supported()) << compiled.unsupportedReason;
+  EXPECT_EQ("0000", simulate(compiled, {"1100", "0000"}));
+  EXPECT_TRUE(compiled.monitor.empty());
+  ASSERT_EQ(1u, compiled.obligations.size());
+  EXPECT_EQ(BoolExpr::Var(kLeafVarBase), compiled.obligations[0].trigger);
+  EXPECT_EQ(BoolExpr::createFalse(), compiled.obligations[0].target);
+  EXPECT_EQ(BoolExpr::Var(kLeafVarBase + 1), compiled.obligations[0].stay);
+  // An obligation of the other kind has no such part.
+  compiled = compile("(s_eventually (leaf 0))", 1);
+  ASSERT_EQ(1u, compiled.obligations.size());
+  EXPECT_EQ(nullptr, compiled.obligations[0].stay);
+  // s_eventually [2:$] always b begins two steps later.
+  compiled = compile("(s_eventually 2 $ (always (leaf 0)))", 1);
+  ASSERT_TRUE(compiled.supported()) << compiled.unsupportedReason;
+  EXPECT_EQ(2u, compiled.monitor.size());
+  ASSERT_EQ(1u, compiled.obligations.size());
+  EXPECT_EQ(BoolExpr::Var(compiled.monitor[1].var), compiled.obligations[0].trigger);
+  EXPECT_EQ(BoolExpr::Var(kLeafVarBase), compiled.obligations[0].stay);
+  // Under accept_on the condition meets it.
+  compiled = compile("(accept_on (leaf 1) (s_eventually (always (leaf 0))))", 2);
+  ASSERT_EQ(1u, compiled.obligations.size());
+  EXPECT_EQ(BoolExpr::Var(kLeafVarBase + 1), compiled.obligations[0].target);
+  EXPECT_EQ(BoolExpr::Var(kLeafVarBase), compiled.obligations[0].stay);
 }
 
 class PropertyCheckTests : public ::testing::Test {
@@ -1816,7 +2341,9 @@ TEST_F(PropertyCheckTests, OperatorCorners) {
                   {"a_never_bad", kFailed},
                   {"c_seq", kCovered},
                   {"c_seq_bad", kUnreachable},
-                  {"c_impl", kUnsupported},
+                  {"c_impl", kUnreachable},
+                  {"c_impl_next", kCovered},
+                  {"c_impl_range", kUnsupported},
                   {"a_past3", kProved},
                   {"a_past3_bad", kFailed},
                   {"a_stable", kProved},
@@ -1992,8 +2519,10 @@ TEST_F(PropertyCheckTests, DisableAfterASettledFailure) {
   expectStatuses(outcomes, {{"d_plain", kFailed},
                             {"d_late", kFailed},
                             {"d_sequence", kFailed},
-                            {"d_early", kProved}});
-  for (const char* name : {"d_plain", "d_late", "d_sequence"}) {
+                            {"d_early", kProved},
+                            {"d_accept", kFailed},
+                            {"d_accepted", kProved}});
+  for (const char* name : {"d_plain", "d_late", "d_sequence", "d_accept"}) {
     EXPECT_EQ(1u, outcomes.at(name).bound) << name;
   }
 }
@@ -2098,13 +2627,21 @@ TEST_F(PropertyCheckTests, OperandExpressions) {
                             {"x_case_op", kUnsupported},
                             {"x_div_var", kUnsupported},
                             {"x_mul_wide", kUnsupported},
-                            {"x_pow", kUnsupported},
+                            {"x_pow", kProved},
+                            {"x_pow3", kProved},
+                            {"x_pow_signed", kProved},
+                            {"x_pow_bad", kFailed},
+                            {"x_pow_var", kUnsupported},
+                            {"x_pow_neg", kUnsupported},
+                            {"x_pow_wide", kUnsupported},
                             {"x_index_wide", kUnsupported}});
   const std::map<std::string, std::string> reasons = {
       {"x_case_op", "differ in width"},
       {"x_div_var", "not a nonzero constant"},
       {"x_mul_wide", "wider than 64 bits"},
-      {"x_pow", "power operator"},
+      {"x_pow_var", "power operator"},
+      {"x_pow_neg", "power operator"},
+      {"x_pow_wide", "a power wider than 64 bits"},
       {"x_index_wide", "outside its vector"}};
   for (const auto& [name, reason] : reasons) {
     EXPECT_NE(std::string::npos, outcomes.at(name).detail.find(reason))
@@ -2210,7 +2747,7 @@ TEST_F(PropertyCheckTests, MoreOperandFormsAndTheirLimits) {
 
 TEST_F(PropertyCheckTests, TemporalFormsAndClockingEvents) {
   const auto outcomes = check(kTemporalForms, resetBy("rst", true, 1));
-  EXPECT_EQ(35u, outcomes.size());
+  EXPECT_EQ(37u, outcomes.size());
   expectProvedExcept(outcomes, {{"u_named_seq", "not supported in a consequent"},
                                 {"u_group", "not supported in a consequent"},
                                 {"u_local", "local variables"},
@@ -2225,16 +2762,112 @@ TEST_F(PropertyCheckTests, TemporalFormsAndClockingEvents) {
                                 {"u_follow", "`followed_by`"},
                                 {"u_follow_n", "`followed_by_next`"},
                                 {"u_first", "`first_match`"},
-                                {"u_accept", "`accept_on`"},
-                                {"u_reject", "`sync_reject_on`"},
+                                {"u_reject_live", "liveness part"},
                                 {"u_two_clocks", "more than one clocking event"},
-                                {"u_iff_clock", "iff condition"},
+                                {"u_iff_strong", "iff condition"},
                                 {"u_any_edge", "not one posedge or negedge"},
                                 {"u_or_events", "not one posedge or negedge"},
                                 {"u_wide_clock", "not a single bit"},
                                 {"u_gated", "not a plain clock signal"},
                                 {"u_input_clock", "not the clock of the design state"}},
                      {"t_case_bad", "t_nonconsec_bad"});
+}
+
+TEST_F(PropertyCheckTests, AbortsOpenRepetitionsUntilAndEndPoints) {
+  const auto outcomes = check(kMoreForms, resetBy("rst", true, 1));
+  const std::map<std::string, std::string> refused = {
+      {"ab_reject_live", "`reject_on` on a property with a liveness part"},
+      {"ab_reject_open", "a delay without an upper bound under `reject_on`"},
+      {"ab_reject_seq", "eventually on a sequence under `reject_on`"},
+      {"rp_not", "`not` of a goto or nonconsecutive repetition without an upper bound"},
+      {"un_right", "until is supported with a Boolean right side only"},
+      {"ps_range", "`s_eventually` with a bounded range on `always`"},
+      {"ps_assumed", "liveness assumption"},
+      {"tr_falling", "another clocking event than the property"},
+      {"tr_events", "another clocking event than the property"},
+      {"tr_both", "cannot be followed: the sequence operator `intersect`"},
+      {"tr_var", "local variables"},
+      {"tr_disable", "`triggered` outside the body of the property"},
+      {"tr_assumed", "liveness assumption"},
+      {"cv_range", "cover of an implication is supported with a left side of fixed length"},
+      {"cv_prop", "cover of an implication is supported with a left side of fixed length"}};
+  const std::map<std::string, PropertyStatus> covers = {{"tr_cover", kCovered},
+                                                        {"cv_impl", kCovered},
+                                                        {"cv_next", kCovered},
+                                                        {"cv_never", kUnreachable},
+                                                        {"cv_seq", kCovered}};
+  EXPECT_EQ(52u, outcomes.size());
+  for (const auto& [name, outcome] : outcomes) {
+    if (const auto reason = refused.find(name); reason != refused.end()) {
+      EXPECT_STREQ("unsupported", propertyStatusName(outcome.status)) << name;
+      EXPECT_NE(std::string::npos, outcome.detail.find(reason->second))
+          << name << ": " << outcome.detail;
+    } else if (const auto cover = covers.find(name); cover != covers.end()) {
+      EXPECT_STREQ(propertyStatusName(cover->second), propertyStatusName(outcome.status))
+          << name << ": " << outcome.detail;
+    } else {
+      // The name says which assertions fail.
+      const bool bad = name.size() > 4 && name.compare(name.size() - 4, 4, "_bad") == 0;
+      EXPECT_STREQ(bad ? "failed" : "proved", propertyStatusName(outcome.status))
+          << name << ": " << outcome.detail;
+    }
+  }
+  for (const auto& [name, reason] : refused) {
+    EXPECT_EQ(1u, outcomes.count(name)) << name;
+  }
+  for (const auto& [name, status] : covers) {
+    EXPECT_EQ(1u, outcomes.count(name)) << name;
+  }
+  // What never stays is shown by a loop on which it keeps dropping.
+  for (const char* name : {"ps_bad", "ps_q_bad", "ab_live_bad", "un_strong_bad"}) {
+    EXPECT_NE(std::string::npos, outcomes.at(name).detail.find("Loop: cycle ")) << name;
+  }
+}
+
+TEST_F(PropertyCheckTests, ClockWithAnIffCondition) {
+  const auto outcomes = check(kGatedClock, resetBy("rst", true, 1));
+  expectStatuses(outcomes, {{"m_en", kAssumed},
+                            {"ck_step", kProved},
+                            {"ck_step_bad", kFailed},
+                            {"ck_past", kProved},
+                            {"ck_past_bad", kFailed},
+                            {"ck_seq", kProved},
+                            {"ck_window", kProved},
+                            {"ck_window_bad", kFailed},
+                            {"ck_cover", kCovered},
+                            {"ck_cover_never", kUnreachable},
+                            {"ck_end", kProved},
+                            {"ck_end_bad", kFailed},
+                            {"ck_live", kProved},
+                            {"ck_live_bad", kFailed},
+                            {"ck_until", kProved},
+                            {"ck_sync_abort", kProved},
+                            {"ck_strong", kUnsupported},
+                            {"ck_always", kUnsupported},
+                            {"ck_seq_strong", kUnsupported},
+                            {"ck_within", kUnsupported},
+                            {"ck_stays", kUnsupported},
+                            {"ck_not", kUnsupported},
+                            {"ck_abort", kUnsupported},
+                            {"ck_past_gate", kUnsupported},
+                            {"ck_past_off", kUnsupported},
+                            {"ck_plain", kProved}});
+  const std::map<std::string, std::string> reasons = {
+      {"ck_strong", "`s_nexttime` is not supported under a clock with an iff condition"},
+      {"ck_always", "`s_always` is not supported under a clock with an iff condition"},
+      {"ck_seq_strong", "a strong sequence is not supported under a clock with an iff"},
+      {"ck_within", "this form of `s_eventually` is not supported under a clock with an iff"},
+      {"ck_stays", "this form of `s_eventually` is not supported under a clock with an iff"},
+      {"ck_not", "`not` of a sequence is not supported under a clock with an iff condition"},
+      {"ck_abort", "`accept_on` is not supported under a clock with an iff condition"},
+      {"ck_past_gate", "a past value in the iff condition of a clocking event"},
+      {"ck_past_off", "a past value in the iff condition of a clocking event"}};
+  for (const auto& [name, reason] : reasons) {
+    EXPECT_NE(std::string::npos, outcomes.at(name).detail.find(reason))
+        << name << ": " << outcomes.at(name).detail;
+  }
+  // Without ticks nothing awaited at a tick comes.
+  EXPECT_NE(std::string::npos, outcomes.at("ck_live_bad").detail.find("Loop: cycle "));
 }
 
 TEST_F(PropertyCheckTests, ClockOfAPropertyMustBeTheDesignClock) {
@@ -2285,6 +2918,20 @@ TEST_F(PropertyCheckTests, ReportsWhatTheStrategyCannotUse) {
   EXPECT_EQ(7u, result.count(kUnsupported));
   EXPECT_NE(std::string::npos,
             result.properties.at(0).detail.find("malformed property expression"));
+
+  // An end point whose sequence cannot be read gives its reason back.
+  result = PropertyCheckStrategy(load(kCounter),
+                                 [](const PropertyTranslationRequest& request) {
+                                   TranslatedProperty translated;
+                                   std::string problem;
+                                   EXPECT_EQ(nullptr, request.endpoint("(leaf", {}, problem));
+                                   translated.unsupportedReason = "end point: " + problem;
+                                   return translated;
+                                 })
+               .run(8);
+  EXPECT_EQ(7u, result.count(kUnsupported));
+  EXPECT_NE(std::string::npos,
+            result.properties.at(0).detail.find("end point: malformed property expression"));
 
   // The translator needs the parsed assertions the frontend can keep.
   result = PropertyCheckStrategy(load(kCounter, false), translator).run(8);

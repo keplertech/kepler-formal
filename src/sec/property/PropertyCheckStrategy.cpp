@@ -735,6 +735,37 @@ PropertyCheckResult PropertyCheckStrategy::run(size_t maxK) const {
       property.history.push_back(std::move(state));
       return value;
     };
+    // The detector of a sequence end point runs like a past value: its bits
+    // start at zero and neither reset nor disable clears them.
+    bool readsEndpoint = false;
+    request.endpoint = [&](const std::string& expression,
+                           const std::vector<BoolExpr*>& sequenceLeaves,
+                           std::string& endpointProblem) -> BoolExpr* {
+      CompiledProperty detector;
+      try {
+        detector = PropertyCompiler(sequenceLeaves, [&nextVar]() {
+                     return nextVar++;
+                   }).compileCover(parsePropertyTerm(expression));
+      } catch (const std::exception& error) {
+        detector.unsupportedReason = error.what();
+      }
+      if (!detector.supported()) {
+        endpointProblem = detector.unsupportedReason;
+        return nullptr;
+      }
+      for (const auto& bit : detector.monitor) {
+        MonitorState state;
+        state.key = propertyStateKey(syntheticStateCount);
+        state.var = bit.var;
+        state.next = bit.next;
+        state.displayName = "__kepler_property_state_" +
+                            std::to_string(syntheticStateCount) + "[0]";
+        ++syntheticStateCount;
+        property.history.push_back(std::move(state));
+      }
+      readsEndpoint = true;
+      return detector.signal;
+    };
     const TranslatedProperty translated = translator_(request);
     if (!translated.unsupportedReason.empty()) {
       unsupported(translated.unsupportedReason);
@@ -772,7 +803,12 @@ PropertyCheckResult PropertyCheckStrategy::run(size_t maxK) const {
       fflush(stderr);
     }
     if (property.result.kind == PropertyKind::Assume &&
-        !compiled.obligations.empty() && !compiled.monitor.empty()) {
+        !compiled.obligations.empty() &&
+        (!compiled.monitor.empty() || readsEndpoint ||
+         std::any_of(compiled.obligations.begin(), compiled.obligations.end(),
+                     [](const PropertyObligation& obligation) {
+                       return obligation.stay != nullptr;
+                     }))) {
       unsupported("a liveness assumption is supported in the forms "
                   "`s_eventually b` and `a |-> s_eventually b` only");
       continue;
@@ -787,7 +823,7 @@ PropertyCheckResult PropertyCheckStrategy::run(size_t maxK) const {
           BoolExpr::simplify(orExpr(obligation.target, notExpr(active)));
       // Never started, or met at once: nothing to check.
       if (trigger != constFalse() && target != constTrue()) {
-        property.obligations.push_back({trigger, target});
+        property.obligations.push_back({trigger, target, obligation.stay});
       }
     }
     for (const auto& bit : compiled.monitor) {
@@ -1001,7 +1037,8 @@ PropertyCheckResult PropertyCheckStrategy::run(size_t maxK) const {
   //    elementary formula X F h, free in every step, and holds where
   //    sat(F h) = sat(h) | variable. The transition relation makes the
   //    variable of a step equal sat(F h) of the next step, and the fairness
-  //    constraint of F h is !sat(F h) | sat(h).
+  //    constraint of F h is !sat(F h) | sat(h). "h from some step on for
+  //    good" is F G h, with G h = !F !h.
   // 2. A fair infinite trace is a loop, found as in Biere, Artho and Schuppan,
   //    "Liveness Checking as Safety Checking" (2002): a free `save` input
   //    records the state once, one bit per fairness constraint remembers that
@@ -1054,9 +1091,15 @@ PropertyCheckResult PropertyCheckStrategy::run(size_t maxK) const {
           holdsByOperand.emplace(operand, eventuality.holds);
           return eventuality.holds;
         };
-        // sat(F (trigger & !F target)): the obligation is left unmet.
+        // sat(F (trigger & !F target)): the obligation is left unmet. With a
+        // part that may stay instead, what is awaited is target | G stay.
         const auto unmet = [&](const PropertyObligation& obligation) {
-          BoolExpr* targetLater = eventually(obligation.target);
+          BoolExpr* awaited = obligation.target;
+          if (obligation.stay != nullptr) {
+            awaited = orExpr(
+                awaited, notExpr(eventually(notExpr(obligation.stay))));
+          }
+          BoolExpr* targetLater = eventually(awaited);
           return eventually(andExpr(obligation.trigger, notExpr(targetLater)));
         };
         BoolExpr* negatedClaim = constFalse();

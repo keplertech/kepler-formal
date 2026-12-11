@@ -5,6 +5,7 @@
 
 #include "property/BoolExprOps.h"
 
+#include <algorithm>
 #include <cctype>
 #include <optional>
 #include <stdexcept>
@@ -133,6 +134,17 @@ class Parser {
 
 bool isOp(const PropertyTerm& term, const char* name, size_t itemCount) {
   return !term.isAtom && term.items.size() == itemCount && term.op() == name;
+}
+
+// Whether the term holds a goto or nonconsecutive repetition without an
+// upper bound.
+bool hasOpenCount(const PropertyTerm& term) {
+  if (isOp(term, "repeat", 5) && term.items[1].isAtom &&
+      term.items[1].atom != "consecutive" && term.items[3].isAtom &&
+      term.items[3].atom == "$") {
+    return true;
+  }
+  return std::any_of(term.items.begin(), term.items.end(), hasOpenCount);
 }
 
 }  // namespace
@@ -284,8 +296,8 @@ std::optional<std::vector<BoolExpr*>> PropertyCompiler::fixedSteps(
   return steps;
 }
 
-// A monitor bit as a sequence match reads it: under `throughout` an attempt
-// lives through a step only when the guard holds in it.
+// A monitor bit as an attempt reads it: the attempt lives through a step only
+// when the guard holds in it.
 BoolExpr* PropertyCompiler::state(size_t var) const {
   return andExpr(BoolExpr::Var(var), guard_);
 }
@@ -421,22 +433,25 @@ BoolExpr* PropertyCompiler::matchSequence(const PropertyTerm& sequence,
       return result;
     }
     if (kind == "goto" || kind == "nonconsecutive") {
-      if (range->unbounded) {
-        throw Unsupported{"an unbounded goto or nonconsecutive repetition is "
-                          "not supported yet"};
-      }
-      // Each stage waits for the next step where the operand holds.
+      // Each stage waits for the next step where the operand holds. Without
+      // an upper bound one more stage follows the count: it is never left,
+      // so every further occurrence matches too.
+      const size_t stages = range->unbounded ? range->low + 1 : range->high;
       BoolExpr* stageStart = start;
       BoolExpr* result = constFalse();
-      for (size_t count = 1; count <= range->high; ++count) {
+      for (size_t count = 1; count <= stages; ++count) {
+        const bool open = range->unbounded && count == stages;
         const size_t var = allocateVar_();
         BoolExpr* waiting = orExpr(stageStart, state(var));
-        monitor_.push_back({var, andExpr(waiting, notExpr(value))});
+        monitor_.push_back(
+            {var, open ? waiting : andExpr(waiting, notExpr(value))});
         BoolExpr* matched = andExpr(waiting, value);
         if (count >= range->low) {
           result = orExpr(result, matched);
         }
-        stageStart = delayOne(matched);
+        if (count != stages) {
+          stageStart = delayOne(matched);
+        }
       }
       if (kind == "goto") {
         return result;
@@ -535,6 +550,9 @@ BoolExpr* PropertyCompiler::failSequence(const PropertyTerm& sequence,
     }
     return failSequence(sequence.items[1], start, op == "strong");
   }
+  if (strong) {
+    requireFreeClock("a strong sequence");
+  }
 
   BoolExpr* fail = constFalse();
   BoolExpr* current = start;
@@ -606,6 +624,9 @@ BoolExpr* PropertyCompiler::failSequence(const PropertyTerm& sequence,
       // A sequence that may wait forever cannot be violated here.
       if (strong) {
         obligations_.push_back({delayExact(current, range->low), value});
+      } else if (rejecting_) {
+        throw Unsupported{"a delay without an upper bound under `reject_on` is "
+                          "not supported yet"};
       }
       return fail;
     }
@@ -660,6 +681,13 @@ BoolExpr* PropertyCompiler::failProperty(const PropertyTerm& property,
     // `not` of a sequence: the sequence must never match.
     const auto& operandOp = property.items[1].op();
     if (operandOp == "concat" || operandOp == "repeat") {
+      // A sequence that is under way when its clock stops holds weakly, and
+      // no match shows that.
+      requireFreeClock("`not` of a sequence");
+      if (hasOpenCount(property.items[1])) {
+        throw Unsupported{"`not` of a goto or nonconsecutive repetition without "
+                          "an upper bound is not supported yet"};
+      }
       return matchSequence(property.items[1], start);
     }
     throw Unsupported{"negation of a property that is not a sequence is not "
@@ -681,8 +709,11 @@ BoolExpr* PropertyCompiler::failProperty(const PropertyTerm& property,
     }
     return fail;
   }
-  // A trace of the model never ends, so the strong form asks no more.
+  // A clock without a gate never stops, so the strong form asks no more.
   if (op == "nexttime" || op == "s_nexttime") {
+    if (op == "s_nexttime") {
+      requireFreeClock("`s_nexttime`");
+    }
     if (operandCount == 1) {
       return failProperty(property.items[1], delayOne(start));
     }
@@ -694,6 +725,9 @@ BoolExpr* PropertyCompiler::failProperty(const PropertyTerm& property,
     return failProperty(property.items[3], delayExact(start, range->low));
   }
   if (op == "always" || op == "s_always") {
+    if (op == "s_always") {
+      requireFreeClock("`s_always`");
+    }
     if (operandCount != 1) {
       // Every step of the range starts an attempt of the operand.
       requireOperands(3);
@@ -707,28 +741,37 @@ BoolExpr* PropertyCompiler::failProperty(const PropertyTerm& property,
     }
     // The operand must hold from the start on: keep the attempt alive.
     const size_t var = allocateVar_();
-    BoolExpr* active = orExpr(start, BoolExpr::Var(var));
+    BoolExpr* active = orExpr(start, state(var));
     monitor_.push_back({var, active});
     return failProperty(property.items[1], active);
   }
   if (op == "until" || op == "until_with" || op == "s_until" ||
       op == "s_until_with") {
     requireOperands(2);
-    requireBooleans("until");
-    BoolExpr* hold = boolean(property.items[1]);
+    const auto& left = property.items[1];
+    if (!isBoolean(property.items[2])) {
+      throw Unsupported{"until is supported with a Boolean right side only"};
+    }
     BoolExpr* release = boolean(property.items[2]);
+    const bool with = op == "until_with" || op == "s_until_with";
     const size_t var = allocateVar_();
-    BoolExpr* active = orExpr(start, BoolExpr::Var(var));
-    // Keep waiting while the left side holds and the right side has not.
-    monitor_.push_back({var, andExpr(active, andExpr(hold, notExpr(release)))});
+    BoolExpr* active = orExpr(start, state(var));
+    // The left side is due in every step before the right side holds, and in
+    // that step too for the `_with` forms.
+    BoolExpr* fail =
+        failProperty(left, with ? active : andExpr(active, notExpr(release)));
+    // Keep waiting while the right side has not come. A Boolean left side
+    // that fails ends the attempt at once.
+    BoolExpr* waiting = andExpr(active, notExpr(release));
+    if (isBoolean(left)) {
+      waiting = andExpr(waiting, boolean(left));
+    }
+    monitor_.push_back({var, waiting});
     if (op == "s_until" || op == "s_until_with") {
       // The strong forms also require the right side to come.
       obligations_.push_back({start, release});
     }
-    if (op == "until_with" || op == "s_until_with") {
-      return andExpr(active, notExpr(hold));
-    }
-    return andExpr(active, andExpr(notExpr(hold), notExpr(release)));
+    return fail;
   }
   if (op == "or") {
     requireOperands(2);
@@ -761,10 +804,17 @@ BoolExpr* PropertyCompiler::failProperty(const PropertyTerm& property,
       requireOperands(1);
     }
     const auto& operand = property.items.back();
-    const auto steps = fixedSteps(operand);
-    if (!steps) {
-      throw Unsupported{op + " is supported on a Boolean operand or a sequence "
-                             "of fixed length only"};
+    // `s_eventually always b`: from some step on b holds for good.
+    const bool stays = op == "s_eventually" && isOp(operand, "always", 2) &&
+                       isBoolean(operand.items[1]);
+    const auto steps = stays ? std::nullopt : fixedSteps(operand);
+    if (!stays && !steps) {
+      throw Unsupported{
+          op + (op == "s_eventually"
+                    ? " is supported on a Boolean operand, a sequence of fixed "
+                      "length or `always` of a Boolean only"
+                    : " is supported on a Boolean operand or a sequence of "
+                      "fixed length only")};
     }
     // Without a range the operand may come in any step from the start on.
     // The weak form always has a bounded range.
@@ -773,6 +823,27 @@ BoolExpr* PropertyCompiler::failProperty(const PropertyTerm& property,
                            : std::optional<Range>(Range{0, 0, true});
     if (!range || (op == "eventually" && range->unbounded)) {
       malformed(op + " range");
+    }
+    if (stays && !range->unbounded) {
+      throw Unsupported{"`s_eventually` with a bounded range on `always` is "
+                        "not supported yet"};
+    }
+    // Steps from the first to the last step of a match.
+    const size_t length = stays ? 0 : steps->size() - 1;
+    // The strong form also asks for every tick it waits for.
+    if (op == "s_eventually" &&
+        (stays || !range->unbounded || range->low + length != 0)) {
+      requireFreeClock("this form of `s_eventually`");
+    }
+    if (rejecting_ && length != 0) {
+      throw Unsupported{op + " on a sequence under `reject_on` is not "
+                             "supported yet"};
+    }
+    if (stays) {
+      // No step meets it; what meets it is that the operand stays.
+      obligations_.push_back({delayExact(start, range->low), constFalse(),
+                              boolean(operand.items[1])});
+      return constFalse();
     }
     if (!range->unbounded) {
       // This is the delay window of a consequent, `##[low:high] b`, with the
@@ -783,9 +854,57 @@ BoolExpr* PropertyCompiler::failProperty(const PropertyTerm& property,
     // which begins `low` steps after the start. A match is seen in the step
     // where it ends, so the obligation is that many steps late.
     BoolExpr* value = matchSequence(operand, constTrue());
-    BoolExpr* trigger = delayExact(start, range->low + steps->size() - 1);
+    BoolExpr* trigger = delayExact(start, range->low + length);
     obligations_.push_back({trigger, value});
     return constFalse();
+  }
+  if (op == "accept_on" || op == "sync_accept_on" || op == "reject_on" ||
+      op == "sync_reject_on") {
+    requireOperands(2);
+    if (!isBoolean(property.items[1])) {
+      malformed("abort condition");
+    }
+    BoolExpr* condition = boolean(property.items[1]);
+    if (op == "sync_accept_on" || op == "sync_reject_on") {
+      // Seen at the ticks of the property clock only.
+      condition = andExpr(condition, tick_);
+    } else {
+      // Seen in every step, which the monitor of a gated clock does not do.
+      requireFreeClock("`" + op + "`");
+    }
+    const bool reject = op == "reject_on" || op == "sync_reject_on";
+    // In a step where the condition holds every attempt of the operand that
+    // is under way ends: nothing started earlier is followed further, and
+    // nothing starts or is reported in that step.
+    BoolExpr* outer = guard_;
+    const bool wasRejecting = rejecting_;
+    const size_t firstBit = monitor_.size();
+    const size_t firstObligation = obligations_.size();
+    guard_ = andExpr(outer, notExpr(condition));
+    rejecting_ = rejecting_ || reject;
+    BoolExpr* fail = andExpr(
+        failProperty(property.items[2], andExpr(start, notExpr(condition))),
+        notExpr(condition));
+    guard_ = outer;
+    rejecting_ = wasRejecting;
+    if (!reject) {
+      // An accepted attempt owes nothing more.
+      for (size_t i = firstObligation; i < obligations_.size(); ++i) {
+        obligations_[i].target = orExpr(obligations_[i].target, condition);
+      }
+      return fail;
+    }
+    if (obligations_.size() != firstObligation) {
+      throw Unsupported{"`" + op + "` on a property with a liveness part is "
+                                   "not supported yet"};
+    }
+    // A rejected attempt fails when it is under way: begun in this step, or
+    // with a monitor bit still set.
+    BoolExpr* underWay = start;
+    for (size_t i = firstBit; i < monitor_.size(); ++i) {
+      underWay = orExpr(underWay, BoolExpr::Var(monitor_[i].var));
+    }
+    return orExpr(fail, andExpr(andExpr(condition, underWay), outer));
   }
   if (op == "concat" || op == "repeat" || op == "weak" || op == "strong") {
     return failSequence(property, start);
@@ -795,7 +914,41 @@ BoolExpr* PropertyCompiler::failProperty(const PropertyTerm& property,
                     "` is not supported yet"};
 }
 
+// Clears what the last compilation left and reads the gate of the property
+// clock, when the property has one: (clock_iff gate property).
+const PropertyTerm& PropertyCompiler::begin(const PropertyTerm& property) {
+  monitor_.clear();
+  obligations_.clear();
+  rejecting_ = false;
+  const bool gated =
+      isOp(property, "clock_iff", 3) && isBoolean(property.items[1]);
+  tick_ = gated ? boolean(property.items[1]) : constTrue();
+  guard_ = tick_;
+  return gated ? property.items[2] : property;
+}
+
+// A strong operator also asks for every tick it waits for. A clock without a
+// gate never stops, so that asks nothing; with a gate it is not checked yet.
+void PropertyCompiler::requireFreeClock(const std::string& what) const {
+  if (tick_ != constTrue()) {
+    throw Unsupported{what + " is not supported under a clock with an iff "
+                             "condition yet"};
+  }
+}
+
 CompiledProperty PropertyCompiler::finish(BoolExpr* signal) {
+  if (tick_ != constTrue()) {
+    // Outside a tick nothing moves: nothing is reported, a monitor bit keeps
+    // its value and a target does not count.
+    signal = andExpr(signal, tick_);
+    for (auto& bit : monitor_) {
+      bit.next = orExpr(andExpr(tick_, bit.next),
+                        andExpr(notExpr(tick_), BoolExpr::Var(bit.var)));
+    }
+    for (auto& obligation : obligations_) {
+      obligation.target = andExpr(obligation.target, tick_);
+    }
+  }
   CompiledProperty result;
   result.signal = signal;
   result.monitor = std::move(monitor_);
@@ -806,11 +959,9 @@ CompiledProperty PropertyCompiler::finish(BoolExpr* signal) {
 }
 
 CompiledProperty PropertyCompiler::compileViolation(const PropertyTerm& property) {
-  monitor_.clear();
-  obligations_.clear();
-  guard_ = constTrue();
   try {
-    return finish(failProperty(property, constTrue()));
+    const PropertyTerm& body = begin(property);
+    return finish(failProperty(body, tick_));
   } catch (const Unsupported& unsupported) {
     CompiledProperty result;
     result.unsupportedReason = unsupported.reason;
@@ -823,10 +974,8 @@ CompiledProperty PropertyCompiler::compileViolation(const PropertyTerm& property
 }
 
 CompiledProperty PropertyCompiler::compileCover(const PropertyTerm& property) {
-  monitor_.clear();
-  obligations_.clear();
-  guard_ = constTrue();
   try {
+    const PropertyTerm& body = begin(property);
     // A cover counts matches of a sequence. An implication also holds when
     // its left side never matches, which a cover must not report as a hit.
     const std::function<bool(const PropertyTerm&)> isSequence =
@@ -845,13 +994,29 @@ CompiledProperty PropertyCompiler::compileCover(const PropertyTerm& property) {
             return term.items.size() == 3 && isSequence(term.items[1]) &&
                    isSequence(term.items[2]);
           }
-          return false;
+          // Sequence operators that the matcher refuses by name.
+          return op == "intersect" || op == "within" || op == "first_match";
         };
-    if (!isSequence(property)) {
-      throw Unsupported{"cover is supported on sequences only, not on `" +
-                        property.op() + "`"};
+    if (body.op() == "implies" || body.op() == "implies_next") {
+      // What counts is a success that is not vacuous: the left side matches
+      // and the right side then matches. With one match per start at most on
+      // the left, that is the two in a row.
+      if (body.items.size() != 3 || !fixedSteps(body.items[1]) ||
+          !isSequence(body.items[2])) {
+        throw Unsupported{"cover of an implication is supported with a left "
+                          "side of fixed length and a sequence on the right "
+                          "only"};
+      }
+      BoolExpr* matched = matchSequence(body.items[1], tick_);
+      return finish(matchSequence(
+          body.items[2],
+          body.op() == "implies_next" ? delayOne(matched) : matched));
     }
-    return finish(matchSequence(property, constTrue()));
+    if (!isSequence(body)) {
+      throw Unsupported{"cover is supported on sequences only, not on `" +
+                        body.op() + "`"};
+    }
+    return finish(matchSequence(body, tick_));
   } catch (const Unsupported& unsupported) {
     CompiledProperty result;
     result.unsupportedReason = unsupported.reason;

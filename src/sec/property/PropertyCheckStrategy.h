@@ -76,6 +76,14 @@ struct PropertyTranslationRequest {
   // adds one history register that runs in every step, whatever the reset or
   // disable condition.
   std::function<BoolExpr*(BoolExpr* bit, BoolExpr* enable)> previous;
+  // 1 in a step where a match of the sequence `expression` over `leaves`
+  // ends, whenever it began. Each call adds one detector that runs in every
+  // step, whatever the reset or disable condition. Returns null, with the
+  // reason in `problem`, for a sequence outside the supported subset.
+  std::function<BoolExpr*(const std::string& expression,
+                          const std::vector<BoolExpr*>& leaves,
+                          std::string& problem)>
+      endpoint;
 };
 
 // A captured property reduced to logic over its DATA bits.
