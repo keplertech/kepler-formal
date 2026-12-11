@@ -90,7 +90,8 @@ class PropertyCompiler {
   BoolExpr* leaf(const PropertyTerm& term) const;
   bool isBoolean(const PropertyTerm& term) const;
   BoolExpr* boolean(const PropertyTerm& term) const;
-  std::optional<size_t> fixedLength(const PropertyTerm& sequence) const;
+  std::optional<std::vector<BoolExpr*>> fixedSteps(
+      const PropertyTerm& sequence) const;
 
   BoolExpr* state(size_t var) const;
   BoolExpr* delayOne(BoolExpr* signal);
@@ -101,7 +102,8 @@ class PropertyCompiler {
   BoolExpr* failProperty(const PropertyTerm& property, BoolExpr* start);
   BoolExpr* failSequence(const PropertyTerm& sequence, BoolExpr* start,
                          bool strong = false);
-  BoolExpr* failWindow(BoolExpr* start, size_t low, size_t high, BoolExpr* value);
+  BoolExpr* failWindow(BoolExpr* start, size_t low, size_t high,
+                       const std::vector<BoolExpr*>& steps);
 
   CompiledProperty finish(BoolExpr* signal);
 

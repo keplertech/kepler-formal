@@ -10,6 +10,7 @@
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <random>
 #include <regex>
 #include <set>
 #include <sstream>
@@ -94,6 +95,37 @@ std::string violations(const std::string& expression,
 std::string unsupportedReason(const std::string& expression, size_t leafCount,
                               bool cover = false) {
   return compile(expression, leafCount, cover).unsupportedReason;
+}
+
+// Reference for `a |-> eventually [low:high] s`: every attempt fails in the
+// first step where no match of s that begins in its range is possible any
+// more. `needs` is what a match needs in each of its steps, as waveforms.
+std::string firstStepsWithoutAMatch(const std::string& starts,
+                                    const std::vector<std::string>& needs,
+                                    size_t low, size_t high) {
+  const size_t last = needs.size() - 1;
+  std::string result(starts.size(), '0');
+  for (size_t start = 0; start < starts.size(); ++start) {
+    if (starts[start] != '1') {
+      continue;
+    }
+    for (size_t now = start + high; now < starts.size() && now <= start + high + last;
+         ++now) {
+      bool possible = false;
+      for (size_t first = start + low; first <= start + high; ++first) {
+        bool alive = true;
+        for (size_t step = 0; step <= last && first + step <= now; ++step) {
+          alive = alive && needs[step][first + step] == '1';
+        }
+        possible = possible || alive;
+      }
+      if (!possible) {
+        result[now] = '1';
+        break;
+      }
+    }
+  }
+  return result;
 }
 
 struct Outcome {
@@ -414,6 +446,28 @@ module top(input logic clk, input logic rst, input logic go, input logic hold,
   r_kept:        assert property ((!hold throughout (launch ##5 1'b1)) |-> t == 3'd4); // true
   r_kept_bad:    assert property (launch ##5 1'b1 |-> t == 3'd4);             // false: a hold in between
   c_kept:        cover property (!hold throughout (launch ##5 1'b1));         // reached
+endmodule
+)sv";
+
+// A counter that never stops. An attempt begins where cnt is 0. The sequence
+// under eventually may only begin one step later, where its first Boolean is
+// false: the property is false in that step, three steps before the sequence
+// would end.
+const char* kSettledFailure = R"sv(
+module top(input logic clk, input logic rst, output logic [2:0] cnt);
+  always_ff @(posedge clk) cnt <= rst ? 3'd0 : cnt + 3'd1;
+  default clocking cb @(posedge clk); endclocking
+  d_plain:    assert property (disable iff (rst)
+                               (cnt == 3'd0) |-> eventually [1:1] ((cnt == 3'd7) ##3 1'b1));
+  // A disabled step after the failure, and before the sequence would end.
+  d_late:     assert property (disable iff (rst || cnt == 3'd3)
+                               (cnt == 3'd0) |-> eventually [1:1] ((cnt == 3'd7) ##3 1'b1));
+  // The same claim as a plain sequence.
+  d_sequence: assert property (disable iff (rst || cnt == 3'd3)
+                               (cnt == 3'd0) |-> ##1 (cnt == 3'd7) ##3 1'b1);
+  // A disabled step where the failure would be does drop the attempt.
+  d_early:    assert property (disable iff (rst || cnt == 3'd1)
+                               (cnt == 3'd0) |-> eventually [1:1] ((cnt == 3'd7) ##3 1'b1));
 endmodule
 )sv";
 
@@ -1222,21 +1276,23 @@ TEST_F(PropertyExpressionTests, EventuallyOnASequenceOfFixedLength) {
   EXPECT_FALSE(target(false, true));
 
   // a |-> s_eventually [0:1] (b ##1 c): a match begins with a or one step
-  // later, so its end is due within two steps.
+  // later. It fails in the first step where neither is possible any more.
   const char* within =
       "(implies (leaf 0) (s_eventually 0 1 (concat (0 0 (leaf 1)) (1 1 (leaf 2)))))";
-  EXPECT_EQ("00100", violations(within, {"10000", "00000", "00000"}));
+  EXPECT_EQ("01000", violations(within, {"10000", "00000", "00000"}));
   EXPECT_EQ("00000", violations(within, {"10000", "10000", "01000"}));
   EXPECT_EQ("00000", violations(within, {"10000", "01000", "00100"}));
+  // The later match begins and then misses its last step.
+  EXPECT_EQ("00100", violations(within, {"10000", "01000", "00000"}));
   // A match that begins too late, or began before a, does not count.
-  EXPECT_EQ("00100", violations(within, {"10000", "00100", "00010"}));
-  EXPECT_EQ("00010", violations(within, {"01000", "10000", "01000"}));
+  EXPECT_EQ("01000", violations(within, {"10000", "00100", "00010"}));
+  EXPECT_EQ("00100", violations(within, {"01000", "10000", "01000"}));
   EXPECT_TRUE(compile(within, 3).obligations.empty());
   // a |-> eventually [1:2] b[*2]
   const char* repeated =
       "(implies (leaf 0) (eventually 1 2 (repeat consecutive 2 2 (leaf 1))))";
   EXPECT_EQ("00000", violations(repeated, {"10000", "00110"}));
-  EXPECT_EQ("00010", violations(repeated, {"10000", "00011"}));
+  EXPECT_EQ("00100", violations(repeated, {"10000", "00011"}));
 
   // Matches of more than one length would have to be told apart.
   for (const char* operand :
@@ -1246,6 +1302,81 @@ TEST_F(PropertyExpressionTests, EventuallyOnASequenceOfFixedLength) {
               unsupportedReason(std::string("(s_eventually ") + operand + ")", 2)
                   .find("fixed length"))
         << operand;
+  }
+  // The limit on a delay holds inside the operand too.
+  EXPECT_NE(std::string::npos,
+            unsupportedReason("(eventually 1 2 (concat (0 0 (leaf 0)) (5000 5000 (leaf 1))))", 2)
+                .find("a delay longer than"));
+  EXPECT_NE(std::string::npos,
+            unsupportedReason("(eventually 1 2 (repeat consecutive 5000 5000 (leaf 0)))", 1)
+                .find("a repetition count above"));
+  EXPECT_NE(std::string::npos,
+            unsupportedReason("(eventually 1 4000 (repeat consecutive 200 200 (leaf 0)))", 1)
+                .find("a delay longer than"));
+}
+
+// A bounded eventually on a sequence must report in the step that settles the
+// failure: a disabled step after it comes too late to drop the attempt.
+TEST_F(PropertyExpressionTests, EventuallyOnASequenceFailsAsSoonAsNoMatchIsLeft) {
+  // a |-> eventually [1:1] (b ##3 c): without b one step after a, the three
+  // steps that the sequence would still take change nothing.
+  EXPECT_EQ("010000",
+            violations("(implies (leaf 0) (eventually 1 1 (concat (0 0 (leaf 1)) "
+                       "(3 3 (leaf 2)))))",
+                       {"100000", "000000", "111111"}));
+  // With b, the failure waits for the step where c is missing.
+  EXPECT_EQ("000010",
+            violations("(implies (leaf 0) (eventually 1 1 (concat (0 0 (leaf 1)) "
+                       "(3 3 (leaf 2)))))",
+                       {"100000", "010000", "000000"}));
+
+  // Against the reference, on random waveforms. The second entry lists, for
+  // each step of a match, the leaves that the step needs.
+  struct Form {
+    const char* operand;
+    std::vector<std::vector<size_t>> needs;
+  };
+  const std::vector<Form> forms = {
+      {"(leaf 1)", {{1}}},
+      {"(concat (0 0 (leaf 1)) (1 1 (leaf 2)))", {{1}, {2}}},
+      {"(concat (0 0 (leaf 1)) (2 2 (leaf 2)))", {{1}, {}, {2}}},
+      {"(concat (1 1 (leaf 1)) (0 0 (leaf 2)) (1 1 (leaf 1)))", {{}, {1, 2}, {1}}},
+      {"(repeat consecutive 3 3 (leaf 1))", {{1}, {1}, {1}}},
+  };
+  const std::vector<std::pair<size_t, size_t>> ranges = {
+      {0, 0}, {0, 2}, {1, 1}, {1, 3}, {2, 5}};
+  std::mt19937 random(7);
+  const size_t steps = 16;
+  for (size_t round = 0; round < 40; ++round) {
+    // Few starts, so that an attempt is seen alone as well as overlapped.
+    std::vector<std::string> waves(3, std::string(steps, '0'));
+    for (size_t step = 0; step < steps; ++step) {
+      waves[0][step] = random() % 4 == 0 ? '1' : '0';
+      waves[1][step] = random() % 3 != 0 ? '1' : '0';
+      waves[2][step] = random() % 3 != 0 ? '1' : '0';
+    }
+    for (const auto& form : forms) {
+      std::vector<std::string> needs(form.needs.size(), std::string(steps, '1'));
+      for (size_t at = 0; at < form.needs.size(); ++at) {
+        for (const size_t leaf : form.needs[at]) {
+          for (size_t step = 0; step < steps; ++step) {
+            if (waves[leaf][step] != '1') {
+              needs[at][step] = '0';
+            }
+          }
+        }
+      }
+      for (const auto& [low, high] : ranges) {
+        for (const char* op : {"eventually", "s_eventually"}) {
+          const std::string term = std::string("(implies (leaf 0) (") + op + " " +
+                                   std::to_string(low) + " " + std::to_string(high) +
+                                   " " + form.operand + "))";
+          EXPECT_EQ(firstStepsWithoutAMatch(waves[0], needs, low, high),
+                    violations(term, waves))
+              << term << " on " << waves[0] << " " << waves[1] << " " << waves[2];
+        }
+      }
+    }
   }
 }
 
@@ -1851,6 +1982,19 @@ TEST_F(PropertyCheckTests, StrongAndRangedForms) {
   }
   for (const char* name : {"w_always", "n_strong", "q_strong", "w_seq", "r_kept"}) {
     EXPECT_EQ(kProved, free.at(name).status) << name;
+  }
+}
+
+// A failure stands once a step has settled it: a later disabled step does
+// not drop the attempt.
+TEST_F(PropertyCheckTests, DisableAfterASettledFailure) {
+  const auto outcomes = check(kSettledFailure, resetBy("rst", true, 1));
+  expectStatuses(outcomes, {{"d_plain", kFailed},
+                            {"d_late", kFailed},
+                            {"d_sequence", kFailed},
+                            {"d_early", kProved}});
+  for (const char* name : {"d_plain", "d_late", "d_sequence"}) {
+    EXPECT_EQ(1u, outcomes.at(name).bound) << name;
   }
 }
 

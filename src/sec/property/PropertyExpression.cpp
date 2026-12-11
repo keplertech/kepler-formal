@@ -237,38 +237,51 @@ BoolExpr* PropertyCompiler::boolean(const PropertyTerm& term) const {
   return boolean(term.items[1].items[2]);
 }
 
-// Number of steps from the first to the last step of a match, for a sequence
-// whose matches all have one length.
-std::optional<size_t> PropertyCompiler::fixedLength(
+// What a match needs in each of its steps, from the first to the last, for a
+// sequence whose matches all have one length.
+std::optional<std::vector<BoolExpr*>> PropertyCompiler::fixedSteps(
     const PropertyTerm& sequence) const {
   if (isBoolean(sequence)) {
-    return 0;
+    return std::vector<BoolExpr*>{boolean(sequence)};
   }
   if (isOp(sequence, "repeat", 5) && sequence.items[1].isAtom &&
       sequence.items[1].atom == "consecutive" && isBoolean(sequence.items[4])) {
     const auto range = parseRange(sequence.items[2], sequence.items[3]);
     if (range && range->exact() && range->low != 0) {
-      return range->low - 1;
+      if (range->low > kMaxDelay) {
+        throw Unsupported{"a repetition count above " +
+                          std::to_string(kMaxDelay) + " is not supported"};
+      }
+      return std::vector<BoolExpr*>(range->low, boolean(sequence.items[4]));
     }
     return std::nullopt;
   }
   if (sequence.op() != "concat") {
     return std::nullopt;
   }
-  size_t length = 0;
+  // An element begins its delay after the last step of the one before it.
+  std::vector<BoolExpr*> steps{constTrue()};
   for (size_t i = 1; i < sequence.items.size(); ++i) {
     const auto& element = sequence.items[i];
     if (element.isAtom || element.items.size() != 3) {
       return std::nullopt;
     }
     const auto range = parseRange(element.items[0], element.items[1]);
-    const auto inner = fixedLength(element.items[2]);
+    const auto inner = fixedSteps(element.items[2]);
     if (!range || !range->exact() || !inner) {
       return std::nullopt;
     }
-    length += range->low + *inner;
+    if (range->low > kMaxDelay) {
+      throw Unsupported{"a delay longer than " + std::to_string(kMaxDelay) +
+                        " cycles is not supported"};
+    }
+    const size_t first = steps.size() - 1 + range->low;
+    steps.resize(first + inner->size(), constTrue());
+    for (size_t step = 0; step < inner->size(); ++step) {
+      steps[first + step] = andExpr(steps[first + step], (*inner)[step]);
+    }
   }
-  return length;
+  return steps;
 }
 
 // A monitor bit as a sequence match reads it: under `throughout` an attempt
@@ -457,18 +470,51 @@ BoolExpr* PropertyCompiler::matchSequence(const PropertyTerm& sequence,
                     "` is not supported as a sequence"};
 }
 
-// 1 in the step that ends the window from `low` to `high` steps after
-// `start`, when `value` was false in every step of the window.
+// 1 in the first step that rules out every match that begins from `low` to
+// `high` steps after `start`, for a sequence whose matches need `steps`. With
+// one step, a Boolean, that is the last step of the window when the Boolean
+// was false in every step of it. A disable must not hide a failure, so the
+// report cannot wait for the step where the last match would end.
 BoolExpr* PropertyCompiler::failWindow(BoolExpr* start,
                                        size_t low,
                                        size_t high,
-                                       BoolExpr* value) {
-  BoolExpr* deadline = delayExact(start, high);
-  BoolExpr* falseSince = notExpr(value);
-  for (size_t step = low; step < high; ++step) {
-    falseSince = andExpr(notExpr(value), delayOne(falseSince));
+                                       const std::vector<BoolExpr*>& steps) {
+  const size_t length = steps.size() - 1;
+  if (high + length > kMaxDelay) {
+    throw Unsupported{"a delay longer than " + std::to_string(kMaxDelay) +
+                      " cycles is not supported"};
   }
-  return andExpr(deadline, falseSince);
+  // alive[age]: the match that began `age` steps ago is still possible after
+  // this step. Every step begins one, and all attempts share these bits.
+  std::vector<BoolExpr*> alive{steps[0]};
+  for (size_t age = 1; age <= length; ++age) {
+    alive.push_back(andExpr(delayOne(alive.back()), steps[age]));
+  }
+  BoolExpr* fail = constFalse();
+  // owed: the attempt that began `offset` steps ago has seen no match, and
+  // one is still possible.
+  BoolExpr* owed = start;
+  for (size_t offset = 0;; ++offset) {
+    if (offset >= high) {
+      // No further match of that attempt begins. With none of them under way
+      // in this step, the attempt has failed.
+      BoolExpr* possible = constFalse();
+      for (size_t age = offset - high; age <= length && age + low <= offset;
+           ++age) {
+        possible = orExpr(possible, alive[age]);
+      }
+      fail = orExpr(fail, andExpr(owed, notExpr(possible)));
+      if (offset == high + length) {
+        return fail;
+      }
+      owed = andExpr(owed, possible);
+    }
+    if (offset >= low + length) {
+      // A match that ends in this step settles the attempt.
+      owed = andExpr(owed, notExpr(alive[length]));
+    }
+    owed = delayOne(owed);
+  }
 }
 
 // 1 in a step where an attempt of the sequence, begun in a step where `start`
@@ -565,7 +611,8 @@ BoolExpr* PropertyCompiler::failSequence(const PropertyTerm& sequence,
     }
     // The attempt fails when its last allowed step passes and the operand was
     // false in every step of the window.
-    return orExpr(fail, failWindow(current, range->low, range->high, value));
+    return orExpr(fail,
+                  failWindow(current, range->low, range->high, {value}));
   }
   return fail;
 }
@@ -714,10 +761,8 @@ BoolExpr* PropertyCompiler::failProperty(const PropertyTerm& property,
       requireOperands(1);
     }
     const auto& operand = property.items.back();
-    // A sequence of one length is seen in the step where it ends, so the
-    // operand is that many steps late.
-    const auto length = fixedLength(operand);
-    if (!length) {
+    const auto steps = fixedSteps(operand);
+    if (!steps) {
       throw Unsupported{op + " is supported on a Boolean operand or a sequence "
                              "of fixed length only"};
     }
@@ -729,16 +774,17 @@ BoolExpr* PropertyCompiler::failProperty(const PropertyTerm& property,
     if (!range || (op == "eventually" && range->unbounded)) {
       malformed(op + " range");
     }
-    BoolExpr* value = matchSequence(operand, constTrue());
     if (!range->unbounded) {
-      // This is the delay window of a consequent, `##[low:high] b`: it fails
-      // when the window passes without the operand.
-      return failWindow(start, range->low + *length, range->high + *length,
-                        value);
+      // This is the delay window of a consequent, `##[low:high] b`, with the
+      // operand in the place of b.
+      return failWindow(start, range->low, range->high, *steps);
     }
     // No finite trace violates it: the caller gets an obligation instead,
-    // which begins `low` steps after the start.
-    obligations_.push_back({delayExact(start, range->low + *length), value});
+    // which begins `low` steps after the start. A match is seen in the step
+    // where it ends, so the obligation is that many steps late.
+    BoolExpr* value = matchSequence(operand, constTrue());
+    BoolExpr* trigger = delayExact(start, range->low + steps->size() - 1);
+    obligations_.push_back({trigger, value});
     return constFalse();
   }
   if (op == "concat" || op == "repeat" || op == "weak" || op == "strong") {

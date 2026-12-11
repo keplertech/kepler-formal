@@ -211,7 +211,7 @@ rules a match out. Below, an element `e` is a Boolean `b` or a repetition
 | `b` | In the `start` step, when `b` is 0. | No register. |
 | `##N e` | `N` steps after the element before it, or after `start` for the first element, when `e` does not hold. | A chain of `N` registers follows the attempt. |
 | `b[*N]` | In the first of the `N` steps where `b` is 0. | `N - 1` registers follow the attempt. |
-| `##[M:N] b`, as the last element | At the deadline, `N` steps after the element before it, when `b` was 0 in every step of the window. | `N` registers carry the attempt to its deadline. `N - M` more record that `b` was 0 in the steps just before. |
+| `##[M:N] b`, as the last element | At the deadline, `N` steps after the element before it, when `b` was 0 in every step of the window. | `M` registers carry the attempt to the first step of the window. `N - M` more follow it through the window, for as long as `b` stays at 0. |
 | `##[M:$] b`, as the last element | Never. A sequence on the right is weak, and no finite trace shows that `b` will not come. | Nothing. To require that `b` comes, write the sequence in `strong(...)` or use `s_eventually`. |
 | `strong(s)`, `weak(s)` | Like `s`. A trace of the model never ends, so the strong form asks more only when `s` ends in `##[M:$] b`: then `b` must come. | The monitor of `s`. For that open window, the strong form adds an obligation (see [Liveness](#liveness)). |
 
@@ -220,8 +220,8 @@ rules a match out. Below, an element `e` is a Boolean `b` or a repetition
 | `launch \|-> ##1 run ##3 run ##1 !run` | proved | 5 |
 | `launch \|=> run[*4] ##1 !run` | proved | 5 |
 | `launch \|=> run[*5]` | failed at cycle 5 | 5 |
-| `launch \|-> ##[4:6] !run` | proved | 8 |
-| `launch \|-> ##[1:4] !run` | failed at cycle 4 | 7 |
+| `launch \|-> ##[4:6] !run` | proved | 6 |
+| `launch \|-> ##[1:4] !run` | failed at cycle 4 | 4 |
 | `launch \|-> ##[1:$] !go` | proved | 0 |
 | `launch \|-> strong(##1 run ##3 run ##1 !run)` | proved | 5 |
 
@@ -255,7 +255,7 @@ Below, `p`, `p1` and `p2` are properties, `s` is a sequence, `b`, `b1` and
 | `b1 until b2` | `b1` is 1 in every step before the first step where `b2` is 1. `b2` need not come. | One register says that an attempt is waiting. A `start` sets it; it stays while `b1` is 1 and `b2` is 0. It fails where an attempt starts or waits, and both `b1` and `b2` are 0. |
 | `b1 until_with b2` | `b1` is 1 in every step up to the first step where `b2` is 1, that step included. | The same register. It fails where an attempt starts or waits, and `b1` is 0. |
 | `eventually [M:N] b`, `s_eventually [M:N] b` | `b` is 1 in one of the steps `M` to `N` after the `start` step. The two forms differ only on a trace that ends inside the range, and no trace ends. | The monitor of the delay window `##[M:N] b` on the right of an implication. It fails at the deadline, when `b` was 0 in every step of the window. |
-| `eventually [M:N] s`, `s_eventually [M:N] s`, for a sequence `s` whose matches all have one length | A match of `s` begins in one of the steps `M` to `N` after the `start` step. | The match detector of `s`, started in every step, then the monitor of the window above. A match is seen in the step where it ends, so the window is moved later by the length of `s`. |
+| `eventually [M:N] s`, `s_eventually [M:N] s`, for a sequence `s` whose matches all have one length | A match of `s` begins in one of the steps `M` to `N` after the `start` step. | One chain of registers follows the matches of `s` that are under way, whichever step they began in. A second chain follows the attempt for as long as a match begun in its range is possible. It fails in the first step, from the end of the range on, where none is left. |
 
 | Assertion | Result | Registers |
 | --- | --- | --- |
@@ -279,22 +279,24 @@ Below, `p`, `p1` and `p2` are properties, `s` is a sequence, `b`, `b1` and
 | `launch \|=> (t == 3'd1) until (t == 3'd4)` | failed at cycle 2 | 2 |
 | `launch \|=> run until_with (t == 3'd4)` | proved | 2 |
 | `launch \|=> (t != 3'd4) until_with (t == 3'd4)` | failed at cycle 4 | 2 |
-| `launch \|-> eventually [1:5] !run` | proved | 9 |
-| `launch \|-> s_eventually [1:4] !run` | failed at cycle 4 | 7 |
+| `launch \|-> eventually [1:5] !run` | proved | 5 |
+| `launch \|-> s_eventually [1:4] !run` | failed at cycle 4 | 4 |
 | `(t != 3'd4) or nexttime !run` | proved | 1 |
 | `!go or nexttime run` | failed at cycle 5 | 1 |
 | `launch implies nexttime run` | proved | 1 |
 | `case (t) 3'd0: go \|=> run; 3'd4: nexttime !run; default: nexttime run; endcase` | proved | 3 |
-| `launch \|-> s_eventually [1:4] (run ##1 !run)` | proved | 9 |
-| `launch \|-> eventually [1:3] (run ##1 !run)` | failed at cycle 4 | 7 |
+| `launch \|-> s_eventually [1:4] (run ##1 !run)` | proved | 6 |
+| `launch \|-> eventually [1:3] (run ##1 !run)` | failed at cycle 4 | 5 |
 
 `always [1:5] run` fails five steps after the launch, where the run is over.
 `always [5:$] !run` fails at cycle 6: a new launch in cycle 5 starts a run.
 `s_eventually [1:4] !run` fails at its deadline, like the window `##[1:4] !run`.
 `!go or nexttime run` fails at cycle 5: a `go` in the last step of a run
 starts nothing. The sequence `run ##1 !run` begins in the last step of a run,
-four steps after the launch. That is one step too late for the range `[1:3]`,
-whose monitor fails in the step where a match begun at its end would end.
+four steps after the launch. That is one step too late for the range `[1:3]`.
+The last match begun in the range begins in cycle 3 and is lost in cycle 4,
+where `run` is still 1: that step is the failure. A disabled step after it
+comes too late to drop the attempt.
 
 A named `property` or `sequence` adds no logic. The frontend puts the body of
 the declaration in the place of its name, with the arguments filled in, and
