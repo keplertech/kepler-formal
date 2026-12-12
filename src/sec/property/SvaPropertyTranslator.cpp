@@ -9,16 +9,19 @@
 #include <optional>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
 #include "NLDB0.h"
 #include "SNLDesign.h"
 #include "SNLInstance.h"
+#include "SNLRTLInfos.h"
 #include "SNLSVConstructor.h"
 #include "property/BoolExprOps.h"
 
 #include "slang/ast/ASTContext.h"
+#include "slang/ast/ASTVisitor.h"
 #include "slang/ast/Compilation.h"
 #include "slang/ast/EvalContext.h"
 #include "slang/ast/Expression.h"
@@ -26,19 +29,23 @@
 #include "slang/ast/Statement.h"
 #include "slang/ast/TimingControl.h"
 #include "slang/ast/expressions/AssertionExpr.h"
+#include "slang/ast/expressions/AssignmentExpressions.h"
 #include "slang/ast/expressions/CallExpression.h"
 #include "slang/ast/expressions/ConversionExpression.h"
 #include "slang/ast/expressions/LiteralExpressions.h"
 #include "slang/ast/expressions/MiscExpressions.h"
 #include "slang/ast/expressions/OperatorExpressions.h"
 #include "slang/ast/expressions/SelectExpressions.h"
+#include "slang/ast/statements/ConditionalStatements.h"
 #include "slang/ast/statements/MiscStatements.h"
 #include "slang/ast/symbols/BlockSymbols.h"
 #include "slang/ast/symbols/MemberSymbols.h"
+#include "slang/ast/symbols/SubroutineSymbols.h"
 #include "slang/ast/symbols/VariableSymbols.h"
 #include "slang/ast/types/Type.h"
 #include "slang/numeric/ConstantValue.h"
 #include "slang/numeric/SVInt.h"
+#include "slang/text/SourceManager.h"
 
 namespace KEPLER_FORMAL::SEC {
 
@@ -1244,6 +1251,347 @@ const slang::ast::ConcurrentAssertionStatement* findAssertion(
              : nullptr;
 }
 
+// An immediate assertion of a procedural block, with the statements around
+// it from the body of the block inwards.
+struct ImmediateSite {
+  const slang::ast::ImmediateAssertionStatement* assertion = nullptr;
+  std::vector<const slang::ast::Statement*> around;
+};
+
+struct ImmediateSiteVisitor {
+  std::vector<ImmediateSite> sites;
+  std::vector<const slang::ast::Statement*> around;
+
+  template <typename T>
+  void visit(const T& statement) {
+    if constexpr (std::is_same_v<T, slang::ast::Statement>) {
+      statement.visit(*this);
+    } else {
+      if constexpr (std::is_same_v<T, slang::ast::ImmediateAssertionStatement>) {
+        sites.push_back({&statement, around});
+      }
+      if constexpr (requires { statement.visitStmts(*this); }) {
+        around.push_back(&statement);
+        statement.visitStmts(*this);
+        around.pop_back();
+      }
+    }
+  }
+};
+
+using Names = std::unordered_set<const slang::ast::Symbol*>;
+
+// The variables and nets that `node` names.
+template <typename Node>
+void collectNamed(const Node& node, Names& names) {
+  node.visit(slang::ast::makeVisitor(
+      [&](auto&, const slang::ast::NamedValueExpression& value) {
+        names.insert(&value.symbol);
+      },
+      [&](auto&, const slang::ast::HierarchicalValueExpression& value) {
+        names.insert(&value.symbol);
+      }));
+}
+
+// The variables that `statement` assigns: `blocking` gets those of a blocking
+// assignment, an increment, a decrement or an argument that a call may write,
+// and `nonblocking` those of a nonblocking assignment. A name inside an index
+// on the left counts too, which only refuses more.
+void collectAssigned(const slang::ast::Statement& statement,
+                     Names& blocking,
+                     Names& nonblocking) {
+  statement.visit(slang::ast::makeVisitor(
+      [&](auto& visitor, const slang::ast::AssignmentExpression& assignment) {
+        collectNamed(assignment.left(),
+                     assignment.isNonBlocking() ? nonblocking : blocking);
+        visitor.visitDefault(assignment);
+      },
+      [&](auto& visitor, const slang::ast::UnaryExpression& unary) {
+        if (slang::ast::OpInfo::isLValue(unary.op)) {
+          collectNamed(unary.operand(), blocking);
+        }
+        visitor.visitDefault(unary);
+      },
+      [&](auto& visitor, const slang::ast::CallExpression& call) {
+        if (!call.isSystemCall()) {
+          const auto* subroutine = call.subroutine.index() == 0
+                                       ? std::get<0>(call.subroutine)
+                                       : nullptr;
+          const auto formals =
+              subroutine != nullptr
+                  ? subroutine->getArguments()
+                  : std::span<const slang::ast::FormalArgumentSymbol* const>();
+          const auto arguments = call.arguments();
+          for (size_t i = 0; i < arguments.size(); ++i) {
+            if (i >= formals.size() ||
+                formals[i]->direction != slang::ast::ArgumentDirection::In) {
+              // The frontend refuses such a call in a block today.
+              collectNamed(*arguments[i], blocking);  // LCOV_EXCL_LINE
+            }
+          }
+        }
+        visitor.visitDefault(call);
+      }));
+}
+
+// An immediate assertion, `assert (c)`, `assume (c)` or `cover (c)` in a
+// procedural block, also in its deferred forms. It claims that c holds each
+// time the block reaches it. A block is run by its clock edge, or by any
+// change of what it reads, and it reaches the assertion when the conditions
+// of the `if` and `case` statements around it select it. So the claim is
+// "reached implies c": at every tick of the clock of the block, or in every
+// step for a block without a clock.
+//
+// The operands are read from the registers and wires of the design, which
+// hold what a variable has when the block is done and what a register had
+// before the clock edge. That is the value at the assertion unless the block
+// itself assigns the variable in between: such an assertion is refused.
+void translateImmediate(const slang::ast::ProceduralBlockSymbol& block,
+                        const ImmediateSite& site,
+                        ExpressionCompiler& compiler,
+                        TranslatedProperty& result) {
+  using slang::ast::StatementKind;
+  using slang::ast::TimingControlKind;
+  const auto& body = block.getBody();
+  const auto& assertion = *site.assertion;
+
+  // The clock of the block: the one edge of its event control. With more
+  // edges, as in `@(posedge clk or negedge rst_n)`, the clock is the one that
+  // the block does not read. Without an edge the block has no clock.
+  const slang::ast::SignalEventControl* clockEvent = nullptr;
+  if (body.kind == StatementKind::Timed) {
+    const auto& timed = body.as<slang::ast::TimedStatement>();
+    std::vector<const slang::ast::SignalEventControl*> edges;
+    const auto addEvent = [&](const slang::ast::TimingControl& control) {
+      if (control.kind != TimingControlKind::SignalEvent) {
+        throw Unsupported{"an immediate assertion in a block whose event "
+                          "control is not a list of signals"};
+      }
+      const auto& event = control.as<slang::ast::SignalEventControl>();
+      if (event.edge == slang::ast::EdgeKind::PosEdge ||
+          event.edge == slang::ast::EdgeKind::NegEdge) {
+        edges.push_back(&event);
+      } else if (event.edge == slang::ast::EdgeKind::None) {
+        // Such a block runs when a listed signal changes, not whenever what
+        // the assertion reads does.
+        throw Unsupported{"an immediate assertion in a block that runs on a "
+                          "list of signals without an edge"};
+      } else {
+        throw Unsupported{"an immediate assertion in a block that runs on both "
+                          "edges of a signal"};
+      }
+    };
+    if (timed.timing.kind == TimingControlKind::EventList) {
+      for (const auto* event :
+           timed.timing.as<slang::ast::EventListControl>().events) {
+        addEvent(*event);
+      }
+    } else if (timed.timing.kind != TimingControlKind::ImplicitEvent) {
+      addEvent(timed.timing);
+    }
+    Names read;
+    if (edges.size() > 1) {
+      collectNamed(timed.stmt, read);
+    }
+    for (const auto* edge : edges) {
+      Names named;
+      collectNamed(edge->expr, named);
+      if (std::none_of(named.begin(), named.end(), [&](const auto* name) {
+            return read.find(name) != read.end();
+          })) {
+        if (clockEvent != nullptr) {
+          clockEvent = nullptr;
+          break;
+        }
+        clockEvent = edge;
+      }
+    }
+    if (!edges.empty() && clockEvent == nullptr) {
+      throw Unsupported{"an immediate assertion in a block whose clock cannot "
+                        "be told from its event control"};
+    }
+  } else if (block.procedureKind == slang::ast::ProceduralBlockKind::Always &&
+             !block.isFromAssertion) {
+    throw Unsupported{"an immediate assertion in an always block without an "
+                      "event control"};
+  }
+
+  // reached: the conditions around the assertion select it.
+  BoolExpr* reached = constTrue();
+  // What the block still runs after the assertion, and what it reads to
+  // reach it.
+  std::vector<const slang::ast::Statement*> later;
+  std::vector<const Expression*> conditions;
+  for (size_t i = 0; i < site.around.size(); ++i) {
+    const auto* outer = site.around[i];
+    const slang::ast::Statement* inner =
+        i + 1 < site.around.size() ? site.around[i + 1] : &assertion;
+    switch (outer->kind) {
+      case StatementKind::Block:
+        if (outer->as<slang::ast::BlockStatement>().blockKind !=
+            slang::ast::StatementBlockKind::Sequential) {
+          throw Unsupported{"an immediate assertion inside a fork"};
+        }
+        break;
+      case StatementKind::List: {
+        const auto& list = outer->as<slang::ast::StatementList>().list;
+        const auto position = std::find(list.begin(), list.end(), inner);
+        if (position != list.end()) {
+          later.insert(later.end(), position + 1, list.end());
+        }
+        break;
+      }
+      case StatementKind::Conditional: {
+        const auto& conditional = outer->as<slang::ast::ConditionalStatement>();
+        BoolExpr* taken = constTrue();
+        for (const auto& condition : conditional.conditions) {
+          if (condition.pattern != nullptr) {
+            throw Unsupported{"an immediate assertion under a condition with a "
+                              "pattern"};
+          }
+          taken = andExpr(taken, compiler.truth(*condition.expr));
+          conditions.push_back(condition.expr);
+        }
+        reached = andExpr(reached,
+                          inner == &conditional.ifTrue ? taken : notExpr(taken));
+        break;
+      }
+      case StatementKind::Case: {
+        // The first item that equals the case expression is selected. As in
+        // a case property, every expression is compared at the width of the
+        // widest one, signed only when all are.
+        const auto& selection = outer->as<slang::ast::CaseStatement>();
+        if (selection.condition != slang::ast::CaseStatementCondition::Normal) {
+          throw Unsupported{"an immediate assertion inside `casez`, `casex` or "
+                            "`case inside`"};
+        }
+        std::vector<const Expression*> compared{&selection.expr};
+        for (const auto& group : selection.items) {
+          compared.insert(compared.end(), group.expressions.begin(),
+                          group.expressions.end());
+        }
+        size_t width = 0;
+        bool isSigned = true;
+        for (const auto* operand : compared) {
+          width = std::max<size_t>(width, operand->type->getBitWidth());
+          isSigned = isSigned && operand->type->isSigned();
+        }
+        for (const auto* operand : compared) {
+          // The expressions of a case statement come with one type.
+          if (operand->type->getBitWidth() != width &&
+              !keepsValueWhenWidened(*operand)) {
+            // LCOV_EXCL_START
+            throw Unsupported{"an immediate assertion inside a case statement "
+                              "whose expressions differ in width, where the "
+                              "narrower one is not a plain value"};
+            // LCOV_EXCL_STOP
+          }
+        }
+        conditions.insert(conditions.end(), compared.begin(), compared.end());
+        BoolExpr* earlier = constFalse();
+        BoolExpr* selected = nullptr;
+        for (const auto& group : selection.items) {
+          BoolExpr* equal = constFalse();
+          for (const auto* item : group.expressions) {
+            equal = orExpr(equal, compiler.equalAt(selection.expr, *item, width,
+                                                   isSigned));
+          }
+          if (group.stmt.get() == inner) {
+            selected = andExpr(equal, notExpr(earlier));
+            break;
+          }
+          earlier = orExpr(earlier, equal);
+        }
+        // Not in an item: in the default.
+        reached =
+            andExpr(reached, selected != nullptr ? selected : notExpr(earlier));
+        break;
+      }
+      case StatementKind::ImmediateAssertion:
+      case StatementKind::ConcurrentAssertion:
+        throw Unsupported{"an immediate assertion inside the action block of "
+                          "another assertion"};
+      case StatementKind::ForLoop:
+      case StatementKind::RepeatLoop:
+      case StatementKind::ForeachLoop:
+      case StatementKind::WhileLoop:
+      case StatementKind::DoWhileLoop:
+      case StatementKind::ForeverLoop:
+        throw Unsupported{"an immediate assertion inside a loop"};
+      default:
+        // The event control of the block. The frontend refuses a block with
+        // any other statement that holds statements.
+        if (outer != &body) {
+          // LCOV_EXCL_START
+          throw Unsupported{"an immediate assertion inside a statement that is "
+                            "not `if`, `case` or a sequential block"};
+          // LCOV_EXCL_STOP
+        }
+        break;
+    }
+  }
+  if (clockEvent != nullptr && clockEvent->iffCondition != nullptr) {
+    reached = andExpr(compiler.truth(*clockEvent->iffCondition), reached);
+  }
+  BoolExpr* holds = compiler.truth(assertion.cond);
+  if (compiler.readsHistory()) {
+    throw Unsupported{"a sampled value function in an immediate assertion"};
+  }
+
+  // A variable the block assigns has, where the assertion reads it, a value
+  // of its own: neither the one the wire settles to nor the one the register
+  // held. With a clock that is any blocking assignment. Without one it is an
+  // assignment that runs after the assertion, or a nonblocking one.
+  Names read;
+  collectNamed(assertion.cond, read);
+  for (const auto* condition : conditions) {
+    collectNamed(*condition, read);
+  }
+  Names blocking;
+  Names nonblocking;
+  collectAssigned(body, blocking, nonblocking);
+  Names after;
+  for (const auto* statement : later) {
+    collectAssigned(*statement, after, after);
+  }
+  for (const auto* name : read) {
+    const char* how = nullptr;
+    if (clockEvent != nullptr) {
+      how = blocking.find(name) != blocking.end()
+                ? "with a blocking assignment"
+                : nullptr;
+    } else if (after.find(name) != after.end()) {
+      how = "after it";
+    } else if (nonblocking.find(name) != nonblocking.end()) {
+      how = "with a nonblocking assignment";
+    }
+    if (how != nullptr) {
+      throw Unsupported{"an immediate assertion that reads `" +
+                        std::string(name->name) + "`, which its block assigns " +
+                        how};
+    }
+  }
+
+  if (clockEvent != nullptr) {
+    const Bits clock = compiler.compile(clockEvent->expr);
+    if (clock.size() != 1) {
+      throw Unsupported{"a clock that is not a single bit"};  // LCOV_EXCL_LINE
+    }
+    result.clock = clockEvent->edge == slang::ast::EdgeKind::PosEdge
+                       ? clock.front()
+                       : notExpr(clock.front());
+  }
+  result.immediate = true;
+  result.disable = constFalse();
+  if (reached == constTrue()) {
+    result.expression = "(leaf 0)";
+    result.leaves = {holds};
+  } else {
+    result.expression = "(implies (leaf 0) (leaf 1))";
+    result.leaves = {reached, holds};
+  }
+}
+
 TranslatedProperty translate(const PropertyTranslationRequest& request) {
   TranslatedProperty result;
   try {
@@ -1258,8 +1606,8 @@ TranslatedProperty translate(const PropertyTranslationRequest& request) {
     const auto& block = symbol->as<slang::ast::ProceduralBlockSymbol>();
     const auto* assertion = findAssertion(block.getBody());
     const auto* scope = block.getParentScope();
-    if (assertion == nullptr || scope == nullptr) {
-      throw Unsupported{"no concurrent assertion was found for the instance"};  // LCOV_EXCL_LINE
+    if (scope == nullptr) {
+      throw Unsupported{"no assertion was found for the instance"};  // LCOV_EXCL_LINE
     }
 
     // Signal names are paths below the module that holds the assertion.
@@ -1283,6 +1631,50 @@ TranslatedProperty translate(const PropertyTranslationRequest& request) {
     }
     ExpressionCompiler compiler(*scope, std::move(bodyPrefix), std::move(signals),
                                 request);
+
+    if (assertion == nullptr) {
+      // An immediate assertion: the one of the block that stands where the
+      // frontend says the instance comes from.
+      const auto* sources = scope->getCompilation().getSourceManager();
+      const auto place = [](const naja::NL::SNLInstance* property) {
+        const auto* infos = property->getRTLInfos();
+        return infos != nullptr && infos->hasSourceLoc()
+                   ? std::pair(infos->getSourceLoc()->line,
+                               infos->getSourceLoc()->column)
+                   : std::pair<uint32_t, uint32_t>(0, 0);
+      };
+      ImmediateSiteVisitor visitor;
+      visitor.visit(block.getBody());
+      std::vector<const ImmediateSite*> found;
+      for (const auto& site : visitor.sites) {
+        const auto start = sources->getFullyOriginalLoc(
+            sources->getFullyOriginalRange(site.assertion->sourceRange).start());
+        if (std::pair<uint32_t, uint32_t>(sources->getLineNumber(start),
+                                          sources->getColumnNumber(start)) ==
+            place(instance)) {
+          found.push_back(&site);
+        }
+      }
+      // The uses of one macro stand at one place. The frontend made their
+      // instances in the order of the block, so the instance and its
+      // assertion have the same rank among them.
+      size_t rank = 0;
+      if (found.size() > 1) {
+        for (const auto* other : instance->getDesign()->getInstances()) {
+          if (other == instance) {
+            break;
+          }
+          if (link->getSymbol(other) == symbol && place(other) == place(instance)) {
+            ++rank;
+          }
+        }
+      }
+      if (rank >= found.size()) {
+        throw Unsupported{"no assertion was found for the instance"};  // LCOV_EXCL_LINE
+      }
+      translateImmediate(block, *found[rank], compiler, result);
+      return result;
+    }
 
     // Peel what only selects the clock and the disable condition, through
     // named properties.

@@ -8685,6 +8685,57 @@ TEST_F(KeplerFormalCliTests, PropertyCheckExitCodesFollowTheVerdicts) {
       << run.result.reason;
 }
 
+TEST_F(KeplerFormalCliTests, PropertyCheckTellsAVacuousProof) {
+  const auto folder = makeUniqueTempDir("kepler_formal_cli_fpv_vacuous");
+  auto options = kCounterReset;
+  options.insert(options.end(), {"--output-dir", folder.string()});
+  testing::internal::CaptureStdout();
+  // The counter stops at 2: the left side of a_never never matches.
+  const auto run = runPropertyCheck(
+      propertyCounter("  a_stays: assert property (n == 2'd2 |=> n == 2'd2);\n"
+                      "  a_never: assert property (n == 2'd3 |-> up);\n"
+                      "  a_max:   assert property (n <= 2'd2);\n"),
+      options);
+  const std::string output = testing::internal::GetCapturedStdout();
+
+  // A vacuous proof is a proof: the verdict and the exit code stay.
+  EXPECT_EQ(run.exitCode, kSecProvedExitCode);
+  EXPECT_EQ(run.result.reason,
+            "3 properties: 3 proved (1 vacuously), 0 failed, 0 covered, "
+            "0 unreachable, 0 assumed, 0 inconclusive, 0 unsupported");
+  EXPECT_NE(logLineContaining(output, "Property a_never ")
+                .find(": proved (k = "),
+            std::string::npos)
+      << output;
+  EXPECT_NE(logLineContaining(output, "Property a_never ")
+                .find("), vacuously: the left side of the implication never matches"),
+            std::string::npos)
+      << output;
+  EXPECT_EQ(logLineContaining(output, "Property a_stays ").find("vacuously"),
+            std::string::npos)
+      << output;
+
+  // The results file tells it for each proved implication, and counts them.
+  std::ifstream file(folder / "results.json", std::ios::binary);
+  const std::string results(std::istreambuf_iterator<char>(file), {});
+  EXPECT_NE(results.find("\"summary\": {\"proved\": 3, \"vacuous\": 1, \"failed\": 0, "),
+            std::string::npos)
+      << results;
+  const auto entry = [&](const std::string& name) {
+    const auto begin = results.find("{\"name\": \"" + name + "\"");
+    return begin == std::string::npos
+               ? std::string()
+               : results.substr(begin, results.find('\n', begin) - begin);
+  };
+  EXPECT_NE(entry("a_stays").find(", \"vacuous\": false}"), std::string::npos) << results;
+  EXPECT_NE(entry("a_never").find(", \"vacuous\": true, \"reason\": \"the left side of the "
+                                  "implication never matches\"}"),
+            std::string::npos)
+      << results;
+  EXPECT_EQ(entry("a_max").find("vacuous"), std::string::npos) << results;
+  std::filesystem::remove_all(folder);
+}
+
 TEST_F(KeplerFormalCliTests, PropertyCheckReadsFileListsAndTheNamedTop) {
   const std::vector<std::pair<std::string, std::string>> files = {
       {"first.sv",
@@ -8826,7 +8877,8 @@ TEST_F(KeplerFormalCliTests, PropertyCheckWritesTheFilesOfARun) {
       results.find(
           "  \"verification\": \"fpv\",\n  \"top\": \"top\",\n"
           "  \"engine\": \"pdr\",\n  \"max_k\": 32,\n  \"exit_code\": 3,\n"
-          "  \"summary\": {\"proved\": 1, \"failed\": 1, \"covered\": 1, "
+          "  \"summary\": {\"proved\": 1, \"vacuous\": 0, \"failed\": 1, "
+          "\"covered\": 1, "
           "\"unreachable\": 0, \"assumed\": 0, \"inconclusive\": 0, "
           "\"unsupported\": 0},\n  \"properties\": [\n"
           "    {\"name\": \"a_max\", \"kind\": \"assert\", \"status\": "

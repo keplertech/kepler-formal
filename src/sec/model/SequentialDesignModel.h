@@ -76,6 +76,10 @@ struct SequentialDesignModel {  // LCOV_EXCL_LINE
   std::vector<size_t> clockCarrierVarIDs;
   std::vector<ClockCarrierClass> clockCarrierClasses;
   std::unordered_map<SignalKey, ClockEvent, SignalKeyHash> clockEventByStateKey;
+  // Whether a latch of the design is part of the model. What reads a latch
+  // sees it by clock phase, so a value at the falling edge is not derived
+  // from the step values of such a model.
+  bool hasLatches = false;
   std::unordered_map<SignalKey, ConnectivitySkipInfo, SignalKeyHash>
       connectivitySkipInfoByKey;
   std::vector<ComplementedStateRelation> complementedStateRelations;

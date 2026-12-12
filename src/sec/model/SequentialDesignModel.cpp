@@ -4949,6 +4949,7 @@ RebuiltTransitionArtifacts rebuildRequiredStateTransitions(
                              outputExprByTerm, transitionClockStripMemo);
       auto clockEvent = classifyPendingClockEvent(
           pending, termDNLID2varID, outputExprByTerm, clockEventByCarrierVarID);
+      model.hasLatches = model.hasLatches || pending.isLatch;
       // Open only while the clock is low and gated, `!clk & g`, as in a
       // latch-based memory: when the positive-edge state samples the latch
       // holds `g ? data : q`, the step-transparent form of a data-enabled

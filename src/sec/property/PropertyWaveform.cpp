@@ -364,7 +364,8 @@ std::string writeTestbench(const std::vector<std::string>& comment,
                            const std::vector<Replayed>& designs,
                            const std::vector<WaveformSignal>& signals,
                            const Samples& samples,
-                           size_t steps) {
+                           size_t steps,
+                           bool fallingEdge = false) {
   for (const auto& design : designs) {
     if (!isSourceName(design.top) ||
         design.top.find_first_of(".[") != std::string::npos) {
@@ -510,7 +511,9 @@ std::string writeTestbench(const std::vector<std::string>& comment,
   };
   for (size_t step = 0; step < steps; ++step) {
     out << "    // Step " << step << ".\n";
-    waitUntil(2 * kHalfPeriod * step);
+    // A step begins where the clock falls. What is sampled on that edge
+    // belongs to the step before, so the inputs change after it.
+    waitUntil(2 * kHalfPeriod * step + (fallingEdge && step != 0 ? 1 : 0));
     for (const auto& port : ports) {
       if (const auto value = port.value(samples, step);
           step == 0 || value != port.value(samples, step - 1)) {
@@ -566,7 +569,9 @@ std::string writeTestbench(const std::vector<std::string>& comment,
          "simulation follows the trace.\");\n"
          "    else $display(\"kepler-formal replay: the simulation does not "
          "follow the trace.\");\n";
-  waitUntil(2 * kHalfPeriod * steps);
+  // What is sampled on the falling edge that ends the last step is evaluated
+  // at that edge: the simulation runs past it.
+  waitUntil(2 * kHalfPeriod * steps + (fallingEdge ? 1 : 0));
   out << "    $finish;\n  end\nendmodule\n";
   if (pair) {
     out << "\n// Each design is compiled into a library of its own, so the "
@@ -790,7 +795,7 @@ std::string buildVcd(const SequentialDesignModel& model,
   if (testbench != nullptr) {
     *testbench = writeTestbench(
         request.comment, {{"dut", request.top, 0, request.signals.size()}},
-        request.signals, samples, steps);
+        request.signals, samples, steps, request.fallingEdge);
   }
 
   Scope root;

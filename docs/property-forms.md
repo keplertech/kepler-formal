@@ -19,11 +19,13 @@ and its monitors reuse theirs.
 | [3. Properties built on the first blocks](#class-3-properties-built-on-the-first-blocks) | `\|=>`, `nexttime [N]`, `always [M:N]`, `until_with`, `or`, `implies`, `iff`, `if`, `case`. | The blocks of class 2, combined. |
 | [4. Sequences](#class-4-sequences) | Delays `##N`, repetitions `[*N]`, `[->N]`, `[=N]`, also of a sequence and with a count of zero, `throughout`, `or`, `intersect`, `and`, `within`, `first_match`. Then the forms that take a sequence: an implication with a sequence on its left, `not`, `eventually [M:N]`, `triggered`. | Atoms, and the delay register of class 2. |
 | [5. Strong forms](#class-5-strong-forms) | `s_nexttime`, `s_always`, `s_until`, `strong(s)`, and `s_eventually` with a range, on a sequence or on `always`. | A weak form of classes 2 to 4, and the obligation of `s_eventually`. |
-| [6. Operators around a property](#class-6-operators-around-a-property) | The clock, `disable iff`, `accept_on`, `reject_on`, named declarations, and the statements `assert`, `assume`, `cover`. | Any property of the classes before. |
+| [6. Operators around a property](#class-6-operators-around-a-property) | The clock, on either edge, `disable iff`, `accept_on`, `reject_on`, named declarations, the statements `assert`, `assume`, `cover`, also as immediate assertions, and the vacuity of a proof. | Any property of the classes before. |
 
 ## Steps, attempts and meanings
 
-One step is one rising edge of the design clock.
+One step is one rising edge of the design clock. A property on the falling
+edge is read half a clock period later, in the same step
+([Clock and disable](#clock-and-disable)).
 
 The meanings on this page are those of the standard (IEEE 1800, clause 16 and
 Annex F), in plain words. They are written for traces that never end: the
@@ -400,8 +402,8 @@ For `intersect`, `and`, `within` and `first_match`, the step where a match
 ends is not enough. Two matches that end in the same step may have begun in
 different steps, and `first_match` must know which matches belong to one
 attempt. These forms are followed by the *length* of a match. So is a sequence
-with a choice of matches on the right of an implication
-([below](#a-sequence-as-a-property)).
+with a choice of matches on the right of an implication, when its matches have
+an upper bound on their length ([below](#a-sequence-as-a-property)).
 
 For a sequence whose matches are at most `L` steps long, the monitor builds a
 *length table*. For each length `n` that a match can have, the table has `n`
@@ -473,6 +475,7 @@ element `e` is a Boolean `b` or a repetition `b[*N]`.
 | `##[M:N] b`, as the last element | `b` is 1 in one of the steps `M` to `N` after the element before it. | `M` registers carry the attempt to the first step of the window. `N - M` more follow it through the window, for as long as `b` stays at 0. It fails at the deadline, the last step of the window, when `b` was 0 in every step of it. |
 | `##[M:$] b`, as the last element | Always, once the elements before it hold: `b` may still come, whatever the steps seen so far. | Nothing. To require that `b` comes, write the sequence in `strong(...)` or use `s_eventually` (class 5). |
 | Any other sequence whose matches have an upper bound on their length | One of its matches begins in the `start` step. | The elements in front of the first choice are followed as in the rows above. From there on the attempt is followed through the [length table](#matches-by-length) of the rest. One register per step carries it for as long as a match is possible and none has ended: after `c` steps, a match of `n` steps is possible when signal `c` of length `n` is 1. It fails in the first step where no match is possible any more. |
+| A sequence whose matches have no upper bound on their length: with `[*M:$]`, `[->N]`, `[=N]`, or with `##[M:$]` in front of another element | One of its matches begins in the `start` step, or no step rules that out. | The elements in front of the first choice are followed as in the rows above. From there on the attempt is followed through the [places](#matches-without-an-upper-bound) that its matches can be at. It fails in the first step that leaves it no place. |
 
 | Assertion | Result | Registers |
 | --- | --- | --- |
@@ -507,6 +510,76 @@ after it is not idle.
 A sequence of bounded length cannot wait for ever, so its strong form asks no
 more. A sequence that has no match in any trace, as
 `b intersect (b ##1 b)`, fails in the step where the attempt begins.
+
+### Matches without an upper bound
+
+An open repetition, a goto repetition or an open delay in front of another
+element gives matches of any length, and no length table holds them. On the
+right of an implication, such a sequence is followed through its *places*.
+
+The sequence is laid out as a graph. A place is a point between two steps of a
+match: it stands for what the steps so far have matched and for what may come
+next. An edge between two places reads one step, and asks for the value of
+some Booleans in that step.
+
+| Form | Its edges |
+| --- | --- |
+| `b` | One edge, which asks that `b` is 1. |
+| `s1 ##1 s2` | The edges of `s1`, then the edges of `s2`. `##N` puts `N - 1` edges that ask nothing in between, and a window `##[M:N]` or `##[M:$]` lets their number vary. With `##0`, the last edge of `s1` and the first edge of `s2` are one edge, which asks what both ask. |
+| `s[*M:N]`, `s[*M:$]` | The edges of `s`, `M` times in a row, then up to `N - M` more times. With `$`, the way back to the first edge of `s` stays open. |
+| `b[->N]` | `N` times: a loop that asks that `b` is 0, then an edge that asks that `b` is 1. |
+| `b[=N]` | The edges of `b[->N]`, then a loop that asks that `b` is 0. |
+| `s1 or s2` | The edges of both, side by side. |
+| `b throughout s` | The edges of `s`. Each one also asks that `b` is 1. |
+
+After some steps an attempt can be at several places at once, one for each way
+to read the steps so far. The monitor follows the *set* of these places. Before
+the proof, the tool works out every set that can be reached from the first
+place, and where each set leads for each combination of values of the Booleans
+that its edges ask for. Then:
+
+- One register per set says that an attempt is at that set. The attempts at
+  one set have the same future, so they share the register.
+- An attempt is dropped in the step that brings it to the end of the
+  sequence: it has its match. The empty match does not count.
+- An attempt fails in the step that leaves it no place.
+
+A place from which the end cannot be reached is not kept: an attempt that is
+only there has no match left. The sets are taken as they come: none is merged
+with another and none is reduced. The construction is named in step 6 of
+[Property Checking](property-checking.md#how-it-works).
+
+| Assertion | Result | Registers |
+| --- | --- | --- |
+| `launch \|=> run[*1:$] ##1 !run` | proved | 3 |
+| `launch \|=> run[*5:$] ##1 !run` | failed at cycle 5 | 7 |
+| `launch \|=> (t == 3'd4)[->1] ##1 !run` | proved | 3 |
+| `launch \|=> (t == 3'd3)[->1] ##1 !run` | failed at cycle 4 | 3 |
+| `launch \|=> run throughout (t == 3'd4)[->1]` | proved | 2 |
+| `launch \|=> (t < 3'd4) throughout (t == 3'd4)[->1]` | failed at cycle 4 | 2 |
+| `launch \|=> run[=3] ##1 !run` | failed at cycle 4 | 7 |
+| `launch \|=> (run ##1 run ##1 run)[*1:$] ##1 !run` | failed at cycle 5 | 7 |
+| `launch \|-> ##[1:$] (t == 3'd3) ##1 !run` | proved | 3 |
+
+`run[*5:$]` asks for a fifth run step, and cycle 5 is idle.
+`(t == 3'd3)[->1] ##1 !run` waits for the step where `t` is 3. Its wait ends
+there, and the step after it is still a run step. In the sixth row `t < 3'd4`
+is 0 in the very step that the goto waits for. `run[=3]` takes three run
+steps, and cycle 4 is a fourth one. After three run steps, the eighth row can
+go on with an idle step or with three more run steps: cycle 4 is a run step
+and cycle 5 is not.
+
+A wait without an upper bound is never a failure by itself. The last row is
+proved although no run of the timer has such a match: after 3, `t` is 4. But
+after every step a later step where `t` is 3 is still possible as far as the
+sequence can tell, and a weak form is not violated by what has not come yet.
+Only what the sequence rules out is a failure, as in the fourth row.
+
+Such a sequence is taken in its weak form. It is `unsupported` in
+`strong(...)`, unless its only open part is a final window `##[M:$] b`
+([class 5](#class-5-strong-forms)). It is `unsupported` under `reject_on`, and
+when it holds `intersect`, `and`, `within` or `first_match`, which are
+followed by length. Its sizes are limited ([Limits](#limits)).
 
 ### Forms that take a sequence
 
@@ -625,6 +698,7 @@ for.
 | Form | Meaning | Implementation |
 | --- | --- | --- |
 | `@(posedge clk)`, in the property or from `default clocking` | The steps of the property are the rising edges of `clk`. | No logic: one step of the model is already one rising edge of the design clock. The tool only checks that `clk` is that clock. If it is not, the property is `unsupported`. |
+| `@(negedge clk)`, also with `iff` | The steps of the property are the falling edges of `clk`. | No register. A step of the model is one clock period, read just before its rising edge. The falling edge comes half a period later. There, a register that the rising edge updates is read with the value it takes at that edge, and every other signal with its value of the step. |
 | `@(posedge clk iff c)` | The steps of the property are the rising edges where `c` is 1: its *ticks*. An attempt begins at every tick, a delay of one step is the next tick, and a past value is the value at the tick before. | `c` is one more Boolean of the property. In a step where it is 0, the output is 0, and the monitor registers and the history registers of the property keep their value. |
 | `disable iff (c)`, in the property or from `default disable iff` | A step where `c` is 1 makes no claim, and the attempts that are not decided yet are dropped. A failure of an earlier step stands. | `c` is one more Boolean of the property. In a step where it is 1, the output is forced to 0 and the monitor registers are cleared. |
 
@@ -645,6 +719,28 @@ one that step is disabled, so it makes no claim.
 With the step where `t` is 2 taken out of the clock, the tick after the one
 where `t` is 1 is the one where `t` is 3, and that is also where `$past`
 looks back to.
+
+| Assertion | Result | Registers |
+| --- | --- | --- |
+| `go && !run \|=> run` | proved | 1 |
+| `@(negedge clk) go && !run \|=> run` | failed at cycle 5 | 1 |
+| `@(negedge clk) go && $past(!run) \|-> run` | proved | 0 |
+
+On the rising edge, a `go` that meets an idle timer starts a run. On the
+falling edge of the same clock period the timer already runs, and `go` still
+has the value that started it. The third row says so: its `$past` reads the
+timer on the falling edge before. The second row reads `go` next to an idle
+timer on one falling edge. That is the end of a run, where the rising edge has
+just cleared `t`, whatever `go` was. The next clock period has a `go` of its
+own, which may be 0. The cycle of a failure on the falling edge is the clock
+period that this edge ends.
+
+A register that the falling edge updates is read with its value of the step:
+it changes at that edge, after the property has read it. A property on the
+falling edge is `unsupported` when it has a liveness part. It is also
+`unsupported` in a design with latches: a latch changes within the clock
+period, and the values of a step do not tell what it holds at the falling
+edge.
 
 A strong operator on such a clock also asks that the ticks it waits for come.
 The tool takes the strong forms where that is the target itself:
@@ -763,6 +859,102 @@ of `s1` for one attempt, every one of them would have to be followed.
 | `launch \|=> run[*4]` | covered at cycle 4 | 4 |
 | `launch \|=> !run` | unreachable | 1 |
 
+### Immediate assertions
+
+An immediate assertion is a statement of an `always` block. It has no clock
+and no sequence of its own: the block says when it is checked.
+
+| Statement | Meaning | Implementation |
+| --- | --- | --- |
+| `assert (c)`, `assume (c)`, `cover (c)`, also deferred: `assert #0 (c)`, `assert final (c)` | Each time the block runs and reaches the statement, `c` is 1. For a cover: some run of the block reaches the statement with `c` at 1. | The property `reached \|-> c` on the clock of the block. `reached` is the AND of the conditions that lead to the statement: those of the `if` and `case` statements around it. No register. |
+
+- In a clocked block, as `always_ff @(posedge clk)`, the clock is the edge of
+  the block, rising or falling, and the values are those that the edge
+  samples. A second edge in the event control is an asynchronous reset: the
+  clock is the signal that the block does not test. Only the clock edges are
+  checked, not the run of the block at the reset edge itself. A condition
+  `iff` of the event control is one more condition to reach the statement.
+- In a block without a clock, as `always_comb` or `always @*`, the statement
+  is checked in every step, on the values of the step. What the signals do
+  between two steps is not looked at. A deferred assertion written as a
+  module item is such a block.
+- A reset step makes no claim, as for every property. No `disable iff`
+  applies, not even a default one.
+- The name is the label of the statement. Without a label, and for the second
+  of two statements that have one label in two blocks, it is the kind and the
+  line.
+
+```systemverilog
+always_comb begin
+  i_range: assert (t <= 3'd4);
+  if (run) i_run: assert (t != 3'd0);
+  if (t == 3'd6) i_dead: assert (go);
+  i_last: cover (t == 3'd4);
+end
+always_ff @(posedge clk) begin
+  if (!rst && go) i_idle_bad: assert (!run);
+end
+```
+
+| Statement | Result |
+| --- | --- |
+| `i_range` | proved |
+| `i_run` | proved |
+| `i_dead` | proved, vacuously: the assertion is never reached |
+| `i_last` | covered at cycle 4 |
+| `i_idle_bad` | failed at cycle 1 |
+
+`i_idle_bad` is reached at a clock edge where `go` is 1 and the reset is off.
+In cycle 1 the timer runs, and a `go` there breaks it.
+
+An immediate assertion is `unsupported`, with the reason, when its values or
+its clock cannot be told from the block:
+
+- It reads a variable that its own block assigns: with a blocking assignment
+  in a clocked block, with a nonblocking one in a block without a clock, or
+  after the statement.
+- It is inside a loop, a `fork`, a `casez`, a `casex` or a `case inside`,
+  under a condition with a pattern, or in the action block of another
+  assertion.
+- Its condition, or a condition that leads to it, calls a function, uses `++`
+  or `--`, reads a sampled value function such as `$past`, or reads something
+  else than a packed signal of the module.
+- Its block has no single clock edge: a list of signals without an edge, both
+  edges of one signal, two edges that are both tested or both not tested, a
+  delay, or no event control.
+- Its block has no clock, and the design has latches, registers on both clock
+  edges or more than one clock: a step then does not show every value that
+  the block sees.
+
+An immediate assertion of an `initial` or `final` block is not a check of the
+design, and one inside a function or a task has no block of its own: both are
+left out.
+
+### Vacuity
+
+An implication holds when its left side never matches, and so does an
+immediate assertion that is never reached. Such a proof says nothing about the
+right side. So for every proved `assert` that is an implication `|->` or
+`|=>`, or an immediate assertion under a condition, a second check asks
+whether the left side can match at all, on a trace that keeps the assumptions:
+
+| Answer | Result |
+| --- | --- |
+| It can. | `proved (k = n)` |
+| It cannot. | `proved (k = n), vacuously: the left side of the implication never matches`. For an immediate assertion: `... the assertion is never reached`. |
+| Not decided within the bound of the engine. | `proved (k = n): vacuity not decided`, with the reason. |
+
+The second check is a cover of the left side, read by the match detector that
+the implication already has. The verdict is `proved` in the three cases, and
+the exit code is the same. The left side is the one of the outer implication:
+`a |-> (b |-> c)` is checked for `a`. An assumption is not checked, and
+neither is an implication under another operator, as `always` or `accept_on`.
+
+| Assertion | Result | Registers |
+| --- | --- | --- |
+| `(t == 3'd4) \|=> !run` | proved | 1 |
+| `(t == 3'd5) \|=> !run` | proved, vacuously: the left side of the implication never matches | 1 |
+
 ## Limits
 
 Beyond these sizes a property is `unsupported`, with the reason. Each limit is
@@ -775,7 +967,8 @@ for one operator: `a |-> ##4096 b ##4096 c` is accepted.
 | A window `##[M:N]` on the left of an implication, a range `[M:N]` of `always` or `s_always` | `M` is at most 4096, and so is `N - M`. |
 | A window `##[M:N]` on the right of an implication, a range `[M:N]` of `eventually` or `s_eventually` | `N` is at most 4096. On a sequence, so is `N` plus the length of the sequence. |
 | An open window or range, `[M:$]` | `M` is at most 4096. For `s_eventually [M:$]` on a sequence, so is `M` plus the length of the sequence. |
-| A match of a sequence that is followed by length: `intersect`, `and`, `within`, `first_match`, and a choice of matches on the right of an implication | 128 steps from the first step of a match to its last, both counted: `first_match(a ##[1:127] b)` is accepted. On the right of an implication, the steps in front of the first choice are not counted. The registers that carry the signals of these matches from step to step: 16384 for one property. |
+| A match of a sequence that is followed by length: `intersect`, `and`, `within`, `first_match`, and a choice of matches on the right of an implication when its matches have an upper bound on their length | 128 steps from the first step of a match to its last, both counted: `first_match(a ##[1:127] b)` is accepted. On the right of an implication, the steps in front of the first choice are not counted. The registers that carry the signals of these matches from step to step: 16384 for one property. |
+| A sequence on the right of an implication whose matches have no upper bound on their length | 4096 places and 16384 edges. 10 Booleans in the edges that leave one set of places. 1024 sets of places, each with one register. |
 | A value | 4096 bits. The operands of `*`, `**`, `/` and `%`: 64 bits. |
 
 The length of a sequence is the number of steps from its first step to its

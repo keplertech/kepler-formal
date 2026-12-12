@@ -60,6 +60,9 @@ struct WaveformRequest {
   BoolExpr* bad = nullptr;
   // First lines of the header comment.
   std::vector<std::string> comment;
+  // Something is sampled on the falling clock edge, which ends a step: a
+  // replay changes the inputs after that edge and runs past the last one.
+  bool fallingEdge = false;
 };
 
 // Time, in the nanoseconds of the waveform, of the rising clock edge that

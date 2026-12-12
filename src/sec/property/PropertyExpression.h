@@ -73,7 +73,9 @@ struct CompiledProperty {
 // attempt: with exact delays and one final delay window, or, when its matches
 // are of bounded length, with every alternative of the attempt. `intersect`,
 // `within`, `first_match` and `and` of sequences are followed in that second
-// way on both sides. Liveness comes from `s_eventually`, from the strong
+// way on both sides. A sequence on the right whose matches have no upper
+// bound on their length is followed through the sets of places that its
+// matches can be at. Liveness comes from `s_eventually`, from the strong
 // `until` forms and from a strong sequence that ends in an open delay window,
 // returned as obligations. Everything else is reported through
 // unsupportedReason, never approximated.
@@ -126,6 +128,16 @@ class PropertyCompiler {
                            size_t limit);
   BoolExpr* matchBounded(const PropertyTerm& sequence, BoolExpr* start);
   BoolExpr* failBounded(const LengthTable& table, BoolExpr* start);
+  // A sequence as an automaton that reads one step of the trace per edge.
+  struct Automaton;
+  size_t follow(Automaton& automaton,
+                const PropertyTerm& sequence,
+                size_t from,
+                const std::vector<const PropertyTerm*>& held,
+                size_t first = 1) const;
+  BoolExpr* failUnbounded(const PropertyTerm& sequence,
+                          size_t first,
+                          BoolExpr* start);
   BoolExpr* failProperty(const PropertyTerm& property, BoolExpr* start);
   BoolExpr* failSequence(const PropertyTerm& sequence, BoolExpr* start,
                          bool strong = false);

@@ -5,6 +5,7 @@
 
 #include <cstddef>
 #include <functional>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -47,6 +48,10 @@ struct PropertyResult {
   PropertyStatus status = PropertyStatus::Unsupported;
   // Proof bound, or the cycle of the failure or of the cover hit.
   size_t bound = 0;
+  // For a proved assertion that is an implication: whether its left side
+  // never matches, so that the proof says nothing about its right side.
+  // Empty when the property has no such left side or the question stays open.
+  std::optional<bool> vacuous;
   // Reason for an unsupported or inconclusive result, or the input trace.
   std::string detail;
   // Counterexample of a failed assertion as the text of a VCD file. Filled on
@@ -88,8 +93,12 @@ struct PropertyTranslationRequest {
 
 // A captured property reduced to logic over its DATA bits.
 struct TranslatedProperty {
-  // Signal whose rising edge advances the property.
+  // Signal whose rising edge advances the property. Null for an immediate
+  // assertion of a block without a clock: it is evaluated in every step.
   BoolExpr* clock = nullptr;
+  // An immediate assertion: the left side of an implication on top is then
+  // what its block needs to reach it.
+  bool immediate = false;
   // 1 disables the property in the current step.
   BoolExpr* disable = nullptr;
   // Temporal structure over the leaves, as PropertyExpression.h describes.

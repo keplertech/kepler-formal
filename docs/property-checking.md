@@ -50,12 +50,12 @@ Each form is explained, with the monitor it becomes, in
 
 | Part | Supported |
 | --- | --- |
-| Statements | `assert property`, `assume property` and `cover property` written as module items. The label is the property name; without a label the name is the kind and the line, for example `assert_line42`. Action blocks are ignored. |
-| Clock | `@(posedge clk)` on the design clock, written in the property or taken from `default clocking`, also with a condition: `@(posedge clk iff expr)`. |
+| Statements | `assert property`, `assume property` and `cover property` written as module items. Immediate assertions `assert (expr)`, `assume (expr)` and `cover (expr)` in an `always` block, also deferred (`#0`, `final`) and as module items. The label is the property name; without a label the name is the kind and the line, for example `assert_line42`. Action blocks are ignored. |
+| Clock | `@(posedge clk)` or `@(negedge clk)` on the design clock, written in the property or taken from `default clocking`, also with a condition: `@(posedge clk iff expr)`. An immediate assertion has the clock of its block. |
 | Disable | `disable iff (expr)` and `default disable iff`. |
 | Expressions | Packed signals of the module, constants and parameters; logical, bitwise and reduction operators; `==`, `!=`, `==?`, `!=?`, `<`, `<=`, `>`, `>=`; `+`, `-`, `*`, `**` with a constant exponent that is not negative, and `/` and `%` by a constant that is not zero; shifts; `?:`; `inside`, also with wildcard bits; concatenation and replication; casts to a size, a sign or a packed type; a `min:typ:max` expression, which takes its middle value; bit selects, part selects with constant bounds or with a variable base that stays inside the vector, and packed structure fields; `$past(x)`, `$past(x, n)`, `$past(x, n, enable)`, `$rose`, `$fell`, `$stable`, `$changed`, `$onehot`, `$onehot0`, `$countones`, `$isunknown`, `$sampled`, `$signed`, `$unsigned`; `s.triggered` for a named sequence `s`. Widths and signs follow the SystemVerilog rules. |
 | Sequences on the left of `\|->` or `\|=>` | Boolean, `##N`, `##[M:N]`, `##[M:$]`, `[*N]`, `[*M:N]`, `[*M:$]`, also on a sequence and with a count of zero, `[->N]`, `[->M:N]`, `[->M:$]`, `[=N]`, `[=M:N]`, `[=M:$]`, `or`, `throughout`. `intersect`, `and`, `within` and `first_match`, when their matches have an upper bound on their length. |
-| Sequences on the right | Boolean, `##N`, `[*N]`, and one final delay window `##[M:N] expr`. Any sequence of the row above whose matches have an upper bound on their length, with windows and repetition ranges in any place. Also inside `strong(...)` or `weak(...)`. |
+| Sequences on the right | Boolean, `##N`, `[*N]`, and one final delay window `##[M:N] expr`. Any sequence of the row above whose matches have an upper bound on their length, with windows and repetition ranges in any place. Also inside `strong(...)` or `weak(...)`. Without such a bound, in the weak form: delays, `[*M:$]`, `[->N]`, `[=N]`, `or` and `throughout` in any place, as in `expr[->1] ##1 expr`. |
 | Properties | Boolean, `seq \|-> prop`, `seq \|=> prop`, `not seq`, `and`, `or` with a Boolean on one side, `implies` with a Boolean on the left, `iff` between two Booleans, `if`/`else`, `case`, `nexttime` and `s_nexttime`, also with `[N]`, `always`, `always [M:N]`, `always [M:$]`, `s_always [M:N]`, `eventually [M:N]` and `s_eventually [M:N]` on a Boolean or on a sequence of fixed length, weak `until` and `until_with` with a Boolean on the right, `accept_on`, `reject_on`, `sync_accept_on` and `sync_reject_on`. Named `property` and `sequence` declarations with arguments. |
 | Liveness | `s_eventually` and `s_eventually [M:$]` on a Boolean, on a sequence of fixed length or on `always` of a Boolean, `strong(...)` of a sequence that ends in `##[M:$] expr`, `s_until` and `s_until_with` with a Boolean on the right, alone, on the right of an implication or under `accept_on`, in an `assert`. In an `assume`, the forms `s_eventually expr` and `expr \|-> s_eventually expr`. |
 | Covers | Sequences, and an implication with a left side of fixed length and a sequence on the right. |
@@ -63,14 +63,16 @@ Each form is explained, with the monitor it becomes, in
 Not supported yet: the other liveness forms (`s_eventually` on a sequence
 whose matches differ in length, `s_eventually [M:N]` on `always`, a strong
 sequence, a strong `until` form or `s_eventually always` in an `assume`),
-negedge clocks, more than one clock in a property, local variables, the
-followed-by operators `#-#` and `#=#`, a sequence that is followed by the
-length of its matches (`intersect`, `and`, `within`, `first_match`, and a
-choice of matches on the right of an implication) when that length has no
-upper bound or can exceed 128 steps, or under `reject_on`: so `intersect` of
-two sequences without a bound, `first_match` of one, and on the right of an
-implication `##[M:$]` in front of another element, `[*M:$]`, `[->N]` and
-`[=N]`; `not` of a sequence with `[->M:$]` or `[=M:$]`, `not` of a
+a liveness form on the falling clock edge, more than one clock in a property,
+local variables, the followed-by operators `#-#` and `#=#`, a sequence that is
+followed by the length of its matches (`intersect`, `and`, `within`,
+`first_match`) when that length has no upper bound or can exceed 128 steps,
+or under `reject_on`: so `intersect` of two sequences without a bound and
+`first_match` of one; on the right of an implication, a choice of matches
+that can exceed 128 steps and still has an upper bound, and a sequence
+without an upper bound on the length of its matches in `strong(...)`, under
+`reject_on` or with one of these four operators inside;
+`not` of a sequence with `[->M:$]` or `[=M:$]`, `not` of a
 property that is not a sequence, `or` and `implies` between two properties
 that are not Booleans,
 `iff` of properties, `until` with a right side that is not a Boolean,
@@ -89,21 +91,40 @@ than `s_eventually expr`, `s_until` and `s_until_with`; `not` of a sequence;
 supported; a past value in the `iff` condition or in the `disable iff`
 condition.
 
+In a design with latches, a property on the falling clock edge and an
+immediate assertion of a block without a clock are not supported yet. An
+immediate assertion is supported when its block has one clock edge or none,
+and when it reads no variable that the block itself assigns; every case is
+listed in [Property Forms](property-forms.md#immediate-assertions).
+
 Sizes are limited: 4096 steps for a delay, a repetition count or the depth of
 `$past`, 128 steps and 16384 registers for matches that are followed by their
-length, and 4096 bits for a value. The exact limits are in
+length, 1024 registers for a sequence on the right without an upper bound,
+and 4096 bits for a value. The exact limits are in
 [Property Forms](property-forms.md#limits).
 
 The frontend stops the whole run, with the source position, on a form it
 cannot keep: a concurrent assertion inside procedural code, `restrict
 property`, `cover sequence`, a call of a user function, and a reference to
 anything but a packed signal of the same module (a hierarchical reference, an
-unpacked array). Immediate assertions are ignored.
+unpacked array). For an immediate assertion it never stops the run: it warns
+about what it cannot keep, and the assertion is then `unsupported`. An
+immediate assertion of an `initial` or `final` block, of a function or of a
+task is left out.
 
 ## Model
 
 - **One step is one rising edge of the design clock.** Signals in a property
   have the value they hold just before that edge.
+- **Falling edge.** A property on `@(negedge clk)` is read on the falling
+  edge of the same clock period, half a period later. A register that the
+  rising edge updates has its new value there. Inputs and all other signals
+  have the value of the step: an input changes once per clock period, after
+  the falling edge.
+- **Immediate assertions.** An immediate assertion of a clocked block is
+  checked at each edge of the clock of the block that reaches the statement,
+  on the values the edge samples. One of a block without a clock is checked
+  in every step.
 - **Reset.** With `--sec-reset-cycles N`, the listed ports are held active for
   the first `N` steps and inactive afterwards. Properties are checked from the
   first step after that window. During the window, properties and assumptions
@@ -179,6 +200,15 @@ If an assumption is unsupported it is not applied. Proofs stay valid, since
 they then cover more behaviours; a `failed` or `covered` trace carries a note
 that it may break that assumption.
 
+A proved implication is checked once more: can its left side match at all?
+When it cannot, the result ends with `vacuously: the left side of the
+implication never matches`, and for an immediate assertion with `vacuously:
+the assertion is never reached`. The assertion stays `proved`: the note tells
+that nothing was asked of the right side. The summary counts these proofs:
+`3 proved (1 vacuously)`. When the engine cannot tell within its bound, the
+result says `vacuity not decided`. See
+[Vacuity](property-forms.md#vacuity).
+
 ### Files of a run
 
 Every run writes its files into one folder: `kepler_formal_results` in the
@@ -198,7 +228,9 @@ kepler_formal_results/
 `results.json` gives, for every property, its name, kind, source line and
 status, the cycle of a failure or of a cover hit, the bound of a proof, the
 reason of an inconclusive or unsupported result, and the folder of a failed
-assertion. It also gives the exit code and the counts of the summary.
+assertion. A proved implication also has `"vacuous": true` or `false`,
+unless that was not decided. The file also gives the exit code and the counts
+of the summary, with the number of vacuous proofs.
 
 The folder of a failed assertion is named after the property, with `.`
 between the levels of a hierarchical name. The result of the property ends
@@ -258,6 +290,12 @@ rising edge is at 5 ns, so with two reset cycles, cycle 4 is sampled at
 
 Combinational signals the property does not read are not in the file. A cover
 gets no file.
+
+For a property on the falling clock edge the file is the same, and its header
+says how to read it: the property is sampled on the falling edge that ends
+the clock period of the failure, half a period after the rising edge. The
+testbench of such a run changes the inputs just after the falling edge, and
+runs past the last one.
 
 | Exit code | Meaning |
 | --- | --- |
@@ -330,6 +368,14 @@ a_grant: assert property (@(posedge clk) disable iff (rst) req |=> gnt);
    `(implies_next (leaf 0) (leaf 1))`: when condition 0 holds, condition 1
    must hold at the next step.
 
+   An immediate assertion has no rule in time. Its clock is the one of its
+   block, and its rule is "when the statement is reached, its condition
+   holds", where *reached* is one more condition: the AND of the `if` and
+   `case` conditions around the statement. For a property on the falling
+   clock edge, each condition is built on the values of that edge: a
+   register that the rising edge updates is replaced by the logic of its
+   next value.
+
 6. **It turns each property into a monitor.** A monitor is a small circuit
    added on top of the sequential model. It watches the conditions, keeps in
    registers of its own what it must remember, and has one output: 1 in a
@@ -340,6 +386,19 @@ a_grant: assert property (@(posedge clk) disable iff (rst) req |=> gnt);
    was false throughout. Where an attempt has a choice of matches, all of
    them are followed, and it fails in the first step that leaves none. Each
    `$past` adds history registers.
+
+   A sequence on the right whose matches have no upper bound on their length
+   is read as a regular expression over its Booleans. It becomes an
+   automaton that reads one step per edge (R. McNaughton and H. Yamada,
+   "Regular Expressions and State Graphs for Automata", 1960; K. Thompson,
+   "Regular Expression Search Algorithm", 1968). The automaton is made
+   deterministic by following sets of states (M. Rabin and D. Scott, "Finite
+   Automata and Their Decision Problems", 1959), with one monitor register
+   per set, and an attempt fails in the step that leaves no state in its
+   set, as in M. Boulé and Z. Zilic, "Efficient Automata-Based
+   Assertion-Checker Synthesis of SEREs for Hardware Emulation" (ASP-DAC
+   2007). The automaton is used as built: no state is merged or removed to
+   make it smaller.
 
    In the example, the monitor has one register, which remembers that `req`
    was 1 at the previous step. Its output is 1 when this register is 1 and
@@ -365,6 +424,16 @@ a_grant: assert property (@(posedge clk) disable iff (rst) req |=> gnt);
    In the example, the output of the monitor can never be 1, so `a_grant` is
    proved. With `req |=> !gnt` instead, the engine returns a trace where
    `req` is 1 in one step, and the assertion fails in the next step.
+
+   A proved implication gets a second question of the same kind: is the
+   match of its left side ever reached? It is a cover, given to the same
+   engine. When the answer is no, the proof is reported as vacuous: the
+   antecedent check of I. Beer, S. Ben-David, C. Eisner and Y. Rodeh,
+   "Efficient Detection of Vacuity in ACTL Formulas" (CAV 1997), and for a
+   sequence on the left the antecedent failure of S. Ben-David, D. Fisman
+   and S. Ruah, "Temporal Antecedent Failure: Refining Vacuity"
+   (CONCUR 2007). In the example `req` can be 1, so the proof is not
+   vacuous.
 
 8. The liveness part of an assertion is checked in two published steps, and
    then proved by the same engine:
