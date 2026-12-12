@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <limits>
 #include <optional>
 #include <stdexcept>
 
@@ -66,6 +67,17 @@ std::optional<Range> parseRange(const PropertyTerm& low, const PropertyTerm& hig
 // A monitor chain has one bit per delay step, so keep one property from
 // silently allocating an unreasonable amount of state.
 constexpr size_t kMaxDelay = 4096;
+
+// A sequence that is followed by length gets one group of signals for each
+// length its matches may have, so its matches are kept shorter.
+constexpr size_t kMaxUnrolled = 128;
+
+// The monitor bits that carry those signals from step to step, for one
+// property: operators inside one another multiply them.
+constexpr size_t kMaxHistory = 16384;
+
+// For a count that has no upper bound.
+constexpr size_t kNoBound = std::numeric_limits<size_t>::max();
 
 [[noreturn]] void malformed(const std::string& what) {
   throw std::invalid_argument("malformed property expression: " + what);
@@ -145,6 +157,52 @@ bool hasOpenCount(const PropertyTerm& term) {
     return true;
   }
   return std::any_of(term.items.begin(), term.items.end(), hasOpenCount);
+}
+
+// Whether the term is written with sequence operators only.
+bool isSequence(const PropertyTerm& term) {
+  const auto& op = term.op();
+  if (op == "leaf" || op == "concat" || op == "repeat") {
+    return true;
+  }
+  if (op == "weak" || op == "strong" || op == "first_match") {
+    return term.items.size() == 2 && isSequence(term.items[1]);
+  }
+  if (op == "throughout") {
+    return term.items.size() == 3 && isSequence(term.items[2]);
+  }
+  if (op == "and" || op == "or" || op == "intersect" || op == "within") {
+    return term.items.size() == 3 && isSequence(term.items[1]) &&
+           isSequence(term.items[2]);
+  }
+  return false;
+}
+
+using Table = std::map<size_t, std::vector<BoolExpr*>>;
+
+// `or` of two sequences by length: a match of either.
+void addMatches(Table& into, const Table& from) {
+  for (const auto& [length, steps] : from) {
+    const auto [entry, added] = into.try_emplace(length, steps);
+    for (size_t i = 0; !added && i < length; ++i) {
+      entry->second[i] = orExpr(entry->second[i], steps[i]);
+    }
+  }
+}
+
+// `intersect` of two sequences by length: a match of both, on the same steps.
+void keepShared(Table& into, const Table& other) {
+  for (auto entry = into.begin(); entry != into.end();) {
+    const auto match = other.find(entry->first);
+    if (match == other.end()) {
+      entry = into.erase(entry);
+      continue;
+    }
+    for (size_t i = 0; i < entry->first; ++i) {
+      entry->second[i] = andExpr(entry->second[i], match->second[i]);
+    }
+    ++entry;
+  }
 }
 
 }  // namespace
@@ -351,6 +409,426 @@ BoolExpr* PropertyCompiler::delayWindow(BoolExpr* signal,
   return result;
 }
 
+// Whether the sequence has the empty match: a match of no step.
+bool PropertyCompiler::admitsEmpty(const PropertyTerm& sequence) const {
+  if (sequence.isAtom || isBoolean(sequence)) {
+    return false;
+  }
+  const auto& op = sequence.op();
+  const auto& items = sequence.items;
+  if (op == "weak" || op == "strong" || op == "first_match") {
+    return items.size() == 2 && admitsEmpty(items[1]);
+  }
+  if (op == "throughout") {
+    return items.size() == 3 && admitsEmpty(items[2]);
+  }
+  if (op == "or" || op == "and" || op == "intersect" || op == "within") {
+    if (items.size() != 3) {
+      return false;
+    }
+    const bool left = admitsEmpty(items[1]);
+    const bool right = admitsEmpty(items[2]);
+    return op == "or" ? left || right : left && right;
+  }
+  if (op == "repeat" && items.size() == 5 && items[1].isAtom) {
+    const auto range = parseRange(items[2], items[3]);
+    return range && (range->low == 0 || (items[1].atom == "consecutive" &&
+                                         admitsEmpty(items[4])));
+  }
+  if (op != "concat" || items.size() == 1) {
+    return false;
+  }
+  // Every element is empty, with no delay in front and `##1` in between.
+  for (size_t i = 1; i < items.size(); ++i) {
+    const auto& element = items[i];
+    if (element.isAtom || element.items.size() != 3) {
+      return false;
+    }
+    const auto range = parseRange(element.items[0], element.items[1]);
+    if (!range || !admitsEmpty(element.items[2]) ||
+        range->low > (i == 1 ? 0u : 1u) ||
+        (i != 1 && !range->unbounded && range->high == 0)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// Steps of the longest match, for a sequence whose matches are of bounded
+// length. An upper bound, and a value above kMaxUnrolled stands for any
+// larger one. With `first` above 1 the sequence is a concatenation, counted
+// from the step that ended its elements before `first`.
+std::optional<size_t> PropertyCompiler::longestMatch(
+    const PropertyTerm& sequence, size_t first) const {
+  if (isBoolean(sequence)) {
+    return 1;
+  }
+  const auto& op = sequence.op();
+  const auto& items = sequence.items;
+  if ((op == "weak" || op == "strong" || op == "first_match") &&
+      items.size() == 2) {
+    return longestMatch(items[1]);
+  }
+  if ((op == "throughout" || op == "within") && items.size() == 3) {
+    return longestMatch(items[2]);
+  }
+  if ((op == "or" || op == "and" || op == "intersect") && items.size() == 3) {
+    const auto left = longestMatch(items[1]);
+    const auto right = longestMatch(items[2]);
+    if (op == "intersect") {
+      // A match of both sides is as long as a match of either.
+      return left && right ? std::min(*left, *right) : left ? left : right;
+    }
+    return left && right ? std::optional<size_t>(std::max(*left, *right))
+                         : std::nullopt;
+  }
+  if (op == "repeat" && items.size() == 5 && items[1].isAtom &&
+      items[1].atom == "consecutive") {
+    const auto range = parseRange(items[2], items[3]);
+    const auto operand = longestMatch(items[4]);
+    if (!range || range->unbounded || !operand) {
+      return std::nullopt;
+    }
+    return std::min(range->high * *operand, kMaxUnrolled + 1);
+  }
+  if (op != "concat") {
+    return std::nullopt;
+  }
+  size_t total = first == 1 ? 0 : 1;
+  for (size_t i = first; i < items.size(); ++i) {
+    const auto& element = items[i];
+    if (element.isAtom || element.items.size() != 3) {
+      return std::nullopt;
+    }
+    const auto range = parseRange(element.items[0], element.items[1]);
+    const auto operand = longestMatch(element.items[2]);
+    if (!range || range->unbounded || !operand) {
+      return std::nullopt;
+    }
+    // `##d` leaves d - 1 steps between two elements, and d in front.
+    const size_t gap = i == 1 || range->high == 0 ? range->high : range->high - 1;
+    total = std::min(total + gap + *operand, kMaxUnrolled + 1);
+  }
+  return total;
+}
+
+// The longest match of a sequence that is about to be followed by length.
+size_t PropertyCompiler::unrolledLength(const PropertyTerm& sequence,
+                                        size_t first,
+                                        const std::string& what) const {
+  if (rejecting_) {
+    // The signals of a length table are not the state of one attempt.
+    throw Unsupported{what + " under `reject_on` is not supported yet"};
+  }
+  const auto longest = longestMatch(sequence, first);
+  if (!longest) {
+    throw Unsupported{what + " is supported when its matches have an upper "
+                             "bound on their length"};
+  }
+  if (*longest > kMaxUnrolled) {
+    throw Unsupported{what + " is supported for matches of at most " +
+                      std::to_string(kMaxUnrolled) + " cycles"};
+  }
+  return *longest;
+}
+
+// The value `signal` had one step earlier, as delayOne gives it, but in one
+// monitor bit however often it is asked: the signal is a fact about the last
+// steps, the same for every attempt.
+BoolExpr* PropertyCompiler::earlier(BoolExpr* signal) {
+  // A constant 1 says that a step was there, which an attempt that counts
+  // its steps knows.
+  if (signal == constFalse() ||
+      (signal == constTrue() && guard_ == constTrue())) {
+    return signal;
+  }
+  const auto [entry, added] = history_.try_emplace(signal, 0);
+  if (added) {
+    if (history_.size() > kMaxHistory) {
+      throw Unsupported{"a property that needs more than " +
+                        std::to_string(kMaxHistory) +
+                        " monitor bits to follow sequences by the length of "
+                        "their matches is not supported"};
+    }
+    entry->second = allocateVar_();
+    monitor_.push_back({entry->second, signal});
+  }
+  return state(entry->second);
+}
+
+// left ##[low:high] right, for matches of `limit` steps at most. `##1` puts
+// the right match after the left one, `##d` leaves d - 1 steps in between,
+// and `##0` makes the last step of the left match the first of the right
+// one, so that neither is empty.
+PropertyCompiler::LengthTable PropertyCompiler::joined(const LengthTable& left,
+                                                       size_t low,
+                                                       size_t high,
+                                                       const LengthTable& right,
+                                                       size_t limit) {
+  LengthTable result;
+  for (const auto& [leftLength, leftSteps] : left) {
+    // after[c - 1]: the left match, then c - leftLength steps of waiting.
+    std::vector<BoolExpr*> after = leftSteps;
+    for (size_t delay = low; delay <= high && leftLength + delay <= limit + 1;
+         ++delay) {
+      for (const auto& [rightLength, rightSteps] : right) {
+        if (delay == 0 && (leftLength == 0 || rightLength == 0)) {
+          continue;
+        }
+        const size_t length = leftLength + rightLength + delay - 1;
+        if (length > limit) {
+          break;
+        }
+        auto& steps = result[length];
+        steps.resize(length, constFalse());
+        for (size_t count = 1; count <= length; ++count) {
+          while (after.size() < count) {
+            after.push_back(after.empty() ? guard_ : earlier(after.back()));
+          }
+          BoolExpr* value = after[count - 1];
+          if (count >= leftLength + delay) {
+            value = andExpr(value, rightSteps[count - leftLength - delay]);
+          }
+          steps[count - 1] = orExpr(steps[count - 1], value);
+        }
+      }
+    }
+  }
+  return result;
+}
+
+// operand[*low:high], for matches of `limit` steps at most.
+PropertyCompiler::LengthTable PropertyCompiler::repeated(
+    const LengthTable& operand, size_t low, size_t high, size_t limit) {
+  // In a match of `limit` steps at most, all the repetitions but `limit` of
+  // them are empty, so more of them add no match.
+  if (operand.count(0) != 0) {
+    low = std::min(low, limit);
+  }
+  high = std::min(high, std::max(low, limit));
+  LengthTable result;
+  LengthTable power{{0, {}}};
+  for (size_t count = 0;; ++count) {
+    if (count >= low) {
+      addMatches(result, power);
+    }
+    if (count == high || power.empty()) {
+      return result;
+    }
+    power = joined(power, 1, 1, operand, limit);
+  }
+}
+
+// The elements of a concatenation from `first` on. In front of them stands
+// the delay of the first element, as that many free steps, or the step that
+// ended the elements before `first`.
+PropertyCompiler::LengthTable PropertyCompiler::unrollConcat(
+    const PropertyTerm& sequence, size_t first, size_t limit) {
+  LengthTable result;
+  if (first != 1) {
+    result[1] = {guard_};
+  }
+  for (size_t i = first; i < sequence.items.size(); ++i) {
+    const auto& element = sequence.items[i];
+    if (element.isAtom || element.items.size() != 3) {
+      malformed("concat element");
+    }
+    const auto range = parseRange(element.items[0], element.items[1]);
+    if (!range) {
+      malformed("concat delay");
+    }
+    const size_t high = range->unbounded ? kNoBound : range->high;
+    const LengthTable operand = unroll(element.items[2], limit);
+    result = i == 1 ? joined(repeated({{1, {guard_}}}, range->low, high, limit),
+                             1, 1, operand, limit)
+                    : joined(result, range->low, high, operand, limit);
+  }
+  return result;
+}
+
+// The length table of a sequence, for matches of `limit` steps at most. Each
+// operator is what the standard defines it to be on the words that match.
+PropertyCompiler::LengthTable PropertyCompiler::unroll(
+    const PropertyTerm& sequence, size_t limit) {
+  if (isBoolean(sequence)) {
+    LengthTable result;
+    if (limit != 0) {
+      result[1] = {andExpr(boolean(sequence), guard_)};
+    }
+    return result;
+  }
+  const auto& op = sequence.op();
+  const auto& items = sequence.items;
+  if ((op == "weak" || op == "strong") && items.size() == 2) {
+    return unroll(items[1], limit);
+  }
+  if (op == "concat") {
+    return unrollConcat(sequence, 1, limit);
+  }
+  // 1[*0:$]: any number of free steps.
+  const auto freeSteps = [&](size_t most) {
+    return repeated({{1, {guard_}}}, 0, kNoBound, most);
+  };
+  if (op == "repeat") {
+    if (items.size() != 5 || !items[1].isAtom) {
+      malformed("repeat");
+    }
+    const auto range = parseRange(items[2], items[3]);
+    if (!range) {
+      malformed("repeat range");
+    }
+    if (range->low > kMaxDelay ||
+        (!range->unbounded && range->high > kMaxDelay)) {
+      throw Unsupported{"a repetition count above " + std::to_string(kMaxDelay) +
+                        " is not supported"};
+    }
+    const size_t high = range->unbounded ? kNoBound : range->high;
+    const auto& kind = items[1].atom;
+    if (kind == "consecutive") {
+      return repeated(unroll(items[4], limit), range->low, high, limit);
+    }
+    if ((kind != "goto" && kind != "nonconsecutive") || !isBoolean(items[4])) {
+      malformed("repeat kind");
+    }
+    // b[->n] is (!b[*0:$] ##1 b)[*n], and b[=n] is b[->n] ##1 !b[*0:$].
+    BoolExpr* value = boolean(items[4]);
+    const LengthTable waits = repeated(
+        {{1, {andExpr(notExpr(value), guard_)}}}, 0, kNoBound, limit);
+    const LengthTable times = repeated(
+        joined(waits, 1, 1, {{1, {andExpr(value, guard_)}}}, limit), range->low,
+        high, limit);
+    return kind == "goto" ? times : joined(times, 1, 1, waits, limit);
+  }
+  if (op == "throughout") {
+    if (items.size() != 3 || !isBoolean(items[1])) {
+      malformed(op);
+    }
+    BoolExpr* outer = guard_;
+    guard_ = andExpr(outer, boolean(items[1]));
+    LengthTable result = unroll(items[2], limit);
+    guard_ = outer;
+    return result;
+  }
+  if (op == "first_match" && items.size() == 2) {
+    const LengthTable all = unroll(items[1], limit);
+    if (all.count(0) != 0) {
+      // The empty match comes before every other one.
+      return {{0, {}}};
+    }
+    LengthTable result;
+    // matched: the sequence matched on the steps so far, or on fewer.
+    BoolExpr* matched = constFalse();
+    const size_t longest = all.empty() ? 0 : all.rbegin()->first;
+    for (size_t count = 1; count <= longest; ++count) {
+      BoolExpr* before = earlier(matched);
+      const auto exact = all.find(count);
+      matched = exact == all.end() ? before
+                                   : orExpr(before, exact->second.back());
+      for (auto entry = all.lower_bound(count); entry != all.end(); ++entry) {
+        auto& steps = result[entry->first];
+        steps.resize(entry->first);
+        steps[count - 1] =
+            andExpr(entry->second[count - 1],
+                    notExpr(entry->first == count ? before : matched));
+      }
+    }
+    return result;
+  }
+  if (items.size() == 3 && op == "or") {
+    LengthTable result = unroll(items[1], limit);
+    addMatches(result, unroll(items[2], limit));
+    return result;
+  }
+  if (items.size() == 3 && op == "intersect") {
+    // The length of a match is one that both sides have.
+    limit = std::min({limit, longestMatch(items[1]).value_or(limit),
+                      longestMatch(items[2]).value_or(limit)});
+    LengthTable result = unroll(items[1], limit);
+    keepShared(result, unroll(items[2], limit));
+    return result;
+  }
+  if (items.size() == 3 && op == "and") {
+    // Both sides match from the same step, and the match ends with the later
+    // of the two: (left ##1 1[*0:$]) intersect right, or the same with the
+    // sides exchanged.
+    const LengthTable left = unroll(items[1], limit);
+    const LengthTable right = unroll(items[2], limit);
+    LengthTable result = joined(left, 1, 1, freeSteps(limit), limit);
+    keepShared(result, right);
+    LengthTable other = joined(right, 1, 1, freeSteps(limit), limit);
+    keepShared(other, left);
+    addMatches(result, other);
+    return result;
+  }
+  if (items.size() == 3 && op == "within") {
+    // (1[*0:$] ##1 left ##1 1[*0:$]) intersect right.
+    const LengthTable outer = unroll(items[2], limit);
+    const size_t longest = outer.empty() ? 0 : outer.rbegin()->first;
+    LengthTable result =
+        joined(joined(freeSteps(longest), 1, 1, unroll(items[1], longest),
+                      longest),
+               1, 1, freeSteps(longest), longest);
+    keepShared(result, outer);
+    return result;
+  }
+  throw Unsupported{"`" + (op.empty() ? std::string("?") : op) +
+                    "` is not supported as a sequence"};
+}
+
+// 1 in a step where an attempt of the sequence, begun in a step where
+// `start` was 1, matches: the attempt that began c - 1 steps ago reads the
+// table at c.
+BoolExpr* PropertyCompiler::matchBounded(const PropertyTerm& sequence,
+                                         BoolExpr* start) {
+  const auto& op = sequence.op();
+  if (sequence.items.size() != (op == "first_match" ? 2u : 3u)) {
+    malformed(op);
+  }
+  const size_t limit =
+      unrolledLength(sequence, 1, "the sequence operator `" + op + "`");
+  BoolExpr* match = constFalse();
+  BoolExpr* begun = start;
+  size_t count = 1;
+  for (const auto& [length, steps] : unroll(sequence, limit)) {
+    if (length == 0) {
+      continue;
+    }
+    for (; count < length; ++count) {
+      begun = delayOne(begun);
+    }
+    match = orExpr(match, andExpr(begun, steps.back()));
+  }
+  return match;
+}
+
+// 1 in the first step where no match of the table is left for an attempt
+// begun in a step where `start` was 1: every alternative of the attempt is
+// followed. With no match at all, that is the step where it begins.
+BoolExpr* PropertyCompiler::failBounded(const LengthTable& table,
+                                        BoolExpr* start) {
+  const size_t longest = table.empty() ? 0 : table.rbegin()->first;
+  BoolExpr* fail = constFalse();
+  // owed: the attempt has seen `count` steps and no match, and one was still
+  // possible after the step before.
+  BoolExpr* owed = start;
+  for (size_t count = 1;; ++count) {
+    BoolExpr* possible = constFalse();
+    for (auto entry = table.lower_bound(count); entry != table.end(); ++entry) {
+      possible = orExpr(possible, entry->second[count - 1]);
+    }
+    fail = orExpr(fail, andExpr(owed, notExpr(possible)));
+    if (count >= longest) {
+      return fail;
+    }
+    // A match that ends in this step settles the attempt.
+    const auto match = table.find(count);
+    if (match != table.end()) {
+      possible = andExpr(possible, notExpr(match->second.back()));
+    }
+    owed = delayOne(andExpr(owed, possible));
+  }
+}
+
 // 1 in a step where an attempt of `sequence`, begun in a step where `start`
 // was 1, matches. Attempts begun in different steps share the monitor bits:
 // only the existence of a match matters to the caller.
@@ -367,7 +845,11 @@ BoolExpr* PropertyCompiler::matchSequence(const PropertyTerm& sequence,
     return matchSequence(sequence.items[1], start);
   }
   if (op == "concat") {
-    BoolExpr* current = start;
+    // ended: the elements so far matched, and this is their last step.
+    // fresh: they match without a step, so the next one counts its delay from
+    // the step where they began.
+    BoolExpr* ended = constFalse();
+    bool fresh = true;
     for (size_t i = 1; i < sequence.items.size(); ++i) {
       const auto& element = sequence.items[i];
       if (element.isAtom || element.items.size() != 3) {
@@ -377,10 +859,47 @@ BoolExpr* PropertyCompiler::matchSequence(const PropertyTerm& sequence,
       if (!range) {
         malformed("concat delay");
       }
-      current = delayWindow(current, range->low, range->high, range->unbounded);
-      current = matchSequence(element.items[2], current);
+      const bool skips = admitsEmpty(element.items[2]);
+      BoolExpr* begin = constFalse();
+      // skipped: the element matched without a step, so the match so far ends
+      // in the step before the one where the element could begin.
+      BoolExpr* skipped = constFalse();
+      const auto from = [&](BoolExpr* token, size_t low, size_t high) {
+        if (token == constFalse()) {
+          return;
+        }
+        if (!skips) {
+          begin = orExpr(begin,
+                         delayWindow(token, low, high, range->unbounded));
+          return;
+        }
+        BoolExpr* before = constFalse();
+        if (range->unbounded || high != 0) {
+          before = delayWindow(token, low == 0 ? 0 : low - 1,
+                               range->unbounded ? 0 : high - 1,
+                               range->unbounded);
+          skipped = orExpr(skipped, before);
+        }
+        begin = orExpr(begin, orExpr(low == 0 ? token : constFalse(),
+                                     delayOne(before)));
+      };
+      if (i != 1) {
+        from(ended, range->low, range->high);
+      }
+      // After an empty match of the elements so far, `##d` is a delay of
+      // d - 1 steps. In front of the first element it is one of d steps.
+      bool stillFresh = false;
+      if (fresh && i == 1) {
+        from(start, range->low, range->high);
+        stillFresh = skips && range->low == 0;
+      } else if (fresh && (range->unbounded || range->high != 0)) {
+        from(start, range->low == 0 ? 0 : range->low - 1, range->high - 1);
+        stillFresh = skips && range->low <= 1;
+      }
+      ended = orExpr(matchSequence(element.items[2], begin), skipped);
+      fresh = stillFresh;
     }
-    return current;
+    return ended;
   }
   if (op == "or") {
     if (sequence.items.size() != 3) {
@@ -399,39 +918,41 @@ BoolExpr* PropertyCompiler::matchSequence(const PropertyTerm& sequence,
     }
     const auto& kind = sequence.items[1].atom;
     const auto& operand = sequence.items[4];
-    if (!isBoolean(operand)) {
-      throw Unsupported{"repetition of a sequence that is not a Boolean "
-                        "expression is not supported yet"};
-    }
-    if (range->low == 0) {
-      throw Unsupported{"a repetition that admits an empty match is not "
-                        "supported yet"};
-    }
     if (range->low > kMaxDelay || (!range->unbounded && range->high > kMaxDelay)) {
       throw Unsupported{"a repetition count above " + std::to_string(kMaxDelay) +
                         " is not supported"};
     }
-    BoolExpr* value = boolean(operand);
+    // What is matched here has a step. The empty match, of no repetition or
+    // of empty ones, is for the caller to count: see admitsEmpty.
     if (kind == "consecutive") {
-      // stage k: the operand held in k consecutive steps since the start.
-      BoolExpr* stage = andExpr(start, value);
-      BoolExpr* result = range->low == 1 ? stage : constFalse();
-      const size_t last = range->unbounded ? range->low : range->high;
+      if (!range->unbounded && range->high == 0) {
+        return constFalse();
+      }
+      const size_t low =
+          std::max<size_t>(admitsEmpty(operand) ? 0 : range->low, 1);
+      // stage k: k matches of the operand in a row since the start.
+      BoolExpr* stage = matchSequence(operand, start);
+      BoolExpr* result = low == 1 ? stage : constFalse();
+      const size_t last = range->unbounded ? low : range->high;
       for (size_t count = 2; count <= last; ++count) {
-        stage = andExpr(delayOne(stage), value);
-        if (count >= range->low) {
+        stage = matchSequence(operand, delayOne(stage));
+        if (count >= low) {
           result = orExpr(result, stage);
         }
       }
       if (range->unbounded) {
-        // Once `low` repetitions matched, each further step extends the match.
+        // Once `low` repetitions matched, each further one extends the match.
         const size_t var = allocateVar_();
-        BoolExpr* extended = orExpr(stage, andExpr(state(var), value));
+        BoolExpr* extended = orExpr(stage, matchSequence(operand, state(var)));
         monitor_.push_back({var, extended});
         return extended;
       }
       return result;
     }
+    if (!isBoolean(operand)) {
+      malformed("repeat kind");
+    }
+    BoolExpr* value = boolean(operand);
     if (kind == "goto" || kind == "nonconsecutive") {
       // Each stage waits for the next step where the operand holds. Without
       // an upper bound one more stage follows the count: it is never left,
@@ -457,9 +978,11 @@ BoolExpr* PropertyCompiler::matchSequence(const PropertyTerm& sequence,
         return result;
       }
       // A nonconsecutive match also lasts through the steps after the last
-      // occurrence, for as long as the operand stays false.
+      // occurrence, for as long as the operand stays false. With no
+      // occurrence asked, those steps begin with the attempt.
       const size_t var = allocateVar_();
-      BoolExpr* extended = orExpr(result, andExpr(state(var), notExpr(value)));
+      BoolExpr* lasting = range->low == 0 ? orExpr(start, state(var)) : state(var);
+      BoolExpr* extended = orExpr(result, andExpr(lasting, notExpr(value)));
       monitor_.push_back({var, extended});
       return extended;
     }
@@ -479,7 +1002,7 @@ BoolExpr* PropertyCompiler::matchSequence(const PropertyTerm& sequence,
   }
   if (op == "intersect" || op == "within" || op == "first_match" ||
       op == "and") {
-    throw Unsupported{"the sequence operator `" + op + "` is not supported yet"};
+    return matchBounded(sequence, start);
   }
   throw Unsupported{"`" + (op.empty() ? std::string("?") : op) +
                     "` is not supported as a sequence"};
@@ -533,10 +1056,11 @@ BoolExpr* PropertyCompiler::failWindow(BoolExpr* start,
 }
 
 // 1 in a step where an attempt of the sequence, begun in a step where `start`
-// was 1, can no longer match. Supported when no alternative has to be
-// tracked: exact delays, and one final delay window. A trace of the model
-// never ends, so a strong sequence asks more than a weak one only where it
-// may wait for ever: that part is left as an obligation.
+// was 1, can no longer match. Exact delays and one final delay window are
+// followed step by step. From the first element that gives the attempt
+// alternatives, the sequence is followed by the length of its matches. A
+// trace of the model never ends, so a strong sequence asks more than a weak
+// one only where it may wait for ever: that part is left as an obligation.
 BoolExpr* PropertyCompiler::failSequence(const PropertyTerm& sequence,
                                          BoolExpr* start,
                                          bool strong) {
@@ -566,10 +1090,12 @@ BoolExpr* PropertyCompiler::failSequence(const PropertyTerm& sequence,
       current = andExpr(current, value);
     }
   };
-  const auto requireElement = [&](const PropertyTerm& element) {
+  // An element that asks one value in a fixed number of steps: the value and
+  // the number. Any other element gives the attempt alternatives.
+  const auto fixedCount = [&](const PropertyTerm& element)
+      -> std::optional<std::pair<BoolExpr*, size_t>> {
     if (isBoolean(element)) {
-      requireSteps(boolean(element), 1);
-      return;
+      return std::pair{boolean(element), size_t{1}};
     }
     if (element.op() == "repeat" && element.items.size() == 5 &&
         element.items[1].isAtom && element.items[1].atom == "consecutive" &&
@@ -578,25 +1104,36 @@ BoolExpr* PropertyCompiler::failSequence(const PropertyTerm& sequence,
       if (!range) {
         malformed("repeat range");
       }
-      if (range->low == 0 || range->low > kMaxDelay) {
+      if (range->exact() && range->low > kMaxDelay) {
         throw Unsupported{"this repetition count is not supported in a "
                           "consequent"};
       }
-      if (!range->exact()) {
-        throw Unsupported{"a repetition range in a consequent needs alternative "
-                          "tracking, which is not supported yet"};
+      if (range->exact() && range->low != 0) {
+        return std::pair{boolean(element.items[4]), range->low};
       }
-      requireSteps(boolean(element.items[4]), range->low);
-      return;
     }
-    throw Unsupported{"this sequence form is not supported in a consequent yet"};
+    return std::nullopt;
+  };
+  // The length table of the sequence: of the whole of it, or of the elements
+  // of a concatenation from `first` on.
+  const auto choices = [&](size_t first) {
+    const size_t limit = unrolledLength(
+        sequence, first, "a consequent with a choice of matches");
+    return first > 1 ? unrollConcat(sequence, first, limit)
+                     : unroll(sequence, limit);
   };
 
   if (op == "repeat") {
-    requireElement(sequence);
-    return fail;
+    if (const auto steps = fixedCount(sequence)) {
+      requireSteps(steps->first, steps->second);
+      return fail;
+    }
+    return failBounded(choices(1), start);
   }
   if (op != "concat") {
+    if (isSequence(sequence)) {
+      return failBounded(choices(1), start);
+    }
     throw Unsupported{"`" + (op.empty() ? std::string("?") : op) +
                       "` is not supported in a consequent yet"};
   }
@@ -610,16 +1147,19 @@ BoolExpr* PropertyCompiler::failSequence(const PropertyTerm& sequence,
       malformed("concat delay");
     }
     const bool last = i + 1 == sequence.items.size();
-    if (range->exact()) {
+    const auto steps = fixedCount(element.items[2]);
+    if (range->exact() && steps) {
       current = delayExact(current, range->low);
-      requireElement(element.items[2]);
+      requireSteps(steps->first, steps->second);
       continue;
     }
-    if (!last || !isBoolean(element.items[2])) {
-      throw Unsupported{"a delay range inside a consequent needs alternative "
-                        "tracking, which is not supported yet"};
+    if (range->exact() || !last || !steps || steps->second != 1) {
+      // From here on the attempt has alternatives. With no match among them
+      // the sequence has none, and the attempt fails where it begins.
+      const LengthTable rest = choices(i);
+      return rest.empty() ? start : orExpr(fail, failBounded(rest, current));
     }
-    BoolExpr* value = boolean(element.items[2]);
+    BoolExpr* value = steps->first;
     if (range->unbounded) {
       // A sequence that may wait forever cannot be violated here.
       if (strong) {
@@ -668,8 +1208,13 @@ BoolExpr* PropertyCompiler::failProperty(const PropertyTerm& property,
   }
   if (op == "implies_next") {
     requireOperands(2);
-    return failProperty(property.items[2],
-                        delayOne(matchSequence(property.items[1], start)));
+    BoolExpr* matched = delayOne(matchSequence(property.items[1], start));
+    // After an empty match of the left side, the next step is the one where
+    // the attempt began.
+    if (admitsEmpty(property.items[1])) {
+      matched = orExpr(matched, start);
+    }
+    return failProperty(property.items[2], matched);
   }
   if (op == "and") {
     requireOperands(2);
@@ -680,7 +1225,8 @@ BoolExpr* PropertyCompiler::failProperty(const PropertyTerm& property,
     requireOperands(1);
     // `not` of a sequence: the sequence must never match.
     const auto& operandOp = property.items[1].op();
-    if (operandOp == "concat" || operandOp == "repeat") {
+    if (operandOp != "weak" && operandOp != "strong" &&
+        isSequence(property.items[1])) {
       // A sequence that is under way when its clock stops holds weakly, and
       // no match shows that.
       requireFreeClock("`not` of a sequence");
@@ -783,6 +1329,10 @@ BoolExpr* PropertyCompiler::failProperty(const PropertyTerm& property,
             property.items[3 - side],
             andExpr(start, notExpr(boolean(property.items[side]))));
       }
+    }
+    // `or` of two sequences is a sequence: a match of either one.
+    if (isSequence(property.items[1]) && isSequence(property.items[2])) {
+      return failSequence(property, start);
     }
     throw Unsupported{"a disjunction of properties is supported with a Boolean "
                       "operand only"};
@@ -906,7 +1456,9 @@ BoolExpr* PropertyCompiler::failProperty(const PropertyTerm& property,
     }
     return orExpr(fail, andExpr(andExpr(condition, underWay), outer));
   }
-  if (op == "concat" || op == "repeat" || op == "weak" || op == "strong") {
+  if (op == "concat" || op == "repeat" || op == "weak" || op == "strong" ||
+      op == "intersect" || op == "within" || op == "first_match" ||
+      op == "throughout") {
     return failSequence(property, start);
   }
   throw Unsupported{"the property operator `" +
@@ -918,6 +1470,7 @@ BoolExpr* PropertyCompiler::failProperty(const PropertyTerm& property,
 // clock, when the property has one: (clock_iff gate property).
 const PropertyTerm& PropertyCompiler::begin(const PropertyTerm& property) {
   monitor_.clear();
+  history_.clear();
   obligations_.clear();
   rejecting_ = false;
   const bool gated =
@@ -978,25 +1531,6 @@ CompiledProperty PropertyCompiler::compileCover(const PropertyTerm& property) {
     const PropertyTerm& body = begin(property);
     // A cover counts matches of a sequence. An implication also holds when
     // its left side never matches, which a cover must not report as a hit.
-    const std::function<bool(const PropertyTerm&)> isSequence =
-        [&](const PropertyTerm& term) {
-          const auto& op = term.op();
-          if (op == "leaf" || op == "concat" || op == "repeat") {
-            return true;
-          }
-          if (op == "weak" || op == "strong") {
-            return term.items.size() == 2 && isSequence(term.items[1]);
-          }
-          if (op == "throughout") {
-            return term.items.size() == 3 && isSequence(term.items[2]);
-          }
-          if (op == "and" || op == "or") {
-            return term.items.size() == 3 && isSequence(term.items[1]) &&
-                   isSequence(term.items[2]);
-          }
-          // Sequence operators that the matcher refuses by name.
-          return op == "intersect" || op == "within" || op == "first_match";
-        };
     if (body.op() == "implies" || body.op() == "implies_next") {
       // What counts is a success that is not vacuous: the left side matches
       // and the right side then matches. With one match per start at most on

@@ -128,6 +128,40 @@ std::string firstStepsWithoutAMatch(const std::string& starts,
   return result;
 }
 
+// Reference for `a |-> s`, for a sequence s given as its matches: each one is
+// what it needs in each of its steps, as waveforms. An attempt fails in the
+// first step where no match is possible any more, unless one has ended by
+// then.
+std::string firstStepsWithoutAnyMatch(
+    const std::string& starts,
+    const std::vector<std::vector<std::string>>& matches) {
+  std::string result(starts.size(), '0');
+  for (size_t start = 0; start < starts.size(); ++start) {
+    if (starts[start] != '1') {
+      continue;
+    }
+    for (size_t now = start; now < starts.size(); ++now) {
+      bool possible = false;
+      bool ended = false;
+      for (const auto& needs : matches) {
+        bool alive = true;
+        for (size_t step = 0; step < needs.size() && start + step <= now; ++step) {
+          alive = alive && needs[step][start + step] == '1';
+        }
+        possible = possible || alive;
+        ended = ended || (alive && start + needs.size() <= now + 1);
+      }
+      if (!possible) {
+        result[now] = '1';
+      }
+      if (!possible || ended) {
+        break;
+      }
+    }
+  }
+  return result;
+}
+
 // Expects the two terms to be violated in the same steps, on pseudo-random
 // waves of four leaves. A fifth leaf is 1 in every step.
 void expectSameViolations(const std::string& form, const std::string& expansion) {
@@ -907,20 +941,20 @@ module top(input logic clk, input logic rst, input logic kick, input logic [1:0]
     t_bit:      assert property (v[k] || !v[k]);                       // true, once per bit
   end
   // Outside the supported subset, each for its own reason.
-  u_named_seq:  assert property (fire |=> two_high ##1 !p);
-  u_group:      assert property (fire |=> (p ##1 p)[*1] ##1 !p);
+  u_named_seq:  assert property (fire |=> two_high ##1 !p);            // true now: a sequence as an element is supported
+  u_group:      assert property (fire |=> (p ##1 p)[*1] ##1 !p);       // true now
   u_local:      assert property (with_local(fire));
   u_seq_local:  assert property (fire |-> kept);
   u_recursive:  assert property (again(p));
   u_or:         assert property ((fire |=> p) or (fire |=> !p));
-  u_intersect:  assert property ((fire ##2 p) intersect (fire ##1 p ##1 p) |-> p);
-  u_throughout: assert property (fire |=> p throughout (p ##1 p));
-  u_within:     assert property (fire |=> (p ##1 p) within (p ##1 p));
+  u_intersect:  assert property ((fire ##2 p) intersect (fire ##1 p ##1 p) |-> p); // true now: the operator is supported
+  u_throughout: assert property (fire |=> p throughout (p ##1 p));     // true now
+  u_within:     assert property (fire |=> (p ##1 p) within (p ##1 p)); // true now
   u_iff:        assert property ((fire |=> p) iff (fire |=> p));
   u_implies:    assert property ((fire |=> p) implies (fire |=> p));
   u_follow:     assert property (fire #-# p);
   u_follow_n:   assert property (fire #=# p);
-  u_first:      assert property (first_match(fire ##[1:2] p) |-> p);
+  u_first:      assert property (first_match(fire ##[1:2] p) |-> p);   // true now
   u_accept:     assert property (accept_on (rst) fire |=> p);          // true now: the abort operators are supported
   u_reject:     assert property (sync_reject_on (rst) fire |=> p);     // true now
   u_reject_live: assert property (reject_on (rst) fire |=> s_eventually !p);
@@ -1049,7 +1083,7 @@ module top(input logic clk, input logic rst, input logic a, input logic b,
   tr_clocked:          assert property (s_clocked.triggered |-> $past(a));  // true: the clock of the property, written again
   tr_falling:          assert property (s_falling.triggered |-> $past(a));  // unsupported
   tr_events:           assert property (s_events.triggered |-> $past(a));   // unsupported
-  tr_both:             assert property (s_both.triggered |-> b);            // unsupported
+  tr_both:             assert property (s_both.triggered |-> b);            // true: a match of both ends on a b
   tr_var:              assert property (s_var.triggered |-> b);             // unsupported
   tr_disable:          assert property (disable iff (s_pair.triggered) a |-> a); // unsupported
   tr_assumed:          assume property (s_pair.triggered |-> s_eventually (a || !a)); // unsupported
@@ -1061,6 +1095,86 @@ module top(input logic clk, input logic rst, input logic a, input logic b,
   cv_seq:              cover property (a ##1 a |-> q ##1 q);     // covered
   cv_range:            cover property ((a ##[1:2] b) |-> q);     // unsupported
   cv_prop:             cover property (a |-> (nexttime q));      // unsupported
+endmodule
+)sv";
+
+const char* kSequenceOperators = R"sv(
+// A go starts a run: t counts 1 to 3, or 1 to 4 when the go came with far.
+// last is the last value of t in the run.
+module top(input logic clk, input logic rst, input logic go, input logic far,
+           output logic run, output logic [2:0] t, output logic [2:0] last);
+  always_ff @(posedge clk) begin
+    if (rst) begin
+      t <= 3'd0;
+      last <= 3'd3;
+    end else if (t == 3'd0) begin
+      if (go) begin
+        t <= 3'd1;
+        last <= far ? 3'd4 : 3'd3;
+      end
+    end else begin
+      t <= (t == last) ? 3'd0 : t + 3'd1;
+    end
+  end
+  assign run = (t != 3'd0);
+  wire launch = (t == 3'd0) && go;
+
+  default clocking cb @(posedge clk); endclocking
+  default disable iff (rst);
+
+  // A repetition that may be empty: the elements around it meet.
+  e_skip:        assert property ((t == 3'd3) ##1 (t == 3'd4)[*0:1] ##1 !run |-> $past(t) == last); // true
+  e_skip_bad:    assert property ((t == 3'd3) ##1 (t == 3'd4)[*0:1] ##1 !run |-> $past(t) == 3'd4); // false: a run of three steps
+  e_any:         assert property (launch ##1 run[*0:$] ##1 !run |-> $past(run));                    // true
+  e_any_bad:     assert property (launch ##1 run[*0:$] ##1 !run |-> last == 3'd3);                  // false: a run of four steps
+  // After an empty match, `|=>` asks its right side in the step of the attempt.
+  e_next:        assert property ((t == 3'd4)[*0:1] |=> t <= last);                                 // true, in every step
+  e_next_bad:    assert property ((t == 3'd4)[*0:1] |=> !run);                                      // false
+
+  // Repetition of a sequence. Four run steps in a row are a run of four.
+  g_twice:       assert property ((run ##1 run)[*2] |-> t == 3'd4);                                 // true
+  g_range_bad:   assert property ((run ##1 run)[*1:2] |-> t == 3'd4);                               // false: it matches after two steps too
+  g_right:       assert property (launch |=> (run ##1 run)[*1:2] ##1 run);                          // true: a run has three steps or more
+  g_right_bad:   assert property (launch |=> (run ##1 run)[*1:2] ##1 !run);                         // false: a run of three steps
+
+  // A range that is not at the end of the right side: one match is enough.
+  m_mid:         assert property (launch |-> ##[1:2] (t == 3'd2) ##1 (t == 3'd3));                  // true
+  m_mid_bad:     assert property (launch |-> ##[2:4] (t == 3'd3) ##1 !run);                         // false: a run of four steps
+  m_count:       assert property (launch |-> ##1 run[*3:4] ##1 !run);                               // true
+  m_count_bad:   assert property (launch |-> ##1 run[*1:2] ##1 !run);                               // false
+  m_any:         assert property (launch |-> ##[1:5] run ##1 (t == 3'd3));                          // true: the second run step is followed by 3
+  m_accept:      assert property (launch |-> accept_on (t == 3'd4) (##[2:4] (t == 3'd3) ##1 !run)); // true: accepted in the step of the failure
+
+  // intersect, and, within: both sides match, on the steps their operator says.
+  i_exact:       assert property ((launch ##[1:$] !run) intersect (1'b1[*5]) |-> last == 3'd3);     // true: idle four steps after the launch
+  i_exact_bad:   assert property ((launch ##[1:$] !run) intersect (1'b1[*6]) |-> last == 3'd3);     // false: a run of four steps
+  i_right:       assert property (launch |=> (run[*1:$] ##1 !run) intersect (1'b1[*4:5]));          // true
+  i_right_bad:   assert property (launch |=> (run[*1:$] ##1 !run) intersect (1'b1[*4]));            // false: a run of four steps
+  i_both:        assert property ((launch ##1 run[*3]) and (launch ##[4:5] !run) |-> !run);         // true: the match ends with the longer side
+  i_both_bad:    assert property ((launch ##1 run[*3]) and (launch ##[4:5] !run) |-> last == 3'd3); // false
+  i_and_right:   assert property (launch |=> (run[*3] and (1'b1 ##[3:4] !run)) ##0 !run);           // true
+  i_within:      assert property (launch |-> run[*3] within (1'b1[*5]));                            // true
+  i_within_bad:  assert property (launch |-> run[*4] within (1'b1[*5]));                            // false: a run of three steps
+  i_inside:      assert property ((t == 3'd4) within (launch ##[4:5] !run) |-> last == 3'd4);       // true
+  i_not:         assert property (not ((launch ##[1:$] !run) intersect (1'b1[*4])));                // true: a run has three steps or more
+  i_not_bad:     assert property (not ((launch ##[1:$] !run) intersect (1'b1[*5])));                // false
+
+  // first_match: only the first match is followed.
+  f_first:       assert property (first_match(launch ##[1:5] run) |=> run);                         // true: the step after the first run step
+  f_all_bad:     assert property (launch ##[1:5] run |=> run);                                      // false: the step after the last one
+  f_right_bad:   assert property (launch |-> first_match(##[1:5] run) ##1 (t == 3'd3));             // false: t is 2 after the first run step
+
+  c_four:        cover property ((run ##1 run)[*2]);                                                // covered: a run of four steps
+  c_never:       cover property ((launch ##[1:$] !run) intersect (1'b1[*4]));                       // unreachable
+  c_again:       cover property (first_match(launch ##[1:5] !run) ##1 run);                         // covered: a go in the step after a run
+
+  // Every alternative of an attempt is followed by the length of its match:
+  // that needs an upper bound on the length, and a short one.
+  u_open:        assert property (launch |-> ##[1:$] run ##1 !run);
+  u_first_open:  assert property (first_match(launch ##[1:$] !run) |-> last == 3'd3);
+  u_and_open:    assert property ((launch ##[1:$] run) and (launch ##1 run) |-> run);
+  u_long:        assert property (launch |-> ##[1:100] run ##[1:100] !run);
+  u_reject:      assert property (launch |-> reject_on (far) (##[1:2] run ##1 run));
 endmodule
 )sv";
 
@@ -1651,11 +1765,12 @@ TEST_F(PropertyExpressionTests, NonconsecutiveRepetitionAndThroughout) {
       4, true);
   ASSERT_TRUE(compiled.supported()) << compiled.unsupportedReason;
   EXPECT_EQ("0010", simulate(compiled, {"1000", "0100", "1100", "0010"}));
-  // It is not tracked on the right of an implication.
-  EXPECT_NE(std::string::npos,
-            unsupportedReason(
-                "(implies (leaf 0) (throughout (leaf 1) (concat (1 1 (leaf 0)))))", 2)
-                .find("`throughout`"));
+  // On the right of an implication the guard is due in every step too:
+  // a |-> g throughout (##1 a).
+  const char* guarded = "(implies (leaf 0) (throughout (leaf 1) (concat (1 1 (leaf 0)))))";
+  EXPECT_EQ("0010", violations(guarded, {"1100", "1110"}));
+  EXPECT_EQ("1010", violations(guarded, {"1100", "0111"}));
+  EXPECT_EQ("0100", violations(guarded, {"1000", "1011"}));
 }
 
 // Each new sequence form matches where its expansion into older forms does,
@@ -1720,22 +1835,313 @@ TEST_F(PropertyExpressionTests, NewSequenceFormsMatchTheirExpansions) {
   }
 }
 
+// A sequence built from sequences matches on the left where its expansion
+// into the forms above does, on pseudo-random waves.
+TEST_F(PropertyExpressionTests, SequencesOfSequencesMatchTheirExpansions) {
+  const std::string a = "(leaf 0)";
+  const std::string b = "(leaf 1)";
+  const std::string c = "(leaf 2)";
+  const std::string any = "(leaf 4)";
+  const auto no = [](const std::string& x) { return "(not " + x + ")"; };
+  const auto both = [](const std::string& x, const std::string& y) {
+    return "(and " + x + " " + y + ")";
+  };
+  const auto either = [](const std::string& x, const std::string& y) {
+    return "(or " + x + " " + y + ")";
+  };
+  // x ##1 y ##1 z
+  const auto then = [](const std::vector<std::string>& elements) {
+    std::string text = "(concat";
+    for (size_t i = 0; i < elements.size(); ++i) {
+      text += (i == 0 ? " (0 0 " : " (1 1 ") + elements[i] + ")";
+    }
+    return text + ")";
+  };
+  // x ##[low:high] y
+  const auto after = [](const std::string& x, const std::string& delay,
+                        const std::string& y) {
+    return "(concat (0 0 " + x + ") (" + delay + " " + y + "))";
+  };
+  // x[*low:high]
+  const auto times = [](const std::string& x, const std::string& count) {
+    return "(repeat consecutive " + count + " " + x + ")";
+  };
+  const std::string ab = then({a, b});
+  // (a ##1 b)[*1:$], on waves of 14 steps.
+  std::string runs = ab;
+  for (std::vector<std::string> run = {a, b, a, b}; run.size() <= 14;
+       run.insert(run.end(), {a, b})) {
+    runs = either(runs, then(run));
+  }
+  const std::pair<std::string, std::string> pairs[] = {
+      // Repetition of a sequence.
+      {times(ab, "2 2"), then({a, b, a, b})},
+      {times(ab, "1 2"), either(ab, then({a, b, a, b}))},
+      {times(ab, "1 $"), runs},
+      {times(after(a, "1 2", b), "2 2"),
+       "(concat (0 0 " + a + ") (1 2 " + b + ") (1 1 " + a + ") (1 2 " + b + "))"},
+      {times("(concat (1 1 " + a + "))", "2 2"), then({any, a, any, a})},
+      // A repetition that may be empty: the elements around it meet.
+      {then({a, times(b, "0 1"), c}), either(then({a, c}), then({a, b, c}))},
+      {then({a, times(b, "0 $"), c}),
+       either(then({a, c}), then({a, times(b, "1 $"), c}))},
+      {then({times(a, "0 1"), b}), either(b, then({a, b}))},
+      {times(a, "0 2"), times(a, "1 2")},
+      {then({times(times(a, "0 1"), "2 2"), b}),
+       either(b, either(then({a, b}), then({a, a, b})))},
+      // After a sequence, `##2` in front of an empty match is one free step,
+      // and `##0` needs a step on both sides.
+      {after(a, "2 2", times(b, "0 1")), either(then({a, any}), after(a, "2 2", b))},
+      {after(a, "0 1", times(b, "0 1")), either(a, then({a, b}))},
+      {after(times(a, "0 1"), "0 0", b), both(a, b)},
+      // In front of a sequence, an empty match takes one step off the delay.
+      {after(times(a, "0 0"), "2 2", b), then({any, b})},
+      // Goto and nonconsecutive repetition with no occurrence.
+      {then({"(repeat goto 0 1 " + b + ")", c}),
+       either(c, then({"(repeat goto 1 1 " + b + ")", c}))},
+      {then({a, "(repeat nonconsecutive 0 1 " + b + ")", c}),
+       either(then({a, c}),
+              either(then({a, times(no(b), "1 $"), c}),
+                     then({a, "(repeat nonconsecutive 1 1 " + b + ")", c})))},
+      // intersect: both sides match on the same steps.
+      {"(intersect " + after(a, "1 3", b) + " " + times(c, "3 3") + ")",
+       then({both(a, c), c, both(b, c)})},
+      {"(intersect " + after(a, "1 $", b) + " " + then({c, c, c}) + ")",
+       then({both(a, c), c, both(b, c)})},
+      {"(intersect (repeat goto 1 2 " + b + ") " + then({c, c}) + ")",
+       either(then({both(no(b), c), both(b, c)}), then({both(b, c), both(b, c)}))},
+      // and: both sides match from the same step, the longer one ends it.
+      {"(and " + ab + " " + after(c, "2 2", b) + ")", then({both(a, c), b, b})},
+      {"(and " + after(a, "1 2", b) + " " + then({c, c}) + ")",
+       either(then({both(a, c), both(b, c)}), then({both(a, c), c, b}))},
+      // within: the first sequence matches somewhere inside the second.
+      {"(within " + ab + " " + after(c, "2 2", b) + ")",
+       either(then({both(c, a), b, b}), then({c, a, b}))},
+      // first_match: the shortest match only.
+      {"(first_match " + after(a, "1 2", b) + ")",
+       either(ab, then({a, no(b), b}))},
+      {then({"(first_match " + times(a, "1 2") + ")", b}), ab},
+      {"(first_match " + times(a, "0 2") + ")", times(a, "0 0")},
+      // Inside these forms `weak` and `strong` change nothing.
+      {"(intersect (weak " + ab + ") " + times(c, "2 2") + ")",
+       then({both(a, c), both(b, c)})},
+  };
+  for (const auto& [form, expansion] : pairs) {
+    expectSameViolations("(implies " + form + " (leaf 3))",
+                         "(implies " + expansion + " (leaf 3))");
+  }
+  // `not` takes the same forms: a match is the failure.
+  expectSameViolations(
+      "(not (intersect " + after(a, "1 3", b) + " " + times(c, "3 3") + "))",
+      "(not " + then({both(a, c), c, both(b, c)}) + ")");
+  expectSameViolations("(not (first_match " + after(a, "1 2", b) + "))",
+                       "(not " + either(ab, then({a, no(b), b})) + ")");
+  // After an empty match of the left side, `|=>` puts the right side in the
+  // step where the attempt began: a[*0:1] |=> b asks b in every step.
+  expectSameViolations("(implies_next " + times(a, "0 1") + " " + b + ")", b);
+  expectSameViolations("(implies_next " + times(a, "0 0") + " " + b + ")", b);
+  // So it is when both sides of an operator match empty, or one side of
+  // `or`, or every element of a concatenation.
+  for (const std::string op : {"intersect", "and", "within", "or"}) {
+    expectSameViolations("(implies_next (" + op + " " + times(a, "0 1") + " " +
+                             times(c, "0 2") + ") " + b + ")",
+                         b);
+  }
+  expectSameViolations(
+      "(implies_next " + then({times(a, "0 1"), times(c, "0 1")}) + " " + b + ")", b);
+  // With a side that takes a step, the operator has no empty match.
+  expectSameViolations(
+      "(implies_next (intersect " + times(a, "0 1") + " " + c + ") " + b + ")",
+      "(implies_next " + both(a, c) + " " + b + ")");
+
+  // A cover takes the forms too.
+  auto compiled = compile(times(ab, "2 2"), 2, true);
+  ASSERT_TRUE(compiled.supported()) << compiled.unsupportedReason;
+  EXPECT_EQ("0001010", simulate(compiled, {"1010100", "0101010"}));
+  compiled = compile("(first_match " + after(a, "1 2", b) + ")", 2, true);
+  ASSERT_TRUE(compiled.supported()) << compiled.unsupportedReason;
+  EXPECT_EQ("0100", simulate(compiled, {"1000", "0110"}));
+  compiled = compile("(and " + ab + " " + after(b, "2 2", a) + ")", 2, true);
+  ASSERT_TRUE(compiled.supported()) << compiled.unsupportedReason;
+  EXPECT_EQ("00100", simulate(compiled, {"10100", "11000"}));
+}
+
+// A sequence with a choice of matches on the right of an implication fails
+// in the first step where none of its matches is possible any more.
+TEST_F(PropertyExpressionTests, ConsequentsWithAChoiceOfMatches) {
+  const std::string a = "(leaf 0)";
+  const std::string b = "(leaf 1)";
+  const std::string c = "(leaf 2)";
+  const std::string d = "(leaf 3)";
+  const auto times = [](const std::string& x, const std::string& count) {
+    return "(repeat consecutive " + count + " " + x + ")";
+  };
+  const std::string bc = "(concat (0 0 " + b + ") (1 1 " + c + "))";
+  const std::string window = "(concat (0 0 " + b + ") (1 2 " + c + "))";
+  struct Form {
+    std::string sequence;
+    // Each match, as the leaves that it needs in each of its steps: `-` is a
+    // free step, a capital letter the negation.
+    std::vector<std::vector<std::string>> matches;
+  };
+  const Form forms[] = {
+      // ##[1:2] b ##1 c
+      {"(concat (1 2 " + b + ") (1 1 " + c + "))", {{"-", "b", "c"}, {"-", "-", "b", "c"}}},
+      // b ##[1:2] c ##1 d: the choice comes after a step that has none.
+      {"(concat (0 0 " + b + ") (1 2 " + c + ") (1 1 " + d + "))",
+       {{"b", "c", "d"}, {"b", "-", "c", "d"}}},
+      // b ##2 c ##[0:1] d ##1 b
+      {"(concat (0 0 " + b + ") (2 2 " + c + ") (0 1 " + d + ") (1 1 " + b + "))",
+       {{"b", "-", "cd", "b"}, {"b", "-", "c", "d", "b"}}},
+      // b[*1:2] ##1 c
+      {"(concat (0 0 " + times(b, "1 2") + ") (1 1 " + c + "))",
+       {{"b", "c"}, {"b", "b", "c"}}},
+      // (b ##1 c)[*2], and (b ##1 c)[*1:2] ##1 d
+      {times(bc, "2 2"), {{"b", "c", "b", "c"}}},
+      {"(concat (0 0 " + times(bc, "1 2") + ") (1 1 " + d + "))",
+       {{"b", "c", "d"}, {"b", "c", "b", "c", "d"}}},
+      // b ##1 c[*0:1] ##1 d
+      {"(concat (0 0 " + b + ") (1 1 " + times(c, "0 1") + ") (1 1 " + d + "))",
+       {{"b", "d"}, {"b", "c", "d"}}},
+      // (b ##[1:2] c) intersect d[*3], with and without an upper bound on
+      // the left side
+      {"(intersect " + window + " " + times(d, "3 3") + ")", {{"bd", "d", "cd"}}},
+      {"(intersect (concat (0 0 " + b + ") (1 $ " + c + ")) " + times(d, "3 3") + ")",
+       {{"bd", "d", "cd"}}},
+      // b[->1:2] intersect c[*3], and b[=1] intersect c[*3]
+      {"(intersect (repeat goto 1 2 " + b + ") " + times(c, "3 3") + ")",
+       {{"Bc", "Bc", "bc"}, {"bc", "Bc", "bc"}, {"Bc", "bc", "bc"}}},
+      {"(intersect (repeat nonconsecutive 1 1 " + b + ") " + times(c, "3 3") + ")",
+       {{"bc", "Bc", "Bc"}, {"Bc", "bc", "Bc"}, {"Bc", "Bc", "bc"}}},
+      // first_match(b ##[1:2] c) ##1 d: after the first c, d is due.
+      {"(concat (0 0 (first_match " + window + ")) (1 1 " + d + "))",
+       {{"b", "c", "d"}, {"b", "C", "c", "d"}}},
+      // first_match(b ##[1:2] c) intersect d[*3]: a c that comes early leaves
+      // no match of three steps.
+      {"(intersect (first_match " + window + ") " + times(d, "3 3") + ")",
+       {{"bd", "Cd", "cd"}}},
+      // (b ##1 c) or (d ##2 c)
+      {"(or " + bc + " (concat (0 0 " + d + ") (2 2 " + c + ")))",
+       {{"b", "c"}, {"d", "-", "c"}}},
+      // c within (b ##2 d)
+      {"(within " + c + " (concat (0 0 " + b + ") (2 2 " + d + ")))",
+       {{"bc", "-", "d"}, {"b", "c", "d"}, {"b", "-", "cd"}}},
+      // ((b ##1 c) and (d ##2 b)) ##1 c
+      {"(concat (0 0 (and " + bc + " (concat (0 0 " + d + ") (2 2 " + b + ")))) (1 1 " + c + "))",
+       {{"bd", "c", "b", "c"}}},
+      // d throughout (b ##[1:2] c)
+      {"(throughout " + d + " " + window + ")", {{"bd", "cd"}, {"bd", "d", "cd"}}},
+      // b ##1 (c[*0:1])[*2] ##1 d: each of the two repetitions may be empty.
+      {"(concat (0 0 " + b + ") (1 1 " + times(times(c, "0 1"), "2 2") + ") (1 1 " + d + "))",
+       {{"b", "d"}, {"b", "c", "d"}, {"b", "c", "c", "d"}}},
+      // b[*2] has no choice, and b[*1:2] is settled by its shortest match.
+      {times(b, "2 2"), {{"b", "b"}}},
+      {times(b, "1 2"), {{"b"}}},
+      // b[*0:2] and b[*0]: an empty match is none for a property.
+      {times(b, "0 2"), {{"b"}}},
+      {times(b, "0 0"), {}},
+  };
+  unsigned seed = 97531u;
+  for (int round = 0; round < 200; ++round) {
+    std::vector<std::string> waves(4, std::string(14, '0'));
+    for (auto& wave : waves) {
+      for (auto& value : wave) {
+        seed = seed * 1664525u + 1013904223u;
+        value = ((seed >> 16) & 1u) != 0 ? '1' : '0';
+      }
+    }
+    // The wave of a step: every leaf that it names holds, or does not.
+    const auto wave = [&](const std::string& leaves) {
+      std::string result(waves[0].size(), '1');
+      for (const char name : leaves) {
+        if (name == '-') {
+          continue;
+        }
+        const bool negated = name < 'a';
+        const auto& values = waves[static_cast<size_t>((negated ? name + 32 : name) - 'a')];
+        for (size_t i = 0; i < result.size(); ++i) {
+          if ((values[i] == '1') == negated) {
+            result[i] = '0';
+          }
+        }
+      }
+      return result;
+    };
+    for (const auto& form : forms) {
+      std::vector<std::vector<std::string>> matches;
+      for (const auto& match : form.matches) {
+        matches.emplace_back();
+        for (const auto& step : match) {
+          matches.back().push_back(wave(step));
+        }
+      }
+      const std::string expected = firstStepsWithoutAnyMatch(waves[0], matches);
+      for (const char* strength : {"", "weak", "strong"}) {
+        const std::string sequence = *strength == '\0'
+                                         ? form.sequence
+                                         : "(" + std::string(strength) + " " + form.sequence + ")";
+        EXPECT_EQ(expected, violations("(implies " + a + " " + sequence + ")", waves))
+            << sequence << " on " << waves[0] << " " << waves[1] << " " << waves[2]
+            << " " << waves[3];
+      }
+    }
+  }
+
+  // A sequence with no match at all fails in the step where the attempt
+  // begins, also behind steps that can be followed: b ##1 c ##0 d[*0].
+  EXPECT_EQ("1000",
+            violations("(implies (leaf 0) (concat (0 0 (leaf 1)) (1 1 (leaf 2)) "
+                       "(0 0 (repeat consecutive 0 0 (leaf 3)))))",
+                       {"1000", "1000", "0100", "0000"}));
+
+  // A sequence of bounded length never waits for ever, so its strong form
+  // leaves nothing to check on infinite traces.
+  EXPECT_TRUE(compile("(implies (leaf 0) (strong (concat (1 2 (leaf 1)) (1 1 (leaf 0)))))", 2)
+                  .obligations.empty());
+
+  // a |-> accept_on(c) (##[1:2] b ##1 b): the attempt fails in step 2, when
+  // its second chance of b has gone, unless c comes by then.
+  const char* accepted =
+      "(implies (leaf 0) (accept_on (leaf 2) (concat (1 2 (leaf 1)) (1 1 (leaf 1)))))";
+  EXPECT_EQ("001000", violations(accepted, {"100000", "000000", "000000"}));
+  EXPECT_EQ("000000", violations(accepted, {"100000", "000000", "001000"}));
+  EXPECT_EQ("001000", violations(accepted, {"100000", "000000", "000100"}));
+  // Under a clock with an iff condition the steps of the choice are ticks:
+  // here steps 0, 2, 4 and 5.
+  const char* gated =
+      "(clock_iff (leaf 2) (implies (leaf 0) (concat (1 2 (leaf 1)) (1 1 (leaf 1)))))";
+  EXPECT_EQ("000010", violations(gated, {"100000", "000000", "101011"}));
+  EXPECT_EQ("000000", violations(gated, {"100000", "001010", "101011"}));
+  EXPECT_EQ("000001", violations(gated, {"100000", "000010", "101011"}));
+}
+
 TEST_F(PropertyExpressionTests, ReportsWhatItCannotCompile) {
   // A sequence on the left of until is supported; one on its right is not.
   EXPECT_EQ("", unsupportedReason("(implies (leaf 0) (s_until (concat (1 1 (leaf 1))) (leaf 0)))", 2));
   EXPECT_NE(std::string::npos,
             unsupportedReason("(implies (leaf 0) (s_until (leaf 0) (concat (1 1 (leaf 1)))))", 2)
                 .find("Boolean right side"));
+  // A choice of matches on the right is followed when the matches have an
+  // upper bound on their length.
+  EXPECT_EQ("", unsupportedReason(
+                    "(implies (leaf 0) (concat (1 2 (leaf 1)) (1 1 (leaf 0))))", 2));
   EXPECT_NE(std::string::npos,
             unsupportedReason(
-                "(implies (leaf 0) (concat (1 2 (leaf 1)) (1 1 (leaf 0))))", 2)
-                .find("alternative tracking"));
+                "(implies (leaf 0) (concat (1 $ (leaf 1)) (1 1 (leaf 0))))", 2)
+                .find("upper bound on their length"));
+  // The steps in front of the choice do not count for the limit of 128.
+  EXPECT_EQ("", unsupportedReason("(implies (leaf 0) (concat (0 0 (leaf 1)) (200 200 (leaf 0)) "
+                                  "(1 100 (leaf 1)) (1 1 (leaf 0))))",
+                                  2));
+  // So are `intersect`, `within`, `first_match` and `and` of two sequences,
+  // on either side.
+  EXPECT_EQ("", unsupportedReason("(implies (intersect (leaf 0) (leaf 1)) (leaf 0))", 2));
   EXPECT_NE(std::string::npos,
-            unsupportedReason("(implies (intersect (leaf 0) (leaf 1)) (leaf 0))", 2)
-                .find("intersect"));
-  EXPECT_NE(std::string::npos,
-            unsupportedReason("(implies (repeat consecutive 0 2 (leaf 0)) (leaf 1))", 2)
-                .find("empty match"));
+            unsupportedReason(
+                "(implies (first_match (concat (0 0 (leaf 0)) (1 $ (leaf 1)))) (leaf 0))", 2)
+                .find("`first_match` is supported when its matches have an upper bound"));
+  // A repetition that may be empty is matched on the left.
+  EXPECT_EQ("", unsupportedReason("(implies (repeat consecutive 0 2 (leaf 0)) (leaf 1))", 2));
   EXPECT_NE(std::string::npos,
             unsupportedReason("(not (implies_next (leaf 0) (leaf 1)))", 2).find("negation"));
   EXPECT_NE(std::string::npos, unsupportedReason("(leaf 7)", 2).find("leaf index"));
@@ -1817,8 +2223,6 @@ TEST_F(PropertyExpressionTests, RefusesMalformedAndUnsupportedTerms) {
        "`frobnicate` is not supported as a sequence"},
       {"(implies (leaf 0) (weak (frobnicate (leaf 1))))",
        "`frobnicate` is not supported in a consequent"},
-      {"(implies (repeat consecutive 2 2 (concat (1 1 (leaf 0)))) (leaf 1))",
-       "not a Boolean"},
       {"(implies (repeat consecutive 5000 5000 (leaf 0)) (leaf 1))",
        "repetition count above"},
       {"(not (repeat goto 1 $ (leaf 0)))", "without an upper bound"},
@@ -1826,9 +2230,55 @@ TEST_F(PropertyExpressionTests, RefusesMalformedAndUnsupportedTerms) {
        "without an upper bound"},
       {"(implies (repeat sideways 1 1 (leaf 0)) (leaf 1))", ": repeat kind"},
       {"(implies (throughout (concat (1 1 (leaf 0))) (leaf 1)) (leaf 0))", ": throughout"},
-      {"(implies (leaf 0) (repeat consecutive 0 0 (leaf 1)))", "this repetition count"},
-      {"(implies (leaf 0) (repeat consecutive 1 2 (leaf 1)))", "repetition range"},
-      {"(implies (leaf 0) (repeat goto 1 1 (leaf 1)))", "this sequence form"},
+      {"(implies (leaf 0) (repeat consecutive 5000 5000 (leaf 1)))", "this repetition count"},
+      {"(implies (repeat goto 1 1 (concat (1 1 (leaf 0)))) (leaf 1))", ": repeat kind"},
+      // A choice of matches on the right, and the operators that are followed
+      // by the length of a match, need matches of bounded length.
+      {"(implies (leaf 0) (repeat goto 1 1 (leaf 1)))", "upper bound on their length"},
+      {"(implies (leaf 0) (repeat consecutive 1 $ (concat (0 0 (leaf 1)) (1 1 (leaf 0)))))",
+       "upper bound on their length"},
+      {"(implies (leaf 0) (or (repeat goto 1 1 (leaf 1)) (concat (1 1 (leaf 0)))))",
+       "upper bound on their length"},
+      {"(implies (and (concat (0 0 (leaf 0)) (1 $ (leaf 1))) (concat (1 1 (leaf 1)))) (leaf 0))",
+       "`and` is supported when its matches have an upper bound"},
+      {"(implies (within (leaf 0) (repeat goto 1 1 (leaf 1))) (leaf 0))",
+       "`within` is supported when its matches have an upper bound"},
+      {"(implies (intersect (repeat goto 1 1 (leaf 0)) (repeat consecutive 1 $ (leaf 1))) (leaf 0))",
+       "`intersect` is supported when its matches have an upper bound"},
+      {"(first_match (concat (0 0 (leaf 0)) (1 $ (leaf 1))))",
+       "`first_match` is supported when its matches have an upper bound", true},
+      {"(implies (leaf 0) (concat (1 100 (leaf 1)) (1 100 (leaf 0))))", "at most 128 cycles"},
+      {"(implies (leaf 0) (concat (0 0 (leaf 1)) (40 40 (leaf 0)) (1 100 (leaf 1)) (1 100 (leaf 0))))",
+       "at most 128 cycles"},
+      {"(implies (first_match (repeat consecutive 1 200 (leaf 0))) (leaf 1))",
+       "`first_match` is supported for matches of at most 128 cycles"},
+      // Short enough, but too large: a count over a long run of steps.
+      {"(implies (intersect (repeat goto 1 8 (leaf 1)) (repeat consecutive 1 128 (leaf 0))) (leaf 0))",
+       "more than 16384 monitor bits"},
+      // A sequence that is followed by length is not followed under reject_on.
+      {"(reject_on (leaf 0) (implies (leaf 1) (concat (1 2 (leaf 0)) (1 1 (leaf 1)))))",
+       "a consequent with a choice of matches under `reject_on`"},
+      {"(reject_on (leaf 0) (implies (first_match (concat (0 0 (leaf 1)) (1 2 (leaf 1)))) (leaf 1)))",
+       "`first_match` under `reject_on`"},
+      // Lists of the wrong shape inside such a sequence.
+      {"(implies (intersect (leaf 0)) (leaf 1))", ": intersect"},
+      {"(implies (first_match (leaf 0) (leaf 1)) (leaf 1))", ": first_match"},
+      {"(implies (intersect (frobnicate (leaf 0)) (leaf 1)) (leaf 1))",
+       "`frobnicate` is not supported as a sequence"},
+      {"(implies (intersect (repeat consecutive 1) (leaf 1)) (leaf 1))", ": repeat"},
+      {"(implies (intersect (repeat consecutive x 1 (leaf 0)) (leaf 1)) (leaf 1))",
+       ": repeat range"},
+      {"(implies (intersect (repeat sideways 1 1 (leaf 0)) (leaf 1)) (leaf 1))",
+       ": repeat kind"},
+      {"(implies (intersect (repeat consecutive 5000 5000 (leaf 0)) (leaf 1)) (leaf 1))",
+       "repetition count above"},
+      {"(implies (intersect (throughout (concat (1 1 (leaf 0))) (leaf 1)) (leaf 1)) (leaf 1))",
+       ": throughout"},
+      {"(implies (intersect (concat x) (leaf 0)) (leaf 1))", ": concat element"},
+      {"(implies (concat (0 0 (concat x))) (leaf 1))", ": concat element"},
+      {"(implies (concat (0 0 (intersect (leaf 0)))) (leaf 1))", ": intersect"},
+      {"(implies (concat (0 0 (leaf 0)) (1 1 (repeat consecutive 1))) (leaf 1))", ": repeat"},
+      {"(implies (intersect (concat (x 1 (leaf 0))) (leaf 0)) (leaf 1))", ": concat delay"},
       {"(nexttime 1 2 (leaf 0))", "nexttime with a range"},
       {"(always x 2 (leaf 0))", ": always range"},
       {"(always 0 5000 (leaf 0))", "delay window wider"},
@@ -2748,20 +3198,14 @@ TEST_F(PropertyCheckTests, MoreOperandFormsAndTheirLimits) {
 TEST_F(PropertyCheckTests, TemporalFormsAndClockingEvents) {
   const auto outcomes = check(kTemporalForms, resetBy("rst", true, 1));
   EXPECT_EQ(37u, outcomes.size());
-  expectProvedExcept(outcomes, {{"u_named_seq", "not supported in a consequent"},
-                                {"u_group", "not supported in a consequent"},
-                                {"u_local", "local variables"},
+  expectProvedExcept(outcomes, {{"u_local", "local variables"},
                                 {"u_seq_local", "local variables"},
                                 {"u_recursive", "recursive property"},
                                 {"u_or", "disjunction of properties"},
-                                {"u_intersect", "`intersect`"},
-                                {"u_throughout", "`throughout`"},
-                                {"u_within", "`within`"},
                                 {"u_iff", "Boolean operands only"},
                                 {"u_implies", "Boolean left side only"},
                                 {"u_follow", "`followed_by`"},
                                 {"u_follow_n", "`followed_by_next`"},
-                                {"u_first", "`first_match`"},
                                 {"u_reject_live", "liveness part"},
                                 {"u_two_clocks", "more than one clocking event"},
                                 {"u_iff_strong", "iff condition"},
@@ -2785,7 +3229,6 @@ TEST_F(PropertyCheckTests, AbortsOpenRepetitionsUntilAndEndPoints) {
       {"ps_assumed", "liveness assumption"},
       {"tr_falling", "another clocking event than the property"},
       {"tr_events", "another clocking event than the property"},
-      {"tr_both", "cannot be followed: the sequence operator `intersect`"},
       {"tr_var", "local variables"},
       {"tr_disable", "`triggered` outside the body of the property"},
       {"tr_assumed", "liveness assumption"},
@@ -2821,6 +3264,44 @@ TEST_F(PropertyCheckTests, AbortsOpenRepetitionsUntilAndEndPoints) {
   // What never stays is shown by a loop on which it keeps dropping.
   for (const char* name : {"ps_bad", "ps_q_bad", "ab_live_bad", "un_strong_bad"}) {
     EXPECT_NE(std::string::npos, outcomes.at(name).detail.find("Loop: cycle ")) << name;
+  }
+}
+
+// The sequence operators that are followed by the length of a match: on both
+// sides of an implication, under `not` and in a cover.
+TEST_F(PropertyCheckTests, SequenceOperatorsOnBothSides) {
+  const auto outcomes = check(kSequenceOperators, resetBy("rst", true, 1));
+  const std::map<std::string, std::string> refused = {
+      {"u_open", "a consequent with a choice of matches is supported when its matches have an "
+                 "upper bound on their length"},
+      {"u_first_open", "`first_match` is supported when its matches have an upper bound"},
+      {"u_and_open", "`and` is supported when its matches have an upper bound"},
+      {"u_long", "is supported for matches of at most 128 cycles"},
+      {"u_reject", "a consequent with a choice of matches under `reject_on`"}};
+  const std::map<std::string, PropertyStatus> covers = {{"c_four", kCovered},
+                                                        {"c_never", kUnreachable},
+                                                        {"c_again", kCovered}};
+  EXPECT_EQ(39u, outcomes.size());
+  for (const auto& [name, outcome] : outcomes) {
+    if (const auto reason = refused.find(name); reason != refused.end()) {
+      EXPECT_STREQ("unsupported", propertyStatusName(outcome.status)) << name;
+      EXPECT_NE(std::string::npos, outcome.detail.find(reason->second))
+          << name << ": " << outcome.detail;
+    } else if (const auto cover = covers.find(name); cover != covers.end()) {
+      EXPECT_STREQ(propertyStatusName(cover->second), propertyStatusName(outcome.status))
+          << name << ": " << outcome.detail;
+    } else {
+      // The name says which assertions fail.
+      const bool bad = name.size() > 4 && name.compare(name.size() - 4, 4, "_bad") == 0;
+      EXPECT_STREQ(bad ? "failed" : "proved", propertyStatusName(outcome.status))
+          << name << ": " << outcome.detail;
+    }
+  }
+  for (const auto& [name, reason] : refused) {
+    EXPECT_EQ(1u, outcomes.count(name)) << name;
+  }
+  for (const auto& [name, status] : covers) {
+    EXPECT_EQ(1u, outcomes.count(name)) << name;
   }
 }
 

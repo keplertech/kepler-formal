@@ -17,7 +17,7 @@ and its monitors reuse theirs.
 | [1. Atoms](#class-1-atoms) | Boolean expressions over the signals, with the values of earlier steps (`$past`, `$rose` and the like). | The signals of the design. |
 | [2. First building blocks](#class-2-first-building-blocks) | `b` as a property, `nexttime`, `\|->`, `and`, `always`, `until`, `s_eventually`. | Atoms. Each block brings one piece of monitor logic. |
 | [3. Properties built on the first blocks](#class-3-properties-built-on-the-first-blocks) | `\|=>`, `nexttime [N]`, `always [M:N]`, `until_with`, `or`, `implies`, `iff`, `if`, `case`. | The blocks of class 2, combined. |
-| [4. Sequences](#class-4-sequences) | Delays `##N`, repetitions `[*N]`, `[->N]`, `[=N]`, `throughout`, `or`. Then the forms that take a sequence: an implication with a sequence on its left, `not`, `eventually [M:N]`, `triggered`. | Atoms, and the delay register of class 2. |
+| [4. Sequences](#class-4-sequences) | Delays `##N`, repetitions `[*N]`, `[->N]`, `[=N]`, also of a sequence and with a count of zero, `throughout`, `or`, `intersect`, `and`, `within`, `first_match`. Then the forms that take a sequence: an implication with a sequence on its left, `not`, `eventually [M:N]`, `triggered`. | Atoms, and the delay register of class 2. |
 | [5. Strong forms](#class-5-strong-forms) | `s_nexttime`, `s_always`, `s_until`, `strong(s)`, and `s_eventually` with a range, on a sequence or on `always`. | A weak form of classes 2 to 4, and the obligation of `s_eventually`. |
 | [6. Operators around a property](#class-6-operators-around-a-property) | The clock, `disable iff`, `accept_on`, `reject_on`, named declarations, and the statements `assert`, `assume`, `cover`. | Any property of the classes before. |
 
@@ -314,8 +314,14 @@ A sequence is used in two ways, and each has its monitor:
 | `b[->M:N]` | Same as `b[->M] or ... or b[->N]`: there is a match at each of the occurrences `M` to `N`. | The same registers, for `N` occurrences. The match is taken from the occurrences `M` to `N`. |
 | `b[->M:$]` | The same, for every count of `M` or more: there is a match at the `M`-th step where `b` is 1 and at every later one. | The registers of `M + 1` occurrences. The wait for the last one is never left: from the `M`-th occurrence on, every step where `b` is 1 is a match. |
 | `b[=N]`, `b[=M:N]`, `b[=M:$]` | `b` is 1 in exactly `N` steps of the match; with a range, in `M` to `N` of them, or in `M` or more. These are the matches of the goto form with the same counts, each one going on for as long as `b` stays at 0 after it. | The registers of the goto form, and one more that keeps the match while `b` is 0. |
+| `s[*N]`, `s[*M:N]`, `s[*M:$]`, where `s` is not a Boolean | Same as `s ##1 s ##1 ...`, with `s` written as many times as the count says: each match of `s` begins in the step after the end of the one before. | One copy of the detector of `s` for each repetition, in a chain: the match of a copy, one step later, is the `start` of the next copy. With a range, the match is taken from the copies `M` to `N`. With `$`, the last copy is also started again by its own match. |
+| A count of zero: `s[*0]`, `s[*0:N]`, `s[*0:$]` | The repetition also has the *empty match*, which takes no step. What that means next to other elements is said [below](#the-empty-match). | No logic of its own. The element after the repetition is started a second time, as if the repetition were not there. |
 | `b throughout s` | `s` matches, and `b` is 1 in every step of that match. | The detector of `s`, with no register added. Its `start` and every read of its registers go through an AND with `b`: an attempt is dropped in the first step where `b` is 0. |
 | `s1 or s2` | `s1` matches or `s2` matches. | Both detectors, with the same `start`. The match is the OR of the two. |
+| `s1 intersect s2` | `s1` and `s2` both match from the `start` step, and both end in the same step. | By the length of the match, as described [below](#matches-by-length). |
+| `s1 and s2` | `s1` and `s2` both match from the `start` step. The match ends where the later of the two ends. | By length. |
+| `s1 within s2` | `s2` matches from the `start` step, and `s1` matches inside it: it begins no earlier than `s2` and ends no later. | By length. |
+| `first_match(s)` | `s` matches, and no match of `s` from the same `start` step ends earlier. | By length. |
 
 The examples put the sequence on the left of an implication: the form of
 class 2 or 3, with the match of the sequence in the place of the Boolean.
@@ -338,8 +344,12 @@ class 2 or 3, with the match of the sequence in the place of the Boolean.
 | `launch ##1 (t[0])[=2] \|-> t >= 3'd3` | failed at cycle 5 | 5 |
 | `(!go throughout (run[*4] ##1 1'b1)) \|=> !run` | proved | 5 |
 | `run[*4] ##1 1'b1 \|=> !run` | failed at cycle 6 | 5 |
+| `(run ##1 run)[*2] \|=> !run` | proved | 4 |
+| `(run ##1 run)[*1:2] \|=> !run` | failed at cycle 3 | 4 |
+| `launch ##1 go[*0:1] ##1 run \|-> t <= 3'd2` | proved | 2 |
+| `launch ##1 go[*0:1] ##1 run \|-> t == 3'd1` | failed at cycle 2 | 2 |
 
-In the four rows with `|=>`, one of the registers is the one of `|=>`.
+In the six rows with `|=>`, one of the registers is the one of `|=>`.
 
 `(t[0])[->2:$]` matches at the second odd value of `t`, which is 3, and at
 every later one. The third is the 1 of the next run, which a launch in cycle 5
@@ -347,9 +357,106 @@ brings in cycle 6.
 
 The match of `(t[0])[=2]` begins where `t` is 3 and goes on while `t` is even:
 through the last step of the run and the idle steps after it, where `t` is 0.
-That is where `t >= 3'd3` fails. The last row fails because a `go` in the idle
-step after a run starts a new run. In the row above it, `throughout` keeps
-only the matches where `go` stays at 0.
+That is where `t >= 3'd3` fails. `run[*4] ##1 1'b1 |=> !run` fails because a
+`go` in the idle step after a run starts a new run. In the row above it,
+`throughout` keeps only the matches where `go` stays at 0.
+
+`(run ##1 run)[*2]` is four run steps in a row: the whole run. With the range
+`[*1:2]` it also matches after two of them, in the middle of the run.
+
+`launch ##1 go[*0:1] ##1 run` has two matches. With the empty match of
+`go[*0:1]`, `run` comes in the step after the launch, where `t` is 1. With one
+`go` step in between it comes a step later, where `t` is 2.
+
+### The empty match
+
+A repetition with a count of zero can match without taking a step. An empty
+match has no first step and no last step, so it only shows through what stands
+next to it:
+
+- **Next to a delay.** The delay loses one step. `s1 ##1 b[*0] ##1 s2` is
+  `s1 ##1 s2`: `s2` begins in the step after the end of `s1`. `s1 ##2 b[*0]` is
+  `s1 ##1 1'b1`, and `b[*0] ##2 s2` is `##1 s2`.
+- **Next to `##0`.** `##0` puts the first step of its right side on the last
+  step of its left side. An empty match has neither: `s1 ##0 b[*0]` and
+  `b[*0] ##0 s2` have no match.
+- **On the left of `|=>`.** `s |=> p` is `s ##1 1'b1 |-> p`. After an empty
+  match of `s`, `p` is due in the `start` step itself.
+- **Where the end of a match is used**: on the left of `|->`, under `not`, in
+  a cover, behind `triggered`. An empty match ends in no step, so it does not
+  count there.
+
+Whether a sequence can match empty is read from its form, so the monitor has
+no logic for the empty match itself. It only starts the next element from one
+more place.
+
+Two uses are errors of the source, which the frontend reports as the standard
+asks: a sequence with an empty match where a property is expected, and a left
+side of `|->` that has no other match than the empty one.
+
+### Matches by length
+
+For `intersect`, `and`, `within` and `first_match`, the step where a match
+ends is not enough. Two matches that end in the same step may have begun in
+different steps, and `first_match` must know which matches belong to one
+attempt. These forms are followed by the *length* of a match. So is a sequence
+with a choice of matches on the right of an implication
+([below](#a-sequence-as-a-property)).
+
+For a sequence whose matches are at most `L` steps long, the monitor builds a
+*length table*. For each length `n` that a match can have, the table has `n`
+signals. Signal `c` of length `n` is 1 in a step when the last `c` steps are
+the first `c` steps of a match of `n` steps, whatever the steps after them
+hold. The last one, signal `n`, says that a match of `n` steps ends in this
+step.
+
+The signals are facts about the last steps of the trace. They are the same for
+every attempt, so one table serves them all. A table is built from the tables
+of its parts:
+
+| Form | Its table |
+| --- | --- |
+| `b` | One length, 1. Its signal is `b`. |
+| `s1 ##N s2`, also with a range | One length for each pair of a match of `s1` and a match of `s2`, and each delay. The first signals are those of `s1`. The others say that `s1` matched some steps ago, which registers remember, and that the steps since then begin a match of `s2`. |
+| `s[*M:N]` | The table of `s ##1 s ##1 ...` for each count, put together. |
+| `b[->N]`, `b[=N]` | The table of the repetitions of `!b` and `b` that the form stands for, up to `L` steps. |
+| `b throughout s` | The table of `s`, with an AND with `b` on every signal. |
+| `s1 or s2` | The lengths of both. Where both have a length, each signal is the OR of the two. |
+| `s1 intersect s2` | The lengths that both have. Each signal is the AND of the two. |
+| `s1 and s2` | The shorter match is filled with free steps up to the length of the longer one. Then as `intersect`. |
+| `s1 within s2` | `s1` gets free steps in front and behind, in every way that gives a length of `s2`. Then as `intersect`. |
+| `first_match(s)` | The table of `s`, where a signal is 1 only if no match of the same attempt has ended in the steps so far. One register per step remembers that one has. |
+
+As a detector, the table is read with one chain of registers that carries
+`start` from step to step: a match of `n` steps ends where the `start` of
+`n - 1` steps ago meets signal `n` of length `n`.
+
+A table has `n` signals for each length `n`, so it grows with the square of
+`L`, and an operator inside another multiplies the registers that carry the
+signals from step to step: `(a ##[1:100] b) and (c ##[1:100] d)` takes about
+10,000 of them. These forms therefore need an upper bound on the length of
+their matches, of 128 steps at most, and one property may use 16384 such
+registers ([Limits](#limits)). `intersect` needs the bound on one side only,
+since a match of both sides is no longer than a match of either. `and` needs
+it on both sides, `within` on `s2`, and `first_match` on its operand. Without
+it the property is `unsupported`.
+
+| Assertion | Result | Registers |
+| --- | --- | --- |
+| `(launch ##1 run[*1:$]) intersect (1'b1[*5]) \|-> t == 3'd4` | proved | 12 |
+| `(launch ##[1:$] run) intersect (1'b1[*3]) \|-> t == 3'd3` | failed at cycle 2 | 4 |
+| `(launch ##1 run[*2]) and (launch ##[1:3] (t == 3'd3)) \|-> t == 3'd3` | proved | 11 |
+| `(launch ##1 run[*2]) and (launch ##1 run) \|-> t == 3'd1` | failed at cycle 2 | 6 |
+| `(t == 3'd2) within (launch ##4 1'b1) \|-> t == 3'd4` | proved | 12 |
+| `first_match(launch ##[1:5] run) \|=> run` | proved | 15 |
+| `launch ##[1:5] run \|=> run` | failed at cycle 5 | 6 |
+
+The first row keeps, of all the matches of `launch ##1 run[*1:$]`, the one of
+five steps: it ends in the last step of the run. In the fourth row both sides
+match from the launch, and the match of `and` ends with the longer side, in
+cycle 2. `first_match` keeps the match that ends in the first run step. Without
+it the left side also matches in the last run step, and the step after that is
+idle.
 
 ### A sequence as a property
 
@@ -365,6 +472,7 @@ element `e` is a Boolean `b` or a repetition `b[*N]`.
 | `b[*N]` | `b` is 1 in `N` consecutive steps. | `N - 1` registers follow the attempt. It fails in the first of the `N` steps where `b` is 0. |
 | `##[M:N] b`, as the last element | `b` is 1 in one of the steps `M` to `N` after the element before it. | `M` registers carry the attempt to the first step of the window. `N - M` more follow it through the window, for as long as `b` stays at 0. It fails at the deadline, the last step of the window, when `b` was 0 in every step of it. |
 | `##[M:$] b`, as the last element | Always, once the elements before it hold: `b` may still come, whatever the steps seen so far. | Nothing. To require that `b` comes, write the sequence in `strong(...)` or use `s_eventually` (class 5). |
+| Any other sequence whose matches have an upper bound on their length | One of its matches begins in the `start` step. | The elements in front of the first choice are followed as in the rows above. From there on the attempt is followed through the [length table](#matches-by-length) of the rest. One register per step carries it for as long as a match is possible and none has ended: after `c` steps, a match of `n` steps is possible when signal `c` of length `n` is 1. It fails in the first step where no match is possible any more. |
 
 | Assertion | Result | Registers |
 | --- | --- | --- |
@@ -374,9 +482,31 @@ element `e` is a Boolean `b` or a repetition `b[*N]`.
 | `launch \|-> ##[4:6] !run` | proved | 6 |
 | `launch \|-> ##[1:4] !run` | failed at cycle 4 | 4 |
 | `launch \|-> ##[1:$] !go` | proved | 0 |
+| `launch \|-> ##[1:2] (t == 3'd2) ##1 (t == 3'd3)` | proved | 4 |
+| `launch \|-> ##[1:2] (t == 3'd1) ##1 (t == 3'd3)` | failed at cycle 2 | 4 |
+| `launch \|-> ##1 run[*2:4] ##1 !run` | proved | 9 |
+| `launch \|-> ##1 run[*2:3] ##1 !run` | failed at cycle 4 | 7 |
+| `launch \|=> (run ##1 run)[*2] ##1 !run` | proved | 9 |
+| `launch \|=> (run[*4] ##1 !run) or (run[*2] ##1 go)` | proved | 9 |
+| `launch \|=> (run[*1:$] ##1 !run) intersect (1'b1[*5])` | proved | 9 |
+| `launch \|-> (t == 3'd3) within (1'b1[*4])` | proved | 6 |
+| `launch \|-> (t == 3'd4) within (1'b1[*4])` | failed at cycle 3 | 6 |
+| `launch \|=> first_match(run[*1:4]) ##1 !run` | failed at cycle 2 | 13 |
 
 `##[1:4] !run` fails at its deadline, four steps after the launch.
 `##[1:$] !go` is proved although `go` may stay at 1 for ever: it is weak.
+
+The other rows have a choice of matches: a window, a repetition range or a
+sequence in front of another element, `or`, and the forms that are followed by
+length. One match is enough. `##[1:2] (t == 3'd1) ##1 (t == 3'd3)` has a single
+candidate, the one where `t` is 1 in cycle 1, and it is lost in cycle 2.
+`##1 run[*2:3] ##1 !run` loses its last candidate in cycle 4, where the run
+still lasts. `first_match(run[*1:4])` is the first run step alone, and the step
+after it is not idle.
+
+A sequence of bounded length cannot wait for ever, so its strong form asks no
+more. A sequence that has no match in any trace, as
+`b intersect (b ##1 b)`, fails in the step where the attempt begins.
 
 ### Forms that take a sequence
 
@@ -400,6 +530,7 @@ comes.
 | --- | --- | --- |
 | `not (launch ##5 run)` | proved | 5 |
 | `not (launch ##2 run)` | failed at cycle 2 | 2 |
+| `not ((launch ##[1:$] !run) intersect (1'b1[*5]))` | proved | 8 |
 | `launch \|-> eventually [1:5] !run` | proved | 5 |
 | `launch \|-> eventually [1:3] (run ##1 !run)` | failed at cycle 4 | 5 |
 | `whole.triggered \|-> t == 3'd4` | proved | 0 |
@@ -551,10 +682,11 @@ of its run.
 The `sync_` forms see `c` at the ticks of the clock only. They differ from the
 other two under a clock with `iff`, where only they are supported. When one
 abort operator is inside another and both conditions are 1 in one step, the
-outer one decides. Under `reject_on`, three forms of `p` are `unsupported`: a
-liveness part, a sequence that ends in an open window `##[M:$] b`, and
-`eventually` on a sequence. What is under way is read from the registers of
-`p`, and these forms keep none for it, or keep some that say something else.
+outer one decides. Under `reject_on`, four forms of `p` are `unsupported`: a
+liveness part, a sequence that ends in an open window `##[M:$] b`,
+`eventually` on a sequence, and a sequence that is followed by length. What is
+under way is read from the registers of `p`, and these forms keep none for it,
+or keep some that say something else.
 
 ### Named properties and sequences
 
@@ -643,6 +775,7 @@ for one operator: `a |-> ##4096 b ##4096 c` is accepted.
 | A window `##[M:N]` on the left of an implication, a range `[M:N]` of `always` or `s_always` | `M` is at most 4096, and so is `N - M`. |
 | A window `##[M:N]` on the right of an implication, a range `[M:N]` of `eventually` or `s_eventually` | `N` is at most 4096. On a sequence, so is `N` plus the length of the sequence. |
 | An open window or range, `[M:$]` | `M` is at most 4096. For `s_eventually [M:$]` on a sequence, so is `M` plus the length of the sequence. |
+| A match of a sequence that is followed by length: `intersect`, `and`, `within`, `first_match`, and a choice of matches on the right of an implication | 128 steps from the first step of a match to its last, both counted: `first_match(a ##[1:127] b)` is accepted. On the right of an implication, the steps in front of the first choice are not counted. The registers that carry the signals of these matches from step to step: 16384 for one property. |
 | A value | 4096 bits. The operands of `*`, `**`, `/` and `%`: 64 bits. |
 
 The length of a sequence is the number of steps from its first step to its
