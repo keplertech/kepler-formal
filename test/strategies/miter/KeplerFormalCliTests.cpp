@@ -8582,7 +8582,8 @@ TEST_F(KeplerFormalCliTests, PropertyCheckReportsEveryVerdict) {
                       "  m_pause:   assume property (up |=> !up);\n"
                       "  c_two:     cover property (n == 2'd2);\n"
                       "  c_three:   cover property (n == 2'd3);\n"
-                      "  a_product: assert property ((n * n) <= 4'd4);\n"),
+                      "  a_product: assert property ((n * n) <= 4'd4);\n"
+                      "  a_ratio:   assert property ((n / n) <= 2'd1);\n"),
       kCounterReset);
   const std::string output = testing::internal::GetCapturedStdout();
 
@@ -8592,14 +8593,14 @@ TEST_F(KeplerFormalCliTests, PropertyCheckReportsEveryVerdict) {
   EXPECT_EQ(run.result.status, KEPLER_FORMAL::RunStatus::Different);
   EXPECT_EQ(run.result.verification, "fpv");
   EXPECT_EQ(run.result.reason,
-            "6 properties: 1 proved, 1 failed, 1 covered, 1 unreachable, "
+            "7 properties: 2 proved, 1 failed, 1 covered, 1 unreachable, "
             "1 assumed, 0 inconclusive, 1 unsupported");
   // Assumptions are not counted as checked properties.
-  EXPECT_EQ(run.result.totalOutputs, 5u);
-  EXPECT_EQ(run.result.provenOutputs, 2u);
-  EXPECT_EQ(run.result.coveredOutputs, 4u);
+  EXPECT_EQ(run.result.totalOutputs, 6u);
+  EXPECT_EQ(run.result.provenOutputs, 3u);
+  EXPECT_EQ(run.result.coveredOutputs, 5u);
   EXPECT_EQ(run.result.unprovenOutputs,
-            (std::vector<std::string>{"a_low_bad", "c_three", "a_product"}));
+            (std::vector<std::string>{"a_low_bad", "c_three", "a_ratio"}));
 
   const auto line = [&](const std::string& name) {
     return logLineContaining(output, "Property " + name + " ");
@@ -8617,18 +8618,20 @@ TEST_F(KeplerFormalCliTests, PropertyCheckReportsEveryVerdict) {
   expectLine("m_pause", "assume", ": assumed");
   expectLine("c_two", "cover", ": covered at cycle ");
   expectLine("c_three", "cover", ": unreachable (k = ");
-  expectLine("a_product", "assert", ": unsupported: ");
+  expectLine("a_product", "assert", ": proved (k = ");
+  expectLine("a_ratio", "assert", ": unsupported: ");
   // A failure and a cover hit are followed by their input trace.
   EXPECT_NE(output.find("Input trace:\n  reset cycle 0:"), std::string::npos)
       << output;
   EXPECT_NE(output.find("FPV reset: 1 cycle(s)"), std::string::npos);
   EXPECT_NE(output.find("FPV reset port: rst active=1"), std::string::npos);
-  EXPECT_NE(output.find("FPV summary: 6 properties: "), std::string::npos);
+  EXPECT_NE(output.find("FPV summary: 7 properties: "), std::string::npos);
 }
 
 TEST_F(KeplerFormalCliTests, PropertyCheckExitCodesFollowTheVerdicts) {
   const std::string proved = "  a_max: assert property (n <= 2'd2);\n";
-  const std::string unsupported = "  a_product: assert property ((n * n) <= 4'd4);\n";
+  // A division by a signal is refused: it has no value when the divisor is 0.
+  const std::string unsupported = "  a_ratio: assert property ((n / n) <= 2'd1);\n";
 
   // Everything proved, covered or assumed.
   auto options = kCounterReset;

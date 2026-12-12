@@ -5,6 +5,7 @@
 
 #include <cstddef>
 #include <functional>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -36,10 +37,12 @@ struct PropertyMonitorBit {
 };
 
 // Liveness part of a property: after a step where `trigger` is 1, `target`
-// must be 1 in that step or in a later one.
+// must be 1 in that step or in a later one. When `stay` is given there is a
+// second way to meet it: from some step on `stay` is 1 in every step.
 struct PropertyObligation {
   BoolExpr* trigger = nullptr;
   BoolExpr* target = nullptr;
+  BoolExpr* stay = nullptr;
 };
 
 struct CompiledProperty {
@@ -61,14 +64,16 @@ struct CompiledProperty {
 // its Boolean leaves plus monitor state.
 //
 // Scope: safety properties with weak semantics on one clock, where one step
-// of the model is one tick of that clock. A new evaluation attempt starts in
-// every step. Sequences on the left of an implication are matched with one
-// monitor bit per delay stage, so overlapping attempts share the bits. A
-// sequence on the right of an implication is supported when its failure is
-// decided without tracking alternatives: exact delays, plus a final bounded
-// delay window. Liveness comes from `s_eventually` and the strong `until`
-// forms on Booleans, returned as obligations. Everything else is reported
-// through unsupportedReason, never approximated.
+// of the model is one tick of that clock. Under `(clock_iff gate property)`
+// only the steps where the gate holds are ticks. A new evaluation attempt
+// starts in every tick. Sequences on the left of an implication are matched
+// with one monitor bit per delay stage, so overlapping attempts share the
+// bits. A sequence on the right of an implication is supported when its
+// failure is decided without tracking alternatives: exact delays, plus a
+// final bounded delay window. Liveness comes from `s_eventually`, from the
+// strong `until` forms and from a strong sequence that ends in an open delay
+// window, returned as obligations. Everything else is reported through
+// unsupportedReason, never approximated.
 class PropertyCompiler {
  public:
   using VarAllocator = std::function<size_t()>;
@@ -88,21 +93,37 @@ class PropertyCompiler {
   BoolExpr* leaf(const PropertyTerm& term) const;
   bool isBoolean(const PropertyTerm& term) const;
   BoolExpr* boolean(const PropertyTerm& term) const;
+  std::optional<std::vector<BoolExpr*>> fixedSteps(
+      const PropertyTerm& sequence) const;
 
+  BoolExpr* state(size_t var) const;
   BoolExpr* delayOne(BoolExpr* signal);
   BoolExpr* delayExact(BoolExpr* signal, size_t steps);
   BoolExpr* delayWindow(BoolExpr* signal, size_t low, size_t high, bool unbounded);
 
   BoolExpr* matchSequence(const PropertyTerm& sequence, BoolExpr* start);
   BoolExpr* failProperty(const PropertyTerm& property, BoolExpr* start);
-  BoolExpr* failSequence(const PropertyTerm& sequence, BoolExpr* start);
+  BoolExpr* failSequence(const PropertyTerm& sequence, BoolExpr* start,
+                         bool strong = false);
+  BoolExpr* failWindow(BoolExpr* start, size_t low, size_t high,
+                       const std::vector<BoolExpr*>& steps);
 
+  const PropertyTerm& begin(const PropertyTerm& property);
+  void requireFreeClock(const std::string& what) const;
   CompiledProperty finish(BoolExpr* signal);
 
   std::vector<BoolExpr*> leaves_;
   VarAllocator allocateVar_;
   std::vector<PropertyMonitorBit> monitor_;
   std::vector<PropertyObligation> obligations_;
+  // 1 in a step where the property clock ticks: every step without a gate.
+  BoolExpr* tick_ = BoolExpr::createTrue();
+  // What an attempt being compiled needs in a step to live through it: a tick
+  // of the clock, the left side of an enclosing `throughout`, and no abort
+  // condition.
+  BoolExpr* guard_ = BoolExpr::createTrue();
+  // Inside `reject_on`: every attempt that is under way must own a monitor bit.
+  bool rejecting_ = false;
 };
 
 }  // namespace KEPLER_FORMAL::SEC

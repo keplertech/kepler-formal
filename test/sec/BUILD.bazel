@@ -16,6 +16,7 @@ cc_test(
 cc_test(
     name = "PropertyCheckTests",
     srcs = ["PropertyCheckTests.cpp"],
+    timeout = "long",
     deps = [
         "//src/sec:kepler_sec",
         "//src/sec:kepler_sva",

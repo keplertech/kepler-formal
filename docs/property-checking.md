@@ -26,7 +26,7 @@ kepler-formal -sv -v fpv \
 | `-f <file>` | | SystemVerilog file list, passed to the frontend. |
 | `-k <n>`, `--max-k <n>` | `32` | Proof and search bound of the engine. |
 | `--sec-engine <engine>` | `pdr` | `pdr`, `k_induction` or `imc`. |
-| `--sec-reset-cycles <n>` | none | Number of cycles the reset ports are held active. |
+| `--sec-reset-cycles <n>` | none | Number of cycles the reset ports are held active, at most 4096. |
 | `--sec-reset-port <name=0\|1>` | none | A reset input and its active value. Repeatable. |
 | `--output-dir <dir>` | `kepler_formal_results` | Folder that receives the files of the run. See [Files of a run](#files-of-a-run). |
 | `--cex-vcd-dir <dir>` | none | Also writes the waveform of every failed assertion into `<dir>`, as one flat set of files. See [Counterexample waveforms](#counterexample-waveforms). |
@@ -41,8 +41,9 @@ Without reset flags, `imc` finds failures but leaves every other property
 ## Supported properties
 
 A property is supported when it is a safety property on one clock, or uses
-`s_eventually` as described below. Anything else is reported as `unsupported`
-with the reason; it is never dropped and never counted as proved.
+one of the liveness forms listed below. Anything else is reported as
+`unsupported` with the reason; it is never dropped and never counted as
+proved.
 
 Each form is explained, with the monitor it becomes, in
 [Property Forms](property-forms.md).
@@ -50,24 +51,46 @@ Each form is explained, with the monitor it becomes, in
 | Part | Supported |
 | --- | --- |
 | Statements | `assert property`, `assume property` and `cover property` written as module items. The label is the property name; without a label the name is the kind and the line, for example `assert_line42`. Action blocks are ignored. |
-| Clock | `@(posedge clk)` on the design clock, written in the property or taken from `default clocking`. |
+| Clock | `@(posedge clk)` on the design clock, written in the property or taken from `default clocking`, also with a condition: `@(posedge clk iff expr)`. |
 | Disable | `disable iff (expr)` and `default disable iff`. |
-| Expressions | Packed signals of the module, constants and parameters; logical, bitwise and reduction operators; `==`, `!=`, `<`, `<=`, `>`, `>=`; `+`, `-`; shifts; `?:`; `inside`; concatenation and replication; bit selects, part selects with constant bounds and packed structure fields; `$past(x)`, `$past(x, n)`, `$rose`, `$fell`, `$stable`, `$changed`, `$onehot`, `$onehot0`, `$countones`, `$isunknown`, `$sampled`, `$signed`, `$unsigned`. Widths and signs follow the SystemVerilog rules. |
-| Sequences on the left of `\|->` or `\|=>` | Boolean, `##N`, `##[M:N]`, `##[M:$]`, `[*N]`, `[*M:N]`, `[*M:$]`, `[->N]`, `[->M:N]`, `or`. |
-| Sequences on the right | Boolean, `##N`, `[*N]`, and one final delay window `##[M:N] expr`. |
-| Properties | Boolean, `seq \|-> prop`, `seq \|=> prop`, `not seq`, `and`, `if`/`else`, `nexttime` and `s_nexttime`, also with `[N]`, `always`, `always [M:N]`, `always [M:$]`, `s_always [M:N]`, `eventually [M:N]` and `s_eventually [M:N]` on a Boolean, weak `until` and `until_with` on Boolean operands. Named `property` and `sequence` declarations with arguments. |
-| Liveness | `s_eventually expr` and `s_eventually [M:$] expr` on a Boolean, `s_until` and `s_until_with` on Boolean operands, alone or on the right of an implication, in an `assert`. In an `assume`, the forms `s_eventually expr` and `expr \|-> s_eventually expr`. |
-| Covers | Sequences. |
+| Expressions | Packed signals of the module, constants and parameters; logical, bitwise and reduction operators; `==`, `!=`, `==?`, `!=?`, `<`, `<=`, `>`, `>=`; `+`, `-`, `*`, `**` with a constant exponent that is not negative, and `/` and `%` by a constant that is not zero; shifts; `?:`; `inside`, also with wildcard bits; concatenation and replication; casts to a size, a sign or a packed type; a `min:typ:max` expression, which takes its middle value; bit selects, part selects with constant bounds or with a variable base that stays inside the vector, and packed structure fields; `$past(x)`, `$past(x, n)`, `$past(x, n, enable)`, `$rose`, `$fell`, `$stable`, `$changed`, `$onehot`, `$onehot0`, `$countones`, `$isunknown`, `$sampled`, `$signed`, `$unsigned`; `s.triggered` for a named sequence `s`. Widths and signs follow the SystemVerilog rules. |
+| Sequences on the left of `\|->` or `\|=>` | Boolean, `##N`, `##[M:N]`, `##[M:$]`, `[*N]`, `[*M:N]`, `[*M:$]`, `[->N]`, `[->M:N]`, `[->M:$]`, `[=N]`, `[=M:N]`, `[=M:$]`, `or`, `throughout`. |
+| Sequences on the right | Boolean, `##N`, `[*N]`, and one final delay window `##[M:N] expr`, also inside `strong(...)` or `weak(...)`. |
+| Properties | Boolean, `seq \|-> prop`, `seq \|=> prop`, `not seq`, `and`, `or` with a Boolean on one side, `implies` with a Boolean on the left, `iff` between two Booleans, `if`/`else`, `case`, `nexttime` and `s_nexttime`, also with `[N]`, `always`, `always [M:N]`, `always [M:$]`, `s_always [M:N]`, `eventually [M:N]` and `s_eventually [M:N]` on a Boolean or on a sequence of fixed length, weak `until` and `until_with` with a Boolean on the right, `accept_on`, `reject_on`, `sync_accept_on` and `sync_reject_on`. Named `property` and `sequence` declarations with arguments. |
+| Liveness | `s_eventually` and `s_eventually [M:$]` on a Boolean, on a sequence of fixed length or on `always` of a Boolean, `strong(...)` of a sequence that ends in `##[M:$] expr`, `s_until` and `s_until_with` with a Boolean on the right, alone, on the right of an implication or under `accept_on`, in an `assert`. In an `assume`, the forms `s_eventually expr` and `expr \|-> s_eventually expr`. |
+| Covers | Sequences, and an implication with a left side of fixed length and a sequence on the right. |
 
-Not supported yet: the other liveness forms (`s_eventually` on a sequence,
-`strong` of a sequence, the strong `until` forms in an `assume`), negedge
-clocks, clocks with `iff`, more than one clock in a property, local
-variables, `intersect`, `within`, `throughout`, `first_match`, nonconsecutive
-repetition, a delay range that is not the last element of a consequent,
-`accept_on` and `reject_on`, covers of implications, and in expressions:
-multiplication, division, modulo and power of signals, part selects with a
-variable bound, an index that can fall outside its vector, and constants with
-unknown bits.
+Not supported yet: the other liveness forms (`s_eventually` on a sequence
+whose matches differ in length, `s_eventually [M:N]` on `always`, a strong
+sequence, a strong `until` form or `s_eventually always` in an `assume`),
+negedge clocks, more than one clock in a property, local variables,
+`intersect`, `within`, `first_match`, `and` of two sequences that are not both
+Booleans when the result is used as a sequence (as on the left of an
+implication), the followed-by operators `#-#` and `#=#`, repetition of a
+sequence that is not a Boolean, a repetition whose count includes zero
+(`[*0:N]`), `throughout` and the repetitions `[->N]` and `[=N]` on the right
+of an implication, `not` of a sequence with `[->M:$]` or `[=M:$]`, `not` of a
+property that is not a sequence, a delay range that is not the last element of
+a consequent, `or` and `implies` between two properties that are not Booleans,
+`iff` of properties, `until` with a right side that is not a Boolean,
+`reject_on` on a property with a liveness part, a cover of an implication
+whose left side has matches of several lengths, and in expressions: a power
+with an exponent that is a signal or is negative, a multiplication, power,
+division or modulo wider than 64 bits, a division or modulo by a signal or by
+zero, `$past` with its own clock, `triggered` on a sequence with a local
+variable or with another clock, an index or a part select that can fall
+outside its vector, and constants with unknown bits outside a wildcard
+comparison.
+
+Under a clock with `iff`, these are not supported yet: the strong forms other
+than `s_eventually expr`, `s_until` and `s_until_with`; `not` of a sequence;
+`accept_on` and `reject_on`, while `sync_accept_on` and `sync_reject_on` are
+supported; a past value in the `iff` condition or in the `disable iff`
+condition.
+
+Sizes are limited: 4096 steps for a delay, a repetition count or the depth of
+`$past`, and 4096 bits for a value. The exact limits are in
+[Property Forms](property-forms.md#limits).
 
 The frontend stops the whole run, with the source position, on a form it
 cannot keep: a concurrent assertion inside procedural code, `restrict
@@ -90,8 +113,12 @@ unpacked array). Immediate assertions are ignored.
   reset is checked like every other one.
 - **Values are two-valued.** An unknown value is an arbitrary 0 or 1,
   `!==`/`===` behave as `!=`/`==`, and `$isunknown` is always 0.
+- **Clock with `iff`.** The property advances only in the steps where the
+  condition is 1. The design advances in every step.
 - **History.** `$past` and the other sampled-value functions keep their
-  history during reset. Before the first step the history is arbitrary.
+  history during reset. Before the first step the history is arbitrary. The
+  match detector behind `triggered` runs during reset too; it starts with no
+  match under way.
 - **Assumptions** hold in every step of a trace, up to and including the step
   where an assertion fails or a cover is hit. A trace that breaks an assumption
   at any earlier step is not a counterexample.
@@ -128,7 +155,7 @@ Input trace:
   cycle 4: go[0]=0, hold[0]=1
   cycle 5: go[0]=0, hold[0]=1
 Loop: cycle 5 repeats cycle 1, so cycles 1 to 4 go on forever.
-Property l_strong [assert] forms.sv:8: unsupported: `strong` is a liveness obligation, which is not supported yet
+Property l_vary [assert] forms.sv:8: unsupported: s_eventually is supported on a Boolean operand, a sequence of fixed length or `always` of a Boolean only
 ```
 
 | Status | Meaning |
@@ -341,7 +368,9 @@ a_grant: assert property (@(posedge clk) disable iff (rst) req |=> gnt);
      and turned into a tableau, as in E. Clarke, O. Grumberg and K. Hamaguchi,
      "Another Look at LTL Model Checking" (CAV 1994). Each `F h` in that
      formula gets one free variable per step, a rule that links the variable
-     of one step to the next step, and a fairness condition.
+     of one step to the next step, and a fairness condition. An obligation
+     that is also met when a condition stays at 1 for good puts one more `F`
+     in the formula: "`b` for good" is the negation of `F !b`.
    - A trace that satisfies every fairness condition forever is a loop. It
      is found as a safety property, as in A. Biere, C. Artho and V. Schuppan,
      "Liveness Checking as Safety Checking" (FMICS 2002): a free input saves
