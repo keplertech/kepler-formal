@@ -5,6 +5,7 @@
 
 #include <cstddef>
 #include <functional>
+#include <map>
 #include <optional>
 #include <string>
 #include <utility>
@@ -68,11 +69,13 @@ struct CompiledProperty {
 // only the steps where the gate holds are ticks. A new evaluation attempt
 // starts in every tick. Sequences on the left of an implication are matched
 // with one monitor bit per delay stage, so overlapping attempts share the
-// bits. A sequence on the right of an implication is supported when its
-// failure is decided without tracking alternatives: exact delays, plus a
-// final bounded delay window. Liveness comes from `s_eventually`, from the
-// strong `until` forms and from a strong sequence that ends in an open delay
-// window, returned as obligations. Everything else is reported through
+// bits. A sequence on the right of an implication is followed attempt by
+// attempt: with exact delays and one final delay window, or, when its matches
+// are of bounded length, with every alternative of the attempt. `intersect`,
+// `within`, `first_match` and `and` of sequences are followed in that second
+// way on both sides. Liveness comes from `s_eventually`, from the strong
+// `until` forms and from a strong sequence that ends in an open delay window,
+// returned as obligations. Everything else is reported through
 // unsupportedReason, never approximated.
 class PropertyCompiler {
  public:
@@ -102,6 +105,27 @@ class PropertyCompiler {
   BoolExpr* delayWindow(BoolExpr* signal, size_t low, size_t high, bool unbounded);
 
   BoolExpr* matchSequence(const PropertyTerm& sequence, BoolExpr* start);
+
+  // A sequence whose matches are of bounded length, by length: for a length
+  // n, entry c - 1 is 1 in a step when the last c steps begin a match of n
+  // steps, whatever the n - c steps to come are. An attempt that began c - 1
+  // steps ago reads its own state there, so the table serves every attempt.
+  using LengthTable = std::map<size_t, std::vector<BoolExpr*>>;
+  bool admitsEmpty(const PropertyTerm& sequence) const;
+  std::optional<size_t> longestMatch(const PropertyTerm& sequence,
+                                     size_t first = 1) const;
+  size_t unrolledLength(const PropertyTerm& sequence, size_t first,
+                        const std::string& what) const;
+  BoolExpr* earlier(BoolExpr* signal);
+  LengthTable joined(const LengthTable& left, size_t low, size_t high,
+                     const LengthTable& right, size_t limit);
+  LengthTable repeated(const LengthTable& operand, size_t low, size_t high,
+                       size_t limit);
+  LengthTable unroll(const PropertyTerm& sequence, size_t limit);
+  LengthTable unrollConcat(const PropertyTerm& sequence, size_t first,
+                           size_t limit);
+  BoolExpr* matchBounded(const PropertyTerm& sequence, BoolExpr* start);
+  BoolExpr* failBounded(const LengthTable& table, BoolExpr* start);
   BoolExpr* failProperty(const PropertyTerm& property, BoolExpr* start);
   BoolExpr* failSequence(const PropertyTerm& sequence, BoolExpr* start,
                          bool strong = false);
@@ -115,6 +139,8 @@ class PropertyCompiler {
   std::vector<BoolExpr*> leaves_;
   VarAllocator allocateVar_;
   std::vector<PropertyMonitorBit> monitor_;
+  // The monitor bit that holds the last value of a signal, for `earlier`.
+  std::map<BoolExpr*, size_t> history_;
   std::vector<PropertyObligation> obligations_;
   // 1 in a step where the property clock ticks: every step without a gate.
   BoolExpr* tick_ = BoolExpr::createTrue();
