@@ -4641,6 +4641,13 @@ static int runPropertyVerification(int argc, char** argv,
       default:
         break;
     }
+    if (property.vacuous.has_value()) {
+      entry += std::string(", \"vacuous\": ") +
+               (*property.vacuous ? "true" : "false");
+      if (*property.vacuous) {
+        line += ", vacuously";
+      }
+    }
     if (!property.detail.empty()) {
       line += (property.status == PropertyStatus::Failed ||
                property.status == PropertyStatus::Covered)
@@ -4714,9 +4721,14 @@ static int runPropertyVerification(int argc, char** argv,
   const size_t assumed = result.count(PropertyStatus::Assumed);
   const size_t inconclusive = result.count(PropertyStatus::Inconclusive);
   const size_t unsupported = result.count(PropertyStatus::Unsupported);
+  const size_t vacuous = static_cast<size_t>(std::count_if(
+      result.properties.begin(), result.properties.end(),
+      [](const auto& property) { return property.vacuous.value_or(false); }));
   const std::string summary =
       std::to_string(result.properties.size()) + " properties: " +
-      std::to_string(proved) + " proved, " + std::to_string(failed) +
+      std::to_string(proved) + " proved" +
+      (vacuous == 0 ? "" : " (" + std::to_string(vacuous) + " vacuously)") +
+      ", " + std::to_string(failed) +
       " failed, " + std::to_string(covered) + " covered, " +
       std::to_string(unreachable) + " unreachable, " + std::to_string(assumed) +
       " assumed, " + std::to_string(inconclusive) + " inconclusive, " +
@@ -4762,6 +4774,7 @@ static int runPropertyVerification(int argc, char** argv,
       ",\n  \"max_k\": " + number(maxK) + ",\n  \"exit_code\": " +
       number(static_cast<size_t>(runResult.exitCode)) +
       ",\n  \"summary\": {\"proved\": " + number(proved) +
+      ", \"vacuous\": " + number(vacuous) +
       ", \"failed\": " + number(failed) + ", \"covered\": " +
       number(covered) + ", \"unreachable\": " + number(unreachable) +
       ", \"assumed\": " + number(assumed) + ", \"inconclusive\": " +

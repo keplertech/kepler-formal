@@ -9,6 +9,7 @@
 #include <cctype>
 #include <limits>
 #include <optional>
+#include <set>
 #include <stdexcept>
 
 namespace KEPLER_FORMAL::SEC {
@@ -75,6 +76,16 @@ constexpr size_t kMaxUnrolled = 128;
 // The monitor bits that carry those signals from step to step, for one
 // property: operators inside one another multiply them.
 constexpr size_t kMaxHistory = 16384;
+
+// A sequence on the right of an implication whose matches have no upper
+// bound on their length is followed through the sets of places that its
+// matches can be at. One such sequence gets this many places and this many
+// sets at most, and one set this many Booleans that decide the next one.
+constexpr size_t kMaxPlaces = 4096;
+constexpr size_t kMaxSets = 1024;
+constexpr size_t kMaxDeciding = 10;
+const char* const kOpenConsequent =
+    "a consequent whose matches have no upper bound on their length ";
 
 // For a count that has no upper bound.
 constexpr size_t kNoBound = std::numeric_limits<size_t>::max();
@@ -829,6 +840,419 @@ BoolExpr* PropertyCompiler::failBounded(const LengthTable& table,
   }
 }
 
+// A match of the sequence is a path between two states. An edge with a step
+// reads one step of the trace, and that step must give every one of its
+// Booleans the value the edge asks. An edge without a step reads nothing.
+struct PropertyCompiler::Automaton {
+  // A Boolean of the sequence, and whether its negation is asked.
+  using Ask = std::pair<const PropertyTerm*, bool>;
+  struct Step {
+    size_t from = 0;
+    size_t to = 0;
+    std::vector<Ask> asks;
+  };
+  std::vector<Step> steps;
+  // By state: the steps that leave it and those that enter it, and the
+  // states that an edge without a step links it to, and from.
+  std::vector<std::vector<size_t>> stepsFrom;
+  std::vector<std::vector<size_t>> stepsInto;
+  std::vector<std::vector<size_t>> skipsFrom;
+  std::vector<std::vector<size_t>> skipsInto;
+
+  [[noreturn]] static void tooLong() {
+    throw Unsupported{kOpenConsequent + std::string("is supported up to ") +
+                      std::to_string(kMaxPlaces) + " states and " +
+                      std::to_string(4 * kMaxPlaces) +
+                      " edges of the automaton that reads it"};
+  }
+  size_t add() {
+    if (stepsFrom.size() == kMaxPlaces) {
+      tooLong();
+    }
+    for (auto* byState : {&stepsFrom, &stepsInto, &skipsFrom, &skipsInto}) {
+      byState->emplace_back();
+    }
+    return stepsFrom.size() - 1;
+  }
+  void skip(size_t from, size_t to) {
+    skipsFrom[from].push_back(to);
+    skipsInto[to].push_back(from);
+  }
+  size_t step(size_t from, size_t to, std::vector<Ask> asks) {
+    if (steps.size() == 4 * kMaxPlaces) {
+      tooLong();
+    }
+    stepsFrom[from].push_back(steps.size());
+    stepsInto[to].push_back(steps.size());
+    steps.push_back({from, to, std::move(asks)});
+    return to;
+  }
+  // The states, with every state that they reach without a step, or with
+  // `back` every state that reaches them so. In ascending order.
+  std::vector<size_t> closure(std::vector<size_t> states, bool back = false) const {
+    const auto& links = back ? skipsInto : skipsFrom;
+    std::set<size_t> seen(states.begin(), states.end());
+    while (!states.empty()) {
+      const size_t state = states.back();
+      states.pop_back();
+      for (const size_t other : links[state]) {
+        if (seen.insert(other).second) {
+          states.push_back(other);
+        }
+      }
+    }
+    return {seen.begin(), seen.end()};
+  }
+};
+
+// Adds the matches of the sequence to the automaton, from the state `from`
+// on, and returns the state where they end. Every step of them must also
+// satisfy `held`, the left sides of the enclosing `throughout`. Each operator
+// is what the standard defines it to be on the words that match, as in
+// `unroll`. With `first` above 1 the sequence is a concatenation, read from
+// the step that ended its elements before `first`.
+size_t PropertyCompiler::follow(Automaton& automaton,
+                                const PropertyTerm& sequence,
+                                size_t from,
+                                const std::vector<const PropertyTerm*>& held,
+                                size_t first) const {
+  // One step from `at`, to a new state: with the value of `asked`, or with
+  // the other one when `negated`, or any step when nothing is asked.
+  const auto step = [&](size_t at, const PropertyTerm* asked, bool negated) {
+    std::vector<Automaton::Ask> asks;
+    if (asked != nullptr) {
+      asks.emplace_back(asked, negated);
+    }
+    for (const auto* condition : held) {
+      asks.emplace_back(condition, false);
+    }
+    return automaton.step(at, automaton.add(), std::move(asks));
+  };
+  // operand[*low:high] from `at`, where `once` adds one match of the operand.
+  const auto repeat = [&](size_t at, const Range& range, const auto& once) {
+    if (range.low > kMaxDelay || (!range.unbounded && range.high > kMaxDelay)) {
+      throw Unsupported{"a delay or a repetition count above " +
+                        std::to_string(kMaxDelay) + " is not supported"};
+    }
+    for (size_t count = 0; count < range.low; ++count) {
+      at = once(at);
+    }
+    const size_t end = automaton.add();
+    automaton.skip(at, end);
+    if (range.unbounded) {
+      automaton.skip(once(end), end);
+      return end;
+    }
+    for (size_t count = range.low; count < range.high; ++count) {
+      at = once(at);
+      automaton.skip(at, end);
+    }
+    return end;
+  };
+  const auto freeStep = [&](size_t at) { return step(at, nullptr, false); };
+
+  if (isBoolean(sequence)) {
+    return step(from, &sequence, false);
+  }
+  const auto& op = sequence.op();
+  const auto& items = sequence.items;
+  if ((op == "weak" || op == "strong") && items.size() == 2) {
+    return follow(automaton, items[1], from, held);
+  }
+  if (op == "concat") {
+    // A `##0` joins steps of this concatenation only.
+    const size_t firstStep = automaton.steps.size();
+    size_t end = first == 1 ? from : freeStep(from);
+    for (size_t i = first; i < items.size(); ++i) {
+      const auto& element = items[i];
+      if (element.isAtom || element.items.size() != 3) {
+        malformed("concat element");
+      }
+      const auto range = parseRange(element.items[0], element.items[1]);
+      if (!range) {
+        malformed("concat delay");
+      }
+      if (i == 1) {
+        // In front of the first element `##d` is d free steps.
+        end = follow(automaton, element.items[2], repeat(end, *range, freeStep),
+                     held);
+        continue;
+      }
+      const size_t operandStep = automaton.steps.size();
+      const size_t begin = automaton.add();
+      const size_t ended = follow(automaton, element.items[2], begin, held);
+      if (range->unbounded || range->high != 0) {
+        // `##d` leaves d - 1 free steps between the two.
+        const Range gap{range->low == 0 ? 0 : range->low - 1,
+                        range->unbounded ? 0 : range->high - 1,
+                        range->unbounded};
+        automaton.skip(repeat(end, gap, freeStep), begin);
+      }
+      if (range->low == 0) {
+        // `##0`: the last step of a match of what is before is the first
+        // step of a match of the element. An empty match has no such step.
+        std::vector<Automaton::Step> joined;
+        for (const size_t last : automaton.closure({end}, true)) {
+          for (const size_t before : automaton.stepsInto[last]) {
+            if (before < firstStep || before >= operandStep) {
+              continue;
+            }
+            for (const size_t start : automaton.closure({begin})) {
+              for (const size_t after : automaton.stepsFrom[start]) {
+                Automaton::Step both = automaton.steps[before];
+                both.to = automaton.steps[after].to;
+                both.asks.insert(both.asks.end(),
+                                 automaton.steps[after].asks.begin(),
+                                 automaton.steps[after].asks.end());
+                joined.push_back(std::move(both));
+              }
+            }
+          }
+        }
+        for (auto& both : joined) {
+          automaton.step(both.from, both.to, std::move(both.asks));
+        }
+      }
+      end = ended;
+    }
+    return end;
+  }
+  if (op == "repeat") {
+    if (items.size() != 5 || !items[1].isAtom) {
+      malformed("repeat");
+    }
+    const auto range = parseRange(items[2], items[3]);
+    if (!range) {
+      malformed("repeat range");
+    }
+    const auto& kind = items[1].atom;
+    const auto& operand = items[4];
+    if (kind == "consecutive") {
+      return repeat(from, *range, [&](size_t at) {
+        return follow(automaton, operand, at, held);
+      });
+    }
+    if ((kind != "goto" && kind != "nonconsecutive") || !isBoolean(operand)) {
+      malformed("repeat kind");
+    }
+    // b[->n] is (!b[*0:$] ##1 b)[*n], and b[=n] is b[->n] ##1 !b[*0:$].
+    const auto waits = [&](size_t at) {
+      const size_t waiting = automaton.add();
+      automaton.skip(at, waiting);
+      automaton.skip(step(waiting, &operand, true), waiting);
+      return waiting;
+    };
+    const size_t end = repeat(from, *range, [&](size_t at) {
+      return step(waits(at), &operand, false);
+    });
+    return kind == "goto" ? end : waits(end);
+  }
+  if (op == "or" && items.size() == 3) {
+    const size_t end = automaton.add();
+    automaton.skip(follow(automaton, items[1], from, held), end);
+    automaton.skip(follow(automaton, items[2], from, held), end);
+    return end;
+  }
+  if (op == "throughout") {
+    if (items.size() != 3 || !isBoolean(items[1])) {
+      malformed(op);
+    }
+    std::vector<const PropertyTerm*> inner = held;
+    inner.push_back(&items[1]);
+    return follow(automaton, items[2], from, inner);
+  }
+  if (isSequence(sequence)) {
+    throw Unsupported{"`" + op + "` in " + kOpenConsequent + "is not supported"};
+  }
+  throw Unsupported{"`" + (op.empty() ? std::string("?") : op) +
+                    "` is not supported in a consequent yet"};
+}
+
+// 1 in the first step that leaves no match to an attempt of the sequence,
+// begun in a step where `start` was 1. Null when the sequence has no match at
+// all. For a sequence whose matches have no upper bound on their length;
+// `first` is as for unrollConcat.
+//
+// A sequence is a regular expression over the Booleans of its steps, so an
+// automaton reads it, one step of the trace per edge (McNaughton and Yamada,
+// 1960; Thompson, 1968). The subset construction of Rabin and Scott (1959)
+// makes it deterministic: an attempt is then at one place, the set of states
+// that its matches can be in. It fails in the first step that leaves that set
+// empty, and the first step that ends a match settles it: the failure
+// automaton of Boule and Zilic, "Efficient Automata-Based Assertion-Checker
+// Synthesis of SEREs for Hardware Emulation" (ASP-DAC 2007). A state that no
+// match can be completed from is left out, whatever the values to come: a
+// weak sequence is not violated by what has not come yet. Each set is one
+// monitor bit, shared by the attempts that are at it, which have the same
+// future. The sets are made as they are reached; none is merged or reduced.
+BoolExpr* PropertyCompiler::failUnbounded(const PropertyTerm& sequence,
+                                          size_t first,
+                                          BoolExpr* start) {
+  Automaton automaton;
+  const size_t in = automaton.add();
+  const size_t out = follow(automaton, sequence, in, {}, first);
+  const auto& steps = automaton.steps;
+
+  // useful: a match can be completed from the state.
+  std::vector<bool> useful(automaton.stepsFrom.size(), false);
+  std::vector<size_t> pending{out};
+  useful[out] = true;
+  while (!pending.empty()) {
+    const size_t state = pending.back();
+    pending.pop_back();
+    std::vector<size_t> before = automaton.skipsInto[state];
+    for (const size_t index : automaton.stepsInto[state]) {
+      before.push_back(steps[index].from);
+    }
+    for (const size_t other : before) {
+      if (!useful[other]) {
+        useful[other] = true;
+        pending.push_back(other);
+      }
+    }
+  }
+  // The states with what they reach without a step, the useful ones only.
+  const auto reach = [&](std::vector<size_t> states) {
+    states = automaton.closure(std::move(states));
+    states.erase(std::remove_if(states.begin(), states.end(),
+                                [&](size_t state) { return !useful[state]; }),
+                 states.end());
+    return states;
+  };
+  // The leaves a Boolean reads.
+  const auto addLeaves = [&](const auto& self, const PropertyTerm& term,
+                             std::set<size_t>& into) -> void {
+    if (term.op() == "leaf") {
+      leaf(term);
+      into.insert(*parseCount(term.items[1]));
+      return;
+    }
+    for (const auto& item : term.items) {
+      self(self, item, into);
+    }
+  };
+
+  // Where a step leads from a set: to another set, to a failure when no
+  // state is left, or to a match, which ends the attempt.
+  constexpr size_t kFailed = kNoBound;
+  constexpr size_t kMatched = kNoBound - 1;
+  std::vector<std::vector<size_t>> sets{reach({in})};
+  if (sets[0].empty()) {
+    return nullptr;
+  }
+  std::map<std::vector<size_t>, size_t> setIndex{{sets[0], 0}};
+  std::vector<std::map<size_t, BoolExpr*>> moves;
+  for (size_t index = 0; index < sets.size(); ++index) {
+    std::vector<size_t> leaving;
+    std::set<size_t> deciding;
+    for (const size_t state : sets[index]) {
+      for (const size_t taken : automaton.stepsFrom[state]) {
+        if (!useful[steps[taken].to]) {
+          continue;
+        }
+        leaving.push_back(taken);
+        for (const auto& [asked, negated] : steps[taken].asks) {
+          addLeaves(addLeaves, *asked, deciding);
+        }
+      }
+    }
+    if (deciding.size() > kMaxDeciding) {
+      throw Unsupported{kOpenConsequent +
+                        std::string("is supported when at most ") +
+                        std::to_string(kMaxDeciding) +
+                        " conditions decide one of its steps"};
+    }
+    const std::vector<size_t> leafIndex(deciding.begin(), deciding.end());
+    std::map<size_t, BoolExpr*> when;
+    for (size_t letter = 0; letter < (size_t{1} << leafIndex.size()); ++letter) {
+      // The step where the deciding leaves have the values of `letter`.
+      BoolExpr* inStep = constTrue();
+      std::vector<BoolExpr*> values(leaves_.size(), constFalse());
+      for (size_t i = 0; i < leafIndex.size(); ++i) {
+        const bool value = (letter >> i) & 1;
+        BoolExpr* signal = leaves_[leafIndex[i]];
+        inStep = andExpr(inStep, value ? signal : notExpr(signal));
+        values[leafIndex[i]] = value ? constTrue() : constFalse();
+      }
+      if (inStep == constFalse()) {
+        continue;
+      }
+      // With constants for leaves, a Boolean folds to its value in the step.
+      std::vector<size_t> next;
+      leaves_.swap(values);
+      for (const size_t taken : leaving) {
+        const auto& asks = steps[taken].asks;
+        if (std::all_of(asks.begin(), asks.end(), [&](const auto& ask) {
+              return (boolean(*ask.first) == constTrue()) != ask.second;
+            })) {
+          next.push_back(steps[taken].to);
+        }
+      }
+      leaves_.swap(values);
+      next = reach(std::move(next));
+      size_t target = kFailed;
+      if (std::binary_search(next.begin(), next.end(), out)) {
+        target = kMatched;
+      } else if (!next.empty()) {
+        const auto [entry, added] = setIndex.try_emplace(next, sets.size());
+        if (added) {
+          if (sets.size() == kMaxSets) {
+            throw Unsupported{kOpenConsequent +
+                              std::string("is supported when at most ") +
+                              std::to_string(kMaxSets) +
+                              " monitor bits follow it"};
+          }
+          sets.push_back(next);
+        }
+        target = entry->second;
+      }
+      const auto [entry, added] = when.try_emplace(target, inStep);
+      if (!added) {
+        entry->second = orExpr(entry->second, inStep);
+      }
+    }
+    moves.push_back(std::move(when));
+  }
+
+  // at[i]: an attempt is at set i in this step. The attempt that begins is
+  // at the first set; the others are where the step before led them.
+  std::vector<bool> entered(sets.size(), false);
+  for (const auto& when : moves) {
+    for (const auto& [target, condition] : when) {
+      if (target < sets.size()) {
+        entered[target] = true;
+      }
+    }
+  }
+  std::vector<size_t> vars(sets.size(), 0);
+  std::vector<BoolExpr*> at(sets.size(), constFalse());
+  for (size_t index = 0; index < sets.size(); ++index) {
+    if (entered[index]) {
+      vars[index] = allocateVar_();
+      at[index] = state(vars[index]);
+    }
+  }
+  at[0] = orExpr(start, at[0]);
+  std::vector<BoolExpr*> next(sets.size(), constFalse());
+  BoolExpr* fail = constFalse();
+  for (size_t index = 0; index < sets.size(); ++index) {
+    for (const auto& [target, condition] : moves[index]) {
+      BoolExpr* taken = andExpr(at[index], condition);
+      if (target == kFailed) {
+        fail = orExpr(fail, taken);
+      } else if (target != kMatched) {
+        next[target] = orExpr(next[target], taken);
+      }
+    }
+  }
+  for (size_t index = 0; index < sets.size(); ++index) {
+    if (entered[index]) {
+      monitor_.push_back({vars[index], next[index]});
+    }
+  }
+  return fail;
+}
+
 // 1 in a step where an attempt of `sequence`, begun in a step where `start`
 // was 1, matches. Attempts begun in different steps share the monitor bits:
 // only the existence of a match matters to the caller.
@@ -1114,13 +1538,19 @@ BoolExpr* PropertyCompiler::failSequence(const PropertyTerm& sequence,
     }
     return std::nullopt;
   };
-  // The length table of the sequence: of the whole of it, or of the elements
-  // of a concatenation from `first` on.
-  const auto choices = [&](size_t first) {
+  // The first step that leaves no match to an attempt that `token` marks: a
+  // match of the whole sequence, or of the elements of a concatenation from
+  // `first` on. By the length of the matches, or through an automaton when
+  // that length has no upper bound. Null when there is no match at all.
+  const auto choices = [&](size_t first, BoolExpr* token) -> BoolExpr* {
+    if (!strong && !rejecting_ && !longestMatch(sequence, first)) {
+      return failUnbounded(sequence, first, token);
+    }
     const size_t limit = unrolledLength(
         sequence, first, "a consequent with a choice of matches");
-    return first > 1 ? unrollConcat(sequence, first, limit)
-                     : unroll(sequence, limit);
+    const LengthTable table = first > 1 ? unrollConcat(sequence, first, limit)
+                                        : unroll(sequence, limit);
+    return table.empty() ? nullptr : failBounded(table, token);
   };
 
   if (op == "repeat") {
@@ -1128,11 +1558,12 @@ BoolExpr* PropertyCompiler::failSequence(const PropertyTerm& sequence,
       requireSteps(steps->first, steps->second);
       return fail;
     }
-    return failBounded(choices(1), start);
   }
   if (op != "concat") {
     if (isSequence(sequence)) {
-      return failBounded(choices(1), start);
+      // With no match at all, the attempt fails where it begins.
+      BoolExpr* failed = choices(1, start);
+      return failed != nullptr ? failed : start;
     }
     throw Unsupported{"`" + (op.empty() ? std::string("?") : op) +
                       "` is not supported in a consequent yet"};
@@ -1156,8 +1587,8 @@ BoolExpr* PropertyCompiler::failSequence(const PropertyTerm& sequence,
     if (range->exact() || !last || !steps || steps->second != 1) {
       // From here on the attempt has alternatives. With no match among them
       // the sequence has none, and the attempt fails where it begins.
-      const LengthTable rest = choices(i);
-      return rest.empty() ? start : orExpr(fail, failBounded(rest, current));
+      BoolExpr* rest = choices(i, current);
+      return rest != nullptr ? orExpr(fail, rest) : start;
     }
     BoolExpr* value = steps->first;
     if (range->unbounded) {

@@ -9,7 +9,9 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <map>
+#include <optional>
 #include <random>
 #include <regex>
 #include <set>
@@ -162,6 +164,61 @@ std::string firstStepsWithoutAnyMatch(
   return result;
 }
 
+// A step of a match as a waveform: 1 where every leaf that the step names
+// holds, or does not hold when the letter is a capital. `-` names no leaf.
+std::string stepWave(const std::vector<std::string>& waves, const std::string& leaves) {
+  std::string result(waves[0].size(), '1');
+  for (const char name : leaves) {
+    if (name == '-') {
+      continue;
+    }
+    const bool negated = name < 'a';
+    const auto& values = waves[static_cast<size_t>((negated ? name + 32 : name) - 'a')];
+    for (size_t i = 0; i < result.size(); ++i) {
+      if ((values[i] == '1') == negated) {
+        result[i] = '0';
+      }
+    }
+  }
+  return result;
+}
+
+// One part of a sequence whose matches have no upper bound on their length:
+// the steps of one round, each as the leaves it needs, taken `low` times, or
+// `low` times or more when the part is open.
+struct Rounds {
+  std::vector<std::string> steps;
+  size_t low = 1;
+  bool open = false;
+};
+
+// The matches of the parts in a row that are `limit` steps long at most.
+std::vector<std::vector<std::string>> matchesOf(const std::vector<Rounds>& parts,
+                                                size_t limit) {
+  std::vector<std::vector<std::string>> result;
+  std::vector<std::string> match;
+  const std::function<void(size_t)> extend = [&](size_t index) {
+    if (index == parts.size()) {
+      result.push_back(match);
+      return;
+    }
+    const auto& part = parts[index];
+    const size_t before = match.size();
+    for (size_t round = 0; match.size() <= limit; ++round) {
+      if (round >= part.low) {
+        extend(index + 1);
+        if (!part.open) {
+          break;
+        }
+      }
+      match.insert(match.end(), part.steps.begin(), part.steps.end());
+    }
+    match.resize(before);
+  };
+  extend(0);
+  return result;
+}
+
 // Expects the two terms to be violated in the same steps, on pseudo-random
 // waves of four leaves. A fifth leaf is 1 in every step.
 void expectSameViolations(const std::string& form, const std::string& expansion) {
@@ -186,6 +243,7 @@ struct Outcome {
   std::string detail;
   std::string waveform;
   std::string testbench;
+  std::optional<bool> vacuous;
 };
 
 // A waveform file: the declared signals, with their scopes, and their value
@@ -563,7 +621,7 @@ module child(input logic clk_i, input logic rst_ni, input logic a, output logic 
   end
   // Shell used by a common open-source assertion macro.
   QFollowsA_A: assert property (@(posedge clk_i) disable iff ((!rst_ni) !== '0) (a |=> q));
-  // Sampled on the falling edge: not supported yet.
+  // Sampled on the falling edge.
   Neg_A: assert property (@(negedge clk_i) disable iff (!rst_ni) (q || !q));
 endmodule
 
@@ -574,7 +632,7 @@ module top(input logic clk_i, input logic rst_ni, input logic x, input logic y,
   logic both;
   always_comb begin
     both = qx & qy;
-    Imm_A: assert (both == (qx && qy));   // immediate assertion: the frontend ignores it
+    Imm_A: assert (both == (qx && qy));   // immediate assertion of a block without a clock
   end
   Both_A: assert property (@(posedge clk_i) disable iff (!rst_ni) (x && y) |=> both);
   // No label: named after its kind and line.
@@ -1168,9 +1226,24 @@ module top(input logic clk, input logic rst, input logic go, input logic far,
   c_never:       cover property ((launch ##[1:$] !run) intersect (1'b1[*4]));                       // unreachable
   c_again:       cover property (first_match(launch ##[1:5] !run) ##1 run);                         // covered: a go in the step after a run
 
-  // Every alternative of an attempt is followed by the length of its match:
-  // that needs an upper bound on the length, and a short one.
-  u_open:        assert property (launch |-> ##[1:$] run ##1 !run);
+  // A right side whose matches have no upper bound on their length: an
+  // attempt is followed through the places that its matches can be at.
+  o_wait:        assert property (launch |-> ##[1:$] run ##1 !run);                                 // true: an attempt can always still match
+  o_goto:        assert property (launch |=> (t == last)[->1] ##1 !run);                            // true
+  o_goto_bad:    assert property (launch |=> (t == 3'd3)[->1] ##1 !run);                            // false: a run of four steps
+  o_star:        assert property (launch |=> run[*1:$] ##1 !run);                                   // true
+  o_star_bad:    assert property (launch |=> run[*1:$] ##1 (!run && last == 3'd3));                 // false: a run of four steps
+  o_through:     assert property (launch |=> run throughout (t == last)[->1]);                      // true
+  o_through_bad: assert property (launch |=> (t < 3'd4) throughout (t == last)[->1]);               // false: a run of four steps
+  o_count:       assert property (launch |=> run[=3:4] ##1 !run);                                   // true
+  o_count_bad:   assert property (launch |=> run[=3] ##1 !run);                                     // false: a fourth run step
+  o_accept:      assert property (launch |=> accept_on (t == 3'd4) ((t == 3'd3)[->1] ##1 !run));    // true: accepted in the step of the failure
+
+  // The strong form of such a right side is not followed, and the operators
+  // that are followed by the length of a match need an upper bound on that
+  // length, and a short one.
+  u_strong_open: assert property (launch |-> strong(##[1:$] run ##1 !run));
+  u_inter_open:  assert property (launch |=> ((t == last)[->1] intersect run[*1:$]) ##1 !run);
   u_first_open:  assert property (first_match(launch ##[1:$] !run) |-> last == 3'd3);
   u_and_open:    assert property ((launch ##[1:$] run) and (launch ##1 run) |-> run);
   u_long:        assert property (launch |-> ##[1:100] run ##[1:100] !run);
@@ -1238,7 +1311,7 @@ const char* kStateless = R"sv(
 module top(input logic clk, input logic a, output logic y);
   assign y = !a;
   k_rise: assert property (@(posedge clk) y != a);   // true
-  k_fall: assert property (@(negedge clk) y != a);   // falling edge
+  k_fall: assert property (@(negedge clk) y != a);   // true on the falling edge too
   k_none: assert property (y != a);                  // clock missing
 endmodule
 )sv";
@@ -1249,6 +1322,425 @@ module top(input logic clk, input logic tick, input logic d,
   always_ff @(posedge clk) q <= d;
   always_ff @(posedge tick) r <= d;
   d_one: assert property (@(posedge clk) q || !q);
+  always_comb begin
+    d_none: assert (q || !q);
+  end
+endmodule
+)sv";
+
+const char* kFallingEdge = R"sv(
+// q takes d on the rising edge; n takes q on the falling edge that follows.
+module top(input logic clk, input logic rst, input logic d, output logic q, output logic n);
+  always_ff @(posedge clk) if (rst) q <= 1'b0; else q <= d;
+  always_ff @(negedge clk) if (rst) n <= 1'b0; else n <= q;
+  default disable iff (rst);
+  r_follow:     assert property (@(posedge clk) !(n ^ q));          // true: on the rising edge n has caught up
+  // On the falling edge q already shows the d of its clock period, and n
+  // still shows the q of the period before.
+  f_now:        assert property (@(negedge clk) !(q ^ d));          // true
+  f_past:       assert property (@(negedge clk) n == $past(q));     // true
+  f_seq:        assert property (@(negedge clk) d |=> n);           // true
+  f_cover:      cover property (@(negedge clk) q && !n);            // covered
+  f_follow_bad: assert property (@(negedge clk) !(n ^ q));          // false: n is one edge late
+  f_live:       assert property (@(negedge clk) s_eventually q);    // liveness on this edge
+endmodule
+)sv";
+
+const char* kAllFalling = R"sv(
+// Every register is on the falling edge.
+module top(input logic clk, input logic rst, input logic d, output logic q, output logic p);
+  always_ff @(negedge clk) begin
+    if (rst) begin
+      q <= 1'b0;
+      p <= 1'b0;
+    end else begin
+      q <= d;
+      p <= q;
+    end
+    if (!rst) begin
+      n_block: assert (!(p && !p));                       // true: an immediate assertion on that edge
+    end
+  end
+  default disable iff (rst);
+  n_step:     assert property (@(negedge clk) d |=> q);   // true
+  n_step_bad: assert property (@(negedge clk) d |=> p);   // false: p is one step later
+  n_rise:     assert property (@(posedge clk) q || !q);   // true
+  always_comb begin
+    n_comb: assert (!(q && !q));                          // true: the state is on one edge
+  end
+endmodule
+)sv";
+
+const char* kLatchBesideARegister = R"sv(
+module top(input logic clk, input logic en, input logic d, output logic q, output logic l);
+  always_ff @(posedge clk) q <= d;
+  always_latch if (en) l <= d;
+  l_fall: assert property (@(negedge clk) q || !q);
+  always_comb begin
+    l_none: assert (q || !q);
+  end
+endmodule
+)sv";
+
+const char* kLatchAlone = R"sv(
+// No clocked state, and a clock that no state names: every step is a tick of it.
+module top(input logic tick, input logic en, input logic g, input logic d, output logic l);
+  always_latch if (en & g) l <= d;
+  o_rise: assert property (@(posedge tick) l || !l);
+  o_fall: assert property (@(negedge tick) l || !l);
+endmodule
+)sv";
+
+const char* kVacuity = R"sv(
+// A go starts a run of four steps: t counts 1 to 4.
+module top(input logic clk, input logic rst, input logic go, input logic far,
+           output logic run, output logic [2:0] t);
+  always_ff @(posedge clk) begin
+    if (rst) begin
+      run <= 1'b0;
+      t <= 3'd0;
+    end else if (!run && go) begin
+      run <= 1'b1;
+      t <= 3'd1;
+    end else if (run && t == 3'd4) begin
+      run <= 1'b0;
+      t <= 3'd0;
+    end else if (run) begin
+      t <= t + 3'd1;
+    end
+  end
+  wire launch = !run && go;
+  default clocking cb @(posedge clk); endclocking
+  default disable iff (rst);
+  v_live:      assert property (launch |=> run);                      // the left side matches
+  v_never:     assert property ((t == 3'd7) |-> far);                 // it never does: t stops at 4
+  v_seq:       assert property (run[*6] |=> far);                     // nor does this sequence
+  v_const:     assert property (1'b0 |-> far);                        // nor a constant
+  v_bad:       assert property (launch |=> far);                      // false: no vacuity to tell
+  v_plain:     assert property (t <= 3'd4);                           // not an implication
+  m_near:      assume property (!far);
+  v_assumed:   assert property (far |-> t == 3'd6);                   // never, by the assumption
+  v_wait:      assert property ((t == 3'd6) |-> s_eventually far);    // never, with a liveness part
+  v_wait_live: assert property (launch |-> s_eventually !run);
+  v_gate:      assert property (@(posedge clk iff far) run |-> t != 3'd0);  // the clock never ticks
+  v_gate_live: assert property (@(posedge clk iff go) run |-> t != 3'd0);
+  m_never:     assume property ((t == 3'd7) |-> go);                  // an assumption is not reported
+endmodule
+)sv";
+
+const char* kDeepTrigger = R"sv(
+// t counts up to 6 after a go: the property is proved in one step of
+// induction, and its left side needs six steps to match.
+module top(input logic clk, input logic rst, input logic go, output logic [2:0] t);
+  always_ff @(posedge clk) begin
+    if (rst) t <= 3'd0;
+    else if (t == 3'd6) t <= 3'd0;
+    else if (go || t != 3'd0) t <= t + 3'd1;
+  end
+  d_deep: assert property (@(posedge clk) disable iff (rst) t == 3'd6 |=> t == 3'd0);
+endmodule
+)sv";
+
+const char* kImmediate = R"sv(
+`define TWICE(x) assert (x); assert (x);
+`define HOLDS(x) assert (x);
+module low(input logic [1:0] v);
+  always_comb begin
+    lo_ok: assert (v <= 2'd3);
+  end
+endmodule
+// A go starts a run of four steps: t counts 1 to 4.
+module top #(parameter int N = 2)
+           (input logic clk, input logic rst, input logic arst_n, input logic go,
+            input logic far, input logic [3:0] a,
+            output logic run, output logic [2:0] t, output logic [3:0] held);
+  always_ff @(posedge clk) begin
+    if (rst) begin
+      run <= 1'b0;
+      t <= 3'd0;
+    end else if (!run && go) begin
+      run <= 1'b1;
+      t <= 3'd1;
+    end else if (run && t == 3'd4) begin
+      run <= 1'b0;
+      t <= 3'd0;
+    end else if (run) begin
+      t <= t + 3'd1;
+    end
+    // In a clocked block: checked at each clock edge that reaches it, on the
+    // values the edge samples.
+    if (!rst) begin
+      i_ff:      assert (t <= 3'd4);                  // true
+      i_ff_bad:  assert (t <= 3'd2);                  // false
+      if (far) i_ff_assume: assume (!go);
+      if (run) i_ff_cover: cover (t == 3'd4);         // covered
+    end
+  end
+  // The clock of a block with an asynchronous reset is the edge that the
+  // block does not read.
+  always_ff @(posedge clk or negedge arst_n) begin
+    if (!arst_n) held <= 4'd0;
+    else begin
+      held <= a;
+      i_async:     assert (arst_n);                   // true: reached out of reset only
+      i_async_bad: assert (held == a);                // false: held is one step late
+    end
+  end
+  // A name written with its path is the same signal.
+  logic [3:0] kept;
+  always_ff @(posedge clk or negedge arst_n) begin
+    if (!top.arst_n) kept <= 4'd0;
+    else kept <= a;
+    i_path: assert (kept <= 4'd15);                   // true
+  end
+  // In a block without a clock: checked in every step.
+  logic [2:0] left;
+  always_comb begin
+    left = 3'd4 - t;
+    i_comb:       assert (left <= 3'd4);              // true
+    i_comb_bad:   assert (left != 3'd1);              // false: t reaches 3
+    if (run) begin
+      i_then:     assert (t != 3'd0);                 // true
+    end else begin
+      i_else_bad: assert (t == 3'd0 && !go);          // false: go is free
+    end
+    case (t)
+      3'd0:       i_item:     assert (!run);          // true
+      3'd1, 3'd2: i_item_bad: assert (!run);          // false
+      3'd7:       i_dead:     assert (far);           // true, and never reached
+      default:    i_default:  assert (run);           // true
+    endcase
+    i_hit:      cover (t == 3'd4);                    // covered
+    i_miss:     cover (t == 3'd6);                    // unreachable
+    i_deferred: assert #0 (t != 3'd5);                // true
+    i_final:    assert final (t != 3'd6);             // true
+    // Two assertions from one macro, and one macro used twice.
+    `TWICE(t != 3'd7)
+    `HOLDS(t <= 3'd4)
+    if (run) begin
+      `HOLDS(t == 3'd1)
+    end
+  end
+  always @* begin
+    i_star: assert (left + t == 3'd4);                // true
+  end
+  i_module: assert #0 (left <= 3'd4);                 // true: a deferred assertion of the module
+  // The same label in two blocks, no label, a generate loop, a lower module.
+  always_comb begin : first
+    twin: assert (t <= 3'd4);
+  end
+  always_comb begin : second
+    twin: assert (left <= 3'd4);
+  end
+  always_comb assert (t != 3'd6);
+  for (genvar g = 0; g < N; g++) begin : gen
+    always_comb begin
+      i_gen: assert (!t[g] || run);
+    end
+  end
+  low u_low(.v(t[1:0]));
+  // The assumption of the clocked block holds for every property: after a
+  // go with far no run starts.
+  c_far: assert property (@(posedge clk) disable iff (rst) far && !run |=> !run);
+  // An initial block is not a check of the design.
+  initial begin
+    i_initial: assert (N > 0);
+  end
+endmodule
+)sv";
+
+const char* kImmediateEdges = R"sv(
+module top(input logic clk, input logic rst, input logic [3:0] a, input logic en,
+           output logic [3:0] q, output logic [3:0] f, output logic [3:0] g);
+  always_ff @(posedge clk) begin
+    if (rst) q <= 4'd0;
+    else if (en) q <= a;
+  end
+  // A block on the falling edge sees q as the rising edge of the same clock
+  // period left it.
+  always_ff @(negedge clk) begin
+    if (rst) f <= 4'd0;
+    else f <= q;
+    if (!rst) begin
+      e_fall:     assert (!en || q == a);   // true
+      e_fall_bad: assert (f == q);          // false: f is one edge late
+    end
+  end
+  // The condition of an event control is one more condition to reach it.
+  always_ff @(posedge clk iff en) begin
+    g <= a;
+    e_iff:     assert (en);                 // true
+    e_iff_bad: assert (a != 4'd9);          // false
+  end
+  // With state on both clock edges, a step does not show every value that a
+  // block without a clock sees.
+  always_comb begin
+    e_none: assert (q <= 4'd15);
+  end
+endmodule
+)sv";
+
+const char* kImmediateCase = R"sv(
+module top(input logic clk, input logic rst, input logic [3:0] a, input logic en,
+           output logic [3:0] q);
+  always_ff @(posedge clk) begin
+    if (rst) q <= 4'd0;
+    else if (en) q <= a;
+  end
+  logic [1:0] s;
+  assign s = a[1:0];
+  logic signed [2:0] sg;
+  assign sg = a[2:0];
+  always_comb begin
+    // The selector is as wide as the widest item: s + 1 is 4 when s is 3.
+    case (s + 2'd1)
+      3'd4:    w_wide: assert (s == 2'd3);
+      3'd0:    w_dead: assert (1'b0);
+      default: w_rest: assert (s != 2'd3);
+    endcase
+    // The first item that matches is taken; an item may repeat a value.
+    case (a)
+      4'd1, 4'd2: w_first:   assert (a == 4'd1 || a == 4'd2);
+      4'd2, 4'd3: w_second:  assert (a == 4'd3);
+      default:    w_default: assert (a == 4'd0 || a > 4'd3);
+    endcase
+    // A default written first is still the last choice.
+    case (a[1:0])
+      default: w_default_first: assert (a[1:0] != 2'd1);
+      2'd1:    w_one:           assert (a[0]);
+    endcase
+    // Signed items are compared as signed values.
+    case (sg)
+      -3'sd1:  w_minus:  assert (a[2:0] == 3'b111);
+      default: w_signed: assert (a[2:0] != 3'b111);
+    endcase
+    // A selector that is a constant, and items that are signals.
+    case (1'b1)
+      a[3]:    w_hot3: assert (a >= 4'd8);
+      a[2]:    w_hot2: assert (a >= 4'd4 && a < 4'd8);
+      default: w_cold: assert (a < 4'd4);
+    endcase
+    // Conditions inside conditions.
+    if (en) begin
+      if (a[0]) begin
+        case (a[3:1])
+          3'd7: w_nested: assert (a == 4'd15 && en);
+          default: ;
+        endcase
+      end else w_nested_else: assert (!a[0] && en);
+    end else if (a == 4'd5) w_else_if: assert (!en && a[2]);
+    else w_else_else: assert (!en && a != 4'd5);
+  end
+endmodule
+)sv";
+
+const char* kImmediateRefused = R"sv(
+module leaf(input logic clk, input logic d, output logic held);
+  always_ff @(posedge clk) held <= d;
+endmodule
+module top(input logic clk, input logic rst, input logic [3:0] a, input logic en,
+           output logic [3:0] q, output logic [3:0] w, output logic [3:0] n,
+           output logic below);
+  always_ff @(posedge clk) begin
+    if (rst) q <= 4'd0;
+    else if (en) q <= a;
+  end
+  function automatic logic odd(input logic [3:0] x); return ^x; endfunction
+  function automatic logic [3:0] next(input logic [3:0] x); return x + 4'd1; endfunction
+
+  // A variable that the block assigns has a value of its own where the
+  // assertion reads it.
+  logic [3:0] tmp;
+  always_ff @(posedge clk) begin
+    tmp = next(a);
+    x_blocking: assert (tmp != a);
+  end
+  logic [3:0] up;
+  always_ff @(posedge clk) begin
+    up = a;
+    up++;
+    x_increment: assert (up != a);
+  end
+  logic [3:0] far;
+  logic [3:0] kept;
+  always_ff @(posedge clk) begin
+    top.far = a;                                      // the same variable, named with its path
+    kept <= far;
+    x_path: assert (far == a);
+  end
+  always_comb begin
+    x_before: assert (w != 4'd15);
+    w = en ? a : q;
+    x_after:  assert (w == a || w == q);              // true: read after its assignment
+  end
+  always @* begin
+    n <= a;
+    x_nonblocking: assert (n == a);
+  end
+  // Statements around the assertion that are not `if`, `case` or `begin`.
+  logic [3:0] m;
+  always_comb begin
+    m = a & q;
+    for (int i = 0; i < 4; i++) begin
+      x_loop: assert (!(m[i] && !a[i]));
+    end
+    casez (a)
+      4'b1???: x_casez: assert (a[3]);
+      default: ;
+    endcase
+    x_outer: assert (m <= a) else begin               // true
+      x_action: assert (1'b0);
+    end
+    if (a matches 4'd3) x_pattern: assert (a == 4'd3);
+  end
+  always @(posedge clk) begin
+    fork
+      x_fork: assert (a == a);
+    join
+  end
+  // What the assertion or a condition around it cannot read.
+  logic [3:0] i;
+  always_comb begin
+    i = a;
+    if (i++ == 4'd3) begin
+      x_side: assert (a == 4'd3);
+    end
+    x_call: assert (odd(a) == ^a);
+  end
+  always_ff @(posedge clk) begin
+    if (a inside {4'd1, 4'd2}) x_inside: assert (a < 4'd3);   // true
+    x_past: assert (q == $past(a) || 1'b1);
+  end
+  // Blocks without one clock edge to run on.
+  always @(a or q) begin
+    x_list: assert (a == a);
+  end
+  always @(clk) begin
+    x_level: assert (a == a);
+  end
+  always @(edge clk) begin
+    x_edge: assert (a == a);
+  end
+  always @(posedge clk or posedge en) begin
+    x_two: assert (a == a);
+  end
+  always begin
+    @(posedge clk);
+    x_bare: assert (a == a);
+  end
+  always #5 begin
+    x_delay: assert (a == a);
+  end
+  // What is not a packed signal of the module: the frontend leaves it out
+  // of what it keeps for the assertion, and goes on.
+  leaf child(.clk(clk), .d(a[0]), .held(below));
+  logic [3:0] store [1:0];
+  always_ff @(posedge clk) store[en] <= a;
+  always_comb begin
+    x_below: assert (child.held == below);
+    if (child.held) x_below_if: assert (below);
+    x_store: assert (store[en] == store[en]);
+  end
 endmodule
 )sv";
 
@@ -2050,29 +2542,12 @@ TEST_F(PropertyExpressionTests, ConsequentsWithAChoiceOfMatches) {
         value = ((seed >> 16) & 1u) != 0 ? '1' : '0';
       }
     }
-    // The wave of a step: every leaf that it names holds, or does not.
-    const auto wave = [&](const std::string& leaves) {
-      std::string result(waves[0].size(), '1');
-      for (const char name : leaves) {
-        if (name == '-') {
-          continue;
-        }
-        const bool negated = name < 'a';
-        const auto& values = waves[static_cast<size_t>((negated ? name + 32 : name) - 'a')];
-        for (size_t i = 0; i < result.size(); ++i) {
-          if ((values[i] == '1') == negated) {
-            result[i] = '0';
-          }
-        }
-      }
-      return result;
-    };
     for (const auto& form : forms) {
       std::vector<std::vector<std::string>> matches;
       for (const auto& match : form.matches) {
         matches.emplace_back();
         for (const auto& step : match) {
-          matches.back().push_back(wave(step));
+          matches.back().push_back(stepWave(waves, step));
         }
       }
       const std::string expected = firstStepsWithoutAnyMatch(waves[0], matches);
@@ -2115,19 +2590,204 @@ TEST_F(PropertyExpressionTests, ConsequentsWithAChoiceOfMatches) {
   EXPECT_EQ("000001", violations(gated, {"100000", "000010", "101011"}));
 }
 
+TEST_F(PropertyExpressionTests, ConsequentsWithoutAnUpperBound) {
+  const std::string a = "(leaf 0)";
+  const std::string b = "(leaf 1)";
+  const std::string c = "(leaf 2)";
+  const std::string d = "(leaf 3)";
+  const auto times = [](const std::string& kind, const std::string& x,
+                        const std::string& count) {
+    return "(repeat " + kind + " " + count + " " + x + ")";
+  };
+  const std::string firstB = times("goto", b, "1 1");
+  const std::string after = "(concat (0 0 " + firstB + ") (1 1 " + c + "))";
+  const std::string cd = "(concat (0 0 " + c + ") (1 1 " + d + "))";
+  // Any number of free steps, and of steps without b.
+  const Rounds any{{"-"}, 0, true};
+  const Rounds noB{{"B"}, 0, true};
+  struct Form {
+    std::string sequence;
+    // Each alternative, as its parts in a row.
+    std::vector<std::vector<Rounds>> alternatives;
+  };
+  const Form forms[] = {
+      // b[->1] ##1 c: c is due in the step after the first b.
+      {after, {{noB, {{"b"}}, {{"c"}}}}},
+      {"(concat (0 0 (weak " + firstB + ")) (1 1 " + c + "))", {{noB, {{"b"}}, {{"c"}}}}},
+      // b[->1] alone is never violated, and b[*1:$] is settled by its first step.
+      {firstB, {{noB, {{"b"}}}}},
+      {times("consecutive", b, "1 $"), {{{{"b"}, 1, true}}}},
+      // b[*1:$] ##1 c and b[*0:$] ##1 c
+      {"(concat (0 0 " + times("consecutive", b, "1 $") + ") (1 1 " + c + "))",
+       {{{{"b"}, 1, true}, {{"c"}}}}},
+      {"(concat (0 0 " + times("consecutive", b, "0 $") + ") (1 1 " + c + "))",
+       {{{{"b"}, 0, true}, {{"c"}}}}},
+      // b ##[1:$] c ##1 d: the wait is in the middle.
+      {"(concat (0 0 " + b + ") (1 $ " + c + ") (1 1 " + d + "))",
+       {{{{"b"}}, any, {{"c"}}, {{"d"}}}}},
+      // b ##[0:$] c ##1 d: c may come in the step of b.
+      {"(concat (0 0 " + b + ") (0 $ " + c + ") (1 1 " + d + "))",
+       {{{{"bc"}}, {{"d"}}}, {{{"b"}}, any, {{"c"}}, {{"d"}}}}},
+      // ##[0:$] b ##1 c and ##[2:$] b ##1 c: the wait is in front.
+      {"(concat (0 $ " + b + ") (1 1 " + c + "))", {{any, {{"b"}}, {{"c"}}}}},
+      {"(concat (2 $ " + b + ") (1 1 " + c + "))", {{{{"-"}, 2, true}, {{"b"}}, {{"c"}}}}},
+      // b[=2] ##1 c, b[=1:2] ##1 c, b[->1:2] ##1 c and b[->2:$] ##1 c
+      {"(concat (0 0 " + times("nonconsecutive", b, "2 2") + ") (1 1 " + c + "))",
+       {{noB, {{"b"}}, noB, {{"b"}}, noB, {{"c"}}}}},
+      {"(concat (0 0 " + times("nonconsecutive", b, "1 2") + ") (1 1 " + c + "))",
+       {{noB, {{"b"}}, noB, {{"c"}}}, {noB, {{"b"}}, noB, {{"b"}}, noB, {{"c"}}}}},
+      {"(concat (0 0 " + times("goto", b, "1 2") + ") (1 1 " + c + "))",
+       {{noB, {{"b"}}, {{"c"}}}, {noB, {{"b"}}, noB, {{"b"}}, {{"c"}}}}},
+      {"(concat (0 0 " + times("goto", b, "2 $") + ") (1 1 " + c + "))",
+       {{noB, {{"b"}}, any, {{"b"}}, {{"c"}}}}},
+      // (b ##1 c)[*1:$] ##1 d
+      {"(concat (0 0 " + times("consecutive", "(concat (0 0 " + b + ") (1 1 " + c + "))", "1 $") +
+           ") (1 1 " + d + "))",
+       {{{{"b", "c"}, 1, true}, {{"d"}}}}},
+      // (b[*0:1] ##0 c)[*1:$] ##1 d: an empty b[*0:1] leaves the ##0 no step
+      // to join, and the last step of the round before is not one either.
+      {"(concat (0 0 " +
+           times("consecutive",
+                 "(concat (0 0 " + times("consecutive", b, "0 1") + ") (0 0 " + c + "))", "1 $") +
+           ") (1 1 " + d + "))",
+       {{{{"bc"}, 1, true}, {{"d"}}}}},
+      // d throughout b[->1], and d throughout (b[*1:$] ##1 c)
+      {"(throughout " + d + " " + firstB + ")", {{{{"Bd"}, 0, true}, {{"bd"}}}}},
+      {"(throughout " + d + " (concat (0 0 " + times("consecutive", b, "1 $") + ") (1 1 " + c + ")))",
+       {{{{"bd"}, 1, true}, {{"cd"}}}}},
+      // b ##2 c[->1] ##1 d: the wait comes after steps that have no choice.
+      {"(concat (0 0 " + b + ") (2 2 " + times("goto", c, "1 1") + ") (1 1 " + d + "))",
+       {{{{"b"}}, {{"-"}}, {{"C"}, 0, true}, {{"c"}}, {{"d"}}}}},
+      // b ##1 c ##0 d[->1]: the wait begins in the step of c.
+      {"(concat (0 0 " + b + ") (1 1 " + c + ") (0 0 " + times("goto", d, "1 1") + "))",
+       {{{{"b"}}, {{"cd"}}}, {{{"b"}}, {{"cD"}}, {{"D"}, 0, true}, {{"d"}}}}},
+      // b[->1] ##0 c: c in the step of the first b.
+      {"(concat (0 0 " + firstB + ") (0 0 " + c + "))", {{noB, {{"bc"}}}}},
+      // b ##1 c[*0:$] ##1 d
+      {"(concat (0 0 " + b + ") (1 1 " + times("consecutive", c, "0 $") + ") (1 1 " + d + "))",
+       {{{{"b"}}, {{"c"}, 0, true}, {{"d"}}}}},
+      // b ##1 (c ##1 d)[*0:$] ##0 b: the last step is the b in front when
+      // the repetition is empty, and its last d otherwise.
+      {"(concat (0 0 " + b + ") (1 1 " + times("consecutive", cd, "0 $") + ") (0 0 " + b + "))",
+       {{{{"b"}}}, {{{"b"}}, {{"c", "d"}, 0, true}, {{"c"}}, {{"bd"}}}}},
+      // (b[->1] ##1 c) or (d ##2 b)
+      {"(or " + after + " (concat (0 0 " + d + ") (2 2 " + b + ")))",
+       {{noB, {{"b"}}, {{"c"}}}, {{{"d"}}, {{"-"}}, {{"b"}}}}},
+      // (b ##1 c[->1]) or (b ##1 d ##0 c[*0]): the second side has no match,
+      // so a d after b keeps no attempt alive.
+      {"(or (concat (0 0 " + b + ") (1 1 " + times("goto", c, "1 1") + ")) (concat (0 0 " + b +
+           ") (1 1 " + d + ") (0 0 " + times("consecutive", c, "0 0") + ")))",
+       {{{{"b"}}, {{"C"}, 0, true}, {{"c"}}}}},
+  };
+  unsigned seed = 86420u;
+  for (int round = 0; round < 100; ++round) {
+    std::vector<std::string> waves(4, std::string(12, '0'));
+    for (auto& wave : waves) {
+      for (auto& value : wave) {
+        seed = seed * 1664525u + 1013904223u;
+        value = ((seed >> 16) & 1u) != 0 ? '1' : '0';
+      }
+    }
+    for (const auto& form : forms) {
+      // Every match that the trace can show the start of: no form here needs
+      // more than six steps to end a match that is under way.
+      std::vector<std::vector<std::string>> matches;
+      for (const auto& alternative : form.alternatives) {
+        for (const auto& match : matchesOf(alternative, waves[0].size() + 6)) {
+          matches.emplace_back();
+          for (const auto& step : match) {
+            matches.back().push_back(stepWave(waves, step));
+          }
+        }
+      }
+      const std::string expected = firstStepsWithoutAnyMatch(waves[0], matches);
+      for (const char* strength : {"", "weak"}) {
+        const std::string sequence = *strength == '\0'
+                                         ? form.sequence
+                                         : "(" + std::string(strength) + " " + form.sequence + ")";
+        ASSERT_EQ(expected, violations("(implies " + a + " " + sequence + ")", waves))
+            << sequence << " on " << waves[0] << " " << waves[1] << " " << waves[2]
+            << " " << waves[3];
+      }
+    }
+  }
+
+  // a |-> b[->1] ##1 c with the first b in step 3: c is due in step 4.
+  const std::string property = "(implies " + a + " " + after + ")";
+  EXPECT_EQ("0000100", violations(property, {"1000000", "0001000", "0000000"}));
+  EXPECT_EQ("0000000", violations(property, {"1000000", "0001000", "0000100"}));
+  // Without a b nothing is due: an attempt that waits is not a violation.
+  EXPECT_EQ("0000000", violations(property, {"1000000", "0000000", "0000000"}));
+  // Attempts that wait for the same b are at one place: the monitor has a
+  // bit for each place, here to wait for b and to ask c, and they fail as one.
+  EXPECT_EQ("0000100", violations(property, {"1110000", "0001000", "0000000"}));
+  EXPECT_EQ(2u, compile(property, 3).monitor.size());
+  // a |=> b[->1] ##1 c: the b of step 0 is not counted.
+  EXPECT_EQ("0000100", violations("(implies_next " + a + " " + after + ")",
+                                  {"1000000", "1001000", "0100000"}));
+  // a |-> b[=1] ##1 c: after the b, c is due before the next b.
+  EXPECT_EQ("0000100",
+            violations("(implies " + a + " (concat (0 0 " + times("nonconsecutive", b, "1 1") +
+                           ") (1 1 " + c + ")))",
+                       {"1000000", "0100100", "0000000"}));
+  // A sequence with no match at all fails in the step where the attempt
+  // begins: b[->1] ##0 c[*0].
+  EXPECT_EQ("1000", violations("(implies " + a + " (concat (0 0 " + firstB + ") (0 0 " +
+                                   times("consecutive", c, "0 0") + ")))",
+                               {"1000", "0100", "0000"}));
+  // The goto form is its expansion: !b[*0:$] ##1 b.
+  expectSameViolations(property, "(implies " + a + " (concat (0 0 " +
+                                     times("consecutive", "(not " + b + ")", "0 $") + ") (1 1 " +
+                                     b + ") (1 1 " + c + ")))");
+
+  // a |-> accept_on(d) (b[->1] ##1 c): a d by the step of the failure ends
+  // the attempt, also while it waits.
+  const std::string accepted = "(implies " + a + " (accept_on " + d + " " + after + "))";
+  EXPECT_EQ("0000100", violations(accepted, {"1000000", "0001000", "0000000", "0000000"}));
+  EXPECT_EQ("0000000", violations(accepted, {"1000000", "0001000", "0000000", "0000100"}));
+  EXPECT_EQ("0000000", violations(accepted, {"1000000", "0001000", "0000000", "0100000"}));
+  // Under a clock with an iff condition the steps are ticks: here steps 0,
+  // 2, 4 and 6. The b of step 3 is not seen, and c is due in step 6.
+  const std::string gated = "(clock_iff " + d + " " + property + ")";
+  EXPECT_EQ("0000001", violations(gated, {"1000000", "0001100", "0000010", "1010101"}));
+  EXPECT_EQ("0000000", violations(gated, {"1000000", "0001100", "0000001", "1010101"}));
+
+  // A step that eleven conditions decide is one too many.
+  std::string all = a;
+  for (int leaf = 1; leaf <= 10; ++leaf) {
+    all = "(and " + all + " (leaf " + std::to_string(leaf) + "))";
+  }
+  EXPECT_NE(std::string::npos,
+            unsupportedReason("(implies " + a + " " + times("goto", all, "1 1") + ")", 11)
+                .find("at most 10 conditions"));
+  // `##0` between two choices of 128 sequences joins each last step of the
+  // first with each first step of the second: too many edges.
+  std::string choice = cd;
+  for (int count = 1; count < 128; ++count) {
+    choice = "(or " + choice + " " + cd + ")";
+  }
+  EXPECT_NE(std::string::npos,
+            unsupportedReason("(implies " + a + " (concat (0 0 " + choice + ") (0 0 " + choice +
+                                  ") (1 1 " + firstB + ")))",
+                              4)
+                .find("16384 edges"));
+}
+
 TEST_F(PropertyExpressionTests, ReportsWhatItCannotCompile) {
   // A sequence on the left of until is supported; one on its right is not.
   EXPECT_EQ("", unsupportedReason("(implies (leaf 0) (s_until (concat (1 1 (leaf 1))) (leaf 0)))", 2));
   EXPECT_NE(std::string::npos,
             unsupportedReason("(implies (leaf 0) (s_until (leaf 0) (concat (1 1 (leaf 1)))))", 2)
                 .find("Boolean right side"));
-  // A choice of matches on the right is followed when the matches have an
-  // upper bound on their length.
+  // A choice of matches on the right is followed with or without an upper
+  // bound on the length of the matches. The strong form needs the bound.
   EXPECT_EQ("", unsupportedReason(
                     "(implies (leaf 0) (concat (1 2 (leaf 1)) (1 1 (leaf 0))))", 2));
+  EXPECT_EQ("", unsupportedReason(
+                    "(implies (leaf 0) (concat (1 $ (leaf 1)) (1 1 (leaf 0))))", 2));
   EXPECT_NE(std::string::npos,
             unsupportedReason(
-                "(implies (leaf 0) (concat (1 $ (leaf 1)) (1 1 (leaf 0))))", 2)
+                "(implies (leaf 0) (strong (concat (1 $ (leaf 1)) (1 1 (leaf 0)))))", 2)
                 .find("upper bound on their length"));
   // The steps in front of the choice do not count for the limit of 128.
   EXPECT_EQ("", unsupportedReason("(implies (leaf 0) (concat (0 0 (leaf 1)) (200 200 (leaf 0)) "
@@ -2232,13 +2892,43 @@ TEST_F(PropertyExpressionTests, RefusesMalformedAndUnsupportedTerms) {
       {"(implies (throughout (concat (1 1 (leaf 0))) (leaf 1)) (leaf 0))", ": throughout"},
       {"(implies (leaf 0) (repeat consecutive 5000 5000 (leaf 1)))", "this repetition count"},
       {"(implies (repeat goto 1 1 (concat (1 1 (leaf 0)))) (leaf 1))", ": repeat kind"},
-      // A choice of matches on the right, and the operators that are followed
-      // by the length of a match, need matches of bounded length.
-      {"(implies (leaf 0) (repeat goto 1 1 (leaf 1)))", "upper bound on their length"},
-      {"(implies (leaf 0) (repeat consecutive 1 $ (concat (0 0 (leaf 1)) (1 1 (leaf 0)))))",
+      // A strong choice of matches on the right, and the operators that are
+      // followed by the length of a match, need matches of bounded length.
+      {"(implies (leaf 0) (strong (repeat goto 1 1 (leaf 1))))", "upper bound on their length"},
+      {"(implies (leaf 0) (strong (repeat consecutive 1 $ (concat (0 0 (leaf 1)) (1 1 (leaf 0))))))",
        "upper bound on their length"},
-      {"(implies (leaf 0) (or (repeat goto 1 1 (leaf 1)) (concat (1 1 (leaf 0)))))",
+      {"(implies (leaf 0) (strong (or (repeat goto 1 1 (leaf 1)) (concat (1 1 (leaf 0))))))",
        "upper bound on their length"},
+      // A consequent whose matches have no upper bound on their length takes
+      // none of those operators, and is not followed under reject_on.
+      {"(implies (leaf 0) (intersect (repeat goto 1 1 (leaf 1)) (repeat consecutive 1 $ (leaf 0))))",
+       "`intersect` in a consequent whose matches have no upper bound"},
+      {"(implies (leaf 0) (concat (0 0 (first_match (repeat goto 1 1 (leaf 1)))) (1 1 (leaf 0))))",
+       "`first_match` in a consequent whose matches have no upper bound"},
+      {"(implies (leaf 0) (concat (0 0 (frobnicate (leaf 1))) (1 $ (leaf 0)) (1 1 (leaf 1))))",
+       "`frobnicate` is not supported in a consequent"},
+      {"(reject_on (leaf 0) (implies (leaf 1) (repeat goto 1 1 (leaf 0))))",
+       "a consequent with a choice of matches under `reject_on`"},
+      // It has a size limit: of the automaton, and of the monitor.
+      {"(implies (leaf 0) (repeat consecutive 3000 $ (concat (0 0 (leaf 1)) (1 1 (leaf 0)))))",
+       "up to 4096 states"},
+      {"(implies (leaf 0) (repeat consecutive 5000 $ (leaf 1)))", "repetition count above 4096"},
+      {"(implies (leaf 0) (concat (0 $ (leaf 1)) (12 12 (leaf 0))))", "at most 1024 monitor bits"},
+      // Lists of the wrong shape inside it.
+      {"(implies (leaf 0) (concat (0 0 (repeat goto 1 1 (leaf 1))) x))", ": concat element"},
+      {"(implies (leaf 0) (concat (0 0 (repeat goto 1 1 (leaf 1))) (x 1 (leaf 0))))",
+       ": concat delay"},
+      {"(implies (leaf 0) (concat (0 0 (repeat goto 1 1 (leaf 1))) (1 1 (repeat consecutive 1))))",
+       ": repeat"},
+      {"(implies (leaf 0) (concat (0 0 (repeat goto 1 1 (leaf 1))) "
+       "(1 1 (repeat consecutive x 1 (leaf 0)))))",
+       ": repeat range"},
+      {"(implies (leaf 0) (concat (0 0 (repeat goto 1 1 (leaf 1))) "
+       "(1 1 (repeat sideways 1 1 (leaf 0)))))",
+       ": repeat kind"},
+      {"(implies (leaf 0) (concat (0 0 (repeat goto 1 1 (leaf 1))) "
+       "(1 1 (throughout (concat (1 1 (leaf 0))) (leaf 1)))))",
+       ": throughout"},
       {"(implies (and (concat (0 0 (leaf 0)) (1 $ (leaf 1))) (concat (1 1 (leaf 1)))) (leaf 0))",
        "`and` is supported when its matches have an upper bound"},
       {"(implies (within (leaf 0) (repeat goto 1 1 (leaf 1))) (leaf 0))",
@@ -2669,7 +3359,8 @@ class PropertyCheckTests : public ::testing::Test {
     std::map<std::string, Outcome> outcomes;
     for (const auto& property : result.properties) {
       outcomes[property.name] = {property.status, property.bound, property.detail,
-                                 property.waveform, property.testbench};
+                                 property.waveform, property.testbench,
+                                 property.vacuous};
     }
     return outcomes;
   }
@@ -2986,7 +3677,7 @@ TEST_F(PropertyCheckTests, GatedPastValue) {
                             {"h_plain_bad", kFailed}});
 }
 
-TEST_F(PropertyCheckTests, HierarchyAndUnsupportedForms) {
+TEST_F(PropertyCheckTests, HierarchyBothEdgesAndAnImmediateAssertion) {
   // An assertion without a label is named after its kind and line.
   const std::string text = kHierarchy;
   const auto position = text.find("  assert property");
@@ -2994,12 +3685,12 @@ TEST_F(PropertyCheckTests, HierarchyAndUnsupportedForms) {
   const auto line = 1 + std::count(text.begin(), text.begin() + position, '\n');
   const auto outcomes = check(kHierarchy, resetBy("rst_ni", false, 1));
   expectStatuses(outcomes, {{"u_x/QFollowsA_A", kProved},
-                            {"u_x/Neg_A", kUnsupported},
+                            {"u_x/Neg_A", kProved},
                             {"u_y/QFollowsA_A", kProved},
-                            {"u_y/Neg_A", kUnsupported},
+                            {"u_y/Neg_A", kProved},
+                            {"Imm_A", kProved},
                             {"Both_A", kProved},
                             {"assert_line" + std::to_string(line), kProved}});
-  EXPECT_NE(std::string::npos, outcomes.at("u_x/Neg_A").detail.find("falling clock edge"));
 }
 
 // Operands are compiled by SystemVerilog's width and sign rules.
@@ -3272,8 +3963,9 @@ TEST_F(PropertyCheckTests, AbortsOpenRepetitionsUntilAndEndPoints) {
 TEST_F(PropertyCheckTests, SequenceOperatorsOnBothSides) {
   const auto outcomes = check(kSequenceOperators, resetBy("rst", true, 1));
   const std::map<std::string, std::string> refused = {
-      {"u_open", "a consequent with a choice of matches is supported when its matches have an "
-                 "upper bound on their length"},
+      {"u_strong_open", "a consequent with a choice of matches is supported when its matches "
+                        "have an upper bound on their length"},
+      {"u_inter_open", "`intersect` in a consequent whose matches have no upper bound"},
       {"u_first_open", "`first_match` is supported when its matches have an upper bound"},
       {"u_and_open", "`and` is supported when its matches have an upper bound"},
       {"u_long", "is supported for matches of at most 128 cycles"},
@@ -3281,7 +3973,7 @@ TEST_F(PropertyCheckTests, SequenceOperatorsOnBothSides) {
   const std::map<std::string, PropertyStatus> covers = {{"c_four", kCovered},
                                                         {"c_never", kUnreachable},
                                                         {"c_again", kCovered}};
-  EXPECT_EQ(39u, outcomes.size());
+  EXPECT_EQ(50u, outcomes.size());
   for (const auto& [name, outcome] : outcomes) {
     if (const auto reason = refused.find(name); reason != refused.end()) {
       EXPECT_STREQ("unsupported", propertyStatusName(outcome.status)) << name;
@@ -3353,9 +4045,201 @@ TEST_F(PropertyCheckTests, ClockWithAnIffCondition) {
 
 TEST_F(PropertyCheckTests, ClockOfAPropertyMustBeTheDesignClock) {
   expectProvedExcept(check(kStateless, SecResetSpec{}),
-                     {{"k_fall", "falling clock edge"}, {"k_none", "no clocking event"}});
+                     {{"k_none", "no clocking event"}});
+  // An assertion of a block without a clock is read in every step, which is
+  // a step of one clock.
   expectProvedExcept(check(kTwoClocks, SecResetSpec{}),
-                     {{"d_one", "another clock domain"}});
+                     {{"d_one", "another clock domain"},
+                      {"d_none", "state in more than one clock domain"}});
+}
+
+TEST_F(PropertyCheckTests, PropertiesOnTheFallingClockEdge) {
+  waveforms_ = true;
+  const auto outcomes = check(kFallingEdge, resetBy("rst", true, 1));
+  expectStatuses(outcomes, {{"r_follow", kProved},
+                            {"f_now", kProved},
+                            {"f_past", kProved},
+                            {"f_seq", kProved},
+                            {"f_cover", kCovered},
+                            {"f_follow_bad", kFailed},
+                            {"f_live", kUnsupported}});
+  EXPECT_NE(std::string::npos,
+            outcomes.at("f_live").detail.find("liveness part is not supported on the falling"));
+
+  // The trace of a failure on that edge says how to read it, and its replay
+  // changes the inputs after the falling edge and runs past the last one.
+  const auto& failure = outcomes.at("f_follow_bad");
+  ASSERT_EQ(0u, failure.bound);
+  const std::string note =
+      "The property is sampled on the falling clock edge that ends a clock "
+      "period: a register that the rising edge updates is read with its value "
+      "of the next period.\n";
+  EXPECT_NE(std::string::npos, failure.waveform.find("  " + note)) << failure.waveform;
+  const auto& replay = failure.testbench;
+  EXPECT_NE(std::string::npos, replay.find("// " + note)) << replay;
+  EXPECT_NE(std::string::npos, replay.find("    // Step 1.\n    #10;\n    rst = 1'b0;\n"))
+      << replay;
+  EXPECT_NE(std::string::npos, replay.find("    #3;\n    if (dut.q !== 1'b")) << replay;
+  EXPECT_NE(std::string::npos, replay.find("    #7;\n    $finish;\n")) << replay;
+  // In cycle 0 d is 1 and both registers are 0: the rising edge at 15 ns
+  // gives q the 1, and the falling edge after it still finds n at 0.
+  const Dump dump = readVcd(failure.waveform);
+  EXPECT_EQ("1", dump.before("top.d", 15));
+  EXPECT_EQ("0", dump.before("top.q", 15));
+  EXPECT_EQ("0", dump.before("top.n", 15));
+  waveforms_ = false;
+
+  // A design with all its state on the falling edge.
+  expectProvedExcept(check(kAllFalling, resetBy("rst", true, 1)), {}, {"n_step_bad"});
+
+  // A latch is read by clock phase, which the values of a step do not keep.
+  const char* const latches = "falling clock edge is not supported in a design with latches";
+  expectProvedExcept(check(kLatchBesideARegister, SecResetSpec{}),
+                     {{"l_fall", latches}, {"l_none", "a block without a clock is not supported"}});
+  expectProvedExcept(check(kLatchAlone, SecResetSpec{}), {{"o_fall", latches}});
+}
+
+TEST_F(PropertyCheckTests, VacuityOfProvedImplications) {
+  const auto reset = resetBy("rst", true, 1);
+  const auto outcomes = check(kVacuity, reset);
+  expectStatuses(outcomes, {{"v_live", kProved},
+                            {"v_never", kProved},
+                            {"v_seq", kProved},
+                            {"v_const", kProved},
+                            {"v_bad", kFailed},
+                            {"v_plain", kProved},
+                            {"m_near", kAssumed},
+                            {"v_assumed", kProved},
+                            {"v_wait", kProved},
+                            {"v_wait_live", kProved},
+                            {"v_gate", kProved},
+                            {"v_gate_live", kProved},
+                            {"m_never", kAssumed}});
+  // Proved for the one reason that the left side never matches.
+  for (const char* name : {"v_never", "v_seq", "v_const", "v_assumed", "v_wait", "v_gate"}) {
+    EXPECT_EQ(std::optional<bool>(true), outcomes.at(name).vacuous) << name;
+    EXPECT_EQ("the left side of the implication never matches", outcomes.at(name).detail)
+        << name;
+  }
+  // Proved, and the left side matches.
+  for (const char* name : {"v_live", "v_wait_live", "v_gate_live"}) {
+    EXPECT_EQ(std::optional<bool>(false), outcomes.at(name).vacuous) << name;
+  }
+  // Nothing to tell: not an implication, not proved, or not an assertion.
+  for (const char* name : {"v_plain", "v_bad", "m_near", "m_never"}) {
+    EXPECT_FALSE(outcomes.at(name).vacuous.has_value()) << name;
+  }
+
+  // A proof by induction that is too short to tell whether the left side
+  // matches leaves the property proved, and says so.
+  const auto open = check(kDeepTrigger, reset, SecEngine::KInduction, nullptr, 3);
+  EXPECT_EQ(kProved, open.at("d_deep").status);
+  EXPECT_FALSE(open.at("d_deep").vacuous.has_value());
+  EXPECT_EQ(0u, open.at("d_deep").detail.find("vacuity not decided: "))
+      << open.at("d_deep").detail;
+  EXPECT_EQ(std::optional<bool>(false), check(kDeepTrigger, reset).at("d_deep").vacuous);
+}
+
+TEST_F(PropertyCheckTests, ImmediateAssertionsInProceduralBlocks) {
+  // An assertion without a label of its own is named after its kind and
+  // line: of the macro that writes it, or of the statement.
+  const std::string text = kImmediate;
+  const auto lineOf = [&](const std::string& part) {
+    const auto position = text.find(part);
+    EXPECT_NE(std::string::npos, position) << part;
+    return std::to_string(1 + std::count(text.begin(), text.begin() + position, '\n'));
+  };
+  const std::string twice = "assert_line" + lineOf("`define TWICE");
+  const std::string holds = "assert_line" + lineOf("`define HOLDS");
+  // The second of two assertions with one label loses the label.
+  const std::string secondTwin = "assert_line" + lineOf("    twin: assert (left");
+  const std::string bare = "assert_line" + lineOf("  always_comb assert");
+  const auto reset = resetBy("rst", true, 1);
+  const auto outcomes = check(kImmediate, reset);
+  expectStatuses(outcomes, {{"u_low/lo_ok", kProved},
+                            {"i_ff", kProved},
+                            {"i_ff_bad", kFailed},
+                            {"i_ff_assume", kAssumed},
+                            {"i_ff_cover", kCovered},
+                            {"i_async", kProved},
+                            {"i_async_bad", kFailed},
+                            {"i_path", kProved},
+                            {"i_comb", kProved},
+                            {"i_comb_bad", kFailed},
+                            {"i_then", kProved},
+                            {"i_else_bad", kFailed},
+                            {"i_item", kProved},
+                            {"i_item_bad", kFailed},
+                            {"i_dead", kProved},
+                            {"i_default", kProved},
+                            {"i_hit", kCovered},
+                            {"i_miss", kUnreachable},
+                            {"i_deferred", kProved},
+                            {"i_final", kProved},
+                            {twice, kProved},
+                            {twice + "_1", kProved},
+                            {holds, kProved},
+                            {holds + "_1", kFailed},
+                            {"i_star", kProved},
+                            {"i_module", kProved},
+                            {"twin", kProved},
+                            {secondTwin, kProved},
+                            {bare, kProved},
+                            {"top_gen_0_i_gen", kProved},
+                            {"top_gen_1_i_gen", kProved},
+                            {"c_far", kProved}});
+  // An assertion that is never reached is proved vacuously; one that is
+  // always reached is no implication.
+  EXPECT_EQ(std::optional<bool>(true), outcomes.at("i_dead").vacuous);
+  EXPECT_EQ("the assertion is never reached", outcomes.at("i_dead").detail);
+  EXPECT_EQ(std::optional<bool>(false), outcomes.at("i_then").vacuous);
+  EXPECT_FALSE(outcomes.at("i_comb").vacuous.has_value());
+
+  expectProvedExcept(check(kImmediateEdges, reset),
+                     {{"e_none", "a block without a clock is not supported in a design with "
+                                 "latches or with state on both clock edges"}},
+                     {"e_fall_bad", "e_iff_bad"});
+
+  // The rules of a case statement: only the item that cannot be selected is
+  // never reached.
+  const auto selected = check(kImmediateCase, reset);
+  EXPECT_EQ(17u, selected.size());
+  for (const auto& [name, outcome] : selected) {
+    EXPECT_EQ(kProved, outcome.status) << name << ": " << outcome.detail;
+    EXPECT_EQ(name == "w_dead", outcome.vacuous.value_or(false)) << name;
+  }
+}
+
+TEST_F(PropertyCheckTests, ImmediateAssertionsOutsideTheSubset) {
+  const char* const reads = "an immediate assertion that reads `";
+  expectProvedExcept(
+      check(kImmediateRefused, resetBy("rst", true, 1)),
+      {{"x_blocking", std::string(reads) + "tmp`, which its block assigns with a blocking "
+                                           "assignment"},
+       {"x_increment", std::string(reads) + "up`, which its block assigns with a blocking "
+                                            "assignment"},
+       {"x_path", std::string(reads) + "far`, which its block assigns with a blocking "
+                                       "assignment"},
+       {"x_before", std::string(reads) + "w`, which its block assigns after it"},
+       {"x_nonblocking", std::string(reads) + "n`, which its block assigns with a "
+                                              "nonblocking assignment"},
+       {"x_loop", "an immediate assertion inside a loop"},
+       {"x_casez", "an immediate assertion inside `casez`, `casex` or `case inside`"},
+       {"x_action", "an immediate assertion inside the action block of another assertion"},
+       {"x_pattern", "an immediate assertion under a condition with a pattern"},
+       {"x_fork", "an immediate assertion inside a fork"},
+       {"x_side", "an increment or decrement operator"},
+       {"x_call", "a call to function `odd`"},
+       {"x_past", "a sampled value function in an immediate assertion"},
+       {"x_list", "a block that runs on a list of signals without an edge"},
+       {"x_level", "a block that runs on a list of signals without an edge"},
+       {"x_edge", "a block that runs on both edges of a signal"},
+       {"x_two", "a block whose clock cannot be told from its event control"},
+       {"x_bare", "an always block without an event control"},
+       {"x_delay", "a block whose event control is not a list of signals"},
+       {"x_below", "a hierarchical reference"},
+       {"x_below_if", "a hierarchical reference"},
+       {"x_store", "an element select on a value that is not packed"}});
 }
 
 TEST_F(PropertyCheckTests, NamesOfUnlabelledAndNestedProperties) {

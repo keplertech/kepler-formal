@@ -185,6 +185,12 @@ struct PreparedProperty {
   BoolExpr* signal = nullptr;
   // Attempts in progress: cleared while the property is not active.
   std::vector<MonitorState> monitor;
+  // An assertion that is an implication: 1 in a step where its left side
+  // matches, and the bits that follow those matches. `vacuity` says what a
+  // left side that never matches means for the property.
+  BoolExpr* trigger = nullptr;
+  std::vector<MonitorState> triggerMonitor;
+  const char* vacuity = "";
   // Past values the property reads: these registers always run.
   std::vector<MonitorState> history;
   // Liveness part, already restricted to the steps where the property is
@@ -192,6 +198,8 @@ struct PreparedProperty {
   std::vector<PropertyObligation> obligations;
   // The nets the property reads, for a waveform.
   std::vector<WaveformSignal> signals;
+  // Sampled on the falling clock edge.
+  bool falling = false;
 };
 
 // Every state bit of a checked model has an initial value: the engines then
@@ -206,10 +214,42 @@ void addState(SequentialDesignModel& model,
   model.initialStateValueByKey[state.key] = initialValue;
 }
 
-// The single clock a property may be sampled on: the positive phase of the
-// clock that drives the design state. Returns the reason when it is not.
+// The single clock a property may be sampled on: the clock that drives the
+// design state. Returns the reason when it is not, and otherwise tells in
+// `falling` whether the property is sampled on the falling edge of it.
 std::optional<std::string> describeClockProblem(const SequentialDesignModel& model,
-                                                BoolExpr* clock) {
+                                                BoolExpr* clock,
+                                                bool& falling) {
+  // A latch is read by clock phase, which the values of a step do not keep.
+  const char* const kLatches =
+      "a property sampled on the falling clock edge is not supported in a "
+      "design with latches";
+  std::vector<SignalKey> stateDomains;
+  for (const auto& [key, event] : model.clockEventByStateKey) {
+    if (std::find(stateDomains.begin(), stateDomains.end(), event.domain) ==
+        stateDomains.end()) {
+      stateDomains.push_back(event.domain);
+    }
+  }
+  if (clock == nullptr) {
+    // No clock: an assertion of a block that follows its inputs, read in
+    // every step. A step holds the values that one clock edge samples. They
+    // are all the values of a clock period only when the whole state changes
+    // on that edge.
+    bool rising = false;
+    bool fallingState = false;
+    for (const auto& [key, event] : model.clockEventByStateKey) {
+      (event.phase == ClockPhase::Neg ? fallingState : rising) = true;
+    }
+    if (model.hasLatches || (rising && fallingState)) {
+      return "an assertion of a block without a clock is not supported in a "
+             "design with latches or with state on both clock edges";
+    }
+    return stateDomains.size() > 1
+               ? std::optional<std::string>(
+                     "the design has state in more than one clock domain")
+               : std::nullopt;
+  }
   bool inverted = false;
   while (clock->getOp() == Op::NOT) {
     clock = clock->getLeft();
@@ -217,14 +257,6 @@ std::optional<std::string> describeClockProblem(const SequentialDesignModel& mod
   }
   if (clock->getOp() != Op::VAR || clock == constTrue() || clock == constFalse()) {
     return "the property clock is not a plain clock signal";
-  }
-
-  std::vector<SignalKey> stateDomains;
-  for (const auto& [key, event] : model.clockEventByStateKey) {
-    if (std::find(stateDomains.begin(), stateDomains.end(), event.domain) ==
-        stateDomains.end()) {
-      stateDomains.push_back(event.domain);
-    }
   }
   const auto carrier = std::find_if(
       model.clockCarrierClasses.begin(), model.clockCarrierClasses.end(),
@@ -234,16 +266,14 @@ std::optional<std::string> describeClockProblem(const SequentialDesignModel& mod
   if (carrier == model.clockCarrierClasses.end()) {
     if (stateDomains.empty()) {
       // No clocked state: every step is a tick of whatever clock is named.
-      return inverted ? std::optional<std::string>(
-                            "properties sampled on the falling clock edge are "
-                            "not supported yet")
-                      : std::nullopt;
+      return inverted && model.hasLatches ? std::optional<std::string>(kLatches)
+                                          : std::nullopt;
     }
     return "the property clock is not the clock of the design state";
   }
-  const bool negative = (carrier->phase == ClockPhase::Neg) != inverted;
-  if (negative) {
-    return "properties sampled on the falling clock edge are not supported yet";
+  falling = (carrier->phase == ClockPhase::Neg) != inverted;
+  if (falling && model.hasLatches) {
+    return kLatches;
   }
   for (const auto& domain : stateDomains) {
     if (domain != carrier->domain) {
@@ -644,6 +674,18 @@ PropertyCheckResult PropertyCheckStrategy::run(size_t maxK) const {
                                                  substitutionMemo);
   };
 
+  // The next value of every register that the rising clock edge updates.
+  std::unordered_map<size_t, BoolExpr*> valueAfterRisingEdge;
+  for (const auto& [key, event] : model.clockEventByStateKey) {
+    const auto var = model.inputVarByKey.find(key);
+    const auto next = model.nextStateExprByStateKey.find(key);
+    if (event.phase == ClockPhase::Pos && var != model.inputVarByKey.end() &&
+        next != model.nextStateExprByStateKey.end() && next->second != nullptr) {
+      valueAfterRisingEdge.emplace(var->second, next->second);
+    }
+  }
+  std::unordered_map<BoolExpr*, BoolExpr*> fallingEdgeMemo;
+
   std::vector<PreparedProperty> prepared;
   prepared.reserve(sites.size());
   for (size_t siteIndex = 0; siteIndex < sites.size(); ++siteIndex) {
@@ -671,9 +713,12 @@ PropertyCheckResult PropertyCheckStrategy::run(size_t maxK) const {
         NLDB0::getFormalPropertyData(site.instance->getModel())
             ->getName()
             .getString();
+    // The values as the model has them, before that substitution.
+    std::vector<BoolExpr*> modelData;
     for (size_t bit = 0; problem.empty() && bit < site.width; ++bit) {
       BoolExpr* value = pinValue(siteIndex, dataName.c_str(),
                                  static_cast<int32_t>(bit), problem);
+      modelData.push_back(value);
       request.data.push_back(value != nullptr ? substitute(value) : nullptr);
     }
     if (!problem.empty()) {
@@ -766,12 +811,35 @@ PropertyCheckResult PropertyCheckStrategy::run(size_t maxK) const {
       readsEndpoint = true;
       return detector.signal;
     };
-    const TranslatedProperty translated = translator_(request);
+    const size_t firstInitialInput = initialInputs.size();
+    const size_t firstState = syntheticStateCount;
+    TranslatedProperty translated = translator_(request);
+    std::optional<std::string> clockProblem;
+    if (translated.unsupportedReason.empty()) {
+      clockProblem =
+          describeClockProblem(model, translated.clock, property.falling);
+    }
+    if (property.falling && !clockProblem) {
+      // A step of the model holds the values the rising clock edge samples.
+      // The falling edge of the same clock period samples the registers that
+      // the rising edge updates after their update, and everything else as
+      // it is in the step: what the model gives a register on the falling
+      // edge to read. The property is translated again over those values.
+      for (size_t bit = 0; bit < site.width; ++bit) {
+        request.data[bit] = substitute(substituteBoolExprVariableExpressions(
+            modelData[bit], valueAfterRisingEdge, fallingEdgeMemo));
+      }
+      property.history.clear();
+      initialInputs.resize(firstInitialInput);
+      syntheticStateCount = firstState;
+      readsEndpoint = false;
+      translated = translator_(request);
+    }
     if (!translated.unsupportedReason.empty()) {
       unsupported(translated.unsupportedReason);
       continue;
     }
-    if (auto clockProblem = describeClockProblem(model, translated.clock)) {
+    if (clockProblem) {
       unsupported(*clockProblem);
       continue;
     }
@@ -791,6 +859,11 @@ PropertyCheckResult PropertyCheckStrategy::run(size_t maxK) const {
             : compiler.compileViolation(term);
     if (!compiled.supported()) {
       unsupported(compiled.unsupportedReason);
+      continue;
+    }
+    if (property.falling && !compiled.obligations.empty()) {
+      unsupported("a property with a liveness part is not supported on the "
+                  "falling clock edge");
       continue;
     }
     if (diag) {
@@ -826,15 +899,39 @@ PropertyCheckResult PropertyCheckStrategy::run(size_t maxK) const {
         property.obligations.push_back({trigger, target, obligation.stay});
       }
     }
-    for (const auto& bit : compiled.monitor) {
-      MonitorState state;
-      state.key = propertyStateKey(syntheticStateCount);
-      state.var = bit.var;
-      state.next = BoolExpr::simplify(andExpr(active, bit.next));
-      state.displayName = "__kepler_property_state_" +
-                          std::to_string(syntheticStateCount) + "[0]";
-      ++syntheticStateCount;
-      property.monitor.push_back(std::move(state));
+    const auto gated = [&](const std::vector<PropertyMonitorBit>& bits,
+                           std::vector<MonitorState>& states) {
+      for (const auto& bit : bits) {
+        MonitorState state;
+        state.key = propertyStateKey(syntheticStateCount);
+        state.var = bit.var;
+        state.next = BoolExpr::simplify(andExpr(active, bit.next));
+        state.displayName = "__kepler_property_state_" +
+                            std::to_string(syntheticStateCount) + "[0]";
+        ++syntheticStateCount;
+        states.push_back(std::move(state));
+      }
+    };
+    gated(compiled.monitor, property.monitor);
+    // The left side of an implication, under the clock of the property, as a
+    // sequence of its own: the vacuity check asks whether it ever matches.
+    const bool clocked = term.op() == "clock_iff" && term.items.size() == 3;
+    const PropertyTerm& body = clocked ? term.items[2] : term;
+    if (property.result.kind == PropertyKind::Assert &&
+        (body.op() == "implies" || body.op() == "implies_next") &&
+        body.items.size() == 3) {
+      PropertyTerm left = body.items[1];
+      if (clocked) {
+        left = PropertyTerm{false, {}, {term.items[0], term.items[1], left}};
+      }
+      const CompiledProperty matched = compiler.compileCover(left);
+      if (matched.supported()) {
+        property.trigger = BoolExpr::simplify(andExpr(matched.signal, active));
+        gated(matched.monitor, property.triggerMonitor);
+        property.vacuity = translated.immediate
+                               ? "the assertion is never reached"
+                               : "the left side of the implication never matches";
+      }
     }
     property.usable = true;
     prepared.push_back(std::move(property));
@@ -1177,13 +1274,18 @@ PropertyCheckResult PropertyCheckStrategy::run(size_t maxK) const {
         return check;
       };
 
+  const bool anyFalling =
+      std::any_of(prepared.begin(), prepared.end(),
+                  [](const PreparedProperty& property) {
+                    return property.usable && property.falling;
+                  });
   // Adds the trace of a failed check as a waveform: the design signals, the
   // nets the property reads, and a marker of the failing step.
   const auto addWaveform = [&](const SequentialDesignModel& checked,
                                const SequentialEquivalenceResult& found,
                                PropertyResult& failed,
                                const std::vector<WaveformSignal>& read,
-                               BoolExpr* bad, BoolExpr* loop) {
+                               BoolExpr* bad, BoolExpr* loop, bool falling) {
     WaveformRequest request;
     request.top = top_->getName().getString();
     request.signals = designSignals;
@@ -1201,6 +1303,13 @@ PropertyCheckResult PropertyCheckStrategy::run(size_t maxK) const {
                                 " clock period(s) are the reset cycles; "
                                 "cycle 0 follows them.");
     }
+    if (falling) {
+      request.comment.push_back(
+          "The property is sampled on the falling clock edge that ends a clock "
+          "period: a register that the rising edge updates is read with its "
+          "value of the next period.");
+    }
+    request.fallingEdge = anyFalling;
     if (loop != nullptr) {
       request.signals.push_back({scope + ".loop", loop, false});
       request.comment.push_back("The steps where `loop` is 1 go on forever: "
@@ -1267,7 +1376,7 @@ PropertyCheckResult PropertyCheckStrategy::run(size_t maxK) const {
         }
         if (waveforms_ && !isCover) {
           addWaveform(candidate, sec, property.result, property.signals, bad,
-                      nullptr);
+                      nullptr, property.falling);
         }
         break;
       case SequentialEquivalenceStatus::Unsupported:
@@ -1279,8 +1388,46 @@ PropertyCheckResult PropertyCheckStrategy::run(size_t maxK) const {
         property.result.detail = sec.reason;
         break;
     }
+    // Vacuity of a proved implication: the vacuous pass of Beer, Ben-David,
+    // Eisner and Rodeh, "Efficient Detection of Vacuity in ACTL Formulas"
+    // (CAV 1997), and for a sequence on the left the antecedent failure of
+    // Ben-David, Fisman and Ruah, "Temporal Antecedent Failure: Refining
+    // Vacuity" (CONCUR 2007). The property holds for the one reason that no
+    // legal trace ever matches its left side. That is one more check of the
+    // same kind: the match is never reached.
+    const auto checkVacuity = [&]() {
+      if (property.result.status != PropertyStatus::Proved ||
+          property.trigger == nullptr) {
+        return;
+      }
+      SequentialDesignModel reached = base;
+      for (const auto& state : property.triggerMonitor) {
+        addState(reached, state, false);
+      }
+      for (const auto& state : property.history) {
+        addState(reached, state, false);
+      }
+      BoolExpr* matched =
+          BoolExpr::simplify(andExpr(property.trigger, notExpr(constraintBroken)));
+      SequentialEquivalenceResult never;
+      never.status = SequentialEquivalenceStatus::Equivalent;
+      std::optional<std::string> open;
+      if (matched != constFalse()) {
+        open = proveNever(reached, matched, index, never);
+      }
+      if (!open && never.status == SequentialEquivalenceStatus::Equivalent) {
+        property.result.vacuous = true;
+        property.result.detail = property.vacuity;
+      } else if (!open && never.status == SequentialEquivalenceStatus::Different) {
+        property.result.vacuous = false;
+      } else {
+        property.result.detail =
+            "vacuity not decided: " + (open ? *open : engineReasons(never));
+      }
+    };
     if (property.obligations.empty() ||
         property.result.status != PropertyStatus::Proved) {
+      checkVacuity();
       continue;
     }
 
@@ -1318,7 +1465,7 @@ PropertyCheckResult PropertyCheckStrategy::run(size_t maxK) const {
         property.result.detail += unsupportedAssumptionNote;
         if (waveforms_) {
           addWaveform(candidate, live, property.result, property.signals,
-                      check.bad, check.inLoop);
+                      check.bad, check.inLoop, property.falling);
         }
         break;
       }
@@ -1331,6 +1478,7 @@ PropertyCheckResult PropertyCheckStrategy::run(size_t maxK) const {
         property.result.detail = live.reason;
         break;
     }
+    checkVacuity();
   }
 
   for (auto& property : prepared) {
