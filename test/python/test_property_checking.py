@@ -1,0 +1,294 @@
+# Copyright 2026 keplertech.io
+# SPDX-License-Identifier: Apache-2.0
+
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+import najaeda
+from najaeda import netlist
+
+from kepler_formal import (
+    PropertyCheckOptions,
+    PropertyKind,
+    PropertyStatus,
+    VerificationStatus,
+    check_properties,
+    from_najaeda,
+    property_checking_available,
+)
+
+RESET = {"sec_reset_cycles": 1, "sec_reset_ports": [("rst", True)]}
+
+
+def counter(properties):
+    """A counter that stops at 2, with the given property statements."""
+    return (
+        "module top(input logic clk, input logic rst, input logic up,\n"
+        "           output logic [1:0] n);\n"
+        "  always_ff @(posedge clk) begin\n"
+        "    if (rst) n <= 2'd0;\n"
+        "    else if (up && n != 2'd2) n <= n + 2'd1;\n"
+        "  end\n"
+        "  default clocking cb @(posedge clk); endclocking\n"
+        "  default disable iff (rst);\n" + properties + "endmodule\n"
+    )
+
+
+class PropertyCheckOptionsTest(unittest.TestCase):
+    def test_invalid_options_are_refused_before_the_design_is_read(self):
+        cases = (
+            (TypeError, {"max_k": True}),
+            (ValueError, {"max_k": -1}),
+            (ValueError, {"solver": "other"}),
+            (ValueError, {"sec_engine": "other"}),
+            (ValueError, {"sec_reset_cycles": 1}),
+            (ValueError, {"sec_reset_ports": [("rst", True)]}),
+            (ValueError, {"sec_reset_cycles": 0, "sec_reset_ports": [("rst", True)]}),
+            (TypeError, {"sec_reset_cycles": 1, "sec_reset_ports": [("rst", 1)]}),
+            (TypeError, {"sources": "top.sv"}),
+            (ValueError, {"sources": [""]}),
+            (ValueError, {"output_dir": ""}),
+            (ValueError, {"log_level": "trace"}),
+        )
+        for error, settings in cases:
+            with self.subTest(settings=settings), self.assertRaises(error):
+                check_properties(None, options=PropertyCheckOptions(**settings))
+        with self.assertRaises(TypeError):
+            check_properties(None, options={"max_k": 4})
+
+    def test_a_design_is_required(self):
+        with self.assertRaises(TypeError):
+            check_properties(None)
+
+
+@unittest.skipIf(
+    property_checking_available(), "this build checks properties"
+)
+class PropertyCheckingUnavailableTest(unittest.TestCase):
+    def test_the_call_says_the_build_cannot_check_properties(self):
+        netlist.reset()
+        universe = najaeda.naja.NLUniverse.create()
+        database = najaeda.naja.NLDB.create(universe)
+        library = najaeda.naja.NLLibrary.create(database, "work")
+        design = najaeda.naja.SNLDesign.create(library, "top")
+        try:
+            with self.assertRaisesRegex(NotImplementedError, "not available"):
+                check_properties(design)
+        finally:
+            netlist.reset()
+
+
+@unittest.skipUnless(
+    property_checking_available(),
+    "the NajaEDA runtime does not export its SystemVerilog parser",
+)
+class PropertyCheckingTest(unittest.TestCase):
+    def setUp(self):
+        netlist.reset()
+        self.temporary = tempfile.TemporaryDirectory(
+            prefix="kepler_formal_python_fpv_"
+        )
+        self.root = Path(self.temporary.name)
+        self.universe = najaeda.naja.NLUniverse.create()
+
+    def tearDown(self):
+        netlist.reset()
+        self.temporary.cleanup()
+
+    def _load(self, text, name="top.sv", **arguments):
+        self.source = self.root / name
+        self.source.write_text(text, encoding="utf-8")
+        database = najaeda.naja.NLDB.create(self.universe)
+        arguments.setdefault("keep_ast_link", True)
+        arguments.setdefault("preserve_assertions", True)
+        arguments.setdefault(
+            "diagnostics_report_path", str(self.root / f"{name}.diagnostics")
+        )
+        database.loadSystemVerilog([str(self.source)], **arguments)
+        return database.getTopDesign()
+
+    def test_every_verdict_is_reported(self):
+        design = self._load(counter(
+            "  a_max:     assert property (n <= 2'd2);\n"
+            "  a_low_bad: assert property (n <= 2'd1);\n"
+            "  m_pause:   assume property (up |=> !up);\n"
+            "  c_two:     cover property (n == 2'd2);\n"
+            "  c_three:   cover property (n == 2'd3);\n"
+            "  a_product: assert property ((n * n) <= 4'd4);\n"
+            "  a_ratio:   assert property ((n / n) <= 2'd1);\n"
+        ))
+        result = check_properties(design, options=PropertyCheckOptions(**RESET))
+
+        # A failed assertion or an unreachable cover is a definitive failure.
+        self.assertEqual(VerificationStatus.DIFFERENT, result.status)
+        self.assertEqual(3, result.exit_code)
+        self.assertFalse(result.passed)
+        self.assertEqual(
+            "7 properties: 2 proved, 1 failed, 1 covered, 1 unreachable, "
+            "1 assumed, 0 inconclusive, 1 unsupported",
+            result.reason,
+        )
+        self.assertIsNone(result.output_dir)
+        self.assertIsNone(result.log_file)
+        verdicts = {item.name: item for item in result.properties}
+        self.assertEqual(
+            {
+                "a_max": (PropertyKind.ASSERT, PropertyStatus.PROVED),
+                "a_low_bad": (PropertyKind.ASSERT, PropertyStatus.FAILED),
+                "m_pause": (PropertyKind.ASSUME, PropertyStatus.ASSUMED),
+                "c_two": (PropertyKind.COVER, PropertyStatus.COVERED),
+                "c_three": (PropertyKind.COVER, PropertyStatus.UNREACHABLE),
+                "a_product": (PropertyKind.ASSERT, PropertyStatus.PROVED),
+                "a_ratio": (PropertyKind.ASSERT, PropertyStatus.UNSUPPORTED),
+            },
+            {name: (item.kind, item.status) for name, item in verdicts.items()},
+        )
+        self.assertEqual(
+            ("a_low_bad",),
+            tuple(item.name for item in result.with_status("failed")),
+        )
+        for item in result.properties:
+            self.assertRegex(item.source, r"top\.sv:\d+$")
+
+        # Only the failed assertion carries a waveform and a replay testbench.
+        failed = verdicts["a_low_bad"]
+        self.assertGreater(failed.bound, 0)
+        self.assertTrue(failed.waveform.startswith("$version kepler-formal $end"))
+        self.assertIn("module", failed.testbench)
+        self.assertTrue(failed.detail)
+        self.assertTrue(verdicts["c_two"].detail)
+        self.assertTrue(verdicts["a_ratio"].detail)
+        for name in ("a_max", "c_two", "c_three", "m_pause"):
+            self.assertIsNone(verdicts[name].waveform, name)
+            self.assertIsNone(verdicts[name].testbench, name)
+
+    def test_proved_properties_pass_with_every_engine(self):
+        design = from_najaeda(self._load(counter(
+            "  a_max: assert property (n <= 2'd2);\n"
+            "  c_two: cover property (n == 2'd2);\n"
+        )))
+        for engine in ("pdr", "k_induction", "imc"):
+            with self.subTest(engine=engine):
+                result = check_properties(design, options=PropertyCheckOptions(
+                    sec_engine=engine, max_k=8, solver="cadical", **RESET
+                ))
+                self.assertTrue(result.passed, result.reason)
+                self.assertEqual(0, result.exit_code)
+                self.assertEqual(VerificationStatus.EQUIVALENT, result.status)
+
+    def test_a_vacuous_proof_is_told(self):
+        design = self._load(counter(
+            "  a_never: assert property (n == 2'd3 |-> up);\n"
+            "  a_real:  assert property (n == 2'd2 |=> n == 2'd2);\n"
+        ))
+        result = check_properties(design, options=PropertyCheckOptions(**RESET))
+        self.assertTrue(result.passed, result.reason)
+        verdicts = {item.name: item.vacuous for item in result.properties}
+        self.assertEqual({"a_never": True, "a_real": False}, verdicts)
+
+    def test_the_run_folder_matches_the_returned_verdicts(self):
+        design = self._load(counter(
+            "  a_max:     assert property (n <= 2'd2);\n"
+            "  a_low_bad: assert property (n <= 2'd1);\n"
+        ))
+        output = self.root / "new" / "run"
+        waves = self.root / "waves"
+        result = check_properties(design, options=PropertyCheckOptions(
+            output_dir=output, cex_vcd_dir=waves, sources=[self.source], **RESET
+        ))
+        self.assertEqual(3, result.exit_code)
+        self.assertEqual(str(output.resolve()), result.output_dir)
+        self.assertEqual(str((output / "run.log").resolve()), result.log_file)
+        self.assertIn("FPV summary: 2 properties",
+                      (output / "run.log").read_text(encoding="utf-8"))
+
+        report = json.loads((output / "results.json").read_text(encoding="utf-8"))
+        self.assertEqual("fpv", report["verification"])
+        self.assertEqual("top", report["top"])
+        self.assertEqual(3, report["exit_code"])
+        self.assertEqual(
+            {item.name: item.status.value for item in result.properties},
+            {item["name"]: item["status"] for item in report["properties"]},
+        )
+        failed = result.with_status(PropertyStatus.FAILED)[0]
+        folder = output / "a_low_bad"
+        self.assertEqual(failed.waveform,
+                         (folder / "trace.vcd").read_text(encoding="utf-8"))
+        self.assertEqual(failed.testbench,
+                         (folder / "replay.sv").read_text(encoding="utf-8"))
+        self.assertIn(str(self.source.resolve()),
+                      (folder / "debug.sh").read_text(encoding="utf-8"))
+        self.assertEqual(failed.waveform,
+                         (waves / "a_low_bad.vcd").read_text(encoding="utf-8"))
+        self.assertFalse((output / "a_max").exists())
+
+    def test_a_design_without_properties_is_unsupported(self):
+        design = self._load(counter(""))
+        result = check_properties(design, options=PropertyCheckOptions(**RESET))
+        self.assertEqual(VerificationStatus.UNSUPPORTED, result.status)
+        self.assertEqual(2, result.exit_code)
+        self.assertEqual("no properties found", result.reason)
+        self.assertEqual((), result.properties)
+
+    def test_a_design_loaded_without_its_parsed_form_is_unsupported(self):
+        design = self._load(
+            counter("  a_max: assert property (n <= 2'd2);\n"),
+            keep_ast_link=False,
+        )
+        result = check_properties(design, options=PropertyCheckOptions(**RESET))
+        self.assertEqual(2, result.exit_code)
+        self.assertEqual(
+            [PropertyStatus.UNSUPPORTED],
+            [item.status for item in result.properties],
+        )
+        self.assertIn("keepASTLink", result.properties[0].detail)
+
+    def test_repeated_checks_leave_the_design_and_the_selection_alone(self):
+        design = self._load(counter("  a_max: assert property (n <= 2'd2);\n"))
+        top_before = self.universe.getTopDesign()
+        instances_before = len(list(design.getInstances()))
+        options = PropertyCheckOptions(**RESET)
+        reasons = {check_properties(design, options=options).reason
+                   for _ in range(3)}
+        self.assertEqual(
+            {"1 properties: 1 proved, 0 failed, 0 covered, 0 unreachable, "
+             "0 assumed, 0 inconclusive, 0 unsupported"},
+            reasons,
+        )
+        self.assertEqual(top_before, self.universe.getTopDesign())
+        self.assertEqual(instances_before, len(list(design.getInstances())))
+
+    def test_an_assertion_without_a_label_is_named_in_the_result_only(self):
+        design = self._load(counter(
+            "  assert property (n <= 2'd2);\n"
+            "  a_max: assert property (n <= 2'd2);\n"
+        ))
+        names_before = sorted(
+            instance.getName() for instance in design.getInstances()
+        )
+        result = check_properties(design, options=PropertyCheckOptions(**RESET))
+        self.assertTrue(result.passed, result.reason)
+        self.assertEqual(
+            ["a_max", "assert_line9"],
+            sorted(item.name for item in result.properties),
+        )
+        self.assertEqual(
+            names_before,
+            sorted(instance.getName() for instance in design.getInstances()),
+        )
+        self.assertIn("", names_before)
+
+    def test_an_unknown_reset_port_is_an_error(self):
+        design = self._load(counter("  a_max: assert property (n <= 2'd2);\n"))
+        result = check_properties(design, options=PropertyCheckOptions(
+            sec_reset_cycles=1, sec_reset_ports=[("missing", True)]
+        ))
+        self.assertNotEqual(0, result.exit_code)
+        self.assertFalse(result.passed)
+        self.assertIn("missing", result.reason)
+
+
+if __name__ == "__main__":
+    unittest.main()

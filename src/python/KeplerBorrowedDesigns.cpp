@@ -14,9 +14,11 @@
 #include <vector>
 
 #include "BoolExprCache.h"
+#include "CExReport.h"
 #include "DNL.h"
 #include "KeplerFormalUtils.h"
 #include "MiterStrategy.h"
+#include "RunReport.h"
 #include "NLDB.h"
 #include "NLUniverse.h"
 #include "SNLBitTerm.h"
@@ -24,6 +26,10 @@
 #include "SNLInstance.h"
 #include "Tree2BoolExpr.h"
 #include "DnlLifetime.h"
+#ifdef KEPLER_PROPERTY_CHECKING
+#include "NLDB0.h"
+#include "property/SvaPropertyTranslator.h"
+#endif
 
 #include <spdlog/sinks/basic_file_sink.h>
 #include <spdlog/sinks/stdout_color_sinks.h>
@@ -31,6 +37,14 @@
 
 namespace KEPLER_FORMAL {
 namespace {
+
+// One borrowed run at a time, whichever entry point starts it.
+std::mutex runMutex;
+thread_local bool runInProgress = false;
+struct ReentrancyGuard {
+  ReentrancyGuard() { runInProgress = true; }
+  ~ReentrancyGuard() { runInProgress = false; }
+};
 
 // NLUniverse::setTopDesign also changes the owning DB's top selection. Save
 // those selections separately, including absent tops and an absent top DB.
@@ -113,6 +127,7 @@ class BorrowedRunState {
   BorrowedRunState()
       : solver_(Config::getSolverType()),
         reportSkipped_(Config::getReportSkippedPOs()),
+        ignoreUnconnectedPorts_(Config::getIgnoreUnconnectedPorts()),
         latchAbstraction_(Config::getSecLatchAbstraction()),
         dataLatchModel_(Config::getSecDataLatchModel()),
         defaultLogger_(spdlog::default_logger()),
@@ -126,6 +141,7 @@ class BorrowedRunState {
     MiterStrategy::logFileName_ = std::move(miterLogFile_);
     Config::setSolverType(solver_);
     Config::setReportSkippedPOs(reportSkipped_);
+    Config::setIgnoreUnconnectedPorts(ignoreUnconnectedPorts_);
     Config::setSecLatchAbstraction(latchAbstraction_);
     Config::setSecDataLatchModel(dataLatchModel_);
     restoreLogger("miter_logger", miterLogger_);
@@ -149,6 +165,7 @@ class BorrowedRunState {
 
   Config::SolverType solver_;
   bool reportSkipped_;
+  bool ignoreUnconnectedPorts_;
   bool latchAbstraction_;
   bool dataLatchModel_;
   std::shared_ptr<spdlog::logger> defaultLogger_;
@@ -157,6 +174,65 @@ class BorrowedRunState {
   std::shared_ptr<spdlog::logger> fallbackLogger_;
   std::string miterLogFile_;
 };
+
+void validateResetSpec(const SEC::SecResetSpec& reset) {
+  if (reset.cycles == 0 && reset.ports.empty()) {
+    return;
+  }
+  if (reset.cycles == 0) {
+    throw std::invalid_argument("reset bootstrap cycles must be greater than zero");
+  }
+  if (reset.ports.empty()) {
+    throw std::invalid_argument("reset bootstrap must list at least one reset port");
+  }
+  std::unordered_set<std::string> names;
+  for (const auto& port : reset.ports) {
+    if (port.name.empty()) {
+      throw std::invalid_argument("reset port name must not be empty");
+    }
+    if (!names.insert(port.name).second) {
+      throw std::invalid_argument("duplicate reset port `" + port.name + "`");
+    }
+  }
+}
+
+#ifdef KEPLER_PROPERTY_CHECKING
+// The property engine names an assertion without a label after its kind and
+// line, in the netlist. The caller's design gets those instances back unnamed.
+class BorrowedPropertyNames {
+ public:
+  explicit BorrowedPropertyNames(naja::NL::SNLDesign* top) {
+    std::unordered_set<naja::NL::SNLDesign*> visited;
+    std::vector<naja::NL::SNLDesign*> pending{top};
+    while (!pending.empty()) {
+      auto* design = pending.back();
+      pending.pop_back();
+      if (!visited.insert(design).second) {
+        continue;
+      }
+      for (auto* instance : design->getInstances()) {
+        auto* model = instance->getModel();
+        if (instance->isUnnamed() && naja::NL::NLDB0::isFormalProperty(model)) {
+          unnamed_.push_back(instance);
+        }
+        pending.push_back(model);
+      }
+    }
+  }
+
+  ~BorrowedPropertyNames() {
+    for (auto* instance : unnamed_) {
+      instance->setName(naja::NL::NLName());
+    }
+  }
+
+  BorrowedPropertyNames(const BorrowedPropertyNames&) = delete;
+  BorrowedPropertyNames& operator=(const BorrowedPropertyNames&) = delete;
+
+ private:
+  std::vector<naja::NL::SNLInstance*> unnamed_;
+};
+#endif
 
 // Mirror the CLI's checks for the SEC-only controls so an inconsistent spec
 // is reported instead of silently disabling the feature.
@@ -172,48 +248,77 @@ void validateOptions(const BorrowedDesignOptions& options) {
     if (exportRequested) {
       throw std::invalid_argument("BTOR2 export is only supported for SEC");
     }
+    if (!options.outputDirectory.empty()) {
+      throw std::invalid_argument("The run folder is only supported for SEC");
+    }
     return;
   }
-  if (resetRequested) {
-    if (options.secReset.cycles == 0) {
-      throw std::invalid_argument("reset bootstrap cycles must be greater than zero");
-    }
-    if (options.secReset.ports.empty()) {
-      throw std::invalid_argument("reset bootstrap must list at least one reset port");
-    }
-    std::unordered_set<std::string> names;
-    for (const auto& port : options.secReset.ports) {
-      if (port.name.empty()) {
-        throw std::invalid_argument("reset port name must not be empty");
-      }
-      if (!names.insert(port.name).second) {
-        throw std::invalid_argument("duplicate reset port `" + port.name + "`");
-      }
-    }
+  validateResetSpec(options.secReset);
+  if (!options.cnfExportPath.empty() || !options.poCnfExportPath.empty()) {
+    throw std::invalid_argument("CNF export is only supported for LEC");
+  }
+  if (options.exportSchematicTrace && options.outputDirectory.empty()) {
+    throw std::invalid_argument(
+        "The schematic trace of a SEC difference needs the run folder");
+  }
+  if (options.internalRelationOptions.signalCorrespondenceStep == 0) {
+    throw std::invalid_argument(
+        "the signal correspondence step must be at least 1");
   }
   if (options.btor2Export.dumpOnly && !options.btor2Export.enabled()) {
     throw std::invalid_argument("BTOR2 dump-only requires an export path");
   }
 }
 
-void configureLogger(const BorrowedDesignOptions& options, RunResult& result) {
+void configureLogger(const std::string& logFile, const std::string& logLevel,
+                     RunResult& result) {
   std::vector<spdlog::sink_ptr> sinks;
   sinks.push_back(std::make_shared<spdlog::sinks::stdout_color_sink_mt>());
-  if (options.mode == BorrowedVerificationMode::SEC && !options.logFile.empty()) {
-    const auto parent = std::filesystem::path(options.logFile).parent_path();
+  if (!logFile.empty()) {
+    const auto parent = std::filesystem::path(logFile).parent_path();
     if (!parent.empty()) {
       std::filesystem::create_directories(parent);
     }
     sinks.push_back(std::make_shared<spdlog::sinks::basic_file_sink_mt>(
-        options.logFile, true));
-    result.logFile = options.logFile;
+        logFile, true));
+    result.logFile = logFile;
   }
   auto logger = std::make_shared<spdlog::logger>(
       "kepler_formal_borrowed_logger", sinks.begin(), sinks.end());
-  logger->set_level(options.logLevel == "debug" ? spdlog::level::debug
-                                               : spdlog::level::info);
+  logger->set_level(logLevel == "debug" ? spdlog::level::debug
+                                        : spdlog::level::info);
   logger->flush_on(spdlog::level::info);
   spdlog::set_default_logger(logger);
+}
+
+// Writes what was asked for about a difference: the counterexample report,
+// and the schematic trace, the report with the schematic items, into
+// `schematicFolder`.
+void writeCounterexampleFiles(
+    const BorrowedDesignOptions& options, const char* engine,
+    const SEC::KInductionResult::CounterexampleWitness& witness,
+    naja::NL::SNLDesign* reference, naja::NL::SNLDesign* candidate,
+    const std::filesystem::path& schematicFolder) {
+  CExReportOptions report;
+  report.engine = engine;
+  report.boundaries = options.setAsBoundary;
+  report.resetCycles = options.secReset.cycles;
+  for (const auto& port : options.secReset.ports) {
+    report.resetPorts.emplace_back(port.name, port.activeValue);
+  }
+  for (size_t side = 0; side < 2; ++side) {
+    report.designs[side].format = "naja_design";
+    report.designs[side].files = options.sources[side];
+  }
+  if (!options.cexReportPath.empty()) {
+    report.path = options.cexReportPath;
+    writeCExReport(report, witness, reference, candidate);
+  }
+  if (options.exportSchematicTrace) {
+    report.path = schematicFolder / "schematic_trace.json";
+    report.schematicItems = true;
+    writeCExReport(report, witness, reference, candidate);
+  }
 }
 
 void assignSecResult(const SEC::SequentialEquivalenceResult& proof,
@@ -265,22 +370,20 @@ void assignSecResult(const SEC::SequentialEquivalenceResult& proof,
 int verifyBorrowedDesigns(naja::NL::SNLDesign* design0,
                          naja::NL::SNLDesign* design1,
                          const BorrowedDesignOptions& options,
-                         RunResult& result) {
+                         RunResult& result,
+                         BorrowedCounterexample* counterexample) {
   result = RunResult{};
+  if (counterexample != nullptr) {
+    *counterexample = BorrowedCounterexample{};
+  }
   result.inputFormat = "naja_design";
   result.verification = options.mode == BorrowedVerificationMode::SEC ? "sec" : "lec";
-  static std::mutex mutex;
-  static thread_local bool inProgress = false;
-  if (inProgress) {
+  if (runInProgress) {
     result.reason = "Borrowed-design verification is not reentrant";
     return result.exitCode;
   }
-  struct ReentrancyGuard {
-    bool& active;
-    explicit ReentrancyGuard(bool& flag) : active(flag) { active = true; }
-    ~ReentrancyGuard() { active = false; }
-  } reentrancyGuard(inProgress);
-  std::lock_guard<std::mutex> lock(mutex);
+  ReentrancyGuard reentrancyGuard;
+  std::lock_guard<std::mutex> lock(runMutex);
 
   try {
     validateOptions(options);
@@ -299,17 +402,69 @@ int verifyBorrowedDesigns(naja::NL::SNLDesign* design0,
     BorrowedRunState runState;
     Config::setSolverType(options.solver);
     Config::setReportSkippedPOs(options.reportSkippedOutputs);
+    Config::setIgnoreUnconnectedPorts(options.ignoreUnconnectedPorts);
     Config::setSecLatchAbstraction(options.latchAbstraction);
     Config::setSecDataLatchModel(options.dataLatchModel);
-    configureLogger(options, result);
+    configureLogger(options.mode == BorrowedVerificationMode::SEC
+                        ? options.logFile
+                        : std::string(),
+                    options.logLevel, result);
+    // The report and the schematic trace are written from the same complete
+    // counterexample.
+    const bool counterexampleFiles =
+        !options.cexReportPath.empty() || options.exportSchematicTrace;
     if (options.mode == BorrowedVerificationMode::SEC) {
       SEC::SequentialEquivalenceStrategy strategy(
           design0, design1, options.solver, options.secEngine, options.secEncoding,
           options.secReset, options.btor2Export);
       strategy.setInternalRelationOptions(options.internalRelationOptions);
+      strategy.setWaveform(true);
       strategy.setBoundaryPairs(options.setAsBoundary);
+      strategy.setCompleteCounterexample(counterexampleFiles);
       const auto proof = strategy.run(options.maxK);
       assignSecResult(proof, result);
+      const std::filesystem::path outputDirectory(options.outputDirectory);
+      if (proof.status == SEC::SequentialEquivalenceStatus::Different) {
+        if (counterexample != nullptr) {
+          if (proof.witness) {
+            counterexample->mismatches = proof.witness->outputMismatches;
+          }
+          counterexample->waveform = proof.waveform;
+          counterexample->testbench = proof.testbench;
+        }
+        if (counterexampleFiles) {
+          if (!proof.witness) {
+            throw std::runtime_error(
+                "SEC found a difference without a concrete report witness");
+          }
+          writeCounterexampleFiles(options, secEngineName(options.secEngine),
+                                   *proof.witness, design0, design1,
+                                   outputDirectory / "cex");
+        }
+      }
+      if (!outputDirectory.empty()) {
+        SecRunFolderOptions folder;
+        folder.engine = options.secEngine;
+        folder.encoding = options.secEncoding;
+        folder.maxK = options.maxK;
+        folder.exitCode = result.exitCode;
+        folder.folder = outputDirectory;
+        folder.schematicTrace = options.exportSchematicTrace;
+        // The testbench holds the two designs: each is compiled from its
+        // sources into a library of its own.
+        folder.replayed =
+            !options.sources[0].empty() && !options.sources[1].empty();
+        for (size_t side = 0; folder.replayed && side < 2; ++side) {
+          folder.replaySources += side == 0 ? " -work design1" : " -work design2";
+          for (const auto& file : options.sources[side]) {
+            folder.replaySources += " " + shellQuoted(file);
+          }
+        }
+        std::string error;
+        if (!writeSecRunFolder(proof, folder, error)) {
+          throw std::runtime_error(error);
+        }
+      }
       for (const auto& warning : secIncompleteResetWarnings(proof.resetReport)) {
         SPDLOG_WARN("{}", warning);
       }
@@ -335,9 +490,38 @@ int verifyBorrowedDesigns(naja::NL::SNLDesign* design0,
       MiterStrategy strategy(design0, design1, options.logFile);
       strategy.setAllowBoundaryMismatch(options.allowBoundaryMismatch);
       strategy.setBoundaryPairs(options.setAsBoundary);
+      if (!options.cnfExportPath.empty()) {
+        strategy.setCnfDump(true, options.cnfExportPath);
+      }
+      if (!options.poCnfExportPath.empty()) {
+        strategy.setPoCnfDump(true, options.poCnfExportPath);
+      }
+      strategy.setCollectCounterexample(counterexampleFiles);
       strategy.init();
       result.logFile = MiterStrategy::getActualLogFileName();
       result.status = strategy.run(false) ? RunStatus::Equivalent : RunStatus::Different;
+      if (result.status == RunStatus::Different && counterexampleFiles) {
+        const auto& found = strategy.getCounterexample();
+        if (!found) {
+          throw std::runtime_error(
+              "LEC found a difference without a concrete report witness");
+        }
+        SEC::KInductionResult::CounterexampleWitness witness;
+        witness.inputTrace.push_back({0, {}});
+        for (const auto& [signal, value] : found->inputs) {
+          witness.inputTrace[0].assignments.push_back({signal, value});
+        }
+        for (const auto& mismatch : found->mismatches) {
+          witness.outputMismatches.push_back(
+              {mismatch.signal, mismatch.reference, mismatch.candidate});
+        }
+        if (counterexample != nullptr) {
+          counterexample->mismatches = witness.outputMismatches;
+        }
+        // LEC has no run folder: its schematic trace goes to the current
+        // folder, like its log.
+        writeCounterexampleFiles(options, "lec", witness, design0, design1, {});
+      }
       // Match the CLI's LEC exit convention: a completed comparison returns 0
       // even for Different; the structured status carries the verdict.
       result.exitCode = 0;
@@ -350,6 +534,108 @@ int verifyBorrowedDesigns(naja::NL::SNLDesign* design0,
     result.status = RunStatus::Error;
     result.exitCode = 1;
     result.reason = "Unknown exception during borrowed-design verification";
+  }
+  return result.exitCode;
+}
+
+bool propertyCheckingAvailable() {
+#ifdef KEPLER_PROPERTY_CHECKING
+  return true;
+#else
+  return false;
+#endif
+}
+
+int checkBorrowedProperties(naja::NL::SNLDesign* design,
+                            const BorrowedPropertyOptions& options,
+                            SEC::PropertyCheckResult& properties,
+                            RunResult& result) {
+  properties = SEC::PropertyCheckResult{};
+  result = RunResult{};
+  result.inputFormat = "naja_design";
+  result.verification = "fpv";
+  if (runInProgress) {
+    result.reason = "Borrowed-design verification is not reentrant";
+    return result.exitCode;
+  }
+  ReentrancyGuard reentrancyGuard;
+  std::lock_guard<std::mutex> lock(runMutex);
+
+  try {
+#ifndef KEPLER_PROPERTY_CHECKING
+    throw std::runtime_error(
+        "Property checking is not available in this build: the NajaEDA "
+        "runtime does not export its SystemVerilog parser");
+#else
+    validateResetSpec(options.reset);
+    auto* universe = naja::NL::NLUniverse::get();
+    if (!universe || !design) {
+      throw std::invalid_argument(
+          "Property checking needs a Naja universe and a design of it");
+    }
+    if (universe->getSNLDesign(design->getReference()) != design) {
+      throw std::invalid_argument("Borrowed design does not belong to the active Naja runtime");
+    }
+    const std::filesystem::path outputDirectory(options.outputDirectory);
+    const std::filesystem::path waveformDirectory(options.waveformDirectory);
+    for (const auto* directory : {&outputDirectory, &waveformDirectory}) {
+      if (directory->empty()) {
+        continue;
+      }
+      std::error_code ignored;
+      std::filesystem::create_directories(*directory, ignored);
+      if (!std::filesystem::is_directory(*directory, ignored)) {
+        throw std::runtime_error("Cannot create the directory " +
+                                 directory->string());
+      }
+    }
+    BorrowedNajaState najaState(universe, design, design);
+    BorrowedPropertyNames propertyNames(design);
+    Config::ScopedVerificationContext verificationContext;
+    BorrowedExpressionState expressionState;
+    BorrowedRunState runState;
+    Config::setSolverType(options.solver);
+    configureLogger(options.logFile.empty() && !outputDirectory.empty()
+                        ? (outputDirectory / "run.log").string()
+                        : options.logFile,
+                    options.logLevel, result);
+    SPDLOG_INFO("Verification: fpv");
+    SPDLOG_INFO("FPV max_k: {}", options.maxK);
+    SPDLOG_INFO("FPV engine: {}", secEngineName(options.engine));
+    if (options.reset.enabled()) {
+      SPDLOG_INFO("FPV reset: {} cycle(s)", options.reset.cycles);
+      for (const auto& port : options.reset.ports) {
+        SPDLOG_INFO("FPV reset port: {} active={}", port.name,
+                    port.activeValue ? 1 : 0);
+      }
+    }
+    // The standalone program checks the selected top design.
+    universe->setTopDesign(design);
+    SEC::PropertyCheckStrategy strategy(design, SEC::makeSvaPropertyTranslator(),
+                                        options.solver, options.engine,
+                                        options.reset);
+    strategy.setWaveforms(true);
+    properties = strategy.run(options.maxK);
+    PropertyRunReportOptions report;
+    report.top = design->getName().getString();
+    report.engine = options.engine;
+    report.maxK = options.maxK;
+    report.outputDirectory = outputDirectory;
+    report.waveformDirectory = waveformDirectory;
+    report.sources.assign(options.sources.begin(), options.sources.end());
+    std::string error;
+    if (!reportPropertyRun(properties, report, result, error)) {
+      throw std::runtime_error(error);
+    }
+#endif
+  } catch (const std::exception& error) {
+    result.status = RunStatus::Error;
+    result.exitCode = 1;
+    result.reason = error.what();
+  } catch (...) {
+    result.status = RunStatus::Error;
+    result.exitCode = 1;
+    result.reason = "Unknown exception during property checking";
   }
   return result.exitCode;
 }

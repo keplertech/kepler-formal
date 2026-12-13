@@ -101,12 +101,50 @@ reason, extraction/proof counters, and output-name tuples. Its ``input_format``
 is ``naja_design``. The result is frozen and remains valid after the caller
 later destroys the designs.
 
+``signal_correspondence_step``, ``ignore_unconnected_ports``, the CNF exports
+of LEC (``cnf_export_path``, ``po_cnf_export_path``) and the files of a run
+(``cex_report``, ``export_schematic_trace``, the SEC run folder ``output_dir``)
+are options too. A SEC difference is returned as data: ``mismatches``,
+``waveform`` (VCD text) and ``testbench``.
+
 ``coverage_percent`` is ``100 * covered_outputs / total_outputs``. It measures
 observed-output extraction coverage. ``proven_outputs`` and
 ``unproven_outputs`` describe proof progress when the engine reports it;
 per-output names are not available on every engine path. Check ``status``
 for the verdict. ``skipped_observed_outputs`` identifies outputs excluded by
 extraction or coverage limitations.
+
+Property checking
+-----------------
+
+``check_properties()`` checks the assert, assume and cover statements of one
+design loaded by NajaEDA from SystemVerilog:
+
+.. code-block:: python
+
+   from najaeda import naja
+   from kepler_formal import PropertyCheckOptions, check_properties
+
+   universe = naja.NLUniverse.create()
+   database = naja.NLDB.create(universe)
+   database.loadSystemVerilog(
+       ["counter.sv"], keep_ast_link=True, preserve_assertions=True
+   )
+   result = check_properties(
+       database.getTopDesign(),
+       options=PropertyCheckOptions(
+           sec_reset_cycles=1, sec_reset_ports=[("rst", True)]
+       ),
+   )
+   for item in result.properties:
+       print(item.name, item.status.value)
+
+Each ``PropertyResult`` has the verdict of one statement, and for a failed
+assertion its waveform and a replay testbench. ``output_dir`` writes the run
+folder of the standalone program. Property checking needs a NajaEDA runtime
+that exports its SystemVerilog parser; ``property_checking_available()`` tells
+whether this package has it, and ``check_properties()`` raises
+``NotImplementedError`` when it does not.
 
 Process constraints
 -------------------

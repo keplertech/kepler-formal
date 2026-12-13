@@ -13,7 +13,11 @@ run `tools/release.sh` for a Python-only release: `v*` tags also trigger the
 standalone binary release workflow. The manual Python workflow creates no
 tags or GitHub Releases and does not publish the MCP add-on.
 
-The Python package verifies live NajaEDA netlists with `verify_designs()`.
+The Python package verifies live NajaEDA netlists with `verify_designs()`
+and checks their properties with `check_properties()`. Property checking is
+built in only when the NajaEDA the package is built against exports its
+SystemVerilog parser; see
+[Where property checking is available](python-api.md#where-property-checking-is-available).
 NajaEDA owns file loading and the caller owns the netlists' lifetime; Kepler
 does not delete them after verification. The Python `verify()`, `run_cli()`,
 and `python -m kepler_formal` entrypoints are removed. Use NajaEDA to load

@@ -15,6 +15,10 @@ endif()
 add_library(kepler_borrowed_designs STATIC KeplerBorrowedDesigns.cpp KeplerNajaState.cpp)
 target_include_directories(kepler_borrowed_designs PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(kepler_borrowed_designs PUBLIC kepler_verification_support)
+if(KEPLER_PROPERTY_CHECKING)
+  target_compile_definitions(kepler_borrowed_designs PRIVATE KEPLER_PROPERTY_CHECKING=1)
+  target_link_libraries(kepler_borrowed_designs PRIVATE kepler_sva)
+endif()
 
 Python3_add_library(kepler_formal_native MODULE WITH_SOABI PyKeplerFormal.cpp KeplerNajaRuntime.cpp)
 set_target_properties(kepler_formal_native PROPERTIES

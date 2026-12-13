@@ -162,7 +162,8 @@ metadata, expression caches, configuration, and logger references.
 
 YAML/JSON configuration and file-based verification remain available through
 the standalone `kepler-formal` executable. The Python package exposes
-`from_najaeda()` and `verify_designs()` for existing netlists.
+`from_najaeda()`, `verify_designs()` and `check_properties()` for existing
+netlists.
 
 ## Verification options
 
@@ -190,13 +191,58 @@ Enum fields accept either the exported enum member or its exact string value.
 | `log_file` | `None` | Requested native log path; LEC selects a default path when omitted |
 | `log_level` | `info` | Native log level (`debug` enables debug logging) |
 | `set_as_boundary` | `()` | Ordered `(design1_path, design2_path)` instance-path pairs to treat as shared boundaries |
+| `signal_correspondence_step` | native default (1) | Clock cycles one induction step of the SEC signal correspondence spans |
+| `ignore_unconnected_ports` | `False` | Leave top-level input and inout ports whose net reaches nothing out of the comparison |
+| `cnf_export_path` | `None` | Write the CNF of the LEC comparison to this file |
+| `po_cnf_export_path` | `None` | Write one CNF per compared output of a LEC run into this folder |
+| `cex_report` | `None` | Write the counterexample report of a difference to this file |
+| `export_schematic_trace` | `False` | Write the counterexample report with its schematic items as `schematic_trace.json` |
+| `output_dir` | `None` | SEC run folder; nothing is written when omitted |
+| `design1_sources`, `design2_sources` | `()` | Files the designs were loaded from, for the report and the replay testbench |
 
 `max_k`, `sec_engine`, and `sec_encoding` are SEC-only and are rejected when
 `mode` is LEC. Internal relation and latch model options may be changed only
 in SEC mode, and reset bootstrap and BTOR2 export are rejected for LEC.
 `allow_boundary_mismatch` is supported only for LEC.
-`log_file` and `btor2_export_path` are expanded and resolved relative to the
-current working directory.
+`signal_correspondence_step` and `output_dir` are SEC-only, and the two CNF
+exports are LEC-only. In SEC `export_schematic_trace` needs `output_dir`.
+`log_file`, `btor2_export_path` and the other paths are expanded and resolved
+relative to the current working directory.
+
+### Files of a run and counterexamples
+
+The files are the ones the standalone program writes; a call writes a file
+only when its option is given.
+
+- `cex_report` matches `--cex-report`: the JSON counterexample report of a
+  difference, in LEC and SEC. See [Counterexample report](cex-report.md).
+- `export_schematic_trace` matches `--export-schematic-trace`: the same report
+  with the schematic items, as `schematic_trace.json`. SEC writes it under
+  `cex` of the run folder, LEC in the current working directory.
+- `output_dir` matches `--output-dir` for SEC: `results.json` and, for a
+  difference, `cex/trace.vcd` and `cex/debug.sh`. `cex/replay.sv` is written
+  when `design1_sources` and `design2_sources` are both given, as it replays
+  the trace on those files.
+- `cnf_export_path` and `po_cnf_export_path` write the CNF of a LEC run.
+
+A SEC difference is also returned as data, with no option: the cycle in
+`bound`, the differing outputs in `mismatches`, the trace as VCD text in
+`waveform` and the replay testbench in `testbench`.
+
+```python
+result = verify_designs(
+    reference,
+    implementation,
+    options=VerificationOptions(
+        mode=VerificationMode.SEC,
+        output_dir="sec-run",
+        cex_report="sec-run/counterexample.json",
+    ),
+)
+if result.status is VerificationStatus.DIFFERENT:
+    for item in result.mismatches:
+        print(result.bound, item.output, item.design1, item.design2)
+```
 
 ### Reset bootstrap and BTOR2 export
 
@@ -314,6 +360,10 @@ for inconclusive/unsupported, and three for a counterexample, but
 | `proven_outputs` | Outputs reported proved by the SEC engine |
 | `unproven_outputs` | Names of not-yet-proved outputs when the engine reports per-output proof progress |
 | `skipped_observed_outputs` | Observed-output names excluded because of extraction or coverage limitations |
+| `mismatches` | `OutputMismatch(output, design1, design2)` for every output that differs in the counterexample; LEC fills it only when a counterexample file is asked for |
+| `waveform` | The trace of a SEC difference as VCD text, or `None` |
+| `testbench` | A SystemVerilog testbench that replays that trace, or `None` |
+| `output_dir` | The SEC run folder that was written, or `None` |
 | `equivalent` | `True` only when `status is EQUIVALENT` |
 | `conclusive` | `True` only for `EQUIVALENT` or `DIFFERENT` |
 | `coverage_percent` | `100 * covered_outputs / total_outputs`, or `None` when `total_outputs` is zero |
@@ -335,6 +385,94 @@ engine may not provide corresponding names, so an empty `unproven_outputs`
 tuple does not by itself mean that every output was proved. Check `status`
 first. `skipped_observed_outputs` belongs to extraction coverage, not to the
 set of covered-but-unproved outputs.
+
+## Check properties
+
+`check_properties()` checks the `assert`, `assume` and `cover` statements of
+one design, as `kepler-formal -sv -v fpv` does. See
+[Property checking](property-checking.md) for the supported properties and
+the meaning of each verdict.
+
+Load the design from SystemVerilog with NajaEDA, asking it to keep the
+assertions and the parsed source, then pass the top design:
+
+```python
+from najaeda import naja
+from kepler_formal import PropertyCheckOptions, check_properties
+
+universe = naja.NLUniverse.create()
+database = naja.NLDB.create(universe)
+database.loadSystemVerilog(
+    ["counter.sv"], keep_ast_link=True, preserve_assertions=True
+)
+result = check_properties(
+    database.getTopDesign(),
+    options=PropertyCheckOptions(
+        sec_reset_cycles=1,
+        sec_reset_ports=[("rst", True)],
+    ),
+)
+print(result.status, result.reason)
+for item in result.properties:
+    print(item.name, item.kind.value, item.status.value, item.bound)
+```
+
+Both load switches are needed. Without `preserve_assertions` the design holds
+no property and the result is `UNSUPPORTED` with the reason
+`no properties found`. Without `keep_ast_link` every property is reported
+`unsupported`. The parsed source belongs to its database: check the design in
+the process that loaded it, before the database is destroyed or loaded again.
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `solver` | `Solver.KISSAT` | `kissat`, `cadical`, or `glucose` |
+| `max_k` | 32 | Proof and search bound of the engine |
+| `sec_engine` | `pdr` | `pdr`, `k_induction`, or `imc` |
+| `sec_reset_cycles` | `None` | Cycles the reset ports are held active before the properties are checked, at most 4096 |
+| `sec_reset_ports` | `()` | `(name, active_value)` pairs naming top-level reset inputs |
+| `output_dir` | `None` | Run folder: `run.log`, `results.json` and one folder per failed assertion with `trace.vcd`, `replay.sv` and `debug.sh` |
+| `cex_vcd_dir` | `None` | Folder that also receives the waveform of every failed assertion, as one flat set of files |
+| `sources` | `()` | Files the design was loaded from, for `debug.sh` |
+| `log_file` | `None` | Log path; `run.log` of the run folder when omitted |
+| `log_level` | `info` | `debug` or `info` |
+
+The two reset fields are given together. Without `output_dir` and
+`cex_vcd_dir` the call writes no file: the result carries everything.
+
+`PropertyCheckResult` is a frozen, value-only dataclass:
+
+| Field or property | Meaning |
+| --- | --- |
+| `status` | `EQUIVALENT` when every property holds, `DIFFERENT` when an assertion fails or a cover is unreachable, `PARTIALLY_PROVED`, `INCONCLUSIVE`, `UNSUPPORTED` or `ERROR` otherwise |
+| `exit_code` | The code of the standalone program for the same verdicts: 0, 1, 2 or 3 |
+| `properties` | One `PropertyResult` per statement |
+| `reason` | The one-line count of verdicts, or why nothing was checked |
+| `log_file`, `output_dir` | The paths that were written, or `None` |
+| `passed` | `True` only when `status is EQUIVALENT` |
+| `with_status(status)` | The properties with that verdict |
+
+A `PropertyResult` has `name`, `kind` (`assert`, `assume`, `cover`), `status`
+(`proved`, `failed`, `covered`, `unreachable`, `assumed`, `inconclusive`,
+`unsupported`), `source` (file and line), `bound`, `vacuous` (set for a proved
+assertion whose left side was checked for a match), `detail` (the trace or
+the reason), and for a failed assertion `waveform` (VCD text) and `testbench`.
+A statement without a label is named after its kind and line, for example
+`assert_line12`; the name is in the result only, the design keeps the
+instance unnamed.
+
+The call follows the rules of `verify_designs()`: the design is borrowed and
+left as it was, calls are serialized, and invalid options raise `TypeError`
+or `ValueError`.
+
+### Where property checking is available
+
+Reading a property needs the SystemVerilog parser that loaded the design, so
+the NajaEDA runtime has to export that parser and ship its headers. A package
+built with the NajaEDA of this repository has it on Linux and macOS. A
+package built on Windows, or against a NajaEDA release without the exported
+parser (0.8.6 is one), does not: `property_checking_available()` returns
+`False` and `check_properties()` raises `NotImplementedError`. The standalone
+program checks properties on every platform it is built for.
 
 ## Lifetime, global state, and concurrency
 

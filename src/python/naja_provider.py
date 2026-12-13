@@ -330,6 +330,16 @@ def cmake_config(output_dir: Path, *, published: bool = False,
     lines = [f"set({name} {_cmake_value(value)})" for name, value in values.items()]
     lines.append("set(NajaEDA_INCLUDE_DIRS " + " ".join(map(_cmake_value, include_dirs)) + ")")
     lines.append("set(NajaEDA_RUNTIME_LIBRARIES " + " ".join(map(_cmake_value, libraries.values())) + ")")
+    # A provider that exports its SystemVerilog parser ships that parser's
+    # headers and the definitions they were compiled with. Reading captured
+    # assertions needs both.
+    parser_root = provider.root / "sdk/slang"
+    parser_definitions = parser_root / "slang_definitions.txt"
+    if (parser_root / "include/slang").is_dir() and parser_definitions.is_file():
+        definitions = sorted({line.strip() for line in parser_definitions.read_text(
+            encoding="utf-8").splitlines() if line.strip()})
+        lines.append(f"set(NajaEDA_PARSER_INCLUDE_DIR {_cmake_value(parser_root / 'include')})")
+        lines.append("set(NajaEDA_PARSER_DEFINITIONS " + " ".join(map(_cmake_value, definitions)) + ")")
     for name, library in libraries.items():
         lines.append(f"set(NajaEDA_{name}_LIBRARY {_cmake_value(library)})")
         if sys.platform == "win32":

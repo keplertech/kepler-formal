@@ -100,6 +100,19 @@ foreach(component IN ITEMS naja_core naja_nl_dump naja_snl_liberty naja_snl_syst
   endif()
 endforeach()
 
+# Captured assertions are read through the parser inside the provider. Only a
+# provider that exports that parser and ships its headers allows it; with any
+# other one the extension is built without property checking.
+set(KEPLER_PROPERTY_CHECKING OFF)
+if(DEFINED NajaEDA_PARSER_INCLUDE_DIR)
+  set(KEPLER_PROPERTY_CHECKING ON)
+  target_include_directories(naja_snl_systemverilog SYSTEM INTERFACE
+    "${NajaEDA_PARSER_INCLUDE_DIR}")
+  target_compile_definitions(naja_snl_systemverilog INTERFACE
+    ${NajaEDA_PARSER_DEFINITIONS})
+endif()
+message(STATUS "Property checking in the Python package: ${KEPLER_PROPERTY_CHECKING}")
+
 # Repair-renamed Mach-O install IDs need an explicit post-link relocation in
 # build trees. Call this from the directory that owns the consumer target.
 function(najaeda_fixup_consumer target)

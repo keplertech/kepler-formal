@@ -17,9 +17,11 @@ add_dependencies(kepler_version kepler_version_header)
 target_include_directories(kepler_version INTERFACE "${CMAKE_CURRENT_BINARY_DIR}")
 
 # Result formatting and reports are shared without pulling in file loaders.
-add_library(kepler_verification_support STATIC RunResult.cpp KeplerFormalUtils.cpp)
+add_library(kepler_verification_support STATIC
+  RunResult.cpp KeplerFormalUtils.cpp RunReport.cpp CExReport.cpp)
 target_include_directories(kepler_verification_support PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(kepler_verification_support PUBLIC kepler_config kepler_sec)
+target_link_libraries(kepler_verification_support PRIVATE kepler_version yaml-cpp)
 
 if(BUILD_KEPLER_PYTHON)
   # Python borrows designs loaded by NajaEDA. Do not compile the file driver
@@ -54,7 +56,7 @@ function(configure_kepler_formal_driver target)
   target_link_libraries(${target} PUBLIC ${KEPLER_FORMAL_DRIVER_LIBRARIES})
 endfunction()
 
-add_library(kepler_formal_core STATIC KeplerFormal.cpp Btor2ExportConfig.cpp CExReport.cpp)
+add_library(kepler_formal_core STATIC KeplerFormal.cpp Btor2ExportConfig.cpp CExSystemVerilogInputs.cpp)
 configure_kepler_formal_driver(kepler_formal_core)
 
 add_library(kepler_formal_driver STATIC CppDriver.cpp)
