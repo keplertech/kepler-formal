@@ -365,6 +365,11 @@ jobs:
         export LD_LIBRARY_PATH="/usr/lib/$(uname -m)-linux-gnu:${{github.workspace}}/stage/lib:${LD_LIBRARY_PATH:-}"
         python3 -m pip install \
           "${{github.workspace}}"/stage/najaeda/najaeda-*.whl
+        # The bundle also holds the Naja libraries of the kepler-formal build,
+        # under the same names as the wheel's own. The two builds do not mix,
+        # so the wheel's directory goes ahead of the bundle.
+        najaeda_dir="$(python3 -c 'import importlib.util; print(importlib.util.find_spec("najaeda").submodule_search_locations[0])')"
+        export LD_LIBRARY_PATH="${najaeda_dir}:${LD_LIBRARY_PATH}"
         case "${CASE_GENERATOR}" in
           naja_if)
             python3 to_naja_if.py
@@ -766,6 +771,10 @@ jobs:
 
         LD_LIBRARY_PATH="${python_library_path}" python3 -m pip install \
           "${{github.workspace}}"/stage/najaeda/najaeda-*.whl
+        # The wheel's own Naja libraries go ahead of the bundled build of
+        # them, as in "Generate local regression inputs".
+        najaeda_dir="$(LD_LIBRARY_PATH="${python_library_path}" python3 -c 'import importlib.util; print(importlib.util.find_spec("najaeda").submodule_search_locations[0])')"
+        python_library_path="${najaeda_dir}:${python_library_path}"
 
         cleanup_negative_edit() {
           (
