@@ -70,20 +70,37 @@ if not any(
 from ._version import git_hash, version
 from .api import (
     NativeDesign,
+    PropertyCheckOptions,
     SecEncoding,
     SecEngine,
     Solver,
     VerificationMode,
     VerificationOptions,
+    check_properties,
     from_najaeda,
+    property_checking_available,
     verify_designs,
 )
-from .result import VerificationResult, VerificationStatus
+from .result import (
+    OutputMismatch,
+    PropertyCheckResult,
+    PropertyKind,
+    PropertyResult,
+    PropertyStatus,
+    VerificationResult,
+    VerificationStatus,
+)
 
 __version__ = version()
 
 __all__ = [
     "NativeDesign",
+    "OutputMismatch",
+    "PropertyCheckOptions",
+    "PropertyCheckResult",
+    "PropertyKind",
+    "PropertyResult",
+    "PropertyStatus",
     "SecEncoding",
     "SecEngine",
     "Solver",
@@ -91,9 +108,11 @@ __all__ = [
     "VerificationOptions",
     "VerificationResult",
     "VerificationStatus",
+    "check_properties",
     "from_najaeda",
     "git_hash",
     "najaeda",
+    "property_checking_available",
     "verify_designs",
     "version",
     "__version__",

@@ -420,13 +420,121 @@ bool dictionaryResetPorts(PyObject *dictionary, const char *key,
   return true;
 }
 
-bool parseBorrowedOptions(PyObject *object,
-                          KEPLER_FORMAL::BorrowedDesignOptions &options) {
-  if (!PyDict_Check(object)) {
-    PyErr_SetString(PyExc_TypeError,
-                    "verify_designs() native options must be a dict");
+bool dictionaryStrings(PyObject *dictionary, const char *key,
+                       std::vector<std::string> &value) {
+  PyObject *item = PyDict_GetItemString(dictionary, key);
+  if (item == nullptr) {
+    return true;
+  }
+  if (!PyList_Check(item) && !PyTuple_Check(item)) {
+    PyErr_Format(PyExc_TypeError, "%s must be a list or tuple of strings",
+                 key);
     return false;
   }
+  OwnedPyObject items(PySequence_Fast(item, "expected a list or tuple"));
+  if (items == nullptr) {
+    return false;
+  }
+  std::vector<std::string> parsed;
+  const Py_ssize_t count = PySequence_Fast_GET_SIZE(items.get());
+  parsed.reserve(static_cast<size_t>(count));
+  for (Py_ssize_t index = 0; index < count; ++index) {
+    PyObject *text = PySequence_Fast_GET_ITEM(items.get(), index);
+    Py_ssize_t size = 0;
+    const char *data =
+        PyUnicode_Check(text) ? PyUnicode_AsUTF8AndSize(text, &size) : nullptr;
+    if (data == nullptr) {
+      if (!PyErr_Occurred()) {
+        PyErr_Format(PyExc_TypeError, "%s[%zd] must be a string", key, index);
+      }
+      return false;
+    }
+    parsed.emplace_back(data, static_cast<size_t>(size));
+    if (parsed.back().empty() ||
+        parsed.back().find('\0') != std::string::npos) {
+      PyErr_Format(PyExc_ValueError,
+                   "%s[%zd] must not be empty or contain NUL bytes", key,
+                   index);
+      return false;
+    }
+  }
+  value = std::move(parsed);
+  return true;
+}
+
+bool optionNamesAllowed(PyObject *object, const char *function,
+                        const std::unordered_set<std::string_view> &allowed) {
+  if (!PyDict_Check(object)) {
+    PyErr_Format(PyExc_TypeError, "%s() native options must be a dict",
+                 function);
+    return false;
+  }
+  Py_ssize_t position = 0;
+  PyObject *key = nullptr;
+  PyObject *value = nullptr;
+  while (PyDict_Next(object, &position, &key, &value)) {
+    if (!PyUnicode_Check(key)) {
+      PyErr_Format(PyExc_TypeError, "%s() option names must be strings",
+                   function);
+      return false;
+    }
+    const char *name = PyUnicode_AsUTF8(key);
+    if (name == nullptr) {
+      return false;
+    }
+    if (!allowed.contains(name)) {
+      PyErr_Format(PyExc_TypeError, "unknown %s() native option: %s", function,
+                   name);
+      return false;
+    }
+  }
+  return true;
+}
+
+bool parseSolver(const std::string &solver,
+                 KEPLER_FORMAL::Config::SolverType &value) {
+  if (solver == "kissat") {
+    value = KEPLER_FORMAL::Config::SolverType::KISSAT;
+  } else if (solver == "cadical") {
+    value = KEPLER_FORMAL::Config::SolverType::CADICAL;
+  } else if (solver == "glucose") {
+    value = KEPLER_FORMAL::Config::SolverType::GLUCOSE;
+  } else {
+    PyErr_SetString(PyExc_ValueError,
+                    "solver must be 'kissat', 'cadical', or 'glucose'");
+    return false;
+  }
+  return true;
+}
+
+bool parseSecEngine(const std::string &engine,
+                    KEPLER_FORMAL::SEC::SecEngine &value) {
+  if (engine == "pdr") {
+    value = KEPLER_FORMAL::SEC::SecEngine::Pdr;
+  } else if (engine == "k_induction") {
+    value = KEPLER_FORMAL::SEC::SecEngine::KInduction;
+  } else if (engine == "imc") {
+    value = KEPLER_FORMAL::SEC::SecEngine::Imc;
+  } else {
+    PyErr_SetString(
+        PyExc_ValueError,
+        "sec_engine must be 'pdr', 'k_induction', or 'imc'");
+    return false;
+  }
+  return true;
+}
+
+bool logLevelAllowed(const std::string &logLevel) {
+  if (!logLevel.empty() && logLevel != "debug" && logLevel != "info") {
+    PyErr_SetString(PyExc_ValueError,
+                    "log_level must be 'debug', 'info', or None");
+    return false;
+  }
+  return true;
+}
+
+bool parseBorrowedOptions(PyObject *object,
+                          KEPLER_FORMAL::BorrowedDesignOptions &options) {
   static const std::unordered_set<std::string_view> allowedKeys = {
       "mode",          "solver",          "max_k",
       "sec_engine",    "sec_encoding",    "allow_boundary_mismatch",
@@ -435,25 +543,12 @@ bool parseBorrowedOptions(PyObject *object,
       "binary_relation_round", "signal_correspondence", "latch_abstraction",
       "data_latch_model",
       "sec_reset_cycles", "sec_reset_ports", "btor2_export_path",
-      "btor2_dump_only"};
-  Py_ssize_t position = 0;
-  PyObject *key = nullptr;
-  PyObject *value = nullptr;
-  while (PyDict_Next(object, &position, &key, &value)) {
-    if (!PyUnicode_Check(key)) {
-      PyErr_SetString(PyExc_TypeError,
-                      "verify_designs() option names must be strings");
-      return false;
-    }
-    const char *name = PyUnicode_AsUTF8(key);
-    if (name == nullptr) {
-      return false;
-    }
-    if (!allowedKeys.contains(name)) {
-      PyErr_Format(PyExc_TypeError,
-                   "unknown verify_designs() native option: %s", name);
-      return false;
-    }
+      "btor2_dump_only", "signal_correspondence_step",
+      "ignore_unconnected_ports", "cnf_export_path", "po_cnf_export_path",
+      "cex_report", "export_schematic_trace", "output_dir",
+      "design1_sources", "design2_sources"};
+  if (!optionNamesAllowed(object, "verify_designs", allowedKeys)) {
+    return false;
   }
 
   std::string mode = "lec";
@@ -488,7 +583,21 @@ bool parseBorrowedOptions(PyObject *object,
       !dictionaryBoolean(object, "btor2_dump_only",
                          options.btor2Export.dumpOnly) ||
       !dictionaryBoolean(object, "report_skipped_outputs",
-                         options.reportSkippedOutputs)) {
+                         options.reportSkippedOutputs) ||
+      !dictionarySize(object, "signal_correspondence_step",
+                      options.internalRelationOptions.signalCorrespondenceStep) ||
+      !dictionaryBoolean(object, "ignore_unconnected_ports",
+                         options.ignoreUnconnectedPorts) ||
+      !dictionaryString(object, "cnf_export_path", options.cnfExportPath,
+                        true) ||
+      !dictionaryString(object, "po_cnf_export_path", options.poCnfExportPath,
+                        true) ||
+      !dictionaryString(object, "cex_report", options.cexReportPath, true) ||
+      !dictionaryBoolean(object, "export_schematic_trace",
+                         options.exportSchematicTrace) ||
+      !dictionaryString(object, "output_dir", options.outputDirectory, true) ||
+      !dictionaryStrings(object, "design1_sources", options.sources[0]) ||
+      !dictionaryStrings(object, "design2_sources", options.sources[1])) {
     return false;
   }
 
@@ -501,7 +610,8 @@ bool parseBorrowedOptions(PyObject *object,
     if (!options.internalRelationOptions.learnInternalRelations ||
         !options.internalRelationOptions.allowXEqualityInInternalRelations ||
         !options.internalRelationOptions.binaryRelationRound ||
-        !options.internalRelationOptions.signalCorrespondence) {
+        !options.internalRelationOptions.signalCorrespondence ||
+        options.internalRelationOptions.signalCorrespondenceStep != 1) {
       PyErr_SetString(PyExc_ValueError,
                       "Internal relation options are only supported for SEC");
       return false;
@@ -521,8 +631,28 @@ bool parseBorrowedOptions(PyObject *object,
                       "BTOR2 export is only supported for SEC");
       return false;
     }
+    if (!options.outputDirectory.empty()) {
+      PyErr_SetString(PyExc_ValueError,
+                      "output_dir is only supported for SEC");
+      return false;
+    }
   } else if (mode == "sec") {
     options.mode = KEPLER_FORMAL::BorrowedVerificationMode::SEC;
+    if (options.internalRelationOptions.signalCorrespondenceStep == 0) {
+      PyErr_SetString(PyExc_ValueError,
+                      "signal_correspondence_step must be at least 1");
+      return false;
+    }
+    if (!options.cnfExportPath.empty() || !options.poCnfExportPath.empty()) {
+      PyErr_SetString(PyExc_ValueError,
+                      "CNF export is only supported for LEC");
+      return false;
+    }
+    if (options.exportSchematicTrace && options.outputDirectory.empty()) {
+      PyErr_SetString(PyExc_ValueError,
+                      "export_schematic_trace requires output_dir for SEC");
+      return false;
+    }
     if (resetRequested && options.secReset.cycles == 0) {
       PyErr_SetString(PyExc_ValueError,
                       "sec_reset_cycles must be a positive integer");
@@ -542,27 +672,8 @@ bool parseBorrowedOptions(PyObject *object,
     PyErr_SetString(PyExc_ValueError, "mode must be 'lec' or 'sec'");
     return false;
   }
-  if (solver == "kissat") {
-    options.solver = KEPLER_FORMAL::Config::SolverType::KISSAT;
-  } else if (solver == "cadical") {
-    options.solver = KEPLER_FORMAL::Config::SolverType::CADICAL;
-  } else if (solver == "glucose") {
-    options.solver = KEPLER_FORMAL::Config::SolverType::GLUCOSE;
-  } else {
-    PyErr_SetString(PyExc_ValueError,
-                    "solver must be 'kissat', 'cadical', or 'glucose'");
-    return false;
-  }
-  if (secEngine == "pdr") {
-    options.secEngine = KEPLER_FORMAL::SEC::SecEngine::Pdr;
-  } else if (secEngine == "k_induction") {
-    options.secEngine = KEPLER_FORMAL::SEC::SecEngine::KInduction;
-  } else if (secEngine == "imc") {
-    options.secEngine = KEPLER_FORMAL::SEC::SecEngine::Imc;
-  } else {
-    PyErr_SetString(
-        PyExc_ValueError,
-        "sec_engine must be 'pdr', 'k_induction', or 'imc'");
+  if (!parseSolver(solver, options.solver) ||
+      !parseSecEngine(secEngine, options.secEngine)) {
     return false;
   }
   if (secEncoding == "dual_rail_steady") {
@@ -574,13 +685,84 @@ bool parseBorrowedOptions(PyObject *object,
                     "sec_encoding must be 'dual_rail_steady' or 'binary'");
     return false;
   }
-  if (!options.logLevel.empty() && options.logLevel != "debug" &&
-      options.logLevel != "info") {
-    PyErr_SetString(PyExc_ValueError,
-                    "log_level must be 'debug', 'info', or None");
+  return logLevelAllowed(options.logLevel);
+}
+
+bool parsePropertyOptions(PyObject *object,
+                          KEPLER_FORMAL::BorrowedPropertyOptions &options) {
+  static const std::unordered_set<std::string_view> allowedKeys = {
+      "solver",           "max_k",       "sec_engine", "sec_reset_cycles",
+      "sec_reset_ports",  "output_dir",  "cex_vcd_dir", "sources",
+      "log_file",         "log_level"};
+  if (!optionNamesAllowed(object, "check_properties", allowedKeys)) {
     return false;
   }
-  return true;
+  std::string solver = "kissat";
+  std::string secEngine = "pdr";
+  if (!dictionaryString(object, "solver", solver) ||
+      !dictionaryString(object, "sec_engine", secEngine) ||
+      !dictionarySize(object, "max_k", options.maxK) ||
+      !dictionarySize(object, "sec_reset_cycles", options.reset.cycles) ||
+      !dictionaryResetPorts(object, "sec_reset_ports", options.reset) ||
+      !dictionaryString(object, "output_dir", options.outputDirectory, true) ||
+      !dictionaryString(object, "cex_vcd_dir", options.waveformDirectory,
+                        true) ||
+      !dictionaryStrings(object, "sources", options.sources) ||
+      !dictionaryString(object, "log_file", options.logFile, true) ||
+      !dictionaryString(object, "log_level", options.logLevel, true)) {
+    return false;
+  }
+  if ((options.reset.cycles == 0) != options.reset.ports.empty()) {
+    PyErr_SetString(
+        PyExc_ValueError,
+        "sec_reset_cycles and sec_reset_ports must be given together");
+    return false;
+  }
+  return parseSolver(solver, options.solver) &&
+         parseSecEngine(secEngine, options.engine) &&
+         logLevelAllowed(options.logLevel);
+}
+
+PyObject *propertiesToList(
+    const KEPLER_FORMAL::SEC::PropertyCheckResult &properties) {
+  OwnedPyObject list(
+      PyList_New(static_cast<Py_ssize_t>(properties.properties.size())));
+  if (list == nullptr) {
+    return nullptr;
+  }
+  for (size_t index = 0; index < properties.properties.size(); ++index) {
+    const auto &property = properties.properties[index];
+    PyObject *entry = PyDict_New();
+    if (entry == nullptr) {
+      return nullptr;
+    }
+    // The list owns the entry from here on, also when a field fails.
+    PyList_SET_ITEM(list.get(), static_cast<Py_ssize_t>(index), entry);
+    PyObject *vacuous = Py_None;
+    if (property.vacuous.has_value()) {
+      vacuous = *property.vacuous ? Py_True : Py_False;
+    }
+    if (setDictItem(entry, "name",
+                    PyUnicode_DecodeUTF8(property.name.data(),
+                                         property.name.size(),
+                                         "surrogateescape")) < 0 ||
+        setDictItem(entry, "kind",
+                    PyUnicode_FromString(KEPLER_FORMAL::SEC::propertyKindName(
+                        property.kind))) < 0 ||
+        setDictItem(entry, "status",
+                    PyUnicode_FromString(KEPLER_FORMAL::SEC::propertyStatusName(
+                        property.status))) < 0 ||
+        setDictItem(entry, "source", optionalString(property.source)) < 0 ||
+        setDictItem(entry, "bound", PyLong_FromSize_t(property.bound)) < 0 ||
+        setDictItem(entry, "vacuous", Py_NewRef(vacuous)) < 0 ||
+        setDictItem(entry, "detail", optionalString(property.detail)) < 0 ||
+        setDictItem(entry, "waveform", optionalString(property.waveform)) < 0 ||
+        setDictItem(entry, "testbench", optionalString(property.testbench)) <
+            0) {
+      return nullptr;
+    }
+  }
+  return list.release();
 }
 
 PyObject *fromNajaeda(PyObject *, PyObject *args) {
@@ -661,8 +843,35 @@ PyObject *verifyDesigns(PyObject *, PyObject *args) {
   }
   try {
     KEPLER_FORMAL::RunResult result;
-    KEPLER_FORMAL::verifyBorrowedDesigns(first, second, options, result);
-    return resultToDictionary(result);
+    KEPLER_FORMAL::BorrowedCounterexample counterexample;
+    KEPLER_FORMAL::verifyBorrowedDesigns(first, second, options, result,
+                                         &counterexample);
+    OwnedPyObject dictionary(resultToDictionary(result));
+    OwnedPyObject mismatches(PyList_New(0));
+    if (dictionary == nullptr || mismatches == nullptr) {
+      return nullptr;
+    }
+    for (const auto &mismatch : counterexample.mismatches) {
+      OwnedPyObject entry(Py_BuildValue(
+          "(s#OO)", mismatch.signal.data(),
+          static_cast<Py_ssize_t>(mismatch.signal.size()),
+          mismatch.design0Value ? Py_True : Py_False,
+          mismatch.design1Value ? Py_True : Py_False));
+      if (entry == nullptr ||
+          PyList_Append(mismatches.get(), entry.get()) < 0) {
+        return nullptr;
+      }
+    }
+    if (setDictItem(dictionary.get(), "mismatches", mismatches.release()) < 0 ||
+        setDictItem(dictionary.get(), "waveform",
+                    optionalString(counterexample.waveform)) < 0 ||
+        setDictItem(dictionary.get(), "testbench",
+                    optionalString(counterexample.testbench)) < 0 ||
+        setDictItem(dictionary.get(), "output_dir",
+                    optionalString(options.outputDirectory)) < 0) {
+      return nullptr;
+    }
+    return dictionary.release();
   } catch (const std::exception &error) {
     PyErr_SetString(PyExc_RuntimeError, error.what());
     return nullptr;
@@ -673,6 +882,59 @@ PyObject *verifyDesigns(PyObject *, PyObject *args) {
   }
 }
 
+PyObject *propertyCheckingAvailable(PyObject *, PyObject *) {
+  return PyBool_FromLong(KEPLER_FORMAL::propertyCheckingAvailable() ? 1 : 0);
+}
+
+PyObject *checkProperties(PyObject *, PyObject *args) {
+  if (!ensureGilEnabled()) {
+    return nullptr;
+  }
+  PyObject *designObject = nullptr;
+  PyObject *optionObject = nullptr;
+  if (!PyArg_ParseTuple(args, "OO:check_properties", &designObject,
+                        &optionObject)) {
+    return nullptr;
+  }
+  KEPLER_FORMAL::BorrowedPropertyOptions options;
+  if (!parsePropertyOptions(optionObject, options)) {
+    return nullptr;
+  }
+  if (!KEPLER_FORMAL::propertyCheckingAvailable()) {
+    PyErr_SetString(PyExc_NotImplementedError,
+                    "property checking is not available in this build: the "
+                    "NajaEDA runtime does not export its SystemVerilog parser");
+    return nullptr;
+  }
+  if (!KEPLER_FORMAL::validateNajaRuntime(PyExc_RuntimeError)) {
+    return nullptr;
+  }
+  auto *design = unwrapNativeDesign(designObject, "design");
+  if (design == nullptr) {
+    return nullptr;
+  }
+  try {
+    KEPLER_FORMAL::RunResult result;
+    KEPLER_FORMAL::SEC::PropertyCheckResult properties;
+    KEPLER_FORMAL::checkBorrowedProperties(design, options, properties, result);
+    OwnedPyObject dictionary(resultToDictionary(result));
+    if (dictionary == nullptr ||
+        setDictItem(dictionary.get(), "properties",
+                    propertiesToList(properties)) < 0 ||
+        setDictItem(dictionary.get(), "output_dir",
+                    optionalString(options.outputDirectory)) < 0) {
+      return nullptr;
+    }
+    return dictionary.release();
+  } catch (const std::exception &error) {
+    PyErr_SetString(PyExc_RuntimeError, error.what());
+    return nullptr;
+  } catch (...) {
+    PyErr_SetString(PyExc_RuntimeError,
+                    "unknown native property checking failure");
+    return nullptr;
+  }
+}
 
 PyObject *version(PyObject *, PyObject *) {
   return PyUnicode_FromString(KEPLER_FORMAL_VERSION);
@@ -687,6 +949,10 @@ PyMethodDef methods[] = {
      "Capture a live NajaEDA SNLDesign without copying its native netlist."},
     {"verify_designs", verifyDesigns, METH_VARARGS,
      "Verify two captured NajaEDA designs without serialization or copying."},
+    {"check_properties", checkProperties, METH_VARARGS,
+     "Check the assertions of a captured NajaEDA design."},
+    {"property_checking_available", propertyCheckingAvailable, METH_NOARGS,
+     "Return whether this build can check properties."},
     {"get_version", version, METH_NOARGS, "Return the Kepler Formal version."},
     {"get_git_hash", gitHash, METH_NOARGS, "Return the build git hash."},
     {nullptr, nullptr, 0, nullptr},

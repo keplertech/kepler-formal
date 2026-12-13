@@ -7,7 +7,7 @@ except naja for now (see the git_override below). See docs/bcr-roadmap.md.
 module(
     name = "kepler-formal",
     # Keep in sync with KEPLER_VERSION in src/bin/KeplerVersion.h.in.
-    version = "1.1.0",
+    version = "1.2.0",
     bazel_compatibility = [">=8.0.0"],
 )
 
@@ -29,7 +29,7 @@ bazel_dep(name = "naja", version = "0.7.26-20261031-56ddbd31")
 git_override(
     module_name = "naja",
     remote = "https://github.com/nanocoh/naja.git",
-    commit = "79a12873f0421b7502ea6f3e4a541dce763f0fd4",
+    commit = "652a8a8d045c6e218a96e49f2e80030e9c45b748",
 )
 bazel_dep(name = "naja-if", version = "0.0.0-20261020-e1ce72c5")
 bazel_dep(name = "naja-verilog", version = "0.0.0-20261014-4459520a")

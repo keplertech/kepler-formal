@@ -24,8 +24,25 @@ class VerificationStatus(str, Enum):
 
 
 @dataclass(frozen=True, slots=True)
+class OutputMismatch:
+    """An output on which the two designs differ, with the value of each."""
+
+    output: str
+    design1: bool
+    design2: bool
+
+
+@dataclass(frozen=True, slots=True)
 class VerificationResult:
-    """A value-only result that remains valid after native state is released."""
+    """A value-only result that remains valid after native state is released.
+
+    For a SEC difference ``bound`` is the cycle of the first difference,
+    ``mismatches`` lists the outputs that differ there, ``waveform`` is the
+    trace of the two designs as VCD text and ``testbench`` a SystemVerilog
+    testbench that replays it on their sources; the last two are ``None``
+    when the trace could not be replayed. LEC fills ``mismatches`` only when
+    a counterexample file was asked for.
+    """
 
     status: VerificationStatus
     exit_code: int
@@ -39,6 +56,10 @@ class VerificationResult:
     proven_outputs: int = 0
     unproven_outputs: tuple[str, ...] = ()
     skipped_observed_outputs: tuple[str, ...] = ()
+    mismatches: tuple[OutputMismatch, ...] = ()
+    waveform: str | None = None
+    testbench: str | None = None
+    output_dir: str | None = None
 
     @property
     def equivalent(self) -> bool:
@@ -74,4 +95,112 @@ class VerificationResult:
             skipped_observed_outputs=tuple(
                 value.get("skipped_observed_outputs", ())
             ),
+            mismatches=tuple(
+                OutputMismatch(*item) for item in value.get("mismatches", ())
+            ),
+            waveform=value.get("waveform"),
+            testbench=value.get("testbench"),
+            output_dir=value.get("output_dir"),
+        )
+
+
+class PropertyKind(str, Enum):
+    """The statement a property comes from."""
+
+    ASSERT = "assert"
+    ASSUME = "assume"
+    COVER = "cover"
+
+
+class PropertyStatus(str, Enum):
+    """Verdict of one property."""
+
+    PROVED = "proved"
+    FAILED = "failed"
+    COVERED = "covered"
+    UNREACHABLE = "unreachable"
+    ASSUMED = "assumed"
+    INCONCLUSIVE = "inconclusive"
+    UNSUPPORTED = "unsupported"
+
+
+@dataclass(frozen=True, slots=True)
+class PropertyResult:
+    """Verdict of one assert, assume or cover statement.
+
+    ``bound`` is the proof bound of a proved assertion or an unreachable
+    cover, and the cycle of the violation or of the witness for a failed
+    assertion or a covered cover. ``vacuous`` is set for a proved assertion
+    whose left side was checked for a match. ``detail`` holds the trace of a
+    failed assertion or of a covered cover, and the reason otherwise.
+    ``waveform`` (VCD text) and ``testbench`` (a SystemVerilog testbench that
+    replays the trace on the sources) are set for a failed assertion.
+    """
+
+    name: str
+    kind: PropertyKind
+    status: PropertyStatus
+    source: str | None = None
+    bound: int = 0
+    vacuous: bool | None = None
+    detail: str | None = None
+    waveform: str | None = None
+    testbench: str | None = None
+
+    @classmethod
+    def _from_native(cls, value: Mapping[str, Any]) -> "PropertyResult":
+        return cls(
+            name=value["name"],
+            kind=PropertyKind(value["kind"]),
+            status=PropertyStatus(value["status"]),
+            source=value.get("source"),
+            bound=int(value.get("bound", 0)),
+            vacuous=value.get("vacuous"),
+            detail=value.get("detail"),
+            waveform=value.get("waveform"),
+            testbench=value.get("testbench"),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class PropertyCheckResult:
+    """Result of one property check, with the verdict of every property.
+
+    ``exit_code`` is the code the standalone program returns for the same
+    verdicts: 0 when every property holds, 1 when some hold and none fails,
+    2 when nothing could be concluded, 3 when an assertion fails or a cover is
+    unreachable. ``status`` is ``VerificationStatus.EQUIVALENT`` for 0 and
+    ``VerificationStatus.DIFFERENT`` for 3. ``reason`` is the one-line summary
+    of the counts, or the reason no property was checked.
+    """
+
+    status: VerificationStatus
+    exit_code: int
+    properties: tuple[PropertyResult, ...] = ()
+    reason: str | None = None
+    log_file: str | None = None
+    output_dir: str | None = None
+
+    @property
+    def passed(self) -> bool:
+        return self.status is VerificationStatus.EQUIVALENT
+
+    def with_status(
+        self, status: PropertyStatus | str
+    ) -> tuple[PropertyResult, ...]:
+        wanted = PropertyStatus(status)
+        return tuple(item for item in self.properties if item.status is wanted)
+
+    @classmethod
+    def _from_native(cls, value: Mapping[str, Any]) -> "PropertyCheckResult":
+        return cls(
+            status=VerificationStatus(value["status"]),
+            exit_code=int(value["exit_code"]),
+            properties=tuple(
+                PropertyResult._from_native(item)
+                for item in value.get("properties", ())
+            ),
+            reason=value.get("reason"),
+            log_file=value.get("log_file"),
+            output_dir=value.get("output_dir"),
         )

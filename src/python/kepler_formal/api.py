@@ -14,7 +14,7 @@ from typing import Any, Mapping, TypeVar
 import najaeda as _najaeda
 
 from . import _native
-from .result import VerificationResult
+from .result import PropertyCheckResult, VerificationResult
 
 PathLike = str | os.PathLike[str]
 _EnumType = TypeVar("_EnumType", bound=Enum)
@@ -55,6 +55,23 @@ class VerificationOptions:
     are given together. ``btor2_export_path`` writes the prepared SEC
     obligation before solving, and ``btor2_dump_only`` stops after the export
     with ``VerificationStatus.EXPORTED``.
+
+    ``signal_correspondence_step`` is the number of clock cycles one step of
+    the SEC signal correspondence spans (1 when not given).
+    ``ignore_unconnected_ports`` leaves top-level ports with nothing connected
+    out of the comparison. ``cnf_export_path`` writes the CNF of a LEC
+    comparison and ``po_cnf_export_path`` names the folder of one CNF per
+    output.
+
+    The files about a run are the standalone program's. ``cex_report`` writes
+    the counterexample report of a difference. ``export_schematic_trace``
+    writes that report with the schematic items as ``schematic_trace.json``:
+    under ``cex`` of the run folder for SEC, in the current folder for LEC.
+    ``output_dir`` is the SEC run folder: ``results.json`` and, for a
+    difference, ``cex`` with the waveform and a debug script.
+    ``design1_sources`` and ``design2_sources`` name the files the designs
+    were loaded from, for the report and, when both are given, for the replay
+    testbench.
     """
 
     mode: VerificationMode | str = VerificationMode.LEC
@@ -81,6 +98,47 @@ class VerificationOptions:
     ) = ()
     btor2_export_path: PathLike | None = None
     btor2_dump_only: bool = False
+    signal_correspondence_step: int | None = None
+    ignore_unconnected_ports: bool = False
+    cnf_export_path: PathLike | None = None
+    po_cnf_export_path: PathLike | None = None
+    cex_report: PathLike | None = None
+    export_schematic_trace: bool = False
+    output_dir: PathLike | None = None
+    design1_sources: list[PathLike] | tuple[PathLike, ...] = ()
+    design2_sources: list[PathLike] | tuple[PathLike, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class PropertyCheckOptions:
+    """Settings of a property check, as in the standalone program.
+
+    ``sec_engine`` and ``max_k`` select the proof engine and its bound.
+    ``sec_reset_ports`` pairs top-level reset input names with their asserted
+    value and ``sec_reset_cycles`` holds them for that many cycles before the
+    properties are checked; both are given together.
+
+    ``output_dir`` receives the run folder: ``run.log``, ``results.json`` and,
+    for every failed assertion, a folder with its waveform and a debug script.
+    ``sources`` names the files the design was loaded from: with them the
+    folder also gets the replay testbench, which the script runs on those
+    files. ``cex_vcd_dir`` receives a copy of every waveform.
+    Without them nothing is written: the returned result holds the verdicts,
+    the waveforms and the testbenches.
+    """
+
+    solver: Solver | str = Solver.KISSAT
+    max_k: int | None = None
+    sec_engine: SecEngine | str | None = None
+    sec_reset_cycles: int | None = None
+    sec_reset_ports: (
+        list[tuple[str, bool]] | tuple[tuple[str, bool], ...]
+    ) = ()
+    output_dir: PathLike | None = None
+    cex_vcd_dir: PathLike | None = None
+    sources: list[PathLike] | tuple[PathLike, ...] = ()
+    log_file: PathLike | None = None
+    log_level: str | None = None
 
 
 NativeDesign = _native.NativeDesign
@@ -149,6 +207,82 @@ def verify_designs(
     )
 
 
+def property_checking_available() -> bool:
+    """Whether this build can check properties.
+
+    It needs a NajaEDA runtime that exports its SystemVerilog parser.
+    """
+
+    return _native.property_checking_available()
+
+
+def check_properties(
+    design: NativeDesign | object,
+    *,
+    options: PropertyCheckOptions | None = None,
+) -> PropertyCheckResult:
+    """Check the assert, assume and cover statements of a design in memory.
+
+    NajaEDA must have loaded the design from SystemVerilog with
+    ``preserve_assertions=True`` and ``keep_ast_link=True``, in this process.
+    ``design`` is a :class:`NativeDesign` or a raw ``najaeda.naja.SNLDesign``,
+    as for :func:`verify_designs`; the netlist is analyzed in place and left
+    unchanged. Raises ``NotImplementedError`` when
+    :func:`property_checking_available` is false.
+    """
+
+    native_options = _build_native_property_options(options)
+    native_design = _as_native_design(design, "design")
+    return PropertyCheckResult._from_native(
+        _native.check_properties(native_design, native_options)
+    )
+
+
+def _build_native_property_options(
+    options: PropertyCheckOptions | None,
+) -> Mapping[str, Any]:
+    if options is None:
+        settings = PropertyCheckOptions()
+    elif isinstance(options, PropertyCheckOptions):
+        settings = options
+    else:
+        raise TypeError("options must be a PropertyCheckOptions instance or None")
+
+    if settings.max_k is not None:
+        if isinstance(settings.max_k, bool) or not isinstance(settings.max_k, int):
+            raise TypeError("max_k must be an integer")
+        if settings.max_k < 0:
+            raise ValueError("max_k must be non-negative")
+    sec_reset_cycles = _optional_positive_int(
+        settings.sec_reset_cycles, "sec_reset_cycles"
+    )
+    sec_reset_ports = _reset_ports(settings.sec_reset_ports)
+    if (sec_reset_cycles is None) != (not sec_reset_ports):
+        raise ValueError(
+            "sec_reset_cycles and sec_reset_ports must be given together"
+        )
+    log_level = _optional_text(settings.log_level, "log_level")
+    if log_level not in {None, "debug", "info"}:
+        raise ValueError("log_level must be 'debug', 'info', or None")
+
+    return {
+        "solver": _enum_value(settings.solver, Solver, "solver"),
+        "max_k": 32 if settings.max_k is None else settings.max_k,
+        "sec_engine": (
+            SecEngine.PDR.value
+            if settings.sec_engine is None
+            else _enum_value(settings.sec_engine, SecEngine, "sec_engine")
+        ),
+        "sec_reset_cycles": sec_reset_cycles,
+        "sec_reset_ports": sec_reset_ports,
+        "output_dir": _optional_path(settings.output_dir, "output_dir"),
+        "cex_vcd_dir": _optional_path(settings.cex_vcd_dir, "cex_vcd_dir"),
+        "sources": _source_paths(settings.sources, "sources"),
+        "log_file": _optional_path(settings.log_file, "log_file"),
+        "log_level": log_level,
+    }
+
+
 def _as_native_design(value: object, label: str) -> NativeDesign:
     if isinstance(value, NativeDesign):
         return value
@@ -194,11 +328,15 @@ def _build_native_design_options(
         for value in (settings.max_k, settings.sec_engine, settings.sec_encoding)
     ):
         raise ValueError("SEC engine, encoding, and max_k cannot be used with LEC")
+    signal_correspondence_step = _optional_positive_int(
+        settings.signal_correspondence_step, "signal_correspondence_step"
+    )
     if mode == VerificationMode.LEC.value and (
         settings.learn_internal_relations is not True
         or settings.allow_x_equality_in_internal_relations is not True
         or settings.binary_relation_round is not True
         or settings.signal_correspondence is not True
+        or signal_correspondence_step is not None
     ):
         raise ValueError("Internal relation options are only supported for SEC")
     if mode == VerificationMode.LEC.value and (
@@ -230,6 +368,27 @@ def _build_native_design_options(
         raise ValueError("btor2_dump_only requires btor2_export_path")
     if mode == VerificationMode.SEC.value and allow_boundary_mismatch:
         raise ValueError("allow_boundary_mismatch is only supported for LEC")
+    cnf_export_path = _optional_path(settings.cnf_export_path, "cnf_export_path")
+    po_cnf_export_path = _optional_path(
+        settings.po_cnf_export_path, "po_cnf_export_path"
+    )
+    if mode == VerificationMode.SEC.value and (
+        cnf_export_path is not None or po_cnf_export_path is not None
+    ):
+        raise ValueError("CNF export is only supported for LEC")
+    cex_report = _optional_path(settings.cex_report, "cex_report")
+    export_schematic_trace = _boolean(
+        settings.export_schematic_trace, "export_schematic_trace"
+    )
+    output_dir = _optional_path(settings.output_dir, "output_dir")
+    if mode == VerificationMode.LEC.value and output_dir is not None:
+        raise ValueError("output_dir is only supported for SEC")
+    if (
+        mode == VerificationMode.SEC.value
+        and export_schematic_trace
+        and output_dir is None
+    ):
+        raise ValueError("export_schematic_trace requires output_dir for SEC")
 
     sec_engine = (
         SecEngine.PDR.value
@@ -269,6 +428,20 @@ def _build_native_design_options(
         "sec_reset_ports": sec_reset_ports,
         "btor2_export_path": btor2_export_path,
         "btor2_dump_only": btor2_dump_only,
+        "signal_correspondence_step": (
+            1 if signal_correspondence_step is None else signal_correspondence_step
+        ),
+        "ignore_unconnected_ports": _boolean(
+            settings.ignore_unconnected_ports, "ignore_unconnected_ports"),
+        "cnf_export_path": cnf_export_path,
+        "po_cnf_export_path": po_cnf_export_path,
+        "cex_report": cex_report,
+        "export_schematic_trace": export_schematic_trace,
+        "output_dir": output_dir,
+        "design1_sources": _source_paths(
+            settings.design1_sources, "design1_sources"),
+        "design2_sources": _source_paths(
+            settings.design2_sources, "design2_sources"),
         "allow_boundary_mismatch": allow_boundary_mismatch,
         "set_as_boundary": set_as_boundary,
         "report_skipped_outputs": report_skipped_outputs,
@@ -306,6 +479,15 @@ def _optional_path(value: PathLike | None, label: str) -> str | None:
     if value is None:
         return None
     return _raw_path(value, label)
+
+
+def _source_paths(value: object, label: str) -> list[str]:
+    if not isinstance(value, (list, tuple)):
+        raise TypeError(f"{label} must be a list or tuple of paths")
+    return [
+        _raw_path(source, f"{label}[{index}]")
+        for index, source in enumerate(value)
+    ]
 
 
 def _optional_text(value: str | None, label: str) -> str | None:

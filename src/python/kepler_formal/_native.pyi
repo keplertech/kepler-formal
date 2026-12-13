@@ -19,6 +19,30 @@ class NativeResult(TypedDict):
     skipped_observed_outputs: list[str]
 
 
+class NativeVerification(NativeResult):
+    mismatches: list[tuple[str, bool, bool]]
+    waveform: str | None
+    testbench: str | None
+    output_dir: str | None
+
+
+class NativeProperty(TypedDict):
+    name: str
+    kind: str
+    status: str
+    source: str | None
+    bound: int
+    vacuous: bool | None
+    detail: str | None
+    waveform: str | None
+    testbench: str | None
+
+
+class NativePropertyCheck(NativeResult):
+    properties: list[NativeProperty]
+    output_dir: str | None
+
+
 class NativeDesign:
     @property
     def source(self) -> object: ...
@@ -32,6 +56,11 @@ def verify_designs(
     design1: NativeDesign,
     design2: NativeDesign,
     options: Mapping[str, object],
-) -> NativeResult: ...
+) -> NativeVerification: ...
+def check_properties(
+    design: NativeDesign,
+    options: Mapping[str, object],
+) -> NativePropertyCheck: ...
+def property_checking_available() -> bool: ...
 def get_version() -> str: ...
 def get_git_hash() -> str: ...

@@ -33,7 +33,8 @@ kepler-formal -sv -v fpv \
 
 The reset flags are the ones of SEC, with the same syntax. Other flags are not
 accepted with `-v fpv`, and the mode is not available yet from a YAML
-configuration or from the Python API.
+configuration. From Python the same check is `check_properties()` on a design
+loaded by NajaEDA; see [Python API](python-api.md#check-properties).
 
 Without reset flags, `imc` finds failures but leaves every other property
 `inconclusive`; use `pdr` or `k_induction` there.
