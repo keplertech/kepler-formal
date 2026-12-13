@@ -224,6 +224,7 @@ only when its option is given.
   when `design1_sources` and `design2_sources` are both given, as it replays
   the trace on those files.
 - `cnf_export_path` and `po_cnf_export_path` write the CNF of a LEC run.
+  Their folders are created; a path that cannot be created is an `ERROR`.
 
 A SEC difference is also returned as data, with no option: the cycle in
 `bound`, the differing outputs in `mismatches`, the trace as VCD text in
@@ -430,9 +431,9 @@ the process that loaded it, before the database is destroyed or loaded again.
 | `sec_engine` | `pdr` | `pdr`, `k_induction`, or `imc` |
 | `sec_reset_cycles` | `None` | Cycles the reset ports are held active before the properties are checked, at most 4096 |
 | `sec_reset_ports` | `()` | `(name, active_value)` pairs naming top-level reset inputs |
-| `output_dir` | `None` | Run folder: `run.log`, `results.json` and one folder per failed assertion with `trace.vcd`, `replay.sv` and `debug.sh` |
+| `output_dir` | `None` | Run folder: `run.log`, `results.json` and one folder per failed assertion with `trace.vcd`, `debug.sh` and, when `sources` is given, `replay.sv` |
 | `cex_vcd_dir` | `None` | Folder that also receives the waveform of every failed assertion, as one flat set of files |
-| `sources` | `()` | Files the design was loaded from, for `debug.sh` |
+| `sources` | `()` | Files the design was loaded from, which the replay testbench and `debug.sh` run on |
 | `log_file` | `None` | Log path; `run.log` of the run folder when omitted |
 | `log_level` | `info` | `debug` or `info` |
 

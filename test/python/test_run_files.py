@@ -6,6 +6,7 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import najaeda
 from najaeda import netlist
@@ -15,6 +16,7 @@ from kepler_formal import (
     VerificationMode,
     VerificationOptions,
     VerificationStatus,
+    _native,
     verify_designs,
 )
 
@@ -203,7 +205,7 @@ class RunFilesTest(unittest.TestCase):
 
     def test_lec_counterexample_files_and_cnf_export(self):
         report_path = self.root / "lec-cex.json"
-        cnf = self.root / "miter.cnf"
+        cnf = self.root / "new" / "miter.cnf"
         per_output = self.root / "outputs"
         result = verify_designs(
             self.reference, self.different,
@@ -265,12 +267,28 @@ class RunFilesTest(unittest.TestCase):
         )
         self.assertEqual(VerificationStatus.ERROR, again.status)
 
+    def test_a_cnf_export_that_cannot_be_written_is_an_error(self):
+        blocked = self.root / "blocked"
+        blocked.write_text("", encoding="utf-8")
+        for name in ("cnf_export_path", "po_cnf_export_path"):
+            with self.subTest(option=name):
+                result = verify_designs(
+                    self.reference, self.equivalent,
+                    options=self._lec(name, **{name: blocked / "inside"}),
+                )
+                self.assertEqual(VerificationStatus.ERROR, result.status)
+                self.assertTrue(result.reason)
+
     def test_the_signal_correspondence_step_is_a_sec_setting(self):
-        result = verify_designs(
-            self.reference, self.equivalent,
-            options=self._sec("step", signal_correspondence_step=2),
-        )
+        with mock.patch.object(
+            _native, "verify_designs", wraps=_native.verify_designs
+        ) as call:
+            result = verify_designs(
+                self.reference, self.equivalent,
+                options=self._sec("step", signal_correspondence_step=2),
+            )
         self.assertEqual(VerificationStatus.EQUIVALENT, result.status)
+        self.assertEqual(2, call.call_args.args[2]["signal_correspondence_step"])
 
     def test_validation(self):
         invalid = (

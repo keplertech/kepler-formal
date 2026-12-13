@@ -5,6 +5,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import najaeda
 from najaeda import netlist
@@ -14,6 +15,7 @@ from kepler_formal import (
     PropertyKind,
     PropertyStatus,
     VerificationStatus,
+    _native,
     check_properties,
     from_najaeda,
     property_checking_available,
@@ -38,24 +40,29 @@ def counter(properties):
 
 class PropertyCheckOptionsTest(unittest.TestCase):
     def test_invalid_options_are_refused_before_the_design_is_read(self):
+        # The message names the option: a missing design is a TypeError too.
         cases = (
-            (TypeError, {"max_k": True}),
-            (ValueError, {"max_k": -1}),
-            (ValueError, {"solver": "other"}),
-            (ValueError, {"sec_engine": "other"}),
-            (ValueError, {"sec_reset_cycles": 1}),
-            (ValueError, {"sec_reset_ports": [("rst", True)]}),
-            (ValueError, {"sec_reset_cycles": 0, "sec_reset_ports": [("rst", True)]}),
-            (TypeError, {"sec_reset_cycles": 1, "sec_reset_ports": [("rst", 1)]}),
-            (TypeError, {"sources": "top.sv"}),
-            (ValueError, {"sources": [""]}),
-            (ValueError, {"output_dir": ""}),
-            (ValueError, {"log_level": "trace"}),
+            (TypeError, "max_k", {"max_k": True}),
+            (ValueError, "max_k", {"max_k": -1}),
+            (ValueError, "solver", {"solver": "other"}),
+            (ValueError, "sec_engine", {"sec_engine": "other"}),
+            (ValueError, "given together", {"sec_reset_cycles": 1}),
+            (ValueError, "given together", {"sec_reset_ports": [("rst", True)]}),
+            (ValueError, "sec_reset_cycles",
+             {"sec_reset_cycles": 0, "sec_reset_ports": [("rst", True)]}),
+            (TypeError, "sec_reset_ports",
+             {"sec_reset_cycles": 1, "sec_reset_ports": [("rst", 1)]}),
+            (TypeError, "sources", {"sources": "top.sv"}),
+            (ValueError, "sources", {"sources": [""]}),
+            (ValueError, "output_dir", {"output_dir": ""}),
+            (ValueError, "log_level", {"log_level": "trace"}),
         )
-        for error, settings in cases:
-            with self.subTest(settings=settings), self.assertRaises(error):
+        for error, pattern, settings in cases:
+            with self.subTest(settings=settings), self.assertRaisesRegex(
+                error, pattern
+            ):
                 check_properties(None, options=PropertyCheckOptions(**settings))
-        with self.assertRaises(TypeError):
+        with self.assertRaisesRegex(TypeError, "options must be"):
             check_properties(None, options={"max_k": 4})
 
     def test_a_design_is_required(self):
@@ -171,12 +178,34 @@ class PropertyCheckingTest(unittest.TestCase):
         )))
         for engine in ("pdr", "k_induction", "imc"):
             with self.subTest(engine=engine):
-                result = check_properties(design, options=PropertyCheckOptions(
-                    sec_engine=engine, max_k=8, solver="cadical", **RESET
-                ))
+                output = self.root / engine
+                log = self.root / f"{engine}.log"
+                with mock.patch.object(
+                    _native, "check_properties",
+                    wraps=_native.check_properties,
+                ) as call:
+                    result = check_properties(
+                        design,
+                        options=PropertyCheckOptions(
+                            sec_engine=engine, max_k=8, solver="cadical",
+                            output_dir=output, log_file=log,
+                            log_level="debug", **RESET
+                        ),
+                    )
                 self.assertTrue(result.passed, result.reason)
                 self.assertEqual(0, result.exit_code)
                 self.assertEqual(VerificationStatus.EQUIVALENT, result.status)
+                # The settings reach the engine, not its defaults.
+                sent = call.call_args.args[1]
+                self.assertEqual("cadical", sent["solver"])
+                self.assertEqual("debug", sent["log_level"])
+                report = json.loads(
+                    (output / "results.json").read_text(encoding="utf-8")
+                )
+                self.assertEqual(engine, report["engine"])
+                self.assertEqual(8, report["max_k"])
+                self.assertEqual(str(log.resolve()), result.log_file)
+                self.assertIn("FPV summary", log.read_text(encoding="utf-8"))
 
     def test_a_vacuous_proof_is_told(self):
         design = self._load(counter(
@@ -223,6 +252,22 @@ class PropertyCheckingTest(unittest.TestCase):
         self.assertEqual(failed.waveform,
                          (waves / "a_low_bad.vcd").read_text(encoding="utf-8"))
         self.assertFalse((output / "a_max").exists())
+
+    def test_a_run_folder_without_sources_has_no_replay_testbench(self):
+        design = self._load(counter(
+            "  a_low_bad: assert property (n <= 2'd1);\n"
+        ))
+        output = self.root / "run"
+        result = check_properties(design, options=PropertyCheckOptions(
+            output_dir=output, **RESET
+        ))
+        failed = result.with_status(PropertyStatus.FAILED)[0]
+        folder = output / "a_low_bad"
+        self.assertTrue((folder / "trace.vcd").is_file())
+        self.assertTrue((folder / "debug.sh").is_file())
+        # Nothing to replay the trace on: the testbench stays in the result.
+        self.assertFalse((folder / "replay.sv").exists())
+        self.assertIn("module", failed.testbench)
 
     def test_a_design_without_properties_is_unsupported(self):
         design = self._load(counter(""))

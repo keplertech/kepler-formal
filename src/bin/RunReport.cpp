@@ -259,9 +259,12 @@ bool reportPropertyRun(const SEC::PropertyCheckResult& result,
         const auto folder = options.outputDirectory / fileName;
         std::error_code ignored;
         std::filesystem::create_directories(folder, ignored);
+        // The testbench replays the trace on the source files: without them
+        // it is left out and the script shows the waveform alone.
+        const std::string none;
         const std::pair<const char*, const std::string*> files[] = {
             {"trace.vcd", &property.waveform},
-            {"replay.sv", &property.testbench},
+            {"replay.sv", options.sources.empty() ? &none : &property.testbench},
             {"debug.sh", &debugScript}};
         for (const auto& [name, text] : files) {
           if (!text->empty() && !write(folder / name, *text)) {

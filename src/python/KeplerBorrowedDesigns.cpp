@@ -490,10 +490,18 @@ int verifyBorrowedDesigns(naja::NL::SNLDesign* design0,
       MiterStrategy strategy(design0, design1, options.logFile);
       strategy.setAllowBoundaryMismatch(options.allowBoundaryMismatch);
       strategy.setBoundaryPairs(options.setAsBoundary);
+      // The engine only logs a CNF it could not write: make the folders here,
+      // so a path that cannot exist ends the call as an error.
       if (!options.cnfExportPath.empty()) {
+        const auto parent =
+            std::filesystem::path(options.cnfExportPath).parent_path();
+        if (!parent.empty()) {
+          std::filesystem::create_directories(parent);
+        }
         strategy.setCnfDump(true, options.cnfExportPath);
       }
       if (!options.poCnfExportPath.empty()) {
+        std::filesystem::create_directories(options.poCnfExportPath);
         strategy.setPoCnfDump(true, options.poCnfExportPath);
       }
       strategy.setCollectCounterexample(counterexampleFiles);

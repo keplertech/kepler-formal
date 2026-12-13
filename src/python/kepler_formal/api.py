@@ -119,9 +119,10 @@ class PropertyCheckOptions:
     properties are checked; both are given together.
 
     ``output_dir`` receives the run folder: ``run.log``, ``results.json`` and,
-    for every failed assertion, a folder with its waveform, a replay testbench
-    and a debug script. ``sources`` names the files the design was loaded
-    from, for that script. ``cex_vcd_dir`` receives a copy of every waveform.
+    for every failed assertion, a folder with its waveform and a debug script.
+    ``sources`` names the files the design was loaded from: with them the
+    folder also gets the replay testbench, which the script runs on those
+    files. ``cex_vcd_dir`` receives a copy of every waveform.
     Without them nothing is written: the returned result holds the verdicts,
     the waveforms and the testbenches.
     """
