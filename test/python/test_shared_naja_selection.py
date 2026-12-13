@@ -105,7 +105,7 @@ endif()
             source.mkdir()
             _write_fixture(source, "")
             site = root / "site"
-            package = _make_provider(site, version="0.7.33", git_hash="64164ff")
+            package = _make_provider(site, version="0.8.6", git_hash="52bad1f")
             shutil.rmtree(package / "sdk")
             environment = os.environ.copy()
             environment.update(PYTHONPATH=str(site), PYTHONDONTWRITEBYTECODE="1")

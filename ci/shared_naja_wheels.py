@@ -27,7 +27,7 @@ USE_PUBLISHED_PROVIDER = os.environ.get("KEPLER_USE_PUBLISHED_NAJAEDA") == "1"
 # The published path downloads PyPI's wheel of the pinned release; the
 # development path builds the version thirdparty/naja carries. Keep in sync
 # with ci/prepare_python_release.py.
-PUBLISHED_REQUIREMENT = "najaeda==0.7.33"
+PUBLISHED_REQUIREMENT = "najaeda==0.8.6"
 DEVELOPMENT_REQUIREMENT = "najaeda==0.8.5"
 PROVIDER_REQUIREMENT = PUBLISHED_REQUIREMENT if USE_PUBLISHED_PROVIDER else DEVELOPMENT_REQUIREMENT
 
