@@ -21,7 +21,8 @@ import sys
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent / "fpv"
-HEADER = "# Copyright 2026 keplertech.io\n# SPDX-License-Identifier: Apache-2.0\n"
+# The recorded files carry the two header lines of this script.
+HEADER = "".join(Path(__file__).read_text().splitlines(keepends=True)[1:3])
 
 
 def git(checkout, *arguments):
