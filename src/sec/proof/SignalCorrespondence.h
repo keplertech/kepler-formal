@@ -198,10 +198,22 @@ struct SignalCorrespondenceResult {
 // state that one cycle of reset leads to, from any state, and the registers
 // of the common pairs boot on the values that state gives them. Every moved
 // register then holds the value of its signal at boot. A solver call confirms
-// that such a boot state exists. The argument given above for the common
-// start holds for any boot states the run covers, as long as there is one.
-// The scope is not for the rail functions, where two shapes of one function
-// already differ.
+// that such a boot state exists.
+//
+// Such states are states of the one-cycle delayed design (V. Singhal,
+// C. Pixley, R. L. Rudell and R. K. Brayton, "The validity of retiming
+// sequential circuits", DAC 1995, section 3.4; V. Singhal, C. Pixley,
+// A. Aziz, S. Qadeer and R. K. Brayton, "Sequential optimization in the
+// absence of global reset", ACM TODAES 8(2), 2003, definition 6). After a
+// forward move of a register across a fanout point, their non-justifiable
+// element, each state of the delayed design has an equivalent state of the
+// original design, with the same values on the registers the move left alone
+// (DAC 1995, proposition 3); k cycles cover k such moves across one point
+// (theorem 6), and this scope takes one. The verdict does not rest on that
+// result, which is about retiming alone: the argument given above for the
+// common start holds for any boot states the run covers, as long as there is
+// one. The scope is not for the rail functions, where two shapes of one
+// function already differ.
 SignalCorrespondenceResult proveSignalCorrespondence(
     const KInductionProblem& problem,
     SignalCorrespondenceScope scope,

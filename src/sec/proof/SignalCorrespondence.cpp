@@ -1239,7 +1239,8 @@ void keepBoundaryClasses(const Machine& machine, Classes& relation) {
 // The second choice of boot states, see proveSignalCorrespondence: the
 // registers of the design that has more registers unknown at boot and alone
 // in their common group, the moved ones, boot one cycle of reset after a free
-// state.
+// state: states of the one-cycle delayed design of Singhal, Pixley, Rudell
+// and Brayton (DAC 1995, section 3.4).
 void startAfterAResetCycle(const KInductionProblem& problem, Machine& machine) {
   const std::unordered_set<size_t> second(problem.state1Symbols.begin(),
                                           problem.state1Symbols.end());
