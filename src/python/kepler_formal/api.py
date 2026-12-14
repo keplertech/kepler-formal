@@ -144,6 +144,185 @@ class PropertyCheckOptions:
 NativeDesign = _native.NativeDesign
 
 
+class DesignFormat(str, Enum):
+    VERILOG = "verilog"
+    SYSTEMVERILOG = "systemverilog"
+    VHDL = "vhdl"
+    NAJA_IF = "naja_if"
+
+
+_FORMAT_BY_SUFFIX = {
+    ".v": DesignFormat.VERILOG,
+    ".sv": DesignFormat.SYSTEMVERILOG,
+    ".vhd": DesignFormat.VHDL,
+    ".vhdl": DesignFormat.VHDL,
+}
+
+
+def load_design(
+    files: PathLike | list[PathLike] | tuple[PathLike, ...] = (),
+    *,
+    format: DesignFormat | str | None = None,
+    top: str | None = None,
+    liberty: PathLike | list[PathLike] | tuple[PathLike, ...] = (),
+    primitives: PathLike | list[PathLike] | tuple[PathLike, ...] = (),
+    properties: bool = False,
+    **loader_options: Any,
+) -> NativeDesign:
+    """Load a design from its files and return its handle.
+
+    ``files`` is one path or several. ``format`` is read from the file names
+    when not given: ``.v`` is a gate-level netlist, ``.sv`` is RTL, ``.vhd``
+    and ``.vhdl`` are VHDL, and a folder is a Naja IF snapshot. Verilog RTL in
+    ``.v`` files needs ``format="systemverilog"``.
+
+    ``liberty`` names the Liberty files of the cells the design instantiates.
+    ``primitives`` names built-in primitive sets (``"xilinx"``, ``"yosys"``)
+    or ``.py`` primitive files. Both are loaded before the design. ``top``
+    names the top module when the files hold more than one candidate.
+
+    ``properties=True`` keeps the assert, assume and cover statements of a
+    SystemVerilog design for :func:`check_properties`.
+
+    Every other keyword goes unchanged to the NajaEDA loader of that format,
+    for example ``flist``, ``defines`` and ``blackbox_unknown_modules`` for
+    SystemVerilog or ``preprocess_enabled`` for a gate-level netlist.
+
+    Each call loads into a database of its own, so two designs may use the
+    same module names. A failed load leaves nothing of the design behind.
+    """
+
+    from najaeda import netlist
+
+    paths = _path_list(files, "files")
+    design_format = _design_format(format, paths, loader_options)
+    top = _optional_text(top, "top")
+    if _boolean(properties, "properties"):
+        if design_format is not DesignFormat.SYSTEMVERILOG:
+            raise ValueError("properties=True needs a SystemVerilog design")
+        loader_options.update(keep_ast_link=True, preserve_assertions=True)
+    liberty_files = _path_list(liberty, "liberty")
+    primitive_sets = _path_list(primitives, "primitives")
+    # NajaEDA takes these two on the call and the others in its settings.
+    call_options = {
+        name: loader_options[name]
+        for name in ("library", "progress")
+        if name in loader_options
+    }
+    settings = {
+        name: value
+        for name, value in loader_options.items()
+        if name not in call_options
+    }
+
+    universe = _najaeda.naja.NLUniverse.get()
+    if universe is None:
+        universe = _najaeda.naja.NLUniverse.create()
+    previous = universe.getTopDB()
+    # The loaders fill the selected database. A snapshot names its own one.
+    database = None
+    if design_format is not DesignFormat.NAJA_IF or liberty_files or primitive_sets:
+        database = _najaeda.naja.NLDB.create(universe)
+        universe.setTopDB(database)
+    try:
+        if liberty_files:
+            netlist.load_liberty(liberty_files)
+        for entry in primitive_sets:
+            if entry.endswith(".py"):
+                netlist.load_primitives_from_file(entry)
+            else:
+                netlist.load_primitives(entry)
+        if design_format is DesignFormat.VERILOG:
+            try:
+                netlist.load_gate_level_verilog(
+                    paths,
+                    netlist.GateLevelVerilogConfig(**settings),
+                    **call_options,
+                )
+            except RuntimeError as error:
+                # Several root modules: the files are loaded and only the
+                # choice among them is missing, which ``top`` makes below.
+                if top is None or "No top design was found" not in str(error):
+                    raise
+        elif design_format is DesignFormat.SYSTEMVERILOG:
+            netlist.load_system_verilog(
+                paths,
+                netlist.SystemVerilogConfig(top=top, **settings),
+                **call_options,
+            )
+        elif design_format is DesignFormat.VHDL:
+            netlist.load_vhdl(paths, top, **loader_options)
+        else:
+            if len(paths) != 1:
+                raise ValueError("a Naja IF snapshot is one folder")
+            netlist.load_naja_if(paths[0], **loader_options)
+        design = universe.getTopDesign()
+        if top is not None and design_format in (
+            DesignFormat.VERILOG,
+            DesignFormat.NAJA_IF,
+        ):
+            design = _design_named(universe.getTopDB(), top)
+            universe.setTopDesign(design)
+        if design is None:
+            raise ValueError("no top design was found in the input files")
+    except BaseException:
+        if database is not None:
+            # NajaEDA keeps its selection on a destroyed database, so the
+            # selection moves first: back, or to a new database.
+            universe.setTopDB(
+                previous
+                if previous is not None
+                else _najaeda.naja.NLDB.create(universe)
+            )
+            database.destroy()
+        raise
+    return from_najaeda(design)
+
+
+def _path_list(value: object, label: str) -> list[str]:
+    if isinstance(value, (str, os.PathLike)):
+        value = [value]
+    elif not isinstance(value, (list, tuple)):
+        raise TypeError(f"{label} must be a path or a list of paths")
+    return [
+        _argument_string(item, f"{label}[{index}]")
+        for index, item in enumerate(value)
+    ]
+
+
+def _design_format(
+    value: DesignFormat | str | None,
+    paths: list[str],
+    loader_options: Mapping[str, Any],
+) -> DesignFormat:
+    if value is not None:
+        return DesignFormat(_enum_value(value, DesignFormat, "format"))
+    if not paths:
+        if loader_options.get("flist"):
+            return DesignFormat.SYSTEMVERILOG
+        raise ValueError("no input files were given")
+    found = {
+        DesignFormat.NAJA_IF
+        if os.path.isdir(path)
+        else _FORMAT_BY_SUFFIX.get(Path(path).suffix.lower())
+        for path in paths
+    }
+    if len(found) != 1 or None in found:
+        raise ValueError(
+            "the format cannot be read from the file names; pass format"
+        )
+    (design_format,) = found
+    return design_format
+
+
+def _design_named(database: Any, name: str) -> Any:
+    for library in database.getLibraries():
+        design = library.getSNLDesign(name)
+        if design is not None:
+            return design
+    raise ValueError(f"no module named {name!r} in the input files")
+
+
 def from_najaeda(design: object) -> NativeDesign:
     """Capture a live NajaEDA design as a stable, zero-copy native handle.
 

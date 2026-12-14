@@ -89,6 +89,60 @@ There is one package, one native runtime, and one live universe. Either import
 spelling refers to the same Python module objects; new code should generally
 use the original `najaeda` namespace.
 
+## Load designs from files
+
+`load_design()` reads a design from its files and returns the handle that
+`verify_designs()` and `check_properties()` take. A script needs no other
+import:
+
+```python
+from kepler_formal import load_design, verify_designs
+
+reference = load_design(["top.v", "blocks.v"], liberty=["cells.lib"])
+implementation = load_design("implementation.v", liberty=["cells.lib"])
+result = verify_designs(reference, implementation)
+print(result.status, result.reason)
+```
+
+Each call loads into a database of its own, so two designs may use the same
+module names. NajaEDA does the loading: every input it reads can be given
+here.
+
+| Argument | Meaning |
+| --- | --- |
+| `files` | One path or a list of paths |
+| `format` | `verilog` (gate-level netlist), `systemverilog` (Verilog or SystemVerilog RTL), `vhdl` or `naja_if` (snapshot folder). Read from the file names when omitted: `.v`, `.sv`, `.vhd` or `.vhdl`, a folder |
+| `top` | Top module, when the files hold several candidates or a module below the top is the one to check |
+| `liberty` | Liberty files of the cells the design instantiates |
+| `primitives` | Built-in primitive sets, `xilinx` or `yosys`, or `.py` primitive files |
+| `properties` | `True` keeps the `assert`, `assume` and `cover` statements of a SystemVerilog design for `check_properties()` |
+
+Every other keyword argument goes unchanged to the NajaEDA loader of that
+format, so all its options are available: for SystemVerilog `flist`,
+`defines`, `blackbox_unknown_modules`, `frontend_options`,
+`diagnostics_report_path` and the rest of `SystemVerilogConfig`; for a
+gate-level netlist the fields of `GateLevelVerilogConfig`, such as
+`preprocess_enabled`; for VHDL `diagnostics_report_path` and `library`.
+
+```python
+from kepler_formal import check_properties, load_design
+
+design = load_design(
+    flist="rtl.f", top="core", defines=["SYNTHESIS"], properties=True
+)
+result = check_properties(design)
+```
+
+Verilog RTL in `.v` files needs `format="systemverilog"`: without it a `.v`
+file is read as a gate-level netlist. A failed load raises the loader's error
+and leaves nothing of the design behind. A snapshot folder goes back to the
+database it was saved from, so it is loaded before any other design, and two
+snapshots saved from the same database cannot be loaded side by side.
+
+The designs are kept in the shared NajaEDA universe described above, together
+with any design loaded through NajaEDA itself, and the last one loaded is its
+current top.
+
 ## Load in NajaEDA, verify in Kepler
 
 Use NajaEDA to load each design into the same live universe, then pass the raw
@@ -162,8 +216,8 @@ metadata, expression caches, configuration, and logger references.
 
 YAML/JSON configuration and file-based verification remain available through
 the standalone `kepler-formal` executable. The Python package exposes
-`from_najaeda()`, `verify_designs()` and `check_properties()` for existing
-netlists.
+`load_design()` to read a design from files, and `from_najaeda()`,
+`verify_designs()` and `check_properties()` for existing netlists.
 
 ## Verification options
 
@@ -421,7 +475,8 @@ for item in result.properties:
 Both load switches are needed. Without `preserve_assertions` the design holds
 no property and the result is `UNSUPPORTED` with the reason
 `no properties found`. Without `keep_ast_link` every property is reported
-`unsupported`. The parsed source belongs to its database: check the design in
+`unsupported`. `load_design()` sets both with `properties=True`. The parsed
+source belongs to its database: check the design in
 the process that loaded it, before the database is destroyed or loaded again.
 
 | Field | Default | Meaning |

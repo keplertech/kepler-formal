@@ -69,6 +69,7 @@ if not any(
 
 from ._version import git_hash, version
 from .api import (
+    DesignFormat,
     NativeDesign,
     PropertyCheckOptions,
     SecEncoding,
@@ -78,6 +79,7 @@ from .api import (
     VerificationOptions,
     check_properties,
     from_najaeda,
+    load_design,
     property_checking_available,
     verify_designs,
 )
@@ -94,6 +96,7 @@ from .result import (
 __version__ = version()
 
 __all__ = [
+    "DesignFormat",
     "NativeDesign",
     "OutputMismatch",
     "PropertyCheckOptions",
@@ -111,6 +114,7 @@ __all__ = [
     "check_properties",
     "from_najaeda",
     "git_hash",
+    "load_design",
     "najaeda",
     "property_checking_available",
     "verify_designs",

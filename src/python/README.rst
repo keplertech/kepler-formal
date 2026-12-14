@@ -2,28 +2,21 @@ Kepler Formal Python package
 ============================
 
 ``kepler-formal`` provides ``kepler_formal``, a native Python interface to the
-same LEC and SEC engine used by the Kepler Formal executable. NajaEDA loads or
-creates netlists; Kepler verifies those existing objects directly in process.
-Results are owning Python values.
+same LEC and SEC engine used by the Kepler Formal executable.
+``load_design()`` reads each design from its files; Kepler verifies the loaded
+designs directly in process. Results are owning Python values.
 
 Quick start
 -----------
 
-Load both designs through NajaEDA in one universe, then verify them:
+Load both designs, then verify them:
 
 .. code-block:: python
 
-   from najaeda import naja
-   from kepler_formal import VerificationOptions, verify_designs
+   from kepler_formal import VerificationOptions, load_design, verify_designs
 
-   universe = naja.NLUniverse.create()
-   reference_db = naja.NLDB.create(universe)
-   reference_db.loadGateLevelVerilog(["reference.v"])
-   reference = reference_db.getTopDesign()
-
-   implementation_db = naja.NLDB.create(universe)
-   implementation_db.loadGateLevelVerilog(["implementation.v"])
-   implementation = implementation_db.getTopDesign()
+   reference = load_design("reference.v")
+   implementation = load_design("implementation.v")
 
    result = verify_designs(
        reference,
@@ -31,43 +24,50 @@ Load both designs through NajaEDA in one universe, then verify them:
        options=VerificationOptions(log_file="verification.log"),
    )
    print(result.status, result.reason)
-   # Both netlists remain available for editing and repeated verification.
+   # Both designs remain available for repeated verification.
 
-The caller owns the designs, databases, and universe. Kepler borrows them
-without copying or serializing them, and does not destroy them when a call
-succeeds or fails. Load libraries and primitives with NajaEDA as part of design
-preparation. YAML/JSON configuration and file-based verification remain in the
-standalone ``kepler-formal`` executable.
+Each call gives its design a database of its own, so the two designs may use
+the same module names. A check neither copies nor destroys them. YAML/JSON
+configuration remains in the standalone ``kepler-formal`` executable.
 
-Shared NajaEDA runtime and live designs
----------------------------------------
+Loading designs
+---------------
 
-``najaeda`` is a separate runtime dependency. ``kepler_formal.najaeda`` and its
-submodules are compatibility aliases to that original package. Both APIs share
-one native runtime and live universe. Kepler validates NajaEDA's ABI, native
-build, and runtime identity before borrowing an object.
-
-``from_najaeda()`` accepts a raw ``SNLDesign`` or a high-level
-``najaeda.netlist.Instance``. It resolves an Instance's current model
-immediately and returns a ``NativeDesign`` handle:
+``load_design()`` takes one file or a list of files and returns the handle
+that the checks take:
 
 .. code-block:: python
 
-   from najaeda import netlist
-   from kepler_formal import from_najaeda
+   from kepler_formal import load_design
 
-   universe.setTopDesign(reference)
-   reference_handle = from_najaeda(netlist.get_top())
-   universe.setTopDesign(implementation)
-   implementation_handle = from_najaeda(netlist.get_top())
-   result = verify_designs(reference_handle, implementation_handle)
+   snapshot = load_design("design_snapshot")
+   gates = load_design(["top.v", "blocks.v"], liberty=["cells.lib"])
+   mapped = load_design("mapped.v", primitives="xilinx")
+   rtl = load_design(flist="rtl.f", top="core", defines=["SYNTHESIS"])
+   block = load_design(["core.vhd", "alu.vhd"], top="core")
 
-Changing the selected top later does not retarget a handle. Edits to the
-captured design remain visible because no snapshot is made. The handle retains
-the Python wrappers; ownership of the native design stays with the caller.
-Destroying the design or resetting the universe invalidates its handles.
-``verify_designs()`` accepts handles or raw designs; high-level Instances must
-be captured explicitly.
+- ``format``: ``verilog`` for a gate-level netlist, ``systemverilog`` for
+  Verilog or SystemVerilog RTL, ``vhdl``, or ``naja_if`` for a snapshot
+  folder. It is read from the file names when omitted (``.v``, ``.sv``,
+  ``.vhd`` or ``.vhdl``, a folder); Verilog RTL in ``.v`` files needs
+  ``format="systemverilog"``.
+- ``top``: the top module, when the files hold several candidates.
+- ``liberty``: the Liberty files of the cells the design instantiates.
+- ``primitives``: built-in primitive sets (``xilinx``, ``yosys``) or ``.py``
+  primitive files.
+- ``properties=True``: keeps the assert, assume and cover statements of a
+  SystemVerilog design for ``check_properties()``.
+- Any other keyword is an option of the loader of that format, such as
+  ``flist``, ``defines`` or ``blackbox_unknown_modules`` for SystemVerilog
+  and ``preprocess_enabled`` for a gate-level netlist.
+
+A failed load raises an error and leaves nothing of the design behind. A
+snapshot folder is loaded before any other design.
+
+The package depends on ``najaeda``, the netlist runtime it shares. A design
+built or edited in memory with it is accepted as well, through
+``from_najaeda()``; ``docs/python-api.md`` describes that path and the
+lifetime of a handle.
 
 Options and results
 -------------------
@@ -118,20 +118,14 @@ Property checking
 -----------------
 
 ``check_properties()`` checks the assert, assume and cover statements of one
-design loaded by NajaEDA from SystemVerilog:
+SystemVerilog design, loaded with ``properties=True``:
 
 .. code-block:: python
 
-   from najaeda import naja
-   from kepler_formal import PropertyCheckOptions, check_properties
+   from kepler_formal import PropertyCheckOptions, check_properties, load_design
 
-   universe = naja.NLUniverse.create()
-   database = naja.NLDB.create(universe)
-   database.loadSystemVerilog(
-       ["counter.sv"], keep_ast_link=True, preserve_assertions=True
-   )
    result = check_properties(
-       database.getTopDesign(),
+       load_design("counter.sv", properties=True),
        options=PropertyCheckOptions(
            sec_reset_cycles=1, sec_reset_ports=[("rst", True)]
        ),
