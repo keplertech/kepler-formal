@@ -47,7 +47,9 @@ one of the liveness forms listed below. Anything else is reported as
 proved.
 
 Each form is explained, with the monitor it becomes, in
-[Property Forms](property-forms.md).
+[Property Forms](property-forms.md). The regression on modules of two
+open-source projects is described in
+[Property-checking regression](fpv-regression.md).
 
 | Part | Supported |
 | --- | --- |
