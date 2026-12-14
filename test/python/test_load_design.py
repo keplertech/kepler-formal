@@ -175,8 +175,12 @@ class LoadDesignTest(unittest.TestCase):
             [leaf, tops], top="second", format=DesignFormat.SYSTEMVERILOG
         )
         swapped = load_design([leaf, tops], top="first", defines=["SWAP"])
+        # A backslash is an escape character in a file list.
         listed = load_design(
-            flist=self._file("files.f", f"{leaf}\n{tops}\n"), top="first"
+            flist=self._file(
+                "files.f", f"{leaf.as_posix()}\n{tops.as_posix()}\n"
+            ),
+            top="first",
         )
         self.assertEqual("first", first.najaeda_design.getName())
         self.assertEqual("second", second.najaeda_design.getName())
