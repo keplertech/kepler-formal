@@ -1,0 +1,71 @@
+# Copyright 2026 keplertech.io
+# SPDX-License-Identifier: Apache-2.0
+
+name: regress-fpv
+
+on:
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: regress-fpv-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  fpv:
+    name: Property checking on Ibex and OpenTitan
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        submodules: recursive
+        persist-credentials: false
+
+    - name: Install dependencies
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y \
+          libgtest-dev cmake pkg-config libboost-dev libfl-dev \
+          capnproto libcapnp-dev ninja-build libtbb-dev libspdlog-dev \
+          libboost-iostreams-dev zlib1g-dev
+
+    - name: Configure CMake
+      run: |
+        cmake -B ${{github.workspace}}/build \
+          -GNinja \
+          -DPYTHON_INTERFACE=OFF \
+          -DCMAKE_BUILD_TYPE=Release \
+          -DCMAKE_CXX_STANDARD=20
+
+    - name: Build
+      run: cmake --build ${{github.workspace}}/build --config Release
+
+    - name: Install kepler-formal
+      run: cmake --install ${{github.workspace}}/build --prefix ${{github.workspace}}/stage
+
+    - name: Restore executable bit
+      run: chmod +x ${{github.workspace}}/stage/bin/kepler-formal
+
+    - name: Check the properties of Ibex and OpenTitan modules
+      run: |
+        export LD_LIBRARY_PATH="${{github.workspace}}/stage/lib:${LD_LIBRARY_PATH}"
+        python3 regress/run_fpv_regress.py ibex opentitan \
+          --kepler-formal "${{github.workspace}}/stage/bin/kepler-formal" \
+          --work-dir "${RUNNER_TEMP}/fpv-regress"
+
+    - name: Upload logs
+      if: failure()
+      uses: actions/upload-artifact@v4
+      with:
+        name: fpv-regression-logs
+        path: |
+          ${{ runner.temp }}/fpv-regress/*/*/regress.log
+          ${{ runner.temp }}/fpv-regress/*/*/out/results.json
+        if-no-files-found: warn
+        retention-days: 7
