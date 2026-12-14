@@ -16,6 +16,7 @@ using ::testing::UnorderedElementsAre;
 
 constexpr auto kRegisters = SignalCorrespondenceScope::RegistersAndOutputs;
 constexpr auto kAllSignals = SignalCorrespondenceScope::AllSignals;
+constexpr auto kRetimeRegion = SignalCorrespondenceScope::RetimeRegion;
 
 BoolExpr* mux(BoolExpr* select, BoolExpr* ifTrue, BoolExpr* ifFalse) {
   return BoolExpr::Or(BoolExpr::And(select, ifTrue),
@@ -69,6 +70,34 @@ class SignalCorrespondenceTests : public ::testing::Test {
         {5, nextValid}};
     problem.observedOutputExprs0 = {out0};
     problem.observedOutputExprs1 = {out1};
+    return problem;
+  }
+
+  // Both designs keep `a`, `b` and a stored bit `d`, and output `d`. Design 1
+  // stores a AND b on a load. Design 2 keeps, beside the three, `r`, a
+  // register moved forward over the AND gate: it loads what `a` and `b` load,
+  // combined, and `d` stores it in place of the gate. No register of design 1
+  // equals `r`; the gate's output does, from the first clock edge on. A load
+  // in the very first cycle stores the boot value of `r` in design 2. With
+  // `wrongGate` the register was moved over an OR gate instead.
+  //   2: a, 3: b, 4: d (design 1)   5: a, 6: b, 7: d, 8: r (design 2)
+  //   9: x, 10: y, 11: load   12: reset, which nothing reads
+  KInductionProblem movedRegister(bool wrongGate) {
+    KInductionProblem problem;
+    problem.allSymbols = {2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
+    problem.state0Symbols = {2, 3, 4};
+    problem.state1Symbols = {5, 6, 7, 8};
+    problem.inputSymbols = {9, 10, 11, 12};
+    const auto v = [](size_t symbol) { return BoolExpr::Var(symbol); };
+    problem.transitions0 = {
+        {2, v(9)}, {3, v(10)}, {4, mux(v(11), BoolExpr::And(v(2), v(3)), v(4))}};
+    problem.transitions1 = {
+        {5, v(9)}, {6, v(10)}, {7, mux(v(11), v(8), v(7))},
+        {8, wrongGate ? BoolExpr::Or(v(9), v(10)) : BoolExpr::And(v(9), v(10))}};
+    problem.resetBootstrapCycles = 1;
+    problem.resetBootstrapInputs = {{12, true}};
+    problem.observedOutputExprs0 = {v(4)};
+    problem.observedOutputExprs1 = {v(7)};
     return problem;
   }
 
@@ -688,6 +717,49 @@ TEST_F(SignalCorrespondenceTests, BinaryFunctionsProveWhatTheShapeOfTheLogicHide
   ASSERT_TRUE(unrelated.completed);
   EXPECT_THAT(unrelated.provedOutputs, testing::ElementsAre(false));
   EXPECT_THAT(unrelated.differingOutputs, testing::ElementsAre(true));
+}
+
+TEST_F(SignalCorrespondenceTests, RetimeRegionProvesARegisterMovedForwardOverAGate) {
+  for (auto solver : {Config::SolverType::KISSAT, Config::SolverType::CADICAL,
+                      Config::SolverType::GLUCOSE}) {
+    auto view = binaryView(movedRegister(/*wrongGate=*/false));
+    view.input.commonStart = {{2, 5}, {3, 6}, {4, 7}};
+    // `r` has no partner to boot with: a load in the first cycle stores its
+    // boot value in design 2 and the gate's output in design 1.
+    const auto registers =
+        proveSignalCorrespondence(view.problem, kRegisters, solver, {}, 1, &view.input);
+    EXPECT_THAT(registers.provedOutputs, testing::ElementsAre(false));
+    // The scope boots design 2 one cycle of reset after a free state, where
+    // `r` holds the value of the gate it was moved over.
+    const auto result =
+        proveSignalCorrespondence(view.problem, kRetimeRegion, solver, {}, 1, &view.input);
+    ASSERT_TRUE(result.completed);
+    EXPECT_THAT(result.provedOutputs, testing::ElementsAre(true));
+    EXPECT_THAT(result.differingOutputs, testing::ElementsAre(false));
+    EXPECT_THAT(result.stateEqualities, IsEmpty());
+  }
+}
+
+TEST_F(SignalCorrespondenceTests, RetimeRegionKeepsAWronglyMovedRegisterUnproved) {
+  auto view = binaryView(movedRegister(/*wrongGate=*/true));
+  view.input.commonStart = {{2, 5}, {3, 6}, {4, 7}};
+  const auto result = proveSignalCorrespondence(view.problem, kRetimeRegion,
+                                                Config::SolverType::KISSAT, {}, 1, &view.input);
+  EXPECT_THAT(result.provedOutputs, testing::ElementsAre(false));
+  EXPECT_THAT(result.differingOutputs, testing::ElementsAre(true));
+}
+
+TEST_F(SignalCorrespondenceTests, RetimeRegionChoosesNoBootStateWithoutAResetWindow) {
+  auto plain = movedRegister(/*wrongGate=*/false);
+  plain.resetBootstrapCycles = 0;
+  plain.resetBootstrapInputs.clear();
+  auto view = binaryView(plain);
+  view.input.commonStart = {{2, 5}, {3, 6}, {4, 7}};
+  // The first compared frame is the boot state, where `r` is unrelated to `a`
+  // and `b`.
+  const auto result = proveSignalCorrespondence(view.problem, kRetimeRegion,
+                                                Config::SolverType::KISSAT, {}, 1, &view.input);
+  EXPECT_THAT(result.provedOutputs, testing::ElementsAre(false));
 }
 
 TEST_F(SignalCorrespondenceTests, BinaryRunTakesBootValuesFromTheRails) {

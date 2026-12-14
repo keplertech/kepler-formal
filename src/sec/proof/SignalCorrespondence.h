@@ -22,6 +22,12 @@ enum class SignalCorrespondenceScope {
   RegistersAndOutputs,
   // Every node of the next-state and output logic.
   AllSignals,
+  // The pairs of Jiang and Hung (ICCAD 2007, constructions T1 and T2), for
+  // designs that differ by moved registers: every register, every compared
+  // output and every register's next-state function, with the signals a
+  // forward move can put a register on, those that read registers only. A
+  // class that holds none of the former is dropped.
+  RetimeRegion,
 };
 
 // Engineering limits of the pass, not techniques from the papers. It encodes
@@ -174,6 +180,28 @@ struct SignalCorrespondenceResult {
 // induction (Baumgartner, Mony, Paruthi, Kanzelman and Janssen, ICCD 2006,
 // section IV and table I). The reset window is unrolled one cycle at a time, so the first
 // compared frame is the state the window leaves.
+//
+// The retime-region scope is inductive equivalence checking under retiming
+// (J.-H. R. Jiang and W.-L. Hung, "Inductive equivalence checking under
+// retiming and resynthesis", ICCAD 2007). A register moved forward over a
+// gate holds what the gate's output holds in the other design, so the
+// relation needs signals of the logic beside the registers; their
+// constructions T1 and T2 name the ones that are enough.
+//
+// Their relation must hold in the initial states (eq. 9), and a moved
+// register has no partner to share its unknown boot value with: it holds the
+// value of its signal from the first clock edge on, not at boot, and what the
+// logic behind it stores during that first cycle differs between the designs.
+// On the binary functions of a problem with a reset window the scope
+// therefore makes a second choice of boot states, of the kind `commonStart`
+// makes: the design with more registers outside every common pair boots in a
+// state that one cycle of reset leads to, from any state, and the registers
+// of the common pairs boot on the values that state gives them. Every moved
+// register then holds the value of its signal at boot. A solver call confirms
+// that such a boot state exists. The argument given above for the common
+// start holds for any boot states the run covers, as long as there is one.
+// The scope is not for the rail functions, where two shapes of one function
+// already differ.
 SignalCorrespondenceResult proveSignalCorrespondence(
     const KInductionProblem& problem,
     SignalCorrespondenceScope scope,
@@ -195,6 +223,10 @@ struct SignalCorrespondenceLearning {
 // changed; the caller discharges the proved outputs and records the state
 // equalities. With `binary` the runs read the binary functions, on registers
 // and outputs only, up to `binaryInductionFrames` within `binaryBudgetTicks`.
+//
+// Prototype: with KEPLER_SEC_RETIME_REGION set to a number above 0, the runs
+// on the binary functions of a problem with a reset window start with the
+// retime-region scope, on that many times the budget, a budget of its own.
 SignalCorrespondenceLearning learnSignalCorrespondence(
     const KInductionProblem& problem,
     Config::SolverType solverType,
