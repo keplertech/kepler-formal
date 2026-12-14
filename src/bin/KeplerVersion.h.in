@@ -8,7 +8,7 @@
 namespace KEPLER_FORMAL {
 
 // Source of truth for the project version; keep package metadata in sync.
-inline constexpr std::string_view KEPLER_VERSION { "1.2.0" };
+inline constexpr std::string_view KEPLER_VERSION { "1.3.0" };
 inline constexpr std::string_view KEPLER_GIT_HASH { "@KEPLER_GIT_HASH@" };
 
 } // namespace KEPLER_FORMAL
