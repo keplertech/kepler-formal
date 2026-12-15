@@ -121,7 +121,8 @@ endif()
                     f"-DBoost_INCLUDE_DIR={source}",
                 ], env=environment, capture_output=True, text=True)
                 self.assertNotEqual(0, result.returncode)
-                self.assertIn(message, result.stderr)
+                # CMake wraps the text where the interpreter's path makes it.
+                self.assertIn(message, " ".join(result.stderr.split()))
 
     @unittest.skipUnless(
         any(shutil.which(compiler) for compiler in
