@@ -2408,11 +2408,14 @@ class PureClockCarrierStructureIndex {
       return -1;
     }
     const auto& instance = reader.getDNLInstance();
+    const auto* model = instance.getSNLModel();
+    if (model != nullptr && naja::NL::NLDB0::isFormalProperty(model)) {
+      return 0;  // a property only observes: the clock it names stays a clock
+    }
     if (boundary_ && boundary_->containsInstance(instance.getID())) {
       noteClockOnlyFailure("reader inside boundary");
       return -1;
     }
-    const auto* model = instance.getSNLModel();
     auto* bitTerm = const_cast<naja::NL::SNLBitTerm*>(reader.getSnlBitTerm());
     if (model == nullptr || bitTerm == nullptr) {
       noteClockOnlyFailure("reader without model");
@@ -5039,6 +5042,9 @@ RebuiltTransitionArtifacts rebuildRequiredStateTransitions(
       model.nextStateExprByStateKey.emplace(pending.stateKey, nextStateExpr);
       if (clockEvent.has_value()) {
         model.clockEventByStateKey.emplace(pending.stateKey, *clockEvent);
+      } else if (!pending.isLatch) {
+        model.unclassifiedClocks.push_back(
+            buildPendingClockExpr(pending, termDNLID2varID, outputExprByTerm));
       }
       for (const auto& complementedKey : pending.complementedStateKeys) {
         model.nextStateExprByStateKey.emplace(complementedKey,

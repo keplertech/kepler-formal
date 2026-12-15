@@ -76,6 +76,9 @@ struct SequentialDesignModel {  // LCOV_EXCL_LINE
   std::vector<size_t> clockCarrierVarIDs;
   std::vector<ClockCarrierClass> clockCarrierClasses;
   std::unordered_map<SignalKey, ClockEvent, SignalKeyHash> clockEventByStateKey;
+  // Clock pins of the registers without a clock event: their clock is not a
+  // recognized clock input, for example one that is also read as data.
+  std::vector<BoolExpr*> unclassifiedClocks;
   // Whether a latch of the design is part of the model. What reads a latch
   // sees it by clock phase, so a value at the falling edge is not derived
   // from the step values of such a model.

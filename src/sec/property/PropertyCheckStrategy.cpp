@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <map>
 #include <optional>
+#include <set>
 #include <tuple>
 #include <unordered_map>
 #include <unordered_set>
@@ -391,10 +392,20 @@ std::optional<std::string> describeClockProblem(const SequentialDesignModel& mod
       return "an assertion of a block without a clock is not supported in a "
              "design with latches or with state on both clock edges";
     }
-    return stateDomains.size() > 1
+    const std::set<BoolExpr*> otherClocks(model.unclassifiedClocks.begin(),
+                                          model.unclassifiedClocks.end());
+    return stateDomains.size() + otherClocks.size() > 1
                ? std::optional<std::string>(
                      "the design has state in more than one clock domain")
                : std::nullopt;
+  }
+  // A register without a clock event runs in every step of the model: right
+  // only when it has the very clock of the property.
+  for (BoolExpr* registerClock : model.unclassifiedClocks) {
+    if (registerClock != clock) {
+      return "the design has state on a clock that is not the property clock "
+             "or that is also read as data";
+    }
   }
   bool inverted = false;
   while (clock->getOp() == Op::NOT) {

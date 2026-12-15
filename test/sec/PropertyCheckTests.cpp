@@ -3608,6 +3608,72 @@ module top(input logic clk, input logic [3:0] a, input logic [3:0] b,
 endmodule
 )sv";
 
+// Two clocks, each the clock of a property: none of them is data for that.
+const char* kTickTock = R"sv(
+module top(input logic tick, input logic tock);
+  logic left = 1'b0, right = 1'b0;
+  always_ff @(posedge tick) left <= ~left;
+  always_ff @(posedge tock) right <= ~right;
+  on_tick: assert property (@(posedge tick) !(left ^ right));
+  on_tock: assert property (@(posedge tock) !(left ^ right));
+endmodule
+)sv";
+
+// The falling edge comes after the rising one, whatever the clock is called.
+const char* kTickEdges = R"sv(
+module top(input logic tick);
+  logic left = 1'b0, right = 1'b0;
+  always_ff @(posedge tick) left <= ~left;
+  always_ff @(negedge tick) right <= ~right;
+  at_rise: assert property (@(posedge tick) !(left ^ right));
+  at_fall: assert property (@(negedge tick) left ^ right);
+endmodule
+)sv";
+
+// `tock` is read as data too, so it is not a clock of the model.
+const char* kTockAsData = R"sv(
+module top(input logic tick, input logic tock, output logic seen);
+  logic left = 1'b0, right = 1'b0;
+  always_ff @(posedge tick) left <= ~left;
+  always_ff @(posedge tock) right <= ~right;
+  assign seen = tock ^ left;
+  on_tick: assert property (@(posedge tick) !(left ^ right));
+endmodule
+)sv";
+
+// The same for the only clock: every register still has the property clock.
+const char* kTickAsData = R"sv(
+module top(input logic tick, output logic seen);
+  logic left = 1'b0, right = 1'b0;
+  always_ff @(posedge tick) left <= ~left;
+  always_ff @(posedge tick) right <= ~right;
+  assign seen = tick ^ left;
+  on_tick: assert property (@(posedge tick) !(left ^ right));
+endmodule
+)sv";
+
+// A clock made by a register is another clock.
+const char* kHalvedTick = R"sv(
+module top(input logic tick);
+  logic half = 1'b0, left = 1'b0, right = 1'b0;
+  always_ff @(posedge tick) half <= ~half;
+  always_ff @(posedge tick) left <= ~left;
+  always_ff @(posedge half) right <= ~right;
+  on_tick: assert property (@(posedge tick) !(left ^ right));
+endmodule
+)sv";
+
+// A gated clock is the same clock with an enable.
+const char* kGatedTick = R"sv(
+module top(input logic tick, input logic go);
+  logic left = 1'b0, right = 1'b0, gated;
+  assign gated = tick & go;
+  always_ff @(posedge gated) left <= ~left;
+  always_ff @(posedge tick) if (go) right <= ~right;
+  on_tick: assert property (@(posedge tick) !(left ^ right));
+endmodule
+)sv";
+
 const char* kStartupAndComparisons = R"sv(
 // A start-up block that asks the simulator for command-line arguments, and
 // the comparison operators of the design against the same relations written
@@ -4399,6 +4465,19 @@ TEST_F(PropertyCheckTests, ClockOfAPropertyMustBeTheDesignClock) {
   expectProvedExcept(check(kTwoClocks, SecResetSpec{}),
                      {{"d_one", "another clock domain"},
                       {"d_none", "state in more than one clock domain"}});
+}
+
+TEST_F(PropertyCheckTests, ClocksThatPropertiesNameOrTheDesignReadsAsData) {
+  expectProvedExcept(check(kTickTock, SecResetSpec{}),
+                     {{"on_tick", "another clock domain"},
+                      {"on_tock", "another clock domain"}});
+  expectProvedExcept(check(kTickEdges, SecResetSpec{}), {});
+  expectProvedExcept(check(kTockAsData, SecResetSpec{}),
+                     {{"on_tick", "state on a clock that is not the property clock"}});
+  expectProvedExcept(check(kTickAsData, SecResetSpec{}), {});
+  expectProvedExcept(check(kHalvedTick, SecResetSpec{}),
+                     {{"on_tick", "state on a clock that is not the property clock"}});
+  expectProvedExcept(check(kGatedTick, SecResetSpec{}), {});
 }
 
 TEST_F(PropertyCheckTests, PropertiesOnTheFallingClockEdge) {
