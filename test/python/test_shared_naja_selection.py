@@ -40,6 +40,8 @@ def _make_provider(site: Path, version: str = "0.8.5", git_hash: str = "abc1234"
         f"def getGitHash():\n    return {git_hash!r}\n", encoding="utf-8")
     for name in ("NajaVersion.h", "NLUniverse.h"):
         (package / "sdk/include/naja/core" / name).touch()
+    (package / "sdk/slang/include/slang").mkdir(parents=True)
+    (package / "sdk/slang/slang_definitions.txt").touch()
     windows = sys.platform == "win32"
     for name in _RUNTIMES:
         (package / (f"{name}.dll" if windows else f"lib{name}.so")).write_bytes(b"provider " + name.encode())
@@ -98,25 +100,28 @@ endif()
                     ], env=environment, capture_output=True, text=True)
                     self.assertEqual(0, result.returncode, result.stdout + result.stderr)
 
-    def test_published_release_is_rejected_without_the_option(self):
-        with tempfile.TemporaryDirectory(prefix="kepler provider selection ") as temporary:
-            root = Path(temporary).resolve()
-            source = root / "source"
-            source.mkdir()
-            _write_fixture(source, "")
-            site = root / "site"
-            package = _make_provider(site, version="0.8.6", git_hash="52bad1f")
-            shutil.rmtree(package / "sdk")
-            environment = os.environ.copy()
-            environment.update(PYTHONPATH=str(site), PYTHONDONTWRITEBYTECODE="1")
-            result = subprocess.run([
-                shutil.which("cmake"), "-S", str(source), "-B", str(root / "build"),
-                f"-DPython3_EXECUTABLE={sys.executable}",
-                f"-DBoost_INCLUDE_DIR={source}",
-            ], env=environment, capture_output=True, text=True)
-            self.assertNotEqual(0, result.returncode)
-            self.assertIn("ships no headers", result.stderr)
-            self.assertIn("KEPLER_USE_PUBLISHED_NAJAEDA", result.stderr)
+    def test_provider_without_headers_or_parser_is_rejected(self):
+        # A NajaEDA release from the package index ships neither.
+        for missing, message in (("sdk", "ships no headers"),
+                                 ("sdk/slang", "does not export its")):
+            with self.subTest(missing=missing), \
+                 tempfile.TemporaryDirectory(prefix="kepler provider selection ") as temporary:
+                root = Path(temporary).resolve()
+                source = root / "source"
+                source.mkdir()
+                _write_fixture(source, "")
+                site = root / "site"
+                package = _make_provider(site, version="0.8.6", git_hash="52bad1f")
+                shutil.rmtree(package / missing)
+                environment = os.environ.copy()
+                environment.update(PYTHONPATH=str(site), PYTHONDONTWRITEBYTECODE="1")
+                result = subprocess.run([
+                    shutil.which("cmake"), "-S", str(source), "-B", str(root / "build"),
+                    f"-DPython3_EXECUTABLE={sys.executable}",
+                    f"-DBoost_INCLUDE_DIR={source}",
+                ], env=environment, capture_output=True, text=True)
+                self.assertNotEqual(0, result.returncode)
+                self.assertIn(message, result.stderr)
 
     @unittest.skipUnless(
         any(shutil.which(compiler) for compiler in

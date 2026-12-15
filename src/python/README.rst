@@ -64,8 +64,9 @@ that the checks take:
 A failed load raises an error and leaves nothing of the design behind. A
 snapshot folder is loaded before any other design.
 
-The package depends on ``najaeda``, the netlist runtime it shares. A design
-built or edited in memory with it is accepted as well, through
+The package carries its own NajaEDA, the netlist runtime it works on, as
+``kepler_formal.najaeda``; no ``najaeda`` package needs to be installed. A
+design built or edited in memory with it is accepted as well, through
 ``from_najaeda()``; ``docs/python-api.md`` describes that path and the
 lifetime of a handle.
 
@@ -135,10 +136,8 @@ SystemVerilog design, loaded with ``properties=True``:
 
 Each ``PropertyResult`` has the verdict of one statement, and for a failed
 assertion its waveform and a replay testbench. ``output_dir`` writes the run
-folder of the standalone program. Property checking needs a NajaEDA runtime
-that exports its SystemVerilog parser; ``property_checking_available()`` tells
-whether this package has it, and ``check_properties()`` raises
-``NotImplementedError`` when it does not.
+folder of the standalone program. Property checking is available on every
+platform the package is built for.
 
 Process constraints
 -------------------

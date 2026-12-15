@@ -6,6 +6,10 @@ add_test(NAME kepler-formal-python-tests-setup
     -DSRC=${PROJECT_SOURCE_DIR}/src/python/kepler_formal
     -DDST=${CMAKE_CURRENT_BINARY_DIR}/kepler_formal
     -DNATIVE=$<TARGET_FILE:kepler_formal_native>
+    -DNAJAEDA_MODULE=${NajaEDA_EXTENSION}
+    -DPROVIDER_HELPER=${PROJECT_SOURCE_DIR}/src/python/naja_provider.py
+    -DPYTHON=${Python3_EXECUTABLE}
+    -DNAJAEDA_SOURCES=${PROJECT_SOURCE_DIR}/thirdparty/naja/src/najaeda/najaeda
     -P ${CMAKE_CURRENT_SOURCE_DIR}/setup_test_env.cmake
 )
 set_tests_properties(kepler-formal-python-tests-setup PROPERTIES

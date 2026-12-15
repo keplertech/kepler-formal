@@ -900,12 +900,6 @@ PyObject *checkProperties(PyObject *, PyObject *args) {
   if (!parsePropertyOptions(optionObject, options)) {
     return nullptr;
   }
-  if (!KEPLER_FORMAL::propertyCheckingAvailable()) {
-    PyErr_SetString(PyExc_NotImplementedError,
-                    "property checking is not available in this build: the "
-                    "NajaEDA runtime does not export its SystemVerilog parser");
-    return nullptr;
-  }
   if (!KEPLER_FORMAL::validateNajaRuntime(PyExc_RuntimeError)) {
     return nullptr;
   }
@@ -985,15 +979,6 @@ PyMODINIT_FUNC PyInit__native() {
     return nullptr;
   }
   if (PyModule_AddObjectRef(result.get(), "NativeDesign", nativeDesign.get()) < 0) {
-    nativeDesignType = nullptr;
-    return nullptr;
-  }
-#ifdef KEPLER_USE_PUBLISHED_NAJAEDA
-  constexpr const char* providerMode = "published";
-#else
-  constexpr const char* providerMode = "development";
-#endif
-  if (PyModule_AddStringConstant(result.get(), "_provider_mode", providerMode) < 0) {
     nativeDesignType = nullptr;
     return nullptr;
   }

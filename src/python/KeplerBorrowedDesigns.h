@@ -106,8 +106,7 @@ struct BorrowedPropertyOptions {
   std::string logLevel;
 };
 
-// False when the extension was built against a NajaEDA runtime that does not
-// export its SystemVerilog parser: the captured assertions cannot be read.
+// True: every build of the extension reads the captured assertions.
 bool propertyCheckingAvailable();
 
 // Check the assert, assume and cover statements of a design that NajaEDA

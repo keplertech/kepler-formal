@@ -6,12 +6,13 @@ name: Build Python wheels
 on:
   workflow_call:
     inputs:
-      provider:
-        description: NajaEDA provider (development or published)
-        type: string
-        required: true
+      publish:
+        description: The wheels are built for a release request to validate
+        type: boolean
+        required: false
+        default: false
       version:
-        description: Confirm the package version for published-provider builds
+        description: Confirm the package version of a release request
         type: string
         required: false
         default: ''
@@ -45,10 +46,6 @@ jobs:
             platform: Windows
             arch: AMD64
     runs-on: ${{ matrix.os }}
-    env:
-      KEPLER_USE_PUBLISHED_NAJAEDA: ${{ inputs.provider == 'published' && '1' || '0' }}
-      # Linux builds and tests run inside a manylinux container.
-      CIBW_ENVIRONMENT_PASS_LINUX: KEPLER_USE_PUBLISHED_NAJAEDA
 
     steps:
       - uses: actions/checkout@v4
@@ -61,9 +58,6 @@ jobs:
         with:
           python-version: '3.14'
 
-      - name: Prepare Python provider metadata
-        run: python ci/prepare_python_release.py --project .
-
       - name: Install Windows wheel repair tool
         if: runner.os == 'Windows'
         run: python -m pip install delvewheel
@@ -75,11 +69,11 @@ jobs:
           arch: x64
 
       - name: Validate Python release request
-        if: ${{ inputs.provider == 'published' }}
+        if: ${{ inputs.publish }}
         shell: bash
         env:
           RELEASE_VERSION: ${{ inputs.version }}
-        run: python ci/prepare_python_release.py --project . --validate-publish
+        run: python ci/prepare_python_release.py --project .
 
       - name: Verify recursive submodules
         run: git submodule status --recursive
@@ -102,6 +96,6 @@ jobs:
       - name: Upload wheel artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: kepler-formal-${{ inputs.provider }}-${{ matrix.platform }}-${{ matrix.arch }}
+          name: kepler-formal-${{ matrix.platform }}-${{ matrix.arch }}
           path: wheelhouse/*.whl
           if-no-files-found: error

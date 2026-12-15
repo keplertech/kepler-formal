@@ -112,21 +112,20 @@ print('Source-built NajaEDA:', najaeda.__file__)
             run(python, "-c", """
 import sys
 from pathlib import Path
-import najaeda
-from najaeda import naja
 import kepler_formal
-from kepler_formal import _native, from_najaeda
+from kepler_formal import _native, from_najaeda, najaeda
+from kepler_formal.najaeda import naja
 stage = Path(sys.argv[1]).resolve()
 for module in (najaeda, naja, kepler_formal, _native):
-    assert Path(module.__file__).resolve().is_relative_to(stage), module.__file__
+    assert Path(module.__file__).resolve().is_relative_to(stage / 'kepler_formal'), module.__file__
     print(module.__name__ + ':', module.__file__)
-assert kepler_formal.najaeda is najaeda
+assert 'najaeda' not in sys.modules, 'the package must not import an installed NajaEDA'
 universe = naja.NLUniverse.create()
 database = naja.NLDB.create(universe)
 library = naja.NLLibrary.create(database, 'runtime_check')
 design = naja.SNLDesign.create(library, 'borrowed')
 assert from_najaeda(design).najaeda_design is design
-print('Shared runtime and borrowed design check passed.')
+print('Own NajaEDA runtime and borrowed design check passed.')
 """, stage)
 
             run("ctest", "--test-dir", consumer, "--output-on-failure",

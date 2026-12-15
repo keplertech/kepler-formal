@@ -6,8 +6,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
-import najaeda
-from najaeda import netlist
+from kepler_formal import najaeda
+from kepler_formal.najaeda import netlist
 
 from kepler_formal import (
     DesignFormat,
@@ -17,7 +17,6 @@ from kepler_formal import (
     VerificationStatus,
     check_properties,
     load_design,
-    property_checking_available,
     verify_designs,
 )
 
@@ -143,7 +142,7 @@ class LoadDesignTest(unittest.TestCase):
     def test_a_primitive_file(self):
         cells = self._file(
             "cells.py",
-            "from najaeda import naja\n\n\n"
+            "from kepler_formal.najaeda import naja\n\n\n"
             "def load(db):\n"
             "    library = naja.NLLibrary.createPrimitives(db, 'cells')\n"
             "    cell = naja.SNLDesign.createPrimitive(library, 'CELL')\n"
@@ -198,10 +197,6 @@ class LoadDesignTest(unittest.TestCase):
         with self.assertRaises(TypeError):
             load_design(self._file("wire.v", WIRE), not_an_option=True)
 
-    @unittest.skipUnless(
-        property_checking_available(),
-        "the NajaEDA runtime does not export its SystemVerilog parser",
-    )
     def test_properties_are_kept_on_request(self):
         source = self._file(
             "checked.sv",

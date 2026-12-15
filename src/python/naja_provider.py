@@ -3,12 +3,10 @@
 """Describe the installed NajaEDA provider to Kepler's CMake build.
 
 Kepler's Python extension links the native libraries of the NajaEDA package
-installed in the build interpreter. The default provider is a wheel built from
-``thirdparty/naja``, which ships its headers under ``najaeda/sdk/include``.
-``--published`` selects the unmodified NajaEDA 0.8.6 release instead and takes
-its headers from the verified source archive. This helper never builds or
-edits Naja. PE export/import-library handling and Mach-O fixup are adapted from
-the former Apache-2.0 licensed najaeda/sdk.py (The Naja authors).
+installed in the build interpreter: the one built from ``thirdparty/naja``,
+which ships its headers under ``najaeda/sdk/include``. This helper never
+builds or edits Naja. PE export/import-library handling and Mach-O fixup are
+adapted from the former Apache-2.0 licensed najaeda/sdk.py (The Naja authors).
 """
 from __future__ import annotations
 
@@ -17,21 +15,15 @@ import hashlib
 import importlib.metadata
 import json
 import os
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 import re
 import shutil
 import struct
 import subprocess
 import sys
-import tarfile
 import tempfile
 from typing import NamedTuple
-import urllib.request
 
-PUBLISHED_VERSION = "0.8.6"
-PUBLISHED_GIT_COMMIT = "52bad1f"
-PUBLISHED_SOURCE_SHA256 = "043d8049b1ecf6d932be30da6b29c96e6cf70063c8e398854526bb4ddd42e7ce"
-PUBLISHED_SOURCE_URL = "https://files.pythonhosted.org/packages/source/n/najaeda/najaeda-0.8.6.tar.gz"
 RUNTIMES = ("naja_nl", "naja_dnl", "naja_bne", "naja_opt", "naja_metrics", "naja_python")
 
 
@@ -62,23 +54,17 @@ def _provider_root() -> tuple[Path, Path, str | None]:
     return root, extension, None if distribution is None else distribution.version
 
 
-def _provider(published: bool = False) -> Provider:
+def _provider() -> Provider:
     from najaeda import naja
 
     root, extension, version = _provider_root()
     if version is None:
         version = naja.getVersion()
     git_commit = naja.getGitHash()
-    if published:
-        if version != PUBLISHED_VERSION or git_commit != PUBLISHED_GIT_COMMIT:
-            raise RuntimeError(
-                f"Published NajaEDA adapter requires {PUBLISHED_VERSION} ({PUBLISHED_GIT_COMMIT}); "
-                f"found {version} ({git_commit})")
-    elif not (root / "sdk/include/naja/core/NajaVersion.h").is_file():
+    if not (root / "sdk/include/naja/core/NajaVersion.h").is_file():
         raise RuntimeError(
             f"NajaEDA {version} ({git_commit}) in {root} ships no headers. Install the "
-            "development wheel built from thirdparty/naja, or configure with "
-            f"KEPLER_USE_PUBLISHED_NAJAEDA=ON for the published {PUBLISHED_VERSION} release")
+            "package built from thirdparty/naja")
     if naja.getVersion() != version:
         raise RuntimeError(
             f"NajaEDA distribution {version} reports native version {naja.getVersion()}")
@@ -108,60 +94,12 @@ def _libraries(root: Path) -> dict[str, Path]:
 
 
 def _wheel_headers(root: Path) -> list[Path]:
-    """Use the headers the development wheel installed next to its libraries."""
+    """Use the headers the provider installed next to its libraries."""
     include_root = root / "sdk/include"
     include_dirs = {include_root}
     include_dirs.update(path.parent for path in (include_root / "naja").rglob("*.h"))
     if not (include_root / "naja/core/NajaVersion.h").is_file():
         raise RuntimeError("NajaEDA wheel headers contain no version header")
-    return sorted(include_dirs)
-
-
-def _published_headers(output_dir: Path, source_archive: Path | None) -> list[Path]:
-    """Extract the published release's headers from its verified source archive."""
-    if source_archive is None:
-        source_archive = output_dir / f"najaeda-{PUBLISHED_VERSION}.tar.gz"
-        if not source_archive.is_file():
-            with urllib.request.urlopen(PUBLISHED_SOURCE_URL, timeout=60) as response:
-                content = response.read()
-            if hashlib.sha256(content).hexdigest() != PUBLISHED_SOURCE_SHA256:
-                raise RuntimeError("Published NajaEDA source archive checksum mismatch")
-            source_archive.write_bytes(content)
-    if hashlib.sha256(source_archive.read_bytes()).hexdigest() != PUBLISHED_SOURCE_SHA256:
-        raise RuntimeError("Published NajaEDA source archive checksum mismatch")
-    destination = output_dir / "release-headers"
-    include_dirs = {output_dir / "include"}
-    with tarfile.open(source_archive, "r:gz") as archive:
-        for member in archive:
-            path = PurePosixPath(member.name)
-            if path.is_absolute() or ".." in path.parts or "\\" in member.name:
-                raise RuntimeError(f"Unsafe path in NajaEDA source archive: {member.name}")
-            if not path.parts or path.parts[0] != f"najaeda-{PUBLISHED_VERSION}":
-                raise RuntimeError("Unexpected NajaEDA source archive root")
-            relative = PurePosixPath(*path.parts[1:])
-            if not relative.parts:
-                continue
-            is_source = relative.parts[0] == "src"
-            is_dependency = (len(relative.parts) > 2 and relative.parts[0] == "thirdparty"
-                             and relative.parts[1] in ("spdlog-1.17.0", "argparse-3.1")
-                             and relative.parts[2] == "include")
-            if not member.isfile() or not (is_source or is_dependency):
-                continue
-            if relative.suffix not in (".h", ".hpp") and relative.name != "NajaVersion.h.in":
-                continue
-            content = archive.extractfile(member).read()
-            target = destination.joinpath(*relative.parts)
-            if relative.name == "NajaVersion.h.in":
-                target = output_dir / "include" / "NajaVersion.h"
-                content = content.replace(b"@NAJA_GIT_HASH@", PUBLISHED_GIT_COMMIT.encode("ascii"))
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_bytes(content)
-            if is_source:
-                include_dirs.add(target.parent)
-            else:
-                include_dirs.add(destination / "thirdparty" / relative.parts[1] / "include")
-    if not (output_dir / "include" / "NajaVersion.h").is_file():
-        raise RuntimeError("NajaEDA release archive contains no version header")
     return sorted(include_dirs)
 
 
@@ -256,10 +194,10 @@ def _pe_exports(library: Path) -> list[tuple[str, bool]]:
     return exports
 
 
-def _import_library(name: str, library: Path, output_dir: Path, root: Path | None = None) -> Path:
-    # The development wheel ships the original import libraries. They only
-    # match DLLs whose names wheel repair left unchanged.
-    if root is not None and library.name.lower() == f"{name}.dll":
+def _import_library(name: str, library: Path, output_dir: Path, root: Path) -> Path:
+    # The provider ships the original import libraries. They only match DLLs
+    # whose names wheel repair left unchanged.
+    if library.name.lower() == f"{name}.dll":
         original = root / "sdk/lib" / f"{name}.lib"
         if original.is_file():
             return original
@@ -298,16 +236,12 @@ def _cmake_value(value: object) -> str:
     return f"[==[{value}]==]"
 
 
-def cmake_config(output_dir: Path, *, published: bool = False,
-                 source_archive: Path | None = None) -> str:
-    provider = _provider(published)
+def cmake_config(output_dir: Path) -> str:
+    provider = _provider()
     libraries = _libraries(provider.root)
     output_dir = output_dir.resolve()
     (output_dir / "include").mkdir(parents=True, exist_ok=True)
-    if published:
-        include_dirs = _published_headers(output_dir, source_archive)
-    else:
-        include_dirs = [output_dir / "include", *_wheel_headers(provider.root)]
+    include_dirs = [output_dir / "include", *_wheel_headers(provider.root)]
     manifest = {}
     for path in (*libraries.values(), provider.extension):
         try:
@@ -316,20 +250,19 @@ def cmake_config(output_dir: Path, *, published: bool = False,
             raise RuntimeError(f"Provider library is outside its installation: {path}") from error
         manifest[relative] = hashlib.sha256(path.read_bytes()).hexdigest()
     manifest_json = json.dumps(manifest, sort_keys=True, separators=(",", ":"))
-    # The extension validates these at import: the same release and the same
-    # native files it was compiled against. Package versions alone do not
-    # identify a C++ ABI.
+    # The extension validates these at import: the Naja its own package
+    # carries is the release it was compiled against.
     (output_dir / "include" / "KeplerNajaProviderBuild.h").write_text(
         "// Generated from the installed NajaEDA provider.\n#pragma once\n"
         f"#define KEPLER_NAJA_PROVIDER_VERSION {json.dumps(provider.version)}\n"
-        f"#define KEPLER_NAJA_PROVIDER_GIT_HASH {json.dumps(provider.git_commit)}\n"
-        f"#define KEPLER_NAJA_PROVIDER_MANIFEST {json.dumps(manifest_json)}\n",
+        f"#define KEPLER_NAJA_PROVIDER_GIT_HASH {json.dumps(provider.git_commit)}\n",
         encoding="utf-8")
     values = {"NajaEDA_VERSION": provider.version, "NajaEDA_GIT_COMMIT": provider.git_commit,
               "NajaEDA_BUILD_ID": hashlib.sha256(manifest_json.encode()).hexdigest()}
     lines = [f"set({name} {_cmake_value(value)})" for name, value in values.items()]
     lines.append("set(NajaEDA_INCLUDE_DIRS " + " ".join(map(_cmake_value, include_dirs)) + ")")
     lines.append("set(NajaEDA_RUNTIME_LIBRARIES " + " ".join(map(_cmake_value, libraries.values())) + ")")
+    lines.append(f"set(NajaEDA_EXTENSION {_cmake_value(provider.extension)})")
     # A provider that exports its SystemVerilog parser ships that parser's
     # headers and the definitions they were compiled with. Reading captured
     # assertions needs both.
@@ -344,7 +277,7 @@ def cmake_config(output_dir: Path, *, published: bool = False,
         lines.append(f"set(NajaEDA_{name}_LIBRARY {_cmake_value(library)})")
         if sys.platform == "win32":
             implib = _import_library(name, library, output_dir / "import-libs",
-                                     None if published else provider.root)
+                                     provider.root)
             lines.append(f"set(NajaEDA_{name}_IMPLIB {_cmake_value(implib)})")
     return "\n".join(lines) + "\n"
 
@@ -355,18 +288,11 @@ def main() -> None:
     action.add_argument("--cmake", action="store_true")
     action.add_argument("--fixup-consumer", type=Path)
     parser.add_argument("--output-dir", type=Path)
-    parser.add_argument("--published", action="store_true",
-                        help=f"use the published NajaEDA {PUBLISHED_VERSION} release")
-    parser.add_argument("--source-archive", type=Path,
-                        help="cached source archive of the published release")
     args = parser.parse_args()
     if args.cmake and args.output_dir is None:
         parser.error("--cmake requires --output-dir")
-    if args.source_archive is not None and not args.published:
-        parser.error("--source-archive requires --published")
     if args.cmake:
-        print(cmake_config(args.output_dir, published=args.published,
-                           source_archive=args.source_archive), end="")
+        print(cmake_config(args.output_dir), end="")
     else:
         fixup_consumer(args.fixup_consumer)
 

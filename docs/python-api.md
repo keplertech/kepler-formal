@@ -7,9 +7,9 @@ and returns an owning, structured result after each run.
 This is a direct, in-process binding. It does not start the command-line
 executable, use a subprocess, or communicate through MCP or another service.
 NajaEDA loads or creates the netlists; Kepler borrows those live designs for
-verification without serializing, cloning, or rebuilding them. The separately
-installed `najaeda` package provides the single native netlist runtime shared
-by both APIs.
+verification without serializing, cloning, or rebuilding them. The package
+carries its own NajaEDA, as `kepler_formal.najaeda`: the single native netlist
+runtime shared by both APIs. No installed `najaeda` package is needed.
 
 ## Build and install
 
@@ -17,11 +17,11 @@ For local regression without wheels or publishing, use the
 [source regression runner](python-regression.md). It compiles both Python
 packages from this checkout and tests their shared runtime.
 
-The default development build links the NajaEDA wheel built from
-`thirdparty/naja` (version `0.8.5`), which ships the headers matching its
-libraries under `najaeda/sdk/include`. Build both packages from this
-recursive checkout in one virtual environment, with the native build
-dependencies installed:
+The build links the NajaEDA package built from `thirdparty/naja`, which ships
+the headers matching its libraries under `najaeda/sdk/include`, and copies
+that package's Python files and extension module into `kepler_formal.najaeda`.
+Build both packages from this recursive checkout in one virtual environment,
+with the native build dependencies installed:
 
 ```bash
 python -m pip install 'scikit-build-core>=0.11.3,<0.12' build wheel
@@ -29,16 +29,16 @@ python -m pip install --no-build-isolation ./thirdparty/naja
 python -m pip install --no-build-isolation .
 ```
 
-Default wheel CI runs on relevant pull requests, pushes to `main`, `v*` tags, and manual
-runs. It builds and installs a separate local provider wheel for every
-Python/platform combination. Only a manual `publish` request adds a second,
-parallel set of jobs against the published NajaEDA `0.8.6` wheels from PyPI;
-`KEPLER_USE_PUBLISHED_NAJAEDA` takes the headers from that release's verified
-source archive. Only published-provider jobs must
-pass for publication; development-provider jobs remain independent regression
-checks. Only wheels tested against the published provider are uploaded.
-Those wheels require `najaeda==0.8.6`, which pip installs normally. There is
-no separate provider checkbox; see [release instructions](python-release.md).
+A package installed this way loads the Naja libraries of the NajaEDA it was
+built with, which has to stay installed. A wheel is complete: its repair step
+copies those libraries in. On Windows only a repaired wheel can be imported.
+
+Wheel CI runs on relevant pull requests, pushes to `main`, `v*` tags, and manual
+runs. For every Python/platform combination it builds the NajaEDA of this
+checkout, builds Kepler Formal against it, copies the Naja libraries into the
+wheel, and tests the wheel with no NajaEDA installed. A manual `publish`
+request uploads those same wheels once all of them pass; see
+[release instructions](python-release.md).
 
 `BUILD_KEPLER_PYTHON=ON` is a Python-only CMake build. Build the standalone
 executable separately with `BUILD_KEPLER_PYTHON=OFF`; it continues to use the
@@ -55,39 +55,39 @@ versions in [wheel coverage](python-release.md#wheel-coverage).
 
 Windows source builds require clang-cl with the MSVC SDK environment, CMake,
 Ninja, and the vcpkg dependencies installed by `ci/windows_setup.ps1`. Building
-the Windows NajaEDA provider also requires pregenerated Verilog parser sources
+the Windows NajaEDA also requires pregenerated Verilog parser sources
 and `PREGENERATED_PARSER_SOURCES=ON`; the wheel workflow generates these sources
-on Linux. Ordinary MSVC `cl.exe` is not supported for KF's bundled solver
+on Linux. It is configured with
+`-DCMAKE_PROJECT_naja_INCLUDE=<checkout>/src/python/KeplerNajaParserExport.cmake`,
+which makes its library export the SystemVerilog parser that property checking
+reads. Ordinary MSVC `cl.exe` is not supported for KF's bundled solver
 sources.
 
 Maintainers can publish tested wheels using the manual
 [Python release workflow](python-release.md).
 
-## Shared NajaEDA runtime
+## NajaEDA inside the package
 
-`najaeda` is a runtime dependency of `kepler_formal` and is imported before
-Kepler's native extension. The extension links the installed package's own
-`libnaja_*` libraries and records their version, git hash and file
-fingerprints at build time. At import it checks those, the exported Python
-types, and the live universe identity, and rejects any mismatch before
-accepting live designs. The same checks apply to development and published
-providers.
-
-For compatibility, `kepler_formal.najaeda` and all of its submodules are
-aliases to the original package:
+`kepler_formal.najaeda` is NajaEDA itself, built from the sources of this
+repository and shipped in the wheel: its Python modules, its extension module
+and the Naja libraries. Kepler's native extension links those same libraries,
+so there is one native runtime and one universe. At import the extension
+checks the version and git hash of that NajaEDA, the exported Python types,
+and the identity of the active universe, and rejects any mismatch before
+accepting designs.
 
 ```python
-import najaeda
 import kepler_formal
-from najaeda import netlist
-
-assert kepler_formal.najaeda is najaeda
-assert kepler_formal.najaeda.netlist is netlist
+from kepler_formal import najaeda
+from kepler_formal.najaeda import naja, netlist
 ```
 
-There is one package, one native runtime, and one live universe. Either import
-spelling refers to the same Python module objects; new code should generally
-use the original `najaeda` namespace.
+A `najaeda` package installed on its own is neither needed nor used. Next to
+a wheel it is a second, separate runtime with its own universe: a design
+created through it is not a design of this package, and `verify_designs()`
+and `check_properties()` refuse it with a `TypeError`. Create and load
+designs through `kepler_formal.najaeda`, also in a Python primitives file
+given to `load_design()`.
 
 ## Load designs from files
 
@@ -149,7 +149,7 @@ Use NajaEDA to load each design into the same live universe, then pass the raw
 `SNLDesign` objects to `verify_designs()`:
 
 ```python
-from najaeda import naja
+from kepler_formal.najaeda import naja
 from kepler_formal import VerificationOptions, verify_designs
 
 universe = naja.NLUniverse.create()
@@ -179,7 +179,7 @@ For a high-level `najaeda.netlist.Instance`, capture its current model with
 `from_najaeda()` before changing the selected top:
 
 ```python
-from najaeda import netlist
+from kepler_formal.najaeda import netlist
 from kepler_formal import from_najaeda
 
 universe.setTopDesign(reference)
@@ -452,7 +452,7 @@ Load the design from SystemVerilog with NajaEDA, asking it to keep the
 assertions and the parsed source, then pass the top design:
 
 ```python
-from najaeda import naja
+from kepler_formal.najaeda import naja
 from kepler_formal import PropertyCheckOptions, check_properties
 
 universe = naja.NLUniverse.create()
@@ -522,13 +522,10 @@ or `ValueError`.
 
 ### Where property checking is available
 
-Reading a property needs the SystemVerilog parser that loaded the design, so
-the NajaEDA runtime has to export that parser and ship its headers. A package
-built with the NajaEDA of this repository has it on Linux and macOS. A
-package built on Windows, or against a NajaEDA release without the exported
-parser (0.8.6 is one), does not: `property_checking_available()` returns
-`False` and `check_properties()` raises `NotImplementedError`. The standalone
-program checks properties on every platform it is built for.
+On every platform the package is built for: Linux, macOS and Windows.
+Reading a property needs the SystemVerilog parser that loaded the design, and
+the NajaEDA inside the package exports it. `property_checking_available()`
+returns `True`.
 
 ## Lifetime, global state, and concurrency
 
