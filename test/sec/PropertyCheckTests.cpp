@@ -3454,6 +3454,31 @@ module top(input logic clk, input logic rst, input logic [3:0] a, input logic [3
     --up;
     return up;
   endfunction
+  // A loop index declared before the loop.
+  function automatic logic [3:0] reversed(logic [3:0] x);
+    logic [3:0] out;
+    int i;
+    for (i = 0; i < 4; i++) out[3 - i] = x[i];
+    return out;
+  endfunction
+  // A branch with nothing in it, and a step down after the use.
+  function automatic logic [3:0] lowered(logic [3:0] x);
+    logic [3:0] work = x;
+    if (x == 4'd0) ;
+    else work--;
+    return work;
+  endfunction
+  // A vector whose indexes start below zero.
+  function automatic logic [3:0] below_zero(logic [3:0] x);
+    logic [1:-2] work;
+    for (int i = -2; i < 2; i++) work[i] = ~x[i + 2];
+    return work;
+  endfunction
+  // Nothing runs after a return that is always taken.
+  function automatic logic [3:0] left_early(logic [3:0] x);
+    if (Width == 4) return x;
+    return ~x;
+  endfunction
 
   always_ff @(posedge clk) kept <= rst ? '0 : larger(a, b);
   logic [3:0] moved;
@@ -3486,6 +3511,10 @@ module top(input logic clk, input logic rst, input logic [3:0] a, input logic [3
   f_constant: assert property (@(posedge clk) larger(4'd3, 4'd5) == 4'd5);
   f_member: assert property (@(posedge clk) swapped(a) == {a[1:0], a[3:2]});
   f_parts: assert property (@(posedge clk) pieces(a) == swapped(a));
+  f_index: assert property (@(posedge clk) reversed(a) == {a[0], a[1], a[2], a[3]});
+  f_lowered: assert property (@(posedge clk) lowered(a) == (a == 4'd0 ? 4'd0 : a - 4'd1));
+  f_negative: assert property (@(posedge clk) below_zero(a) == ~a);
+  f_left: assert property (@(posedge clk) left_early(a) == a);
   always_ff @(posedge clk) i_call: assert (larger(a, b) >= b);
   bad_bound: assert property (@(posedge clk) larger(a, b) == a);
   bad_body: assert property (@(posedge clk) mixed == blend(b, a));
@@ -3493,6 +3522,10 @@ module top(input logic clk, input logic rst, input logic [3:0] a, input logic [3
   bad_early: assert property (@(posedge clk) lowest == first_set(~a));
   bad_nested: assert property (@(posedge clk) both == masked(b));
   bad_member: assert property (@(posedge clk) swapped(a) == a);
+  bad_index: assert property (@(posedge clk) reversed(a) == a);
+  bad_lowered: assert property (@(posedge clk) lowered(a) == a - 4'd1);
+  bad_negative: assert property (@(posedge clk) below_zero(a) == a);
+  bad_left: assert property (@(posedge clk) left_early(a) == ~a);
 endmodule
 )sv";
 
@@ -3500,6 +3533,10 @@ const char* kFunctionsRefused = R"sv(
 // Calls outside the subset: each is reported, and the others still run.
 module top(input logic clk, input logic [3:0] a, input logic [3:0] b, output logic [3:0] same);
   logic [3:0] store [4];
+  logic [3:0] other [4];
+  logic [3:0] scratch;
+  logic [3:0] held;
+  always_ff @(posedge clk) held <= a;
   function automatic logic [3:0] to_signal(logic [3:0] x);
     logic [3:0] total = '0;
     for (logic [3:0] i = '0; i < x; i++) total += 4'd1;
@@ -3540,6 +3577,48 @@ module top(input logic clk, input logic [3:0] a, input logic [3:0] b, output log
     while (work[0]) work = work >> 1;
     return work;
   endfunction
+  function automatic logic [3:0] listed(logic [3:0] x);
+    logic [3:0] parts [2];
+    parts[0] = x;
+    return parts[0];
+  endfunction
+  // The refusal comes from inside a branch and an assignment.
+  function automatic logic [3:0] branch(logic [3:0] x);
+    logic [3:0] work = x;
+    if (x[0]) work = store[x[1:0]];
+    return work;
+  endfunction
+  function automatic logic [3:0] two_conditions(logic [3:0] x);
+    if (x[0] &&& x[1]) return 4'd0;
+    return x;
+  endfunction
+  function automatic logic [3:0] whole(logic [3:0] x);
+    other = store;
+    return x;
+  endfunction
+  function automatic void note(logic [3:0] x);
+  endfunction
+  function automatic logic [3:0] calls(logic [3:0] x);
+    note(x);
+    return x;
+  endfunction
+  function automatic logic [3:0] part_by_signal(logic [3:0] x, logic [1:0] at);
+    logic [3:0] work = x;
+    work[at +: 2] = 2'b11;
+    return work;
+  endfunction
+  function automatic logic [3:0] past_end(logic [3:0] x);
+    logic [3:0] work = x;
+    for (int i = 0; i < 4; i++) work[i +: 2] = 2'b11;
+    return work;
+  endfunction
+  function automatic logic [3:0] leaks(logic [3:0] x);
+    scratch = x;
+    return x;
+  endfunction
+  function automatic logic [3:0] by_reference(const ref logic [3:0] x);
+    return x;
+  endfunction
   assign same = a;
   for (genvar g = 0; g < 4; g++) begin : fill
     assign store[g] = a;
@@ -3554,6 +3633,15 @@ module top(input logic clk, input logic [3:0] a, input logic [3:0] b, output log
   x_place: assert property (@(posedge clk) by_signal(a, b[1:0]) != 4'd0);
   x_wild: assert property (@(posedge clk) wild(a) <= 4'd1);
   x_while: assert property (@(posedge clk) waits(a) == a);
+  x_listed: assert property (@(posedge clk) listed(a) == a);
+  x_branch: assert property (@(posedge clk) branch(a) == a);
+  x_two: assert property (@(posedge clk) two_conditions(a) <= a);
+  x_whole: assert property (@(posedge clk) whole(a) == a);
+  x_calls: assert property (@(posedge clk) calls(a) == a);
+  x_part: assert property (@(posedge clk) part_by_signal(a, b[1:0]) != 4'd0);
+  x_past_end: assert property (@(posedge clk) past_end(a) != 4'd0);
+  x_leaks: assert property (@(posedge clk) leaks(a) == a);
+  x_reference: assert property (@(posedge clk) by_reference(held) == held);
 endmodule
 )sv";
 
@@ -3605,6 +3693,25 @@ module top(input logic clk, input logic [3:0] a, input logic [3:0] b,
   mirror second(.clk, .d(b), .q(y));
   logic pick;
   top_free: assert property (@(posedge clk) (pick ? x[0] : y[0]) == (pick ? a[3] : b[3]));
+endmodule
+)sv";
+
+// Free signals whose names are taken: an output that nothing drives has a
+// port already, and the top has a net named like the path of `pick`.
+const char* kFreeSignalsWithTakenNames = R"sv(
+module below(input logic clk, output logic copy);
+  logic pick;
+  assign copy = pick;
+  bad_pick: assert property (@(posedge clk) pick > 1'b0);
+endmodule
+module top(input logic clk, input logic a, output logic copy, output logic q);
+  logic \one.pick ;
+  assign \one.pick = a;
+  below one(.clk, .copy);
+  taken: assert property (@(posedge clk) !(\one.pick ^ a));
+  either: assert property (@(posedge clk) q | ~q);
+  bad_low: assert property (@(posedge clk) q < 1'b1);
+  bad_high: assert property (@(posedge clk) q > 1'b0);
 endmodule
 )sv";
 
@@ -4673,10 +4780,11 @@ TEST_F(PropertyCheckTests, SignalsReadByPathAndElementsOfUnpackedValues) {
 
 TEST_F(PropertyCheckTests, FunctionsCalledFromProperties) {
   const auto outcomes = check(kFunctions, resetBy("rst", true, 1));
-  EXPECT_EQ(20u, outcomes.size());
+  EXPECT_EQ(28u, outcomes.size());
   expectProvedExcept(outcomes, {},
                      {"bad_bound", "bad_body", "bad_loop", "bad_early", "bad_nested",
-                      "bad_member"});
+                      "bad_member", "bad_index", "bad_lowered", "bad_negative",
+                      "bad_left"});
 
   expectProvedExcept(
       check(kFunctionsRefused, SecResetSpec{}),
@@ -4688,7 +4796,16 @@ TEST_F(PropertyCheckTests, FunctionsCalledFromProperties) {
        {"x_static", "a static function variable with a start value"},
        {"x_place", "a write to an element that a signal chooses"},
        {"x_wild", "a case statement with wildcards in a function"},
-       {"x_while", "a function statement that is not supported yet"}});
+       {"x_while", "a function statement that is not supported yet"},
+       {"x_listed", "a function variable that is not a packed value"},
+       {"x_branch", "an element select on a value that is not packed"},
+       {"x_two", "a conditional statement with a pattern"},
+       {"x_whole", "a function statement that is not supported yet"},
+       {"x_calls", "a function statement that is not supported yet"},
+       {"x_part", "a write to a part that a signal chooses"},
+       {"x_past_end", "a part select outside its vector"},
+       {"x_leaks", "a function that writes outside its own variables"},
+       {"x_reference", "`by_reference` with an argument that is not an input"}});
 }
 
 TEST_F(PropertyCheckTests, StartupBlocksAndComparisonsOfTheDesign) {
@@ -4736,6 +4853,12 @@ TEST_F(PropertyCheckTests, UndrivenSignalsThatPropertiesReadAreFreeInputs) {
   EXPECT_NE(std::string::npos, text.find("    force dut.pick = 1'b")) << text;
   EXPECT_NE(std::string::npos, text.find("    force dut.first.at = 2'b")) << text;
   EXPECT_NE(std::string::npos, text.find("    force dut.second.at = 2'b")) << text;
+}
+
+TEST_F(PropertyCheckTests, FreeSignalsWhoseNamesAreTaken) {
+  const auto outcomes = check(kFreeSignalsWithTakenNames, SecResetSpec{});
+  EXPECT_EQ(5u, outcomes.size());
+  expectProvedExcept(outcomes, {}, {"one/bad_pick", "bad_low", "bad_high"});
 }
 
 TEST_F(PropertyCheckTests, CombinationalBlocksThatReadBitsWrittenFurtherDown) {
