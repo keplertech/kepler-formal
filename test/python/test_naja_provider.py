@@ -3,9 +3,7 @@
 
 from __future__ import annotations
 
-import hashlib
 import importlib.util
-import json
 from pathlib import Path
 import struct
 import sys
@@ -28,7 +26,6 @@ def _load(name, path):
 
 
 builder = _load("naja_provider_builder", _SOURCE / "naja_provider.py")
-guard = _load("naja_provider_guard", _SOURCE / "kepler_formal/_provider_check.py")
 
 
 class _FakeProviderCase(unittest.TestCase):
@@ -52,10 +49,6 @@ class _FakeProviderCase(unittest.TestCase):
             if windows:
                 (self.package / "sdk/lib").mkdir(parents=True, exist_ok=True)
                 (self.package / "sdk/lib" / f"{name}.lib").touch()
-        self.manifest = {
-            path.relative_to(self.root).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest()
-            for path in (self.extension, *self.libraries.values())
-        }
         self.naja = ModuleType("najaeda.naja")
         self.naja.__file__ = str(self.extension)
         self.naja.getGitHash = lambda: _GIT_HASH
@@ -65,9 +58,7 @@ class _FakeProviderCase(unittest.TestCase):
         najaeda.naja = self.naja
         self._patch(patch.dict(sys.modules, {"najaeda": najaeda, "najaeda.naja": self.naja}))
         self.distribution = self._patch(patch.object(
-            guard.importlib.metadata, "distribution", return_value=self.installed(_VERSION)))
-        guard.validate_provider.cache_clear()
-        self.addCleanup(guard.validate_provider.cache_clear)
+            builder.importlib.metadata, "distribution", return_value=self.installed(_VERSION)))
 
     def _patch(self, patcher):
         result = patcher.start()
@@ -81,7 +72,7 @@ class _FakeProviderCase(unittest.TestCase):
 
     def without_metadata(self):
         """A plain CMake install, as in the source regression, has no metadata."""
-        self.distribution.side_effect = guard.importlib.metadata.PackageNotFoundError("najaeda")
+        self.distribution.side_effect = builder.importlib.metadata.PackageNotFoundError("najaeda")
 
     def add_wheel_headers(self):
         include = self.package / "sdk/include"
@@ -90,59 +81,6 @@ class _FakeProviderCase(unittest.TestCase):
             (include / relative).parent.mkdir(parents=True, exist_ok=True)
             (include / relative).touch()
         return include
-
-
-class ProviderGuardTest(_FakeProviderCase):
-    def validate(self, manifest=None, version=_VERSION, git_hash=_GIT_HASH):
-        guard.validate_provider(
-            json.dumps(self.manifest if manifest is None else manifest), version, git_hash)
-
-    def test_accepts_matching_native_files(self):
-        self.validate()
-
-    def test_accepts_a_cmake_install_without_distribution_metadata(self):
-        self.without_metadata()
-        self.validate()
-        self.naja.getVersion = lambda: "0.7.25"
-        guard.validate_provider.cache_clear()
-        with self.assertRaisesRegex(ImportError, "found 0.7.25"):
-            self.validate()
-
-    def test_rejects_replaced_native_library(self):
-        self.libraries["naja_nl"].write_bytes(b"different binary with same release number")
-        with self.assertRaisesRegex(ImportError, "runtime differs"):
-            self.validate()
-
-    def test_rejects_version_and_revision_mismatch(self):
-        for version, revision in (("0.7.25", _GIT_HASH), (_VERSION, "unknown")):
-            with self.subTest(version=version, revision=revision):
-                with self.assertRaisesRegex(ImportError, "built against NajaEDA"):
-                    self.validate(version=version, git_hash=revision)
-
-    def test_rejects_wrong_distribution_and_foreign_extension(self):
-        self.distribution.return_value = self.installed(_VERSION, self.root / "foreign")
-        with self.assertRaisesRegex(ImportError, "installed distribution"):
-            self.validate()
-        self.distribution.return_value = self.installed(_VERSION)
-        self.naja.__file__ = str(self.root / "foreign/naja.so")
-        with self.assertRaisesRegex(ImportError, "outside its package"):
-            self.validate()
-
-    def test_rejects_missing_file_and_manifest_without_extension(self):
-        self.libraries["naja_nl"].unlink()
-        with self.assertRaisesRegex(ImportError, "Cannot validate"):
-            self.validate()
-        with self.assertRaisesRegex(ImportError, "does not identify"):
-            self.validate({"najaeda/libnaja_nl.so": "0" * 64})
-
-    def test_rejects_empty_manifest_and_path_escapes(self):
-        with self.assertRaisesRegex(ImportError, "invalid NajaEDA provider manifest"):
-            self.validate({})
-        for path in ("../outside", "/outside", "najaeda/../outside", "najaeda\\outside", "other/package"):
-            with self.subTest(path=path):
-                manifest = {**self.manifest, path: "0" * 64}
-                with self.assertRaisesRegex(ImportError, "invalid NajaEDA provider manifest entry"):
-                    self.validate(manifest)
 
 
 class ProviderDescriptionTest(_FakeProviderCase):
@@ -155,14 +93,15 @@ class ProviderDescriptionTest(_FakeProviderCase):
         self.without_metadata()
         self.assertEqual(expected, builder._provider())
 
-    def test_published_provider_requires_the_pinned_release(self):
-        with self.assertRaisesRegex(RuntimeError, f"requires {builder.PUBLISHED_VERSION}"):
-            builder._provider(published=True)
-        self.distribution.return_value = self.installed(builder.PUBLISHED_VERSION)
-        self.naja.getGitHash = lambda: builder.PUBLISHED_GIT_COMMIT
-        self.naja.getVersion = lambda: builder.PUBLISHED_VERSION
-        # The published release ships no headers; they come from its archive.
-        self.assertEqual(builder.PUBLISHED_VERSION, builder._provider(published=True).version)
+    def test_rejects_wrong_distribution_and_foreign_extension(self):
+        self.add_wheel_headers()
+        self.distribution.return_value = self.installed(_VERSION, self.root / "foreign")
+        with self.assertRaisesRegex(RuntimeError, "installed distribution"):
+            builder._provider()
+        self.distribution.return_value = self.installed(_VERSION)
+        self.naja.__file__ = str(self.root / "foreign/naja.so")
+        with self.assertRaisesRegex(RuntimeError, "outside its package"):
+            builder._provider()
 
     def test_native_version_must_match_the_distribution(self):
         self.add_wheel_headers()
@@ -189,9 +128,16 @@ class ProviderDescriptionTest(_FakeProviderCase):
         header = (output / "include/KeplerNajaProviderBuild.h").read_text(encoding="utf-8")
         self.assertIn(f'#define KEPLER_NAJA_PROVIDER_VERSION "{_VERSION}"', header)
         self.assertIn(f'#define KEPLER_NAJA_PROVIDER_GIT_HASH "{_GIT_HASH}"', header)
-        manifest_line = next(line for line in header.splitlines() if "PROVIDER_MANIFEST" in line)
-        manifest = json.loads(json.loads(manifest_line.split(" ", 2)[2]))
-        self.assertEqual(self.manifest, manifest)
+        self.assertIn(f"set(NajaEDA_EXTENSION [==[{self.extension.as_posix()}]==])", text)
+        # The parser is described only when the provider ships it.
+        self.assertNotIn("NajaEDA_PARSER", text)
+        parser = self.package / "sdk/slang"
+        (parser / "include/slang").mkdir(parents=True)
+        (parser / "slang_definitions.txt").write_text("B=2\nA=1\n", encoding="utf-8")
+        text = builder.cmake_config(output)
+        self.assertIn(
+            f"set(NajaEDA_PARSER_INCLUDE_DIR [==[{(parser / 'include').as_posix()}]==])", text)
+        self.assertIn("set(NajaEDA_PARSER_DEFINITIONS [==[A=1]==] [==[B=2]==])", text)
 
 
 class ProviderBuildTest(unittest.TestCase):
@@ -215,15 +161,6 @@ class ProviderBuildTest(unittest.TestCase):
             expected["naja_nl"].unlink()
             with self.assertRaisesRegex(RuntimeError, "Expected one naja_nl"):
                 builder._libraries(root)
-
-    def test_rejects_source_archive_with_wrong_checksum(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            archive = root / "wrong.tar.gz"
-            archive.write_bytes(b"not the pinned release archive")
-            with self.assertRaisesRegex(RuntimeError, "checksum mismatch"):
-                builder._published_headers(root, archive)
-            self.assertFalse((root / "release-headers").exists())
 
     def test_import_library_prefers_the_wheel_import_library(self):
         with tempfile.TemporaryDirectory() as temporary:

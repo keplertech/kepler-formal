@@ -8,7 +8,7 @@ import sys
 import tempfile
 import unittest
 
-from najaeda import naja, netlist
+from kepler_formal.najaeda import naja, netlist
 
 from kepler_formal import (
     VerificationOptions,
@@ -81,6 +81,29 @@ class DesignLifetimeTest(unittest.TestCase):
         self._check_stale_and_live(handle, replacement)
 
 
+# Changes one name of NajaEDA's module as soon as that module is loaded, which
+# is before Kepler Formal's extension checks it.
+_CHANGE_ON_LOAD = """
+import importlib.machinery
+import sys
+
+class ChangeOnLoad:
+    @staticmethod
+    def find_spec(name, path=None, target=None):
+        if name != 'kepler_formal.najaeda.naja':
+            return None
+        spec = importlib.machinery.PathFinder.find_spec(name, path)
+        load = spec.loader.exec_module
+        def exec_module(module):
+            load(module)
+            setattr(module, {name!r}, {value})
+        spec.loader.exec_module = exec_module
+        return spec
+
+sys.meta_path.insert(0, ChangeOnLoad)
+"""
+
+
 class RuntimeIdentityTest(unittest.TestCase):
     def _run_isolated(self, source):
         with tempfile.TemporaryDirectory(prefix="kepler_provider_identity_") as temporary:
@@ -100,9 +123,8 @@ class RuntimeIdentityTest(unittest.TestCase):
     def test_wrong_native_release_identity_rejects_import(self):
         for method in ("getVersion", "getGitHash"):
             with self.subTest(method=method):
-                self._run_isolated(f"""
-import najaeda
-setattr(najaeda.naja, {method!r}, lambda: 'incorrect')
+                self._run_isolated(_CHANGE_ON_LOAD.format(
+                    name=method, value="lambda: 'incorrect'") + f"""
 try:
     import kepler_formal
 except ImportError as error:
@@ -115,8 +137,8 @@ else:
         for method in ("getVersion", "getGitHash"):
             with self.subTest(method=method):
                 self._run_isolated(f"""
-from najaeda import naja
 from kepler_formal import from_najaeda, verify_designs
+from kepler_formal.najaeda import naja
 
 universe = naja.NLUniverse.create()
 try:
@@ -137,9 +159,7 @@ finally:
     def test_foreign_native_types_reject_import(self):
         for name in ("SNLDesign", "NLUniverse"):
             with self.subTest(type_name=name):
-                self._run_isolated(f"""
-import najaeda
-setattr(najaeda.naja, {name!r}, object)
+                self._run_isolated(_CHANGE_ON_LOAD.format(name=name, value="object") + """
 try:
     import kepler_formal
 except ImportError as error:

@@ -28,9 +28,9 @@ python3 edit.py
 
 ## Python: NajaEDA loads, Kepler verifies
 
-Use the matching standalone `najaeda` and `kepler_formal` packages built from
+Use the `kepler_formal` package built from
 this checkout. The [source regression runner](../../docs/python-regression.md)
-builds both locally from pinned sources with CMake, without wheels or publishing,
+builds it locally from pinned sources with CMake, without wheels or publishing,
 and tests the two commands below.
 
 ```bash
@@ -41,7 +41,7 @@ python verify_python.py
 python verify_python.py tinyrocket.v tinyrocket.v
 ```
 
-The script imports `najaeda` directly, loads the Liberty libraries and each
+The script imports `kepler_formal.najaeda`, loads the Liberty libraries and each
 Verilog netlist into its own Naja database, then passes both live designs to
 `kepler_formal.verify_designs()`. It prints the package locations, the verdict,
 and the design names after verification to show that they remain available.

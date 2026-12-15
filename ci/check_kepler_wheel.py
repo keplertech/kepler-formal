@@ -283,30 +283,36 @@ def _check_linkage(
     return linkages
 
 
-def _check_shared_native_layout(
+def _check_own_naja_runtime(
     native_files: tuple[Path, ...],
     linkages: Mapping[Path, tuple[str, ...]],
-    provider_files: tuple[Path, ...],
 ) -> None:
-    """Naja DSOs must be supplied only by the separate NajaEDA distribution."""
-    for path in native_files:
-        name = _canonical_library_name(path.name)
-        _require(
-            not name.startswith(("naja_", "kepler_najaeda_")) and name != "naja",
-            f"Kepler wheel bundles a second Naja runtime: {path}",
-        )
-    provider_names = {path.name.casefold() for path in provider_files}
+    """The wheel carries, once, the Naja runtime its native modules link."""
+    _require(
+        any(path.parent.name == "najaeda" and path.name.split(".", 1)[0] == "naja"
+            for path in native_files),
+        "Kepler wheel does not carry the NajaEDA extension module",
+    )
+    # A wheel repair may add a hash to the name of a library it copies in.
+    carried = [
+        re.sub(r"-[0-9a-f]+$", "", _canonical_library_name(path.name))
+        for path in native_files
+        if _canonical_library_name(path.name).startswith("naja_")
+    ]
+    _require(len(carried) == len(set(carried)),
+             f"Kepler wheel carries a Naja library twice: {sorted(carried)}")
+    own_names = {path.name.casefold() for path in native_files}
     naja_links = {
         _dependency_basename(dependency)
         for dependencies in linkages.values()
         for dependency in dependencies
         if _canonical_library_name(dependency).startswith("naja_")
     }
-    _require(naja_links, "Kepler extension does not link the shared Naja provider")
+    _require(naja_links, "Kepler extension does not link a Naja runtime")
     for dependency in naja_links:
         _require(
-            dependency.casefold() in provider_names,
-            f"Naja dependency is not owned by the installed provider: {dependency}",
+            dependency.casefold() in own_names,
+            f"Naja dependency is not carried by the wheel: {dependency}",
         )
 
 
@@ -401,10 +407,9 @@ def _check_python_tag(
 
 def _check_live_verification(root: Path) -> None:
     """Load with NajaEDA, then lend the caller's live designs to Kepler."""
-    import najaeda
     from kepler_formal import (
         Solver, VerificationMode, VerificationOptions, VerificationStatus,
-        verify_designs,
+        najaeda, verify_designs,
     )
 
     naja = najaeda.naja
@@ -497,16 +502,23 @@ def _check_live_verification(root: Path) -> None:
 
 
 def _check_installed_api() -> None:
+    # The wheel is tested as a user gets it: with no NajaEDA installed.
+    _require(importlib.util.find_spec("najaeda") is None,
+             "a NajaEDA is installed next to the wheel under test")
     import kepler_formal
-    import najaeda
+    from kepler_formal import najaeda
 
     distribution = importlib.metadata.distribution("kepler-formal")
-    provider = importlib.metadata.distribution("najaeda")
+    _require(not any(re.match(r"najaeda\b", requirement, re.IGNORECASE)
+                     for requirement in distribution.requires or ()),
+             "wheel requires an installed NajaEDA")
     _require(kepler_formal.__version__ == distribution.version,
              "module and distribution versions differ")
     _require(bool(kepler_formal.git_hash()), "native module has no git revision")
-    _require(importlib.import_module("kepler_formal.najaeda") is najaeda,
-             "nested import is not an alias of the original NajaEDA package")
+    package = Path(kepler_formal.__file__).resolve().parent
+    _require(Path(najaeda.naja.__file__).resolve().parent == package / "najaeda"
+             and "najaeda" not in sys.modules,
+             "NajaEDA is not the one the wheel carries")
     native_spec = importlib.util.find_spec("kepler_formal._native")
     _require(native_spec is not None and native_spec.origin is not None,
              "_native is missing")
@@ -517,14 +529,13 @@ def _check_installed_api() -> None:
     _check_python_tag(tags)
     _check_platform_tag(tags)
     native_files = _native_files(distribution)
-    _check_shared_native_layout(
-        native_files, _check_linkage(native_files), _native_files(provider))
+    _check_own_naja_runtime(native_files, _check_linkage(native_files))
 
     with tempfile.TemporaryDirectory(prefix="kepler_formal_wheel_") as temporary:
         _check_live_verification(Path(temporary))
 
-    print(f"validated shared-runtime kepler-formal {distribution.version} "
-          f"with najaeda {provider.version} ({', '.join(tags)})")
+    print(f"validated self-contained kepler-formal {distribution.version} "
+          f"with its own najaeda {najaeda.version()} ({', '.join(tags)})")
 
 
 if __name__ == "__main__":

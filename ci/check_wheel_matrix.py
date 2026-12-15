@@ -24,65 +24,53 @@ def _conditions(expression: str) -> set[str]:
 
 
 def check_release_jobs(workflow: dict, build_workflow: dict) -> set[str]:
-    """Keep default regression independent of the published-provider release gate."""
+    """A release publishes the wheels that every run builds and tests."""
     events = workflow.get("on", workflow.get(True, {}))  # PyYAML's YAML 1.1 'on'.
     inputs = events["workflow_dispatch"]["inputs"]
-    if ("published_najaeda" in inputs or inputs["publish"].get("type") != "boolean"
+    if (inputs["publish"].get("type") != "boolean"
             or inputs["publish"].get("default", False) is not False):
-        raise RuntimeError("The boolean publish input must control provider selection")
+        raise RuntimeError("The boolean publish input must control publication")
     if "pull_request" not in events or "main" not in events.get("push", {}).get("branches", []):
-        raise RuntimeError("Development wheel regression must run on pull requests and main pushes")
+        raise RuntimeError("Wheel regression must run on pull requests and main pushes")
     jobs = workflow["jobs"]
-    for provider in ("development", "published"):
-        caller = jobs[provider]
-        if (caller.get("uses") != "./.github/workflows/python-wheel-build.yml"
-                or caller.get("with", {}).get("provider") != provider
-                or "strategy" in caller
-                or caller.get("needs") not in ("generate-parser", ["generate-parser"])):
-            raise RuntimeError("Both providers must independently call the shared wheel build")
-    if jobs["development"].get("if"):
-        raise RuntimeError("Development wheel regression must run by default")
+    caller = jobs["wheels"]
+    if (caller.get("uses") != "./.github/workflows/python-wheel-build.yml"
+            or "strategy" in caller or caller.get("if")
+            or caller.get("needs") not in ("generate-parser", ["generate-parser"])):
+        raise RuntimeError("Wheel regression must run by default through the shared wheel build")
     release_gate = {"github.event_name == 'workflow_dispatch'", "inputs.publish"}
-    if _conditions(jobs["published"].get("if", "")) != release_gate:
-        raise RuntimeError("Only publish=true dispatches may run published-provider tests")
-    if jobs["published"]["with"].get("version") != "${{ inputs.version }}":
-        raise RuntimeError("Published builds must validate the requested release version")
+    if (_conditions(str(caller.get("with", {}).get("publish", ""))) != release_gate
+            or caller["with"].get("version") != "${{ inputs.version }}"):
+        raise RuntimeError("Only publish=true dispatches may validate a release request")
     reusable_events = build_workflow.get("on", build_workflow.get(True, {}))
-    provider_input = reusable_events["workflow_call"]["inputs"]["provider"]
-    if provider_input.get("type") != "string" or provider_input.get("required") is not True:
-        raise RuntimeError("The shared build must require an explicit provider")
+    publish_input = reusable_events["workflow_call"]["inputs"]["publish"]
+    if publish_input.get("type") != "boolean" or publish_input.get("default", False) is not False:
+        raise RuntimeError("The shared build must validate a release only on request")
     build = build_workflow["jobs"]["build"]
     matrix = build["strategy"]["matrix"]
     rows = matrix["include"]
     if (set(matrix) != {"os", "include"}
             or sorted(matrix["os"]) != sorted(row["os"] for row in rows)
-            or len(set(matrix["os"])) != len(rows)
-            or any("provider" in row for row in rows)):
-        raise RuntimeError("Each OS must have exactly one provider-independent platform row")
+            or len(set(matrix["os"])) != len(rows)):
+        raise RuntimeError("Each OS must have exactly one platform row")
     if build.get("continue-on-error", False) or build.get("if"):
-        raise RuntimeError("The complete published-provider matrix must succeed before publication")
-    if build["env"]["KEPLER_USE_PUBLISHED_NAJAEDA"] != (
-        "${{ inputs.provider == 'published' && '1' || '0' }}"
-    ):
-        raise RuntimeError("Each provider must select its own build mode")
+        raise RuntimeError("The complete wheel matrix must succeed before publication")
     uploaded = [
         step["with"]["name"] for step in build["steps"]
         if step.get("uses", "").startswith("actions/upload-artifact@")
     ]
-    if uploaded != [
-        "kepler-formal-${{ inputs.provider }}-${{ matrix.platform }}-${{ matrix.arch }}"
-    ]:
-        raise RuntimeError("Wheel artifacts must distinguish providers and platforms")
-    artifacts = {f"kepler-formal-published-{row['platform']}-{row['arch']}" for row in rows}
+    if uploaded != ["kepler-formal-${{ matrix.platform }}-${{ matrix.arch }}"]:
+        raise RuntimeError("Wheel artifacts must distinguish platforms")
+    artifacts = {f"kepler-formal-{row['platform']}-{row['arch']}" for row in rows}
     publisher = workflow["jobs"]["publish"]
     downloaded = [
         step["with"]["name"] for step in publisher["steps"]
         if step.get("uses", "").startswith("actions/download-artifact@")
     ]
     if (set(downloaded) != artifacts or len(downloaded) != len(rows)
-            or publisher["needs"] not in ("published", ["published"])):
-        raise RuntimeError("Publisher must await only published tests and download only published wheels")
-    # No status override may bypass a failure of the published-provider tests.
+            or publisher["needs"] not in ("wheels", ["wheels"])):
+        raise RuntimeError("Publisher must await the wheel tests and download every wheel")
+    # No status override may bypass a failure of the wheel tests.
     if _conditions(publisher["if"]) != release_gate | {
         "github.repository == 'keplertech/kepler-formal'", "github.ref == 'refs/heads/main'",
     }:

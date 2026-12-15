@@ -9,8 +9,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-import najaeda
-from najaeda import netlist
+from kepler_formal import najaeda
+from kepler_formal.najaeda import netlist
 
 from kepler_formal import (
     NativeDesign,

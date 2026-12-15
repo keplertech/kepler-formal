@@ -7,8 +7,8 @@
 import argparse
 from pathlib import Path
 
-import najaeda
-from najaeda import naja
+from kepler_formal import najaeda
+from kepler_formal.najaeda import naja
 import kepler_formal
 from kepler_formal import VerificationOptions, VerificationStatus, verify_designs
 

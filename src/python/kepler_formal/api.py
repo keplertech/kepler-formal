@@ -11,9 +11,8 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, Mapping, TypeVar
 
-import najaeda as _najaeda
-
 from . import _native
+from . import najaeda as _najaeda
 from .result import PropertyCheckResult, VerificationResult
 
 PathLike = str | os.PathLike[str]
@@ -192,7 +191,7 @@ def load_design(
     same module names. A failed load leaves nothing of the design behind.
     """
 
-    from najaeda import netlist
+    from .najaeda import netlist
 
     paths = _path_list(files, "files")
     design_format = _design_format(format, paths, loader_options)
@@ -336,12 +335,12 @@ def from_najaeda(design: object) -> NativeDesign:
     if isinstance(design, _najaeda.naja.SNLDesign):
         raw_design = design
     else:
-        from najaeda import netlist
+        from .najaeda import netlist
 
         if not isinstance(design, netlist.Instance):
             raise TypeError(
-                "design must be a najaeda.naja.SNLDesign or "
-                "najaeda.netlist.Instance"
+                "design must be a kepler_formal.najaeda.naja.SNLDesign or "
+                "kepler_formal.najaeda.netlist.Instance"
             )
         universe = _najaeda.naja.NLUniverse.get()
         if universe is None:
@@ -387,10 +386,7 @@ def verify_designs(
 
 
 def property_checking_available() -> bool:
-    """Whether this build can check properties.
-
-    It needs a NajaEDA runtime that exports its SystemVerilog parser.
-    """
+    """Whether this build can check properties: every build can."""
 
     return _native.property_checking_available()
 
@@ -406,8 +402,7 @@ def check_properties(
     ``preserve_assertions=True`` and ``keep_ast_link=True``, in this process.
     ``design`` is a :class:`NativeDesign` or a raw ``najaeda.naja.SNLDesign``,
     as for :func:`verify_designs`; the netlist is analyzed in place and left
-    unchanged. Raises ``NotImplementedError`` when
-    :func:`property_checking_available` is false.
+    unchanged.
     """
 
     native_options = _build_native_property_options(options)
@@ -468,14 +463,16 @@ def _as_native_design(value: object, label: str) -> NativeDesign:
     if isinstance(value, _najaeda.naja.SNLDesign):
         return from_najaeda(value)
 
-    from najaeda import netlist
+    from .najaeda import netlist
 
     if isinstance(value, netlist.Instance):
         raise TypeError(
             f"{label} is a najaeda.netlist.Instance; capture it with "
             "from_najaeda() before changing the current top design"
         )
-    raise TypeError(f"{label} must be a NativeDesign or najaeda.naja.SNLDesign")
+    raise TypeError(
+        f"{label} must be a NativeDesign or kepler_formal.najaeda.naja.SNLDesign"
+    )
 
 
 def _build_native_design_options(
