@@ -4859,6 +4859,18 @@ TEST_F(PropertyCheckTests, FreeSignalsWhoseNamesAreTaken) {
   const auto outcomes = check(kFreeSignalsWithTakenNames, SecResetSpec{});
   EXPECT_EQ(5u, outcomes.size());
   expectProvedExcept(outcomes, {}, {"one/bad_pick", "bad_low", "bad_high"});
+
+  // Whatever the added inputs are called, the signals go by their own paths.
+  const auto result =
+      PropertyCheckStrategy(load(kFreeSignalsWithTakenNames), makeSvaPropertyTranslator()).run(8);
+  EXPECT_EQ((std::set<std::string>{"one.pick", "q"}),
+            std::set<std::string>(result.freeSignals.begin(), result.freeSignals.end()));
+  waveforms_ = true;
+  const auto low = check(kFreeSignalsWithTakenNames, SecResetSpec{}).at("bad_low");
+  EXPECT_NE(std::string::npos, low.detail.find("q[0]=1")) << low.detail;
+  EXPECT_NE(std::string::npos, low.testbench.find("    force dut.q = 1'b1;\n")) << low.testbench;
+  EXPECT_NE(std::string::npos, low.testbench.find("    force dut.one.pick = 1'b")) << low.testbench;
+  EXPECT_EQ(std::string::npos, low.waveform.find("q_")) << low.waveform;
 }
 
 TEST_F(PropertyCheckTests, CombinationalBlocksThatReadBitsWrittenFurtherDown) {
