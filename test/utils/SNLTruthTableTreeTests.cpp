@@ -1837,7 +1837,7 @@ class Tree2BoolExprWordTest : public Tree2BoolExprDivModTest {
   static constexpr size_t kSecondVar = 64;
 
   std::vector<BoolExpr*> buildOutputs(
-      SNLDesign* model, SNLBusTerm* output,
+      SNLDesign* model, SNLTerm* output,
       const std::vector<std::pair<const char*, const char*>>& parameters = {}) {
     auto* universe = NLUniverse::get();
     auto* db = NLDB::create(universe);
@@ -1862,10 +1862,20 @@ class Tree2BoolExprWordTest : public Tree2BoolExprDivModTest {
         instance->getInstTerm(modelTerm->getBit(bit))->setNet(net->getBit(bit));
       }
     }
+    for (auto* modelTerm : model->getScalarTerms()) {
+      auto* topTerm = SNLScalarTerm::create(top, modelTerm->getDirection(), modelTerm->getName());
+      auto* net = SNLScalarNet::create(top);
+      topTerm->setNet(net);
+      instance->getInstTerm(modelTerm)->setNet(net);
+    }
     universe->setTopDesign(top);
     naja::DNL::destroy();
     auto* dnl = naja::DNL::get();
 
+    const auto outputBit = [&](size_t bit) -> SNLBitTerm* {
+      if (auto* bus = dynamic_cast<SNLBusTerm*>(output)) return bus->getBit(bit);
+      return dynamic_cast<SNLScalarTerm*>(output);
+    };
     std::vector<BoolExpr*> children;
     size_t variable = kFirstVar;
     for (auto* term : model->getBusTerms()) {
@@ -1887,7 +1897,7 @@ class Tree2BoolExprWordTest : public Tree2BoolExprDivModTest {
     node->type = Node::Type::Table;
     node->data.termid = output0ID;
     const auto table = SNLDesignModeling::getTruthTable(
-        instance, output->getBit(0)->getOrderID());
+        instance, outputBit(0)->getOrderID());
     EXPECT_NE(buildGenericTruthTableExpr(
                   table, table.size(), node.get(), output0.getIsoID()),
               nullptr);
@@ -1908,7 +1918,7 @@ class Tree2BoolExprWordTest : public Tree2BoolExprDivModTest {
       bitNode->type = Node::Type::Table;
       bitNode->data.termid = termID;
       const auto bitTable = SNLDesignModeling::getTruthTable(
-          instance, output->getBit(bit)->getOrderID());
+          instance, outputBit(bit)->getOrderID());
       outputs[bit] = buildGenericTruthTableExpr(
           bitTable, bitTable.size(), bitNode.get(), term.getIsoID());
     }
@@ -2106,4 +2116,20 @@ TEST(SNLTruthTableTreeSizeEvalTest, SizeAndEvalBehavior) {
 int main(int argc, char** argv) {
   ::testing::InitGoogleTest(&argc, argv);
   return RUN_ALL_TESTS();
+}
+
+TEST_F(Tree2BoolExprWordTest, ComparisonsMatchExhaustiveBinarySemantics) {
+  for (int mode = 0; mode < 3; ++mode) {
+    NLUniverse::create();
+    auto* model = NLDB0::getOrCreateCompare(4, mode == 0, mode == 2);
+    auto outputs = buildOutputs(model, NLDB0::getCompareOutput(model));
+    if (mode == 0) expectAll(outputs, 4, 4, [](unsigned a, unsigned b) -> unsigned { return a == b; });
+    else if (mode == 1) expectAll(outputs, 4, 4, [](unsigned a, unsigned b) -> unsigned { return a < b; });
+    else expectAll(outputs, 4, 4, [](unsigned a, unsigned b) -> unsigned {
+      const int x = a & 8 ? int(a) - 16 : int(a);
+      const int y = b & 8 ? int(b) - 16 : int(b);
+      return x < y;
+    });
+    TearDown();
+  }
 }
