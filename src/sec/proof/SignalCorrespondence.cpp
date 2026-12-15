@@ -8,6 +8,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <deque>
 #include <iterator>
 #include <map>
@@ -210,6 +211,10 @@ struct Machine {
   bool binary = false;
   std::vector<uint8_t> boot;
   std::vector<uint32_t> commonRoot;
+  // The second choice of boot states, of the retime-region scope: per
+  // register, whether its boot value is what one cycle of reset gives it from
+  // a free state. Empty when the choice is not made.
+  std::vector<char> afterResetCycle;
 };
 
 // The leaf slot of every register, and the value the reset ports rest at.
@@ -653,6 +658,27 @@ Classes simulate(const Machine& machine, const KInductionProblem& problem,
     for (size_t i = 0; i < state.size(); ++i) {
       state[i] = state[root[i]];
     }
+    if (!machine.afterResetCycle.empty()) {
+      for (uint32_t slot = 0; slot < leaves.size(); ++slot) {
+        const uint32_t owner = machine.registerOfSlot[slot];
+        leaves[slot] = owner != kNone ? state[owner]
+                     : machine.idleReset[slot] == kUnknown ? random()
+                     : machine.idleReset[slot] != 0 ? 0 : kAllPatterns;
+      }
+      evaluate(machine.circuit, leaves, values);
+      work += machine.circuit.size();
+      // The registers of a common pair take the value of the one that went
+      // through the cycle.
+      for (size_t i = 0; i < state.size(); ++i) {
+        if (machine.afterResetCycle[i] != 0) {
+          state[root[i]] = values[machine.registers[i].step];
+        }
+      }
+      for (size_t i = 0; i < state.size(); ++i) {
+        state[i] = machine.afterResetCycle[i] != 0 && root[i] == i
+                       ? values[machine.registers[i].step] : state[root[i]];
+      }
+    }
     for (const auto& rails : problem.dualRailStatePairs) {
       const auto one = machine.registerBySymbol.find(rails.mayBeOne);
       const auto zero = machine.registerBySymbol.find(rails.mayBeZero);
@@ -967,17 +993,27 @@ struct Unrolling {
   std::deque<FrameFormulaEncoder> frames;
   // Per frame, the literal of every signal of the relation.
   std::vector<std::vector<int>> literals;
+  // The frame the run starts in: 1 when a cycle of reset stands in front of
+  // it, see Machine::afterResetCycle. Only the registers named there take
+  // their value in the start frame from that cycle.
+  size_t boot = 0;
 };
 
+// `count` frames from the start frame on.
 void unroll(SATSolverWrapper& solver, const Machine& machine, const KInductionProblem& problem,
             const Classes& relation, size_t count, Unrolling& unrolling,
-            size_t resetFrames = 0) {
+            size_t resetFrames = 0, bool cycleBefore = false) {
+  unrolling.boot = cycleBefore ? 1 : 0;
+  resetFrames += unrolling.boot;
+  count += unrolling.boot;
   for (size_t f = 0; f < count; ++f) {
     auto& frame = unrolling.frames.emplace_back(solver, std::unordered_map<size_t, int>{}, true);
     auto& literals = unrolling.literals.emplace_back(machine.circuit.size(), 0);
     for (const auto& members : relation.members) {
       for (const uint32_t node : members) {
-        literals[node] = frame.encode(machine.circuit.expr(node));
+        if (f >= unrolling.boot) {
+          literals[node] = frame.encode(machine.circuit.expr(node));
+        }
       }
     }
     addFrameConstraints(solver, frame, machine, problem, f < resetFrames);
@@ -989,7 +1025,8 @@ void unroll(SATSolverWrapper& solver, const Machine& machine, const KInductionPr
                                                      unrolling.frames[f].leafLits().end());
     for (const auto& [symbol, literal] : leaves) {
       if (const auto it = machine.registerBySymbol.find(symbol);
-          it != machine.registerBySymbol.end()) {
+          it != machine.registerBySymbol.end() &&
+          (f > unrolling.boot || machine.afterResetCycle[it->second] != 0)) {
         const Register& entry = machine.registers[it->second];
         addLiteralEquivalence(solver, literal,
                               unrolling.frames[f - 1].encode(machine.circuit.expr(
@@ -999,20 +1036,21 @@ void unroll(SATSolverWrapper& solver, const Machine& machine, const KInductionPr
   }
 }
 
-// The model the solver holds, replayed on the logic from frame 0 to frame
-// `last`. Frame 0 reads its leaves from the model; a leaf that frame never
-// encoded keeps the value it has in `leaves`. A later frame takes its
-// registers from the frame before it and its inputs from the model.
+// The model the solver holds, replayed on the logic from the start frame,
+// frame 0 here, to frame `last`. Frame 0 reads its leaves from the model; a
+// leaf that frame never encoded keeps the value it has in `leaves`. A later
+// frame takes its registers from the frame before it and its inputs from the
+// model.
 void replay(const SATSolverWrapper& solver, const Machine& machine, const Unrolling& unrolling,
             size_t last, std::vector<uint64_t>& leaves, std::vector<uint64_t>& values,
             size_t resetFrames = 0) {
-  readModel(solver, unrolling.frames[0], machine.circuit, leaves);
+  readModel(solver, unrolling.frames[unrolling.boot], machine.circuit, leaves);
   evaluate(machine.circuit, leaves, values);
   for (size_t f = 1; f <= last; ++f) {
     for (uint32_t slot = 0; slot < leaves.size(); ++slot) {
       leaves[slot] = machine.idleReset[slot] == 1 ? kAllPatterns : 0;
     }
-    readModel(solver, unrolling.frames[f], machine.circuit, leaves);
+    readModel(solver, unrolling.frames[unrolling.boot + f], machine.circuit, leaves);
     for (uint32_t slot = 0; slot < leaves.size(); ++slot) {
       if (const uint32_t owner = machine.registerOfSlot[slot]; owner != kNone) {
         const Register& entry = machine.registers[owner];
@@ -1039,9 +1077,10 @@ bool refineAtStart(const Machine& machine, const KInductionProblem& problem,
   configureForManyQueries(solver);
   Unrolling unrolling;
   const size_t window = machine.binary ? machine.resetCycles : 0;
-  unroll(solver, machine, problem, relation, window + frames, unrolling, window);
+  unroll(solver, machine, problem, relation, window + frames, unrolling, window,
+         !machine.afterResetCycle.empty());
   const auto bootLiteral = [&](size_t index) {
-    return unrolling.frames[0].encode(BoolExpr::Var(machine.registers[index].symbol));
+    return unrolling.frames[unrolling.boot].encode(BoolExpr::Var(machine.registers[index].symbol));
   };
   for (size_t i = 0; i < machine.registers.size(); ++i) {
     if (start[i] != kUnknown) {
@@ -1049,6 +1088,15 @@ bool refineAtStart(const Machine& machine, const KInductionProblem& problem,
       solver.addClause({start[i] != 0 ? literal : -literal});
     } else if (machine.binary && machine.commonRoot[i] != i) {
       addLiteralEquivalence(solver, bootLiteral(i), bootLiteral(machine.commonRoot[i]));
+    }
+  }
+  if (!machine.afterResetCycle.empty()) {
+    // The run is about the boot states the second choice leaves: there must
+    // be one.
+    ++solverCalls;
+    if (solver.solveWithAssumptionsStatus({}, limits.groupConflicts, limits.groupDecisions,
+                                          kNoTickLimit) != SATSolverWrapper::SolveStatus::Sat) {
+      return false;
     }
   }
 
@@ -1065,8 +1113,9 @@ bool refineAtStart(const Machine& machine, const KInductionProblem& problem,
       replay(solver, machine, unrolling, window + f, leaves, values, window);
     };
     bool changed = false;
-    if (!refineClasses(solver, unrolling.literals[window + f], limits, budget, relation, changed,
-                       solverCalls, replayFrame, [](const std::vector<uint32_t>&) {})) {
+    if (!refineClasses(solver, unrolling.literals[unrolling.boot + window + f], limits, budget,
+                       relation, changed, solverCalls, replayFrame,
+                       [](const std::vector<uint32_t>&) {})) {
       return false;
     }
   }
@@ -1115,6 +1164,24 @@ bool refineOverSteps(const Machine& machine, const KInductionProblem& problem, s
                        [&](const std::vector<uint32_t>& members) { assume(proved, members); });
 }
 
+// Per node, whether an input reaches it. A register can be moved forward
+// onto a signal no input reaches: the largest forward retime region of Jiang
+// and Hung, definition 5.
+std::vector<char> inputReach(const Machine& machine) {
+  std::vector<char> reached(machine.circuit.size(), 0);
+  for (uint32_t i = 0; i < reached.size(); ++i) {
+    const Circuit::Node& node = machine.circuit.node(i);
+    if (node.gate == Gate::Leaf) {
+      reached[i] = machine.registerOfSlot[node.left] == kNone;
+    } else if (node.gate == Gate::Not) {
+      reached[i] = reached[node.left];
+    } else if (node.gate != Gate::False && node.gate != Gate::True) {
+      reached[i] = reached[node.left] != 0 || reached[node.right] != 0;
+    }
+  }
+  return reached;
+}
+
 std::vector<uint32_t> selectSignals(const Machine& machine, SignalCorrespondenceScope scope) {
   std::vector<uint32_t> signals;
   if (scope == SignalCorrespondenceScope::AllSignals) {
@@ -1135,9 +1202,65 @@ std::vector<uint32_t> selectSignals(const Machine& machine, SignalCorrespondence
       signals.push_back(node1);
     }
   }
+  if (scope == SignalCorrespondenceScope::RetimeRegion) {
+    const std::vector<char> reached = inputReach(machine);
+    for (uint32_t i = 0; i < reached.size(); ++i) {
+      if (reached[i] == 0) {
+        signals.push_back(i);
+      }
+    }
+  }
   std::sort(signals.begin(), signals.end());
   signals.erase(std::unique(signals.begin(), signals.end()), signals.end());
   return signals;
+}
+
+// Constructions T1 and T2 of Jiang and Hung pair a signal of the register
+// boundary with a signal of the retime region: a class that holds no register,
+// no next-state function and no compared output has no such pair.
+void keepBoundaryClasses(const Machine& machine, Classes& relation) {
+  std::vector<char> boundary(machine.circuit.size(), 0);
+  for (const auto& entry : machine.registers) {
+    boundary[entry.node] = 1;
+    boundary[entry.next] = 1;
+  }
+  for (const auto& pairs : machine.outputs) {
+    for (const auto& [node0, node1] : pairs) {
+      boundary[node0] = 1;
+      boundary[node1] = 1;
+    }
+  }
+  std::erase_if(relation.members, [&boundary](const auto& members) {
+    return std::none_of(members.begin(), members.end(),
+                        [&boundary](uint32_t node) { return boundary[node] != 0; });
+  });
+}
+
+// The second choice of boot states, see proveSignalCorrespondence: the
+// registers of the design that has more registers unknown at boot and alone
+// in their common group, the moved ones, boot one cycle of reset after a free
+// state: states of the one-cycle delayed design of Singhal, Pixley, Rudell
+// and Brayton (DAC 1995, section 3.4).
+void startAfterAResetCycle(const KInductionProblem& problem, Machine& machine) {
+  const std::unordered_set<size_t> second(problem.state1Symbols.begin(),
+                                          problem.state1Symbols.end());
+  std::vector<uint32_t> groupSize(machine.registers.size(), 0);
+  for (const uint32_t root : machine.commonRoot) {
+    ++groupSize[root];
+  }
+  std::vector<uint8_t> design(machine.registers.size(), 0);
+  std::array<size_t, 2> alone{0, 0};
+  for (uint32_t i = 0; i < machine.registers.size(); ++i) {
+    design[i] = second.contains(machine.registers[i].symbol) ? 1 : 0;
+    if (machine.boot[i] == kUnknown && groupSize[machine.commonRoot[i]] == 1) {
+      ++alone[design[i]];
+    }
+  }
+  const uint8_t moved = alone[1] >= alone[0] ? 1 : 0;
+  machine.afterResetCycle.assign(machine.registers.size(), 0);
+  for (uint32_t i = 0; i < machine.registers.size(); ++i) {
+    machine.afterResetCycle[i] = design[i] == moved && machine.boot[i] == kUnknown ? 1 : 0;
+  }
 }
 
 // Registers proved equal that may be handed to the engines: complete values
@@ -1235,7 +1358,7 @@ SignalCorrespondenceResult proveSignalCorrespondence(
   if (!(binary != nullptr ? buildBinaryMachine(problem, *binary, limits, machine)
                           : buildMachine(problem, limits, machine)) ||
       machine.circuit.size() > limits.nodes / (frames + 1) ||
-      (scope == SignalCorrespondenceScope::AllSignals &&
+      (scope != SignalCorrespondenceScope::RegistersAndOutputs &&
        machine.circuit.size() > limits.allSignalsNodes)) {
     result.stoppedBy = SignalCorrespondenceStop::Model;
     return result;
@@ -1244,7 +1367,42 @@ SignalCorrespondenceResult proveSignalCorrespondence(
   result.signals = signals.size();
   const StartStates states = machine.binary ? StartStates{machine.boot, {}}
                                             : propagateResetWindow(machine, problem);
+  if (scope == SignalCorrespondenceScope::RetimeRegion && machine.binary &&
+      machine.resetCycles != 0) {
+    startAfterAResetCycle(problem, machine);
+  }
   Classes relation = simulate(machine, problem, signals, states.start);
+  if (scope == SignalCorrespondenceScope::RetimeRegion) {
+    keepBoundaryClasses(machine, relation);
+  }
+  // Prototype trace of the retime-region scope.
+  const bool trace = scope == SignalCorrespondenceScope::RetimeRegion &&
+                     std::getenv("KEPLER_SEC_DIAG") != nullptr;
+  const auto begin = std::chrono::steady_clock::now();
+  const auto traceRelation = [&](const char* moment) {
+    if (!trace) {
+      return;
+    }
+    std::vector<char> inClass(machine.circuit.size(), 0);
+    size_t members = 0;
+    for (const auto& entry : relation.members) {
+      members += entry.size();
+      for (const uint32_t node : entry) {
+        inClass[node] = 1;
+      }
+    }
+    size_t alone = 0;
+    for (const auto& entry : machine.registers) {
+      alone += inClass[entry.node] == 0 ? 1 : 0;
+    }
+    printf("SEC diag: retime region %s frames=%zu classes=%zu signals_in_classes=%zu "
+           "registers_alone=%zu/%zu solver_calls=%zu seconds=%.1f\n",
+           moment, frames, relation.members.size(), members, alone, machine.registers.size(),
+           result.solverCalls,
+           std::chrono::duration<double>(std::chrono::steady_clock::now() - begin).count());
+    fflush(stdout);
+  };
+  traceRelation("simulated");
 
   SATSolverWrapper::CadicalWorkBudget budget(
       limits.budgetConflicts, limits.budgetDecisions, limits.budgetTicks);
@@ -1271,6 +1429,14 @@ SignalCorrespondenceResult proveSignalCorrespondence(
   };
   bool withinBudget = refineAtStart(machine, problem, states.start, frames, solverType, limits,
                                     budget, relation, result.solverCalls);
+  if (!withinBudget && !budget.exhausted()) {
+    // No boot state of the chosen kind.
+    result.stoppedBy = SignalCorrespondenceStop::Model;
+    return result;
+  }
+  if (withinBudget) {
+    traceRelation("at_start");
+  }
   indexClasses();
   for (size_t i = 0; withinBudget && i < machine.outputs.size(); ++i) {
     // Separated before any induction step: a difference in a reachable state.
@@ -1283,6 +1449,9 @@ SignalCorrespondenceResult proveSignalCorrespondence(
                                    relation, changed, result.solverCalls);
     ++result.rounds;
     fixedPoint = withinBudget && !changed;
+    if (withinBudget) {
+      traceRelation(fixedPoint ? "fixed_point" : "round");
+    }
   }
   result.conflicts = budget.conflictsUsed();
   result.decisions = budget.decisionsUsed();
@@ -1345,25 +1514,41 @@ SignalCorrespondenceLearning learnSignalCorrespondence(
   };
   // One budget for all the runs: each run gets what the earlier ones left.
   const auto spend = [](uint64_t& left, uint64_t used) { left = used < left ? left - used : 0; };
-  const auto budgetLeft = [&limits]() {
-    return limits.budgetConflicts != 0 && limits.budgetDecisions != 0 && limits.budgetTicks != 0;
+  const auto budgetLeft = [](const SignalCorrespondenceLimits& of) {
+    return of.budgetConflicts != 0 && of.budgetDecisions != 0 && of.budgetTicks != 0;
   };
-  for (const auto scope : {SignalCorrespondenceScope::RegistersAndOutputs,
-                           SignalCorrespondenceScope::AllSignals}) {
+  std::vector<SignalCorrespondenceScope> scopes = {SignalCorrespondenceScope::RegistersAndOutputs,
+                                                   SignalCorrespondenceScope::AllSignals};
+  // Prototype switch, see the header.
+  const char* const retimeRegion = std::getenv("KEPLER_SEC_RETIME_REGION");
+  const uint64_t retimeRegionBudget =
+      binary != nullptr && retimeRegion != nullptr && problem.hasResetBootstrap() &&
+              problem.resetBootstrapCycles != 0
+          ? std::strtoull(retimeRegion, nullptr, 10) : 0;
+  if (retimeRegionBudget != 0) {
+    scopes.insert(scopes.begin(), SignalCorrespondenceScope::RetimeRegion);
+  }
+  for (const auto scope : scopes) {
     if (binary != nullptr && scope == SignalCorrespondenceScope::AllSignals) {
       break;
     }
+    SignalCorrespondenceLimits own = limits;
+    own.budgetConflicts *= retimeRegionBudget;
+    own.budgetDecisions *= retimeRegionBudget;
+    own.budgetTicks *= retimeRegionBudget;
+    SignalCorrespondenceLimits& running =
+        scope == SignalCorrespondenceScope::RetimeRegion ? own : limits;
     // Deeper induction proves more and costs more; a depth that gave up is
     // not followed by a deeper one.
     for (size_t frames = 1;
-         frames <= limits.inductionFrames && open() != 0 && budgetLeft(); frames *= 2) {
+         frames <= running.inductionFrames && open() != 0 && budgetLeft(running); frames *= 2) {
       const size_t openBefore = open();
       const auto begin = std::chrono::steady_clock::now();
       const auto result =
-          proveSignalCorrespondence(problem, scope, solverType, limits, frames, binary);
-      spend(limits.budgetConflicts, result.conflicts);
-      spend(limits.budgetDecisions, result.decisions);
-      spend(limits.budgetTicks, result.ticks);
+          proveSignalCorrespondence(problem, scope, solverType, running, frames, binary);
+      spend(running.budgetConflicts, result.conflicts);
+      spend(running.budgetDecisions, result.decisions);
+      spend(running.budgetTicks, result.ticks);
       const size_t provedBefore =
           std::count(learned.provedOutputs.begin(), learned.provedOutputs.end(), true);
       for (size_t i = 0; i < outputs; ++i) {
@@ -1379,7 +1564,8 @@ SignalCorrespondenceLearning learnSignalCorrespondence(
                "classes=%zu rounds=%zu solver_calls=%zu proved_outputs=%zu/%zu "
                "state_equalities=%zu seconds=%.1f semantics=%s stopped_by=%s step_cycles=%zu\n",
                scope == SignalCorrespondenceScope::AllSignals ? "all_signals"
-                                                              : "registers_and_outputs",
+               : scope == SignalCorrespondenceScope::RetimeRegion ? "retime_region"
+                                                                  : "registers_and_outputs",
                frames, result.completed, result.signals, result.classes, result.rounds,
                result.solverCalls,
                static_cast<size_t>(std::count(learned.provedOutputs.begin(),
