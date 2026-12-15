@@ -18,27 +18,6 @@ struct PyObjectDeleter {
 };
 using OwnedPyObject = std::unique_ptr<PyObject, PyObjectDeleter>;
 
-bool validateProviderBuild() {
-  // The GIL serializes this check. Each process checks the provider's bytes
-  // once; subsequent calls still validate the live types and universe below.
-  static bool validated = false;
-  if (validated) {
-    return true;
-  }
-  OwnedPyObject helper(PyImport_ImportModule("kepler_formal._provider_check"));
-  if (helper == nullptr) {
-    return false;
-  }
-  OwnedPyObject result(PyObject_CallMethod(
-      helper.get(), "validate_provider", "sss", KEPLER_NAJA_PROVIDER_MANIFEST,
-      KEPLER_NAJA_PROVIDER_VERSION, KEPLER_NAJA_PROVIDER_GIT_HASH));
-  if (result == nullptr) {
-    return false;
-  }
-  validated = true;
-  return true;
-}
-
 bool requireIdentityString(PyObject* module, const char* method,
                            const char* expected, PyObject* errorType) {
   OwnedPyObject value(PyObject_CallMethod(module, method, nullptr));
@@ -58,13 +37,12 @@ bool requireIdentityString(PyObject* module, const char* method,
 }  // namespace
 
 bool validateNajaRuntime(PyObject* errorType) {
-  OwnedPyObject module(PyImport_ImportModule("najaeda.naja"));
+  OwnedPyObject module(PyImport_ImportModule("kepler_formal.najaeda.naja"));
   if (module == nullptr ||
       !requireIdentityString(module.get(), "getVersion",
                              KEPLER_NAJA_PROVIDER_VERSION, errorType) ||
       !requireIdentityString(module.get(), "getGitHash",
-                             KEPLER_NAJA_PROVIDER_GIT_HASH, errorType) ||
-      !validateProviderBuild()) {
+                             KEPLER_NAJA_PROVIDER_GIT_HASH, errorType)) {
     return false;
   }
 
@@ -106,7 +84,7 @@ naja::NL::SNLDesign* unwrapNajaDesign(PyObject* object) {
   }
   if (object == nullptr || !PyObject_TypeCheck(object, &PYNAJA::PyTypeSNLDesign)) {
     PyErr_SetString(PyExc_TypeError,
-                    "Expected an SNLDesign from this NajaEDA runtime");
+                    "Expected an SNLDesign of kepler_formal.najaeda");
     return nullptr;
   }
   // Naja clears the wrapper's native pointer when the design, its library,

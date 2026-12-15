@@ -12,8 +12,8 @@ import unittest
 from pathlib import Path
 
 import kepler_formal
-import najaeda
-from najaeda import netlist
+from kepler_formal import najaeda
+from kepler_formal.najaeda import netlist
 
 from kepler_formal import (
     VerificationOptions, VerificationStatus, from_najaeda, verify_designs,
@@ -32,66 +32,35 @@ def _run_isolated_python(source: str) -> subprocess.CompletedProcess[str]:
     )
 
 
-class NajaedaAliasTest(unittest.TestCase):
-    def test_top_level_and_nested_names_are_the_same_runtime(self):
-        self.assertIs(najaeda, kepler_formal.najaeda)
-        self.assertIs(
-            importlib.import_module("najaeda.naja"),
-            importlib.import_module("kepler_formal.najaeda.naja"),
-        )
-        self.assertIs(
-            importlib.import_module("najaeda.netlist"),
-            importlib.import_module("kepler_formal.najaeda.netlist"),
-        )
+class OwnNajaedaTest(unittest.TestCase):
+    def test_the_package_carries_its_najaeda(self):
+        package = Path(kepler_formal.__file__).resolve().parent
+        for name in ("", ".naja", ".netlist", ".primitives.yosys"):
+            module = importlib.import_module("kepler_formal.najaeda" + name)
+            self.assertTrue(
+                Path(module.__file__).resolve().is_relative_to(package),
+                module.__file__,
+            )
+        self.assertIs(netlist.naja, najaeda.naja)
 
-    def test_alias_identity_in_both_import_orders(self):
-        programs = (
-            """
-import importlib
-import najaeda
-import najaeda.netlist
-import kepler_formal
-assert kepler_formal.najaeda is najaeda
-assert importlib.import_module('kepler_formal.najaeda.netlist') is najaeda.netlist
-assert importlib.import_module('kepler_formal.najaeda.naja') is najaeda.naja
-""",
-            """
-import importlib
-import kepler_formal
-nested = importlib.import_module('kepler_formal.najaeda.netlist')
-import najaeda
-import najaeda.netlist
-assert kepler_formal.najaeda is najaeda
-assert nested is najaeda.netlist
-assert importlib.import_module('kepler_formal.najaeda.naja') is najaeda.naja
-""",
-        )
-        for index, program in enumerate(programs):
-            with self.subTest(import_order=index):
-                completed = _run_isolated_python(program)
-                self.assertEqual(
-                    0,
-                    completed.returncode,
-                    f"stdout:\n{completed.stdout}\nstderr:\n{completed.stderr}",
-                )
-
-    def test_dynamic_alias_preserves_canonical_import_metadata(self):
+    def test_no_installed_najaeda_is_imported(self):
         completed = _run_isolated_python(
             """
 import importlib
 import importlib.resources
-import najaeda
+import sys
 import kepler_formal
+from kepler_formal.najaeda import instance_visitor, naja, netlist
+from kepler_formal.najaeda.primitives import xilinx, yosys
 
-canonical = importlib.import_module('najaeda.primitives')
-canonical_spec = canonical.__spec__
-nested = importlib.import_module('kepler_formal.najaeda.primitives')
-assert nested is canonical
-assert canonical.__spec__ is canonical_spec
-assert canonical.__spec__.name == 'najaeda.primitives'
-source = importlib.resources.files('najaeda.primitives').joinpath('yosys.py')
-assert 'def ' in source.read_text(encoding='utf-8')
-assert importlib.reload(canonical) is canonical
+assert netlist.naja is naja
+assert yosys.__spec__.name == 'kepler_formal.najaeda.primitives.yosys'
+source = importlib.resources.files('kepler_formal.najaeda.primitives')
+assert 'def ' in source.joinpath('yosys.py').read_text(encoding='utf-8')
+assert importlib.reload(yosys) is yosys
+outside = sorted(name for name in sys.modules
+                 if name == 'najaeda' or name.startswith('najaeda.'))
+assert not outside, outside
 """
         )
         self.assertEqual(

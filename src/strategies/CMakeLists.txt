@@ -17,8 +17,4 @@ if(BUILD_KEPLER_PYTHON)
   # path that deletes their databases/libraries. NajaEDA 0.7.24's Windows
   # wheel also does not export the inherited NajaObject::destroy method.
   target_compile_definitions(formal_strategies PRIVATE KEPLER_BORROWED_DESIGNS_ONLY)
-  if(WIN32 AND KEPLER_USE_PUBLISHED_NAJAEDA)
-    # The published Windows DLLs omit this optional diagnostic API as well.
-    target_compile_definitions(formal_strategies PRIVATE KEPLER_NAJA_PROPERTIES_UNAVAILABLE)
-  endif()
 endif()

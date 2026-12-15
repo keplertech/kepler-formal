@@ -28,30 +28,28 @@ def workflows():
             "workflow_dispatch": {"inputs": {"publish": {"type": "boolean", "default": False}}},
         },
         "jobs": {
-            provider: {
+            "wheels": {
                 "uses": "./.github/workflows/python-wheel-build.yml",
-                "needs": "generate-parser", "with": {"provider": provider},
-            } for provider in ("development", "published")
+                "needs": "generate-parser",
+                "with": {"publish": "${{ " + gate + " }}", "version": "${{ inputs.version }}"},
+            },
+            "publish": {
+                "needs": "wheels",
+                "if": gate + " && github.repository == 'keplertech/kepler-formal' && github.ref == 'refs/heads/main'",
+                "steps": [
+                    {"uses": "actions/download-artifact@v8", "with": {
+                        "name": f"kepler-formal-{row['platform']}-{row['arch']}"
+                    }} for row in rows
+                ],
+            },
         },
     }
-    outer["jobs"]["published"].update({"if": "${{ " + gate + " }}"})
-    outer["jobs"]["published"]["with"]["version"] = "${{ inputs.version }}"
-    outer["jobs"]["publish"] = {
-        "needs": "published",
-        "if": gate + " && github.repository == 'keplertech/kepler-formal' && github.ref == 'refs/heads/main'",
-        "steps": [
-            {"uses": "actions/download-artifact@v8", "with": {
-                "name": f"kepler-formal-published-{row['platform']}-{row['arch']}"
-            }} for row in rows
-        ],
-    }
     reusable = {
-        "on": {"workflow_call": {"inputs": {"provider": {"type": "string", "required": True}}}},
+        "on": {"workflow_call": {"inputs": {"publish": {"type": "boolean", "default": False}}}},
         "jobs": {"build": {
             "strategy": {"matrix": {"os": [row["os"] for row in rows], "include": rows}},
-            "env": {"KEPLER_USE_PUBLISHED_NAJAEDA": "${{ inputs.provider == 'published' && '1' || '0' }}"},
             "steps": [{"uses": "actions/upload-artifact@v4", "with": {
-                "name": "kepler-formal-${{ inputs.provider }}-${{ matrix.platform }}-${{ matrix.arch }}"
+                "name": "kepler-formal-${{ matrix.platform }}-${{ matrix.arch }}"
             }}],
         }},
     }
@@ -65,24 +63,22 @@ class WheelWorkflowTest(unittest.TestCase):
     def check(self):
         return checker.check_release_jobs(self.outer, self.reusable)
 
-    def test_independent_release_gate_accepts_both_yaml_event_key_forms(self):
+    def test_release_gate_accepts_both_yaml_event_key_forms(self):
         expected = {
-            "kepler-formal-published-manylinux_2_28-x86_64",
-            "kepler-formal-published-Windows-AMD64",
+            "kepler-formal-manylinux_2_28-x86_64",
+            "kepler-formal-Windows-AMD64",
         }
         self.assertEqual(expected, self.check())
         for workflow in (self.outer, self.reusable):
             workflow[True] = workflow.pop("on")
         self.assertEqual(expected, self.check())
 
-    def test_development_cannot_gate_publication_directly_or_indirectly(self):
-        for job, needs in (("publish", ["development", "published"]),
-                           ("published", ["generate-parser", "development"]),
-                           ("development", ["generate-parser", "published"])):
-            with self.subTest(job=job):
+    def test_publication_awaits_the_wheel_tests(self):
+        for needs in ("generate-parser", [], ["generate-parser", "wheels"]):
+            with self.subTest(needs=needs):
                 outer = deepcopy(self.outer)
-                outer["jobs"][job]["needs"] = needs
-                with self.assertRaises(RuntimeError):
+                outer["jobs"]["publish"]["needs"] = needs
+                with self.assertRaisesRegex(RuntimeError, "await the wheel tests"):
                     checker.check_release_jobs(outer, self.reusable)
 
     def test_default_regression_requires_pull_requests_main_and_unconditional_job(self):
@@ -94,18 +90,18 @@ class WheelWorkflowTest(unittest.TestCase):
                 elif missing == "main":
                     outer["on"]["push"] = {"tags": ["v*"]}
                 else:
-                    outer["jobs"]["development"]["if"] = "inputs.publish"
-                with self.assertRaisesRegex(RuntimeError, "Development wheel regression"):
+                    outer["jobs"]["wheels"]["if"] = "inputs.publish"
+                with self.assertRaisesRegex(RuntimeError, "Wheel regression"):
                     checker.check_release_jobs(outer, self.reusable)
 
-    def test_published_provider_requires_explicit_release_dispatch(self):
-        for gate in ("", "inputs.publish", "github.event_name == 'workflow_dispatch'", "always()"):
+    def test_release_validation_requires_explicit_release_dispatch(self):
+        for gate in ("", "inputs.publish", "github.event_name == 'workflow_dispatch'", "always()", True):
             with self.subTest(gate=gate):
-                self.outer["jobs"]["published"]["if"] = gate
+                self.outer["jobs"]["wheels"]["with"]["publish"] = gate
                 with self.assertRaisesRegex(RuntimeError, "Only publish=true"):
                     self.check()
 
-    def test_failures_of_published_tests_cannot_be_ignored(self):
+    def test_failures_of_wheel_tests_cannot_be_ignored(self):
         self.outer["jobs"]["publish"]["if"] = "always() && " + self.outer["jobs"]["publish"]["if"]
         with self.assertRaisesRegex(RuntimeError, "successful release dispatch"):
             self.check()
@@ -114,18 +110,18 @@ class WheelWorkflowTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "matrix must succeed"):
             self.check()
 
-    def test_only_complete_published_artifacts_are_uploaded(self):
+    def test_only_complete_artifacts_are_uploaded(self):
         downloads = self.outer["jobs"]["publish"]["steps"]
-        downloads[0]["with"]["name"] = downloads[0]["with"]["name"].replace("published", "development")
-        with self.assertRaisesRegex(RuntimeError, "only published wheels"):
+        downloads[0]["with"]["name"] = downloads[0]["with"]["name"].replace("kepler-formal", "other")
+        with self.assertRaisesRegex(RuntimeError, "download every wheel"):
             self.check()
         self.outer, self.reusable = workflows()
         self.outer["jobs"]["publish"]["steps"].pop()
-        with self.assertRaisesRegex(RuntimeError, "only published wheels"):
+        with self.assertRaisesRegex(RuntimeError, "download every wheel"):
             self.check()
         self.outer, self.reusable = workflows()
         self.reusable["jobs"]["build"]["steps"][0]["with"]["name"] = "kepler-formal-${{ matrix.platform }}"
-        with self.assertRaisesRegex(RuntimeError, "distinguish providers"):
+        with self.assertRaisesRegex(RuntimeError, "distinguish platforms"):
             self.check()
 
 

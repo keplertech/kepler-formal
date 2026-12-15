@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 [build-system]
-requires = ["scikit-build-core>=0.11.3,<0.12", "najaeda==0.8.5"]
+requires = ["scikit-build-core>=0.11.3,<0.12"]
 build-backend = "scikit_build_core.build"
 
 [project]
@@ -11,7 +11,7 @@ description = "Native Python interface for Kepler Formal equivalence checking"
 authors = [{name = "keplertech.io", email = "contact@keplertech.io"}]
 readme = "src/python/README.rst"
 requires-python = ">=3.10"
-dependencies = ["najaeda==0.8.5"]
+dependencies = []
 license = {file = "LICENSE.rst"}
 dynamic = ["version"]
 classifiers = [
@@ -53,7 +53,6 @@ regex = 'KEPLER_VERSION\s*\{\s*"(?P<value>[0-9]+\.[0-9]+\.[0-9]+)"'
 [tool.cibuildwheel]
 build-frontend = { name = "build", args = ["--no-isolation"] }
 before-build = "python {project}/ci/shared_naja_wheels.py build-provider --project {project}"
-before-test = "python {project}/ci/shared_naja_wheels.py install-provider --project {project}"
 build = ["cp310-*", "cp311-*", "cp312-*", "cp313-*", "cp314-*", "cp314t-*", "cp315-*"]
 # Match NajaEDA: free-threaded 3.14 on Linux x86_64 and macOS arm64 only.
 skip = ["*-musllinux_*", "cp314t-manylinux_aarch64", "cp314t-win*"]

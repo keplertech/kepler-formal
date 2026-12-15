@@ -7,8 +7,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-import najaeda
-from najaeda import netlist
+from kepler_formal import najaeda
+from kepler_formal.najaeda import netlist
 
 from kepler_formal import (
     PropertyCheckOptions,
@@ -65,32 +65,14 @@ class PropertyCheckOptionsTest(unittest.TestCase):
         with self.assertRaisesRegex(TypeError, "options must be"):
             check_properties(None, options={"max_k": 4})
 
+    def test_every_build_checks_properties(self):
+        self.assertTrue(property_checking_available())
+
     def test_a_design_is_required(self):
         with self.assertRaises(TypeError):
             check_properties(None)
 
 
-@unittest.skipIf(
-    property_checking_available(), "this build checks properties"
-)
-class PropertyCheckingUnavailableTest(unittest.TestCase):
-    def test_the_call_says_the_build_cannot_check_properties(self):
-        netlist.reset()
-        universe = najaeda.naja.NLUniverse.create()
-        database = najaeda.naja.NLDB.create(universe)
-        library = najaeda.naja.NLLibrary.create(database, "work")
-        design = najaeda.naja.SNLDesign.create(library, "top")
-        try:
-            with self.assertRaisesRegex(NotImplementedError, "not available"):
-                check_properties(design)
-        finally:
-            netlist.reset()
-
-
-@unittest.skipUnless(
-    property_checking_available(),
-    "the NajaEDA runtime does not export its SystemVerilog parser",
-)
 class PropertyCheckingTest(unittest.TestCase):
     def setUp(self):
         netlist.reset()

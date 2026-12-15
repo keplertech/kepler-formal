@@ -7,7 +7,7 @@ except naja for now (see the git_override below). See docs/bcr-roadmap.md.
 module(
     name = "kepler-formal",
     # Keep in sync with KEPLER_VERSION in src/bin/KeplerVersion.h.in.
-    version = "1.3.0",
+    version = "1.4.0",
     bazel_compatibility = [">=8.0.0"],
 )
 

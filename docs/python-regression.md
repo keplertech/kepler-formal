@@ -3,7 +3,7 @@
 The regression builds NajaEDA's default target, its libraries and Python
 module, from the pinned `thirdparty/naja` submodule, installs it, then builds
 Kepler's Python extension against that NajaEDA's installed libraries and
-headers. Both packages
+headers, with that NajaEDA's Python package copied inside Kepler's. Both packages
 are installed with CMake into a private directory. No wheels, package index,
 or publishing are involved.
 
@@ -39,8 +39,9 @@ CMake may download its third-party build dependencies on the first run.
 
 The runner creates `build/python-regress/venv` without pip and installs both
 packages under `build/python-regress/packages`. It checks the actual imported
-package paths and passes a live NajaEDA design to Kepler before testing. Kepler's
-native API validates that the packages share the same runtime and universe.
+package paths and passes a design held by Kepler's own NajaEDA to Kepler before
+testing, without importing the separately installed one. Kepler's
+native API validates that both share the same runtime and universe.
 
 It runs the native borrowed-design tests and the full Python test suite,
 including the actual [TinyRocket example](../examples/tinyrocket/verify_python.py):

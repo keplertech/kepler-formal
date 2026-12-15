@@ -1,7 +1,7 @@
 # Copyright 2026 keplertech.io
 # SPDX-License-Identifier: Apache-2.0
 
-"""Provider selection and publication guards, without building or uploading."""
+"""Publication guards, without building or uploading."""
 
 import importlib.util
 from pathlib import Path
@@ -18,16 +18,15 @@ SPEC.loader.exec_module(release)
 
 METADATA = '''# Keep unrelated metadata and commands intact.
 [build-system]
-requires = ["scikit-build-core>=0.11.3,<0.12", "najaeda==0.8.5"]
+requires = ["scikit-build-core>=0.11.3,<0.12"]
 
 [project]
 name = "kepler-formal"
-dependencies = ["najaeda==0.8.5"]
+dependencies = []
 dynamic = ["version"]
 
 [tool.scikit-build.cmake.define]
 BUILD_KEPLER_PYTHON = "ON"
-KEPLER_USE_PUBLISHED_NAJAEDA = "OFF"
 
 [tool.cibuildwheel]
 before-build = "python {project}/ci/shared_naja_wheels.py build-provider --project {project}"
@@ -70,56 +69,18 @@ class PythonReleaseTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "one package version"):
                     release.read_version(self.project)
 
-    def test_default_preparation_does_not_modify_checkout(self):
-        before = self.metadata.stat().st_mtime_ns
-        release.prepare_project(self.project)
-        self.assertEqual(METADATA, self.metadata.read_text(encoding="utf-8"))
-        self.assertEqual(before, self.metadata.stat().st_mtime_ns)
-
-    def test_published_preparation_changes_only_pins_and_cmake_option(self):
-        release.prepare_project(self.project, published_najaeda=True)
-        expected = METADATA.replace(
-            release.DEVELOPMENT_REQUIREMENT, release.PUBLISHED_REQUIREMENT).replace(
-            'KEPLER_USE_PUBLISHED_NAJAEDA = "OFF"',
-            'KEPLER_USE_PUBLISHED_NAJAEDA = "ON"')
-        self.assertEqual(expected, self.metadata.read_text(encoding="utf-8"))
-        release.prepare_project(self.project, published_najaeda=True)
-        self.assertEqual(expected, self.metadata.read_text(encoding="utf-8"))
-
-    def test_published_preparation_adds_missing_cmake_option(self):
-        self.metadata.write_text(METADATA.replace(
-            'KEPLER_USE_PUBLISHED_NAJAEDA = "OFF"\n', ""), encoding="utf-8")
-        release.prepare_project(self.project, published_najaeda=True)
+    def test_release_rejects_a_required_najaeda(self):
         self.assertEqual("0.5.0", self._validate())
-
-    def test_mismatched_or_unsupported_provider_pins_do_not_modify_checkout(self):
-        for text in (METADATA.replace("najaeda==0.8.5", "najaeda==0.7.24", 1),
-                     METADATA.replace("najaeda==0.8.5", "najaeda>=0.8.5")):
-            with self.subTest(text=text):
-                self.metadata.write_text(text, encoding="utf-8")
-                with self.assertRaisesRegex(ValueError, "supported provider"):
-                    release.prepare_project(self.project, published_najaeda=True)
-                self.assertEqual(text, self.metadata.read_text(encoding="utf-8"))
-
-    def test_default_mode_rejects_a_prepared_release_checkout(self):
-        release.prepare_project(self.project, published_najaeda=True)
-        with self.assertRaisesRegex(ValueError, "Development builds require"):
-            release.prepare_project(self.project)
-
-    def test_release_requires_matching_published_metadata(self):
-        with self.assertRaisesRegex(ValueError, "published NajaEDA"):
-            self._validate()
-        release.prepare_project(self.project, published_najaeda=True)
-        self.assertEqual("0.5.0", self._validate())
-        prepared = self.metadata.read_text(encoding="utf-8")
-        self.metadata.write_text(prepared.replace(
-            'KEPLER_USE_PUBLISHED_NAJAEDA = "ON"',
-            'KEPLER_USE_PUBLISHED_NAJAEDA = "OFF"'), encoding="utf-8")
-        with self.assertRaisesRegex(ValueError, "KEPLER_USE_PUBLISHED_NAJAEDA=ON"):
-            self._validate()
+        for old, new in (
+            ('"scikit-build-core>=0.11.3,<0.12"]', '"scikit-build-core>=0.11.3,<0.12", "najaeda==0.8.5"]'),
+            ("dependencies = []", 'dependencies = ["najaeda>=0.8.5"]'),
+        ):
+            with self.subTest(requirement=new):
+                self.metadata.write_text(METADATA.replace(old, new), encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "must not require one"):
+                    self._validate()
 
     def test_release_rejects_fork_branch_tag_and_wrong_version(self):
-        release.prepare_project(self.project, published_najaeda=True)
         for changes, message in (
             ({"repository": "nanocoh/kepler-formal"}, "only allowed"),
             ({"ref": "refs/heads/fix7"}, "only allowed"),

@@ -48,13 +48,13 @@ if(WIN32)
 endif()
 
 option(BUILD_KEPLER_PYTHON "Build the Kepler Formal Python package" OFF)
-option(KEPLER_USE_PUBLISHED_NAJAEDA "Use the tested NajaEDA 0.8.6 wheel compatibility adapter" OFF)
 set(KEPLER_EXTERNAL_PIC_ARG "")
 if(BUILD_KEPLER_PYTHON)
   set(CMAKE_POSITION_INDEPENDENT_CODE ON)
   set(KEPLER_EXTERNAL_PIC_ARG -fPIC)
-  # A Python build consumes the installed NajaEDA runtime. Standalone builds
-  # retain the vendored Naja build below and never depend on Python packages.
+  # A Python build links the Naja of this repository, built first as a Python
+  # package, and ships it inside its own. Standalone builds retain the
+  # vendored Naja build below and never depend on Python packages.
   find_package(Python3 3.10...<3.99
     COMPONENTS Interpreter Development.Module REQUIRED)
   include(src/python/KeplerSharedNaja.cmake)

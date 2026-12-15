@@ -3,10 +3,8 @@
 The **Python wheels** workflow (`.github/workflows/python-wheels.yml`) can
 publish `kepler-formal` to PyPI through a manual run on `main`. Publishing is
 off by default. Relevant PRs, pushes to `main`, `v*` tags, and manual builds with
-`publish` unchecked use the development NajaEDA provider and only produce
-tested wheel artifacts.
-A manual `publish` request adds published-provider tests in parallel with the
-development jobs. Only the published-provider jobs gate publication.
+`publish` unchecked only produce tested wheel artifacts.
+A manual `publish` request uploads those same wheels once all of them pass.
 
 This is separate from [binary releases](releasing.md). Do not create a tag or
 run `tools/release.sh` for a Python-only release: `v*` tags also trigger the
@@ -14,10 +12,10 @@ standalone binary release workflow. The manual Python workflow creates no
 tags or GitHub Releases and does not publish the MCP add-on.
 
 The Python package verifies live NajaEDA netlists with `verify_designs()`
-and checks their properties with `check_properties()`. Property checking is
-built in only when the NajaEDA the package is built against exports its
-SystemVerilog parser; see
-[Where property checking is available](python-api.md#where-property-checking-is-available).
+and checks their properties with `check_properties()`, on every platform.
+The wheel carries its own NajaEDA, as `kepler_formal.najaeda`, and requires no
+installed `najaeda` package; see
+[NajaEDA inside the package](python-api.md#najaeda-inside-the-package).
 NajaEDA owns file loading and the caller owns the netlists' lifetime; Kepler
 does not delete them after verification. The Python `verify()`, `run_cli()`,
 and `python -m kepler_formal` entrypoints are removed. Use NajaEDA to load
@@ -48,9 +46,8 @@ declaring an environment in the workflow does not configure its protections.
 
 No stored PyPI API token is needed. Only the separate publishing job receives
 `id-token: write`; build jobs do not. The publisher downloads the current
-run's four published-provider wheel artifacts and uploads them without
-checking out or building source in the privileged job. Development-provider
-artifacts are never uploaded to PyPI.
+run's four wheel artifacts and uploads them without
+checking out or building source in the privileged job.
 
 See the official [PyPI setup instructions](https://docs.pypi.org/trusted-publishers/adding-a-publisher/),
 [Trusted Publishing instructions](https://docs.pypi.org/trusted-publishers/using-a-publisher/),
@@ -60,51 +57,39 @@ and [GitHub environment protection documentation](https://docs.github.com/en/act
 
 After the workflow is present on the repository's default branch, open
 **Actions → Python wheels → Run workflow**. Leave `publish` unchecked and
-`version` empty. These jobs use locally built NajaEDA `0.8.5` from the
-pinned submodule, whose wheel ships its headers. The workflow builds, repairs,
+give no `version`. The workflow builds, repairs,
 and tests wheels, then stores them as Actions artifacts. Use this to check a
 branch before merging.
 
-| Run | Build and test providers |
-| --- | --- |
-| Relevant pull request, push to `main`, `v*` tag, or manual run without `publish` | Development provider only. |
-| Manual run with `publish` | Development provider and published NajaEDA `0.8.6`, in parallel. |
-
-There is no separate provider checkbox. The published-provider jobs run only
-as a prerequisite to a requested publication. The [local source
+Every run builds the same wheels; `publish` only adds the validation of the
+release request and the upload. The [local source
 regression](python-regression.md) remains separate and continues building both
 packages from the pinned source without wheels or publishing.
 
-Both wheel paths use the reusable `python-wheel-build.yml` workflow to share
-their build and test steps. The publishing job remains in `python-wheels.yml`
+The build and test steps are in the reusable `python-wheel-build.yml` workflow.
+The publishing job remains in `python-wheels.yml`
 with the same `pypi` environment and Trusted Publisher configuration.
 
-## Published-provider integration
+## NajaEDA inside the wheel
 
-The published-provider jobs set `KEPLER_USE_PUBLISHED_NAJAEDA=1`
-for the wheel helpers, including Linux containers. Before building,
-`ci/prepare_python_release.py` updates only those jobs' checkouts: both NajaEDA
-requirements become `najaeda==0.8.6`, and the CMake option
-`KEPLER_USE_PUBLISHED_NAJAEDA` is enabled. These edits are not committed:
-repository defaults and development jobs stay on the development provider
-with the option off. Build and runtime pins must match, so installations of
-a published-provider Kepler wheel select the same NajaEDA release.
+Each job first builds the NajaEDA of the pinned `thirdparty/naja` submodule as
+a wheel and installs it in the build interpreter only. Kepler's extension is
+linked against that package's libraries, and the package's Python files and
+extension module are copied into `kepler_formal.najaeda`. The repair step then
+copies the Naja libraries, and the libraries they need, into the Kepler wheel.
+The result requires no `najaeda` package, and the tests run with none
+installed.
 
-This path takes the published NajaEDA `0.8.6` headers from the release's
-verified source archive and is deliberately pinned to that version.
-Both providers are linked the same way, through released native symbols
-including the private DNL cache integration. This is not a general ABI
-guarantee for arbitrary NajaEDA versions; any provider upgrade requires a new
-compatibility review and the complete wheel tests. It does not change NajaEDA
-or bundle a second Naja runtime.
+On Windows the NajaEDA build is also made to export its SystemVerilog parser,
+which property checking reads; on Linux and macOS NajaEDA's own build does so.
+
+A Naja update is a move of the submodule: there is no NajaEDA version to pin
+in the package metadata.
 
 ## Publish a release
 
-`publish` is the only upload switch. Its additional jobs download and link
-against NajaEDA's actual distributed wheels instead of rebuilding a
-same-version provider locally. Publication waits only for the
-published-provider matrix and uploads only its wheels. Development-provider
-jobs continue as regression checks; their status does not block publication.
+`publish` is the only upload switch. Publication waits for the complete wheel
+matrix and uploads its wheels.
 
 1. Merge the intended code and workflow changes into `main` and confirm its
    checks pass. Choose an unused PyPI release version. The Python package
@@ -114,12 +99,10 @@ jobs continue as regression checks; their status does not block publication.
    publishing workflow does not bump or override any version declarations.
 2. Open **Actions → Python wheels → Run workflow**, select `main`, check
    `publish`, and enter that exact version in `version`.
-3. Four development jobs and four published-provider jobs build, repair, and
-   test wheels in parallel. Published-provider jobs validate the version and
-   print the selected commit SHA in their summaries. A mismatched or missing
-   version, another branch, or another repository fails validation.
-   Publication waits for the four published-provider jobs to succeed,
-   independently of the development-provider results.
+3. Four jobs build, repair, and test wheels in parallel. They validate the
+   version and print the selected commit SHA in their summaries. A mismatched
+   or missing version, another branch, or another repository fails validation.
+   Publication waits for the four jobs to succeed.
 4. Review the commit, version, test results, and artifacts. Approve the waiting
    `pypi` environment deployment to allow the publishing job to run.
 5. Confirm the release on [PyPI](https://pypi.org/project/kepler-formal/) and
@@ -132,9 +115,8 @@ jobs continue as regression checks; their status does not block publication.
 
 ## Wheel coverage
 
-Each provider matrix matches the vendored NajaEDA workflow: **26 wheels**.
-A publish run tests both matrices and uploads only the 26 published-provider
-wheels.
+The matrix matches the vendored NajaEDA workflow: **26 wheels**.
+A publish run uploads the 26 wheels it tested.
 
 | Platform | Architecture | CPython versions | Wheels |
 | --- | --- | --- | --- |
@@ -149,9 +131,9 @@ verification; they do not promise concurrent, GIL-free engine calls.
 
 `ci/check_wheel_matrix.py` compares cibuildwheel's actual selected build IDs
 against NajaEDA's checked-in matrix and checks that publishing includes every
-published-provider platform artifact. A Naja update that changes its matrix
+platform artifact. A Naja update that changes its matrix
 requires an explicit corresponding update here. Every wheel runs the package tests and native
-dependency/shared-runtime checks after repair. Windows reuses Naja's pregenerated
+dependency/own-runtime checks after repair. Windows reuses Naja's pregenerated
 parser and vcpkg dependency approach, with KF-owned solver compatibility code.
 The wheel smoke test loads designs through NajaEDA, verifies equivalent and
 different pairs with all three solvers, and checks that the caller's designs
@@ -164,9 +146,8 @@ are not added here.
 
 ## Failure handling
 
-Failed published-provider builds or missing published-provider platform
-artifacts prevent publication. Development-provider failures remain visible
-as regression failures and do not block the publishing job. PyPI upload keeps
+Failed builds or tests, or missing platform
+artifacts, prevent publication. PyPI upload keeps
 metadata verification and attestations enabled, and does not silently
 skip existing files. If an upload fails partway through, inspect the files
 already present on PyPI before deciding how to recover; do not assume a rerun

@@ -213,24 +213,25 @@ class WheelCheckerTest(unittest.TestCase):
                     gil_disabled=gil_disabled,
                 )
 
-    def test_shared_layout_requires_provider_and_rejects_duplicate_runtime(self):
-        for suffix in (".so", ".dylib", ".dll"):
-            with self.subTest(suffix=suffix):
+    def test_wheel_carries_one_naja_runtime_for_both_native_modules(self):
+        for name in ("libnaja_nl.so", "libnaja_nl-1a2b3c4d.so.1", "libnaja_nl.dylib",
+                     "naja_nl-1a2b3c4d.dll"):
+            with self.subTest(name=name):
                 extension = Path("/installed/kepler_formal/_native.so")
-                provider = Path("/installed/najaeda") / ("libnaja_nl" + suffix)
-                links = {extension: (provider.name,)}
-                wheel_check._check_shared_native_layout(
-                    (extension,), links, (provider,))
-                with self.assertRaisesRegex(RuntimeError, "second Naja runtime"):
-                    wheel_check._check_shared_native_layout(
-                        (extension, extension.parent / provider.name),
-                        links, (provider,))
-                with self.assertRaisesRegex(RuntimeError, "not owned"):
-                    wheel_check._check_shared_native_layout(
-                        (extension,), links, ())
+                module = Path("/installed/kepler_formal/najaeda/naja.cpython-312.so")
+                library = Path("/installed/kepler_formal.libs") / name
+                links = {extension: (name,), module: (name,)}
+                wheel_check._check_own_naja_runtime((extension, module, library), links)
+                with self.assertRaisesRegex(RuntimeError, "NajaEDA extension module"):
+                    wheel_check._check_own_naja_runtime((extension, library), links)
+                with self.assertRaisesRegex(RuntimeError, "twice"):
+                    wheel_check._check_own_naja_runtime(
+                        (extension, module, library, Path("/installed/other") / name), links)
+                with self.assertRaisesRegex(RuntimeError, "not carried"):
+                    wheel_check._check_own_naja_runtime((extension, module), links)
                 with self.assertRaisesRegex(RuntimeError, "does not link"):
-                    wheel_check._check_shared_native_layout(
-                        (extension,), {extension: ()}, (provider,))
+                    wheel_check._check_own_naja_runtime(
+                        (extension, module, library), {extension: (), module: ()})
 
 
 if __name__ == "__main__":

@@ -2,19 +2,12 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # A Python build links the NajaEDA runtime installed in the build interpreter
-# instead of compiling the vendored Naja. The default provider is a wheel built
-# from thirdparty/naja, which ships its headers. KEPLER_USE_PUBLISHED_NAJAEDA
-# selects the unmodified 0.8.6 release; its headers come from the verified
-# source archive. Every runtime target below points to the installed package's
-# own libraries; this build never modifies the provider.
-set(KEPLER_NAJAEDA_SOURCE_ARCHIVE "" CACHE FILEPATH "Optional cached NajaEDA 0.8.6 source archive")
+# instead of compiling the vendored Naja a second time. That provider is the
+# package built from thirdparty/naja, which ships its headers. Every runtime
+# target below points to the installed package's own libraries; this build
+# never modifies the provider. A wheel repair copies those libraries into the
+# Kepler Formal wheel, which then needs no installed NajaEDA.
 set(naja_provider_args --cmake --output-dir "${CMAKE_BINARY_DIR}/naja-provider")
-if(KEPLER_USE_PUBLISHED_NAJAEDA)
-  list(APPEND naja_provider_args --published)
-  if(KEPLER_NAJAEDA_SOURCE_ARCHIVE)
-    list(APPEND naja_provider_args --source-archive "${KEPLER_NAJAEDA_SOURCE_ARCHIVE}")
-  endif()
-endif()
 # Ask the interpreter itself: a CMake override alone must not select a
 # different runtime than Python will import.
 execute_process(
@@ -100,18 +93,18 @@ foreach(component IN ITEMS naja_core naja_nl_dump naja_snl_liberty naja_snl_syst
   endif()
 endforeach()
 
-# Captured assertions are read through the parser inside the provider. Only a
-# provider that exports that parser and ships its headers allows it; with any
-# other one the extension is built without property checking.
-set(KEPLER_PROPERTY_CHECKING OFF)
-if(DEFINED NajaEDA_PARSER_INCLUDE_DIR)
-  set(KEPLER_PROPERTY_CHECKING ON)
-  target_include_directories(naja_snl_systemverilog SYSTEM INTERFACE
-    "${NajaEDA_PARSER_INCLUDE_DIR}")
-  target_compile_definitions(naja_snl_systemverilog INTERFACE
-    ${NajaEDA_PARSER_DEFINITIONS})
+# Captured assertions are read through the parser inside the provider, which
+# has to export that parser and ship its headers. The provider's own build does
+# so on Linux and macOS; on Windows it is built with KeplerNajaParserExport.cmake.
+if(NOT DEFINED NajaEDA_PARSER_INCLUDE_DIR)
+  message(FATAL_ERROR
+    "The NajaEDA provider in ${Python3_EXECUTABLE} does not export its "
+    "SystemVerilog parser (see docs/python-api.md).")
 endif()
-message(STATUS "Property checking in the Python package: ${KEPLER_PROPERTY_CHECKING}")
+target_include_directories(naja_snl_systemverilog SYSTEM INTERFACE
+  "${NajaEDA_PARSER_INCLUDE_DIR}")
+target_compile_definitions(naja_snl_systemverilog INTERFACE
+  ${NajaEDA_PARSER_DEFINITIONS})
 
 # Repair-renamed Mach-O install IDs need an explicit post-link relocation in
 # build trees. Call this from the directory that owns the consumer target.

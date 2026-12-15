@@ -41,10 +41,7 @@ target_link_libraries(kepler_sec
       cadical
 )
 
-if(NOT BUILD_KEPLER_PYTHON OR KEPLER_PROPERTY_CHECKING)
-  # Reads the assertions the SystemVerilog frontend captured. It needs the
-  # frontend and its parser, which the core proof library must not depend on.
-  # The Python package has them only from a provider that exports its parser.
-  add_library(kepler_sva STATIC property/SvaPropertyTranslator.cpp)
-  target_link_libraries(kepler_sva PUBLIC kepler_sec naja_snl_systemverilog)
-endif()
+# Reads the assertions the SystemVerilog frontend captured. It needs the
+# frontend and its parser, which the core proof library must not depend on.
+add_library(kepler_sva STATIC property/SvaPropertyTranslator.cpp)
+target_link_libraries(kepler_sva PUBLIC kepler_sec naja_snl_systemverilog)

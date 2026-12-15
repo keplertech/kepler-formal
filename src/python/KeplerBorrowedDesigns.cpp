@@ -26,10 +26,8 @@
 #include "SNLInstance.h"
 #include "Tree2BoolExpr.h"
 #include "DnlLifetime.h"
-#ifdef KEPLER_PROPERTY_CHECKING
 #include "NLDB0.h"
 #include "property/SvaPropertyTranslator.h"
-#endif
 
 #include <spdlog/sinks/basic_file_sink.h>
 #include <spdlog/sinks/stdout_color_sinks.h>
@@ -196,7 +194,6 @@ void validateResetSpec(const SEC::SecResetSpec& reset) {
   }
 }
 
-#ifdef KEPLER_PROPERTY_CHECKING
 // The property engine names an assertion without a label after its kind and
 // line, in the netlist. The caller's design gets those instances back unnamed.
 class BorrowedPropertyNames {
@@ -232,7 +229,6 @@ class BorrowedPropertyNames {
  private:
   std::vector<naja::NL::SNLInstance*> unnamed_;
 };
-#endif
 
 // Mirror the CLI's checks for the SEC-only controls so an inconsistent spec
 // is reported instead of silently disabling the feature.
@@ -547,11 +543,7 @@ int verifyBorrowedDesigns(naja::NL::SNLDesign* design0,
 }
 
 bool propertyCheckingAvailable() {
-#ifdef KEPLER_PROPERTY_CHECKING
   return true;
-#else
-  return false;
-#endif
 }
 
 int checkBorrowedProperties(naja::NL::SNLDesign* design,
@@ -570,11 +562,6 @@ int checkBorrowedProperties(naja::NL::SNLDesign* design,
   std::lock_guard<std::mutex> lock(runMutex);
 
   try {
-#ifndef KEPLER_PROPERTY_CHECKING
-    throw std::runtime_error(
-        "Property checking is not available in this build: the NajaEDA "
-        "runtime does not export its SystemVerilog parser");
-#else
     validateResetSpec(options.reset);
     auto* universe = naja::NL::NLUniverse::get();
     if (!universe || !design) {
@@ -635,7 +622,6 @@ int checkBorrowedProperties(naja::NL::SNLDesign* design,
     if (!reportPropertyRun(properties, report, result, error)) {
       throw std::runtime_error(error);
     }
-#endif
   } catch (const std::exception& error) {
     result.status = RunStatus::Error;
     result.exitCode = 1;
