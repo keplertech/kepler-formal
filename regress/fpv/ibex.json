@@ -43,6 +43,7 @@
     "ibex_branch_predict",
     "ibex_compressed_decoder",
     "ibex_controller",
+    "ibex_core",
     "ibex_cs_registers",
     "ibex_csr",
     "ibex_ex_block",
