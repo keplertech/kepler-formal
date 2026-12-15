@@ -31,8 +31,10 @@ struct WaveformSignal {
   bool clock = false;
   // What a replay on the source design does with the signal: it drives an
   // input of the top design in every step, it gives a register its first
-  // value, and it compares an output with the trace in the last step.
-  enum class Role { Shown, Input, Register, Output };
+  // value, and it compares an output with the trace in the last step. A free
+  // signal is one inside the design that nothing drives: the replay sets it
+  // in every step, by its path.
+  enum class Role { Shown, Input, Register, Output, Free };
   Role role = Role::Shown;
   // Range the source declares for the vector of the bit: {7, 0} for
   // "[7:0]".

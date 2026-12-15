@@ -67,6 +67,9 @@ struct PropertyCheckResult {
   // Non-empty when the design itself could not be modelled; no property was
   // checked in that case.
   std::string error;
+  // The signals that nothing drives and that a property reads: each one was
+  // made an input of the top, named with its path.
+  std::vector<std::string> freeSignals;
 
   size_t count(PropertyStatus status) const;
 };

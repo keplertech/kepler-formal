@@ -647,6 +647,22 @@ BoolExpr* buildWordTruthTableExpr(
     case SNLTruthTable::GenericType::MULTIPLY:
       outputs = multiplyBits(first, second);
       break;
+    case SNLTruthTable::GenericType::EQUAL:
+    case SNLTruthTable::GenericType::LESS_THAN: {
+      // One output bit. From the least significant bit up, the highest bit
+      // where the operands differ decides; a signed comparison reads the
+      // sign bit the other way round.
+      BoolExpr* equal = BoolExpr::createTrue();
+      BoolExpr* less = BoolExpr::createFalse();
+      for (uint32_t bit = 0; bit < word.width; ++bit) {
+        BoolExpr* differ = BoolExpr::Xor(first[bit], second[bit]);
+        const bool sign = word.isSigned && bit + 1 == word.width;
+        equal = BoolExpr::And(equal, BoolExpr::Not(differ));
+        less = makeIte(differ, sign ? first[bit] : second[bit], less);
+      }
+      outputs = {type == SNLTruthTable::GenericType::EQUAL ? equal : less};
+      break;
+    }
     default:
       outputs = shiftBits(first, second, word.right, word.arithmetic);
       break;
@@ -868,6 +884,8 @@ BoolExpr* buildGenericTruthTableExpr(
     case SNLTruthTable::GenericType::ADD_SUB:
     case SNLTruthTable::GenericType::MULTIPLY:
     case SNLTruthTable::GenericType::SHIFT:
+    case SNLTruthTable::GenericType::EQUAL:
+    case SNLTruthTable::GenericType::LESS_THAN:
       return buildWordTruthTableExpr(tbl, k, node, isoID);
     case SNLTruthTable::GenericType::NONE:
       // LCOV_EXCL_START

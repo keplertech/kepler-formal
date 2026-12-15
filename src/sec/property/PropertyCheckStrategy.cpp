@@ -15,7 +15,10 @@
 #include <utility>
 
 #include "BoolExpr.h"
+#include "DnlLifetime.h"
 #include "NLDB0.h"
+#include "SNLAttributes.h"
+#include "SNLBusNet.h"
 #include "SNLBusNetBit.h"
 #include "SNLBusTerm.h"
 #include "SNLBusTermBit.h"
@@ -23,6 +26,8 @@
 #include "SNLInstTerm.h"
 #include "SNLInstance.h"
 #include "SNLRTLInfos.h"
+#include "SNLScalarNet.h"
+#include "SNLScalarTerm.h"
 #include "clocks/SecClockModel.h"
 #include "model/SequentialDesignModel.h"
 #include "property/BoolExprOps.h"
@@ -102,6 +107,147 @@ bool containsProperties(const SNLDesign* design,
   }
   memo[design] = result;
   return result;
+}
+
+bool isDriver(const naja::NL::SNLNetComponent* component) {
+  const auto direction = component->getDirection();
+  if (dynamic_cast<const SNLInstTerm*>(component) != nullptr) {
+    return direction != SNLTerm::Direction::Input;
+  }
+  return direction != SNLTerm::Direction::Output;
+}
+
+// Marks the input port that drives a free signal, so that a later check of
+// the same design, from any top, knows it again.
+const char* const kFreeSignalMark = "kepler_formal_free_signal";
+
+// Gives the bits `bits` of `net`, a signal of `design`, an input port as their
+// driver and brings that port up through every instance of the design, to
+// the top of each hierarchy that holds it: whichever module a check starts
+// from has one input for each place where the design stands below it.
+void driveFromAbove(SNLDesign* design,
+                    const naja::NL::SNLNet* net,
+                    const std::vector<SNLBitNet*>& bits,
+                    const std::string& name) {
+  using naja::NL::SNLBusNet;
+  using naja::NL::SNLScalarNet;
+  using naja::NL::SNLScalarTerm;
+  std::string termName = name;
+  while (design->getTerm(NLName(termName)) != nullptr) {
+    termName += "_";
+  }
+  const auto* bus = dynamic_cast<const SNLBusNet*>(net);
+  SNLBusTerm* busTerm =
+      bus != nullptr ? SNLBusTerm::create(design, SNLTerm::Direction::Input,
+                                          bus->getMSB(), bus->getLSB(),
+                                          NLName(termName))
+                     : nullptr;
+  SNLScalarTerm* scalarTerm =
+      bus != nullptr ? nullptr
+                     : SNLScalarTerm::create(design, SNLTerm::Direction::Input,
+                                             NLName(termName));
+  naja::NL::SNLAttributes::addAttribute(
+      busTerm != nullptr ? static_cast<SNLTerm*>(busTerm) : scalarTerm,
+      naja::NL::SNLAttribute(NLName(kFreeSignalMark)));
+  const auto termOf = [&](const SNLBitNet* bit) -> naja::NL::SNLBitTerm* {
+    if (busTerm == nullptr) {
+      return scalarTerm;
+    }
+    return busTerm->getBit(static_cast<const SNLBusNetBit*>(bit)->getBit());
+  };
+  for (auto* bit : bits) {
+    termOf(bit)->setNet(bit);
+  }
+  for (auto* instance : design->getSlaveInstances()) {
+    auto* parent = instance->getDesign();
+    std::string above =
+        (instance->isUnnamed() ? "#" + std::to_string(instance->getID())
+                               : instance->getName().getString()) +
+        "." + name;
+    while (parent->getNet(NLName(above)) != nullptr) {
+      above += "_";
+    }
+    SNLBusNet* busWire =
+        bus != nullptr ? SNLBusNet::create(parent, bus->getMSB(),
+                                           bus->getLSB(), NLName(above))
+                       : nullptr;
+    SNLScalarNet* scalarWire =
+        bus != nullptr ? nullptr : SNLScalarNet::create(parent, NLName(above));
+    std::vector<SNLBitNet*> wires;
+    for (auto* bit : bits) {
+      SNLBitNet* wire = scalarWire;
+      if (busWire != nullptr) {
+        wire = busWire->getBit(static_cast<const SNLBusNetBit*>(bit)->getBit());
+      }
+      instance->getInstTerm(termOf(bit))->setNet(wire);
+      wires.push_back(wire);
+    }
+    driveFromAbove(parent,
+                   busWire != nullptr
+                       ? static_cast<const naja::NL::SNLNet*>(busWire)
+                       : scalarWire,
+                   wires, above);
+  }
+}
+
+// A signal that nothing drives and that a property reads is a free value, as
+// in a checker that declares a variable only to constrain it with
+// assumptions. Each one becomes an input of the top, named with its path.
+// Returns the names of these inputs, those of an earlier check included.
+std::vector<std::string> freeUndrivenSignals(
+    SNLDesign* top, const std::vector<PropertySite>& sites) {
+  struct Signal {
+    SNLDesign* design = nullptr;
+    const naja::NL::SNLNet* net = nullptr;
+    std::vector<SNLBitNet*> bits;
+  };
+  std::vector<Signal> signals;
+  std::unordered_map<const naja::NL::SNLNet*, size_t> signalOf;
+  std::unordered_set<const SNLBitNet*> seen;
+  for (const auto& site : sites) {
+    for (auto* pin : site.instance->getInstTerms()) {
+      auto* bit = pin->getNet();
+      if (pin->getDirection() != SNLTerm::Direction::Input || bit == nullptr ||
+          bit->isConstant() || !seen.insert(bit).second) {
+        continue;
+      }
+      bool driven = false;
+      for (const auto* component : bit->getComponents()) {
+        driven = driven || isDriver(component);
+      }
+      if (driven) {
+        continue;
+      }
+      const naja::NL::SNLNet* net = bit;
+      if (const auto* busBit = dynamic_cast<const SNLBusNetBit*>(bit)) {
+        net = busBit->getBus();
+      }
+      const auto [found, added] = signalOf.emplace(net, signals.size());
+      if (added) {
+        signals.push_back({site.instance->getDesign(), net, {}});
+      }
+      signals[found->second].bits.push_back(bit);
+    }
+  }
+  for (const auto& signal : signals) {
+    driveFromAbove(signal.design, signal.net, signal.bits,
+                   signal.net->isUnnamed()
+                       ? "#" + std::to_string(signal.net->getID())
+                       : signal.net->getName().getString());
+  }
+  if (!signals.empty()) {
+    // The netlist changed under any view of it built earlier.
+    destroyDnl();
+  }
+  std::vector<std::string> topInputs;
+  for (auto* term : top->getTerms()) {
+    for (const auto& attribute : naja::NL::SNLAttributes::getAttributes(term)) {
+      if (attribute.getName().getString() == kFreeSignalMark) {
+        topInputs.push_back(term->getName().getString());
+      }
+    }
+  }
+  return topInputs;
 }
 
 PropertyKind toPropertyKind(NLDB0::FormalProperty::Kind kind) {
@@ -492,6 +638,7 @@ PropertyCheckResult PropertyCheckStrategy::run(size_t maxK) const {
   if (sites.empty()) {
     return result;
   }
+  result.freeSignals = freeUndrivenSignals(top_, sites);
 
   // Every captured property is a leaf whose input pins the extraction
   // publishes as observed signals, like a user-selected boundary instance.
@@ -1006,7 +1153,12 @@ PropertyCheckResult PropertyCheckStrategy::run(size_t maxK) const {
       }
       WaveformSignal signal =
           portSignal(top_, name->second, shown(var->second));
-      signal.role = WaveformSignal::Role::Input;
+      const std::string port = name->second.substr(0, name->second.rfind('['));
+      signal.role = std::find(result.freeSignals.begin(),
+                              result.freeSignals.end(),
+                              port) != result.freeSignals.end()
+                        ? WaveformSignal::Role::Free
+                        : WaveformSignal::Role::Input;
       signal.clock = std::find(hiddenInputNames.begin(), hiddenInputNames.end(),
                                name->second) != hiddenInputNames.end();
       designSignals.push_back(std::move(signal));

@@ -127,6 +127,9 @@ earlier steps. Values are two-valued: no bit is `x` or `z`.
 | A cast to a size, to a sign or to a packed type: `4'(x)`, `signed'(x)`, `unsigned'(x)`, `int'(x)` | The value of `x`, cut or extended to the new width and read with the new sign. An extension copies the sign bit when `x` is signed, and adds zeros when it is not. | A choice of bits: no logic. |
 | A `min:typ:max` expression, `(a:b:c)` | The middle value, `b`. | The logic of `b`. |
 | A select with a variable index | The element that the index names. Every value that the index can take must name an element. | A multiplexer over the elements. |
+| A signal named with its path: in a generate block, in an instance below | The value of that signal. | The signal itself: no logic. |
+| An element of an unpacked array, a member of an unpacked structure | The chosen element or member. An index can be a signal. | A choice of bits, or a multiplexer over the elements. |
+| A call of a function | The value that the function returns for these arguments. | The logic of its statements, run in order on the arguments: one multiplexer per bit where a branch depends on a signal. No register. |
 | A part select with a variable base, `x[i +: W]` or `x[i -: W]` | As many bits as the width says, from the position that the base gives, upward or downward. Each position that the base can take must keep the select inside the vector. | A multiplexer over the positions that the base can take. The positions are bounded from the bits of the base that are constant. |
 | `$past(x)`, `$past(x, n)` | The value that `x` had one step earlier, or `n` steps earlier. | `n` history registers per bit of `x`. |
 | `$past(x, n, e)` | The value that `x` had in the `n`-th earlier step where `e` was 1. | The same history registers: each one keeps its value in a step where `e` is 0. |
@@ -141,6 +144,15 @@ A history register is not a monitor register. It runs in every step, also
 during reset and while the property is disabled, and it starts from an
 arbitrary value. Inside one property, a bit that is read twice has one history
 register.
+
+A function can hold variables, assignments to a variable or to a part of it
+at a fixed place, `if`, `case`, `return`, calls of other functions, and `for`
+loops whose number of turns does not depend on a signal. A print or a stop of
+the simulation inside it is ignored. The call is not supported when the
+function has an output argument, a static variable with a start value, a
+`while` loop, a `casez`, `casex` or `case inside`, a variable that is read
+before it is set, a path that ends without a value, or a read of an unpacked
+value of the module.
 
 The examples use `|->` and `|=>`, from classes 2 and 3, to choose the step
 where the Boolean is read.

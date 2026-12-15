@@ -106,14 +106,18 @@ length, 1024 registers for a sequence on the right without an upper bound,
 and 4096 bits for a value. The exact limits are in
 [Property Forms](property-forms.md#limits).
 
-The frontend stops the whole run, with the source position, on a form it
-cannot keep: a concurrent assertion inside procedural code, `restrict
-property`, `cover sequence`, a call of a user function, and a reference to
-anything but a packed signal of the same module (a hierarchical reference, an
-unpacked array). For an immediate assertion it never stops the run: it warns
-about what it cannot keep, and the assertion is then `unsupported`. An
-immediate assertion of an `initial` or `final` block, of a function or of a
-task is left out.
+The frontend stops the whole run, with the source position, on an assertion
+it cannot keep at all: a concurrent assertion inside procedural code,
+`restrict property` and `cover sequence`. When it keeps the assertion but not
+one of its operands, it warns and goes on, and that assertion is then
+`unsupported`: a whole unpacked array or structure, or a signal named by a
+path that does not lead into the module or below it. An immediate assertion
+never stops the run. An immediate assertion of an `initial` or `final` block,
+of a function or of a task is left out.
+
+A property reads a signal of an instance below through one added output per
+level of the hierarchy, so the modules in between get one more port for it.
+A [free signal](#model) gets one added input per level in the same way.
 
 ## Model
 
@@ -135,6 +139,10 @@ task is left out.
 - **Initial state.** A register with an initial value starts there. Every other
   register starts from an arbitrary value, before the reset window. Without a
   reset, properties are therefore checked from every possible state.
+- **Free signals.** A signal that nothing drives and that a property reads
+  is a free input: it can take any value in every step, apart from what the
+  assumptions say about it, and each instance of its module has its own. The
+  run lists these signals, and a counterexample shows their values.
 - **Nothing is assumed about any step.** In particular, the first step after
   reset is checked like every other one.
 - **Values are two-valued.** An unknown value is an arbitrary 0 or 1,

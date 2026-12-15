@@ -14,9 +14,7 @@ written in it:
   the design can therefore fail. The recorded verdicts describe the checker,
   not the design.
 - The reset is held for two steps, as in the property-checking examples.
-- The targets are a selection of the modules that the frontend can read. It
-  cannot read yet a module whose assertions call a function or read an
-  unpacked array.
+- The targets are a selection of the modules that the frontend can read.
 
 ## Run it
 

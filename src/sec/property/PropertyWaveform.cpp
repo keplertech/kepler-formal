@@ -377,6 +377,7 @@ std::string writeTestbench(const std::vector<std::string>& comment,
     Scope inputs;
     Scope registers;
     Scope outputs;
+    Scope free;
     std::string connections;
   };
   std::vector<Side> sides(designs.size());
@@ -397,6 +398,8 @@ std::string writeTestbench(const std::vector<std::string>& comment,
         addSignal(sides[d].registers, signal.name, false, i);
       } else if (signal.role == WaveformSignal::Role::Output) {
         addSignal(sides[d].outputs, signal.name, false, i);
+      } else if (signal.role == WaveformSignal::Role::Free) {
+        addSignal(sides[d].free, signal.name, false, i);
       }
     }
   }
@@ -482,12 +485,15 @@ std::string writeTestbench(const std::vector<std::string>& comment,
   }
   std::vector<Piece> state;
   std::vector<Piece> outputs;
+  std::vector<Piece> free;
   size_t unnamed = 0;
   for (size_t d = 0; d < designs.size(); ++d) {
     size_t ignored = 0;
     listRegisters(sides[d].registers, designs[d].instance, {}, signals, state,
                   unnamed);
     listRegisters(sides[d].outputs, designs[d].instance, {}, signals, outputs,
+                  ignored);
+    listRegisters(sides[d].free, designs[d].instance, {}, signals, free,
                   ignored);
     out << "  " << designs[d].top << " " << designs[d].instance << "("
         << sides[d].connections << ");\n";
@@ -518,6 +524,13 @@ std::string writeTestbench(const std::vector<std::string>& comment,
       if (const auto value = port.value(samples, step);
           step == 0 || value != port.value(samples, step - 1)) {
         out << "    " << port.target << " = " << value << ";\n";
+      }
+    }
+    // A signal that nothing drives in the design is held by its path.
+    for (const auto& piece : free) {
+      if (const auto value = piece.value(samples, step);
+          step == 0 || value != piece.value(samples, step - 1)) {
+        out << "    force " << piece.target << " = " << value << ";\n";
       }
     }
     if (step == 0) {

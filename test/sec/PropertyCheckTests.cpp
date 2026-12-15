@@ -891,8 +891,10 @@ module top(input logic clk, input logic en,
   x_pow3:       assert property ((w ** 3) == (w * w * w) && (a ** 0) == 4'd1); // true
   x_pow_signed: assert property ((s ** 2) >= 0);                            // true: computed at 32 bits
   x_pow_bad:    assert property ((a ** 2) >= a);                            // false: 4 squared wraps to 0
+  // The selector of a case is made at the width of its widest item.
+  x_case_op:    assert property (case (a + b) 8'd0: 1'b1; default: 1'b1; endcase); // true
+  x_case_op_bad: assert property (case (a + b) 8'd16: 1'b0; default: 1'b1; endcase); // false: 8 + 8 is 16 at 8 bits
   // Not translated.
-  x_case_op:    assert property (case (a + b) 8'd0: 1'b1; default: 1'b1; endcase); // unsupported: a sum cut at 4 bits
   x_div_var:    assert property ((a / b) <= a);                             // unsupported: b may be 0
   x_mul_wide:   assert property (({w, w, w, w, w, w, w, w, w} * 72'd3) != 72'd1); // unsupported: 72 bits
   x_pow_var:    assert property ((4'd2 ** sh) != 4'd3);                     // unsupported: the exponent varies
@@ -1705,7 +1707,7 @@ module top(input logic clk, input logic rst, input logic [3:0] a, input logic en
     if (i++ == 4'd3) begin
       x_side: assert (a == 4'd3);
     end
-    x_call: assert (odd(a) == ^a);
+    i_call: assert (odd(a) == ^a);                    // a function is run on its arguments
   end
   always_ff @(posedge clk) begin
     if (a inside {4'd1, 4'd2}) x_inside: assert (a < 4'd3);   // true
@@ -1731,15 +1733,15 @@ module top(input logic clk, input logic rst, input logic [3:0] a, input logic en
   always #5 begin
     x_delay: assert (a == a);
   end
-  // What is not a packed signal of the module: the frontend leaves it out
-  // of what it keeps for the assertion, and goes on.
+  // A signal of an instance below and an element of an unpacked array are
+  // read like a signal of the module.
   leaf child(.clk(clk), .d(a[0]), .held(below));
   logic [3:0] store [1:0];
   always_ff @(posedge clk) store[en] <= a;
   always_comb begin
-    x_below: assert (child.held == below);
-    if (child.held) x_below_if: assert (below);
-    x_store: assert (store[en] == store[en]);
+    i_below: assert (child.held == below);
+    if (child.held) i_below_if: assert (below);
+    i_store: assert (store[en] == store[en]);
   end
 endmodule
 )sv";
@@ -3297,6 +3299,352 @@ TEST_F(PropertyExpressionTests, EventuallyAlwaysIsAnObligationThatMayStay) {
   EXPECT_EQ(BoolExpr::Var(kLeafVarBase), compiled.obligations[0].stay);
 }
 
+const char* kPaths = R"sv(
+// Signals read by their path: in a generate block, one and two instances
+// down; elements of unpacked arrays and members of unpacked structures.
+module leaf(input logic clk, input logic rst, input logic d, output logic q);
+  logic inner;
+  always_ff @(posedge clk) inner <= rst ? 1'b0 : d;
+  assign q = inner;
+endmodule
+module branch(input logic clk, input logic rst, input logic d, output logic q);
+  leaf leaf_i(.clk, .rst, .d, .q);
+endmodule
+module blocks(input logic clk, input logic d, output logic q);
+  if (1) begin : gen_stage
+    logic hold;
+    always_ff @(posedge clk) hold <= d;
+  end
+  logic hold;
+  assign hold = !gen_stage.hold;
+  assign q = hold;
+endmodule
+module top(input logic clk, input logic rst, input logic d, input logic [3:0] word [4],
+           input logic [1:0] pick, output logic q, output logic r, output logic [3:0] out,
+           output logic s, output logic t);
+  logic hold;
+  assign hold = d;
+  blocks first(.clk, .d, .q(s));
+  blocks second(.clk, .d(!d), .q(t));
+  typedef struct { logic [3:0] head; logic [3:0] tail; } pair_t;
+  pair_t pair;
+  if (1) begin : gen_stage
+    logic hold;
+    always_ff @(posedge clk) hold <= rst ? 1'b0 : d;
+  end
+  leaf leaf_i(.clk, .rst, .d, .q);
+  leaf twin_i(.clk, .rst, .d(!d), .q());
+  branch branch_i(.clk, .rst, .d(!d), .q(r));
+  assign pair.head = word[0];
+  assign pair.tail = word[3];
+  assign out = word[pick];
+  p_block: assert property (@(posedge clk) disable iff (rst) d |=> gen_stage.hold);
+  p_below: assert property (@(posedge clk) disable iff (rst) q == leaf_i.inner);
+  p_twin: assert property (@(posedge clk) disable iff (rst)
+                           1'b1 |=> leaf_i.inner != twin_i.inner);
+  p_deep: assert property (@(posedge clk) disable iff (rst) d |=> !branch_i.leaf_i.inner);
+  // A port of an instance below carries the name of a signal of this module.
+  p_port: assert property (@(posedge clk) leaf_i.d == d && branch_i.leaf_i.q == r);
+  p_port_in: assert property (@(posedge clk) branch_i.d == !d && branch_i.leaf_i.d == !d);
+  // Two instances of one module, each with its generate block.
+  p_first: assert property (@(posedge clk) first.gen_stage.hold == !s && first.hold == s);
+  p_second: assert property (@(posedge clk) second.gen_stage.hold == !t && second.hold == t);
+  p_own: assert property (@(posedge clk) !(hold ^ d));
+  p_differ: assert property (@(posedge clk)
+                             1'b1 |=> first.gen_stage.hold != second.gen_stage.hold);
+  p_element: assert property (@(posedge clk) out == word[pick]);
+  p_fixed: assert property (@(posedge clk) pick == 2'd1 |-> out == word[1]);
+  p_member: assert property (@(posedge clk) pair.head == word[0] && pair.tail == word[3]);
+  p_past: assert property (@(posedge clk) 1'b1 |=> $past(word[pick]) == $past(out));
+  always_ff @(posedge clk) begin
+    i_below: assert (leaf_i.q == q);
+    i_element: assert (word[pick] == out);
+  end
+  bad_block: assert property (@(posedge clk) disable iff (rst) d |-> gen_stage.hold);
+  bad_deep: assert property (@(posedge clk) disable iff (rst) d |=> branch_i.leaf_i.inner);
+  bad_element: assert property (@(posedge clk) out == word[0]);
+  bad_member: assert property (@(posedge clk) pair.head == pair.tail);
+  bad_same_name: assert property (@(posedge clk) 1'b1 |=> first.hold == second.hold);
+  x_whole: assert property (@(posedge clk) word == word);
+endmodule
+)sv";
+
+const char* kFunctions = R"sv(
+// Functions called from properties: one expression, statements, a loop, a
+// case, an early return, a call inside a call, the name as the value.
+package tools;
+  localparam int Width = 4;
+  function automatic logic [2:0] ones(logic [Width-1:0] x);
+    logic [2:0] total = '0;
+    for (int i = 0; i < Width; i++) total += x[i];
+    return total;
+  endfunction
+endpackage
+
+module top(input logic clk, input logic rst, input logic [3:0] a, input logic [3:0] b,
+           input logic [1:0] sel, output logic [3:0] kept, output logic [3:0] mixed,
+           output logic [3:0] chosen, output logic [2:0] lowest, output logic [3:0] both);
+  import tools::*;
+  localparam logic [3:0] Mask = 4'b0110;
+  function automatic logic [3:0] larger(logic [3:0] x, logic [3:0] y);
+    return (x > y) ? x : y;
+  endfunction
+  function automatic logic [3:0] blend(logic [3:0] x, logic [3:0] y);
+    logic [3:0] work;
+    logic low;
+    work = x;
+    if (y == 4'd0) begin
+      work = 4'd9;
+    end
+    else begin
+      low = work[0];
+      work = work >> 1;
+      if (low) work ^= y;
+      work[3] = low;
+    end
+    return work;
+  endfunction
+  function automatic logic [3:0] choose(logic [1:0] which, logic [3:0] x, logic [3:0] y);
+    case (which)
+      2'd0: return x;
+      2'd1: return y;
+      2'd2: return x & y;
+      default: begin
+        $error("no such choice");
+        return '0;
+      end
+    endcase
+  endfunction
+  // The place of the lowest set bit, or 4 when none is set.
+  function automatic logic [2:0] first_set(logic [3:0] x);
+    for (int i = 0; i < 4; i++) begin
+      if (x[i]) return 3'(i);
+    end
+    return 3'd4;
+  endfunction
+  // Reads a signal and a parameter of the module, and calls another function.
+  function automatic logic [3:0] masked(logic [3:0] x);
+    logic [3:0] part;
+    part[3:2] = x[3:2] & Mask[3:2];
+    part[1:0] = b[1:0] & Mask[1:0];
+    return (ones(part) > 3'd1) ? part : 4'd0;
+  endfunction
+  function automatic logic [3:0] named(logic [3:0] x);
+    named = x;
+    if (x[0]) named = ~x;
+  endfunction
+  // Writes to a member of a packed structure and to parts of a vector.
+  typedef struct packed { logic [1:0] hi; logic [1:0] lo; } halves_t;
+  function automatic logic [3:0] swapped(logic [3:0] x);
+    halves_t h = x;
+    h.hi = x[1:0];
+    h.lo = x[3:2];
+    return h;
+  endfunction
+  function automatic logic [3:0] pieces(logic [3:0] x);
+    logic [3:0] out = '0;
+    out[0 +: 2] = x[3:2];
+    out[3 -: 2] = x[1:0];
+    return out;
+  endfunction
+  function automatic logic [3:0] stepped(logic [3:0] x);
+    logic [3:0] up = x;
+    up++;
+    up -= 4'd2;
+    --up;
+    return up;
+  endfunction
+
+  always_ff @(posedge clk) kept <= rst ? '0 : larger(a, b);
+  logic [3:0] moved;
+  assign moved = a[0] ? ((a >> 1) ^ b) : (a >> 1);
+  assign mixed = (b == 4'd0) ? 4'd9 : {a[0], moved[2:0]};
+  always_comb
+    unique case (sel)
+      2'd0: chosen = a;
+      2'd1: chosen = b;
+      2'd2: chosen = a & b;
+      default: chosen = '0;
+    endcase
+  assign lowest = a[0] ? 3'd0 : a[1] ? 3'd1 : a[2] ? 3'd2 : a[3] ? 3'd3 : 3'd4;
+  logic [3:0] part;
+  assign part = {a[3:2] & 2'b01, b[1:0] & 2'b10};
+  assign both = (part == 4'b0110) ? part : 4'd0;
+
+  f_bound: assert property (@(posedge clk) larger(a, b) >= a);
+  f_earlier: assert property (@(posedge clk) disable iff (rst)
+                              1'b1 |=> kept == larger($past(a), $past(b)));
+  f_body: assert property (@(posedge clk) mixed == blend(a, b));
+  f_loop: assert property (@(posedge clk)
+      ones(a) == {2'b0, a[0]} + {2'b0, a[1]} + {2'b0, a[2]} + {2'b0, a[3]});
+  f_case: assert property (@(posedge clk) chosen == choose(sel, a, b));
+  f_early: assert property (@(posedge clk) lowest == first_set(a));
+  f_nested: assert property (@(posedge clk) both == masked(a));
+  f_twice: assert property (@(posedge clk) ones(choose(2'd2, a, b)) <= ones(a));
+  f_name: assert property (@(posedge clk) named(a) == (a[0] ? ~a : a));
+  f_step: assert property (@(posedge clk) stepped(a) == a - 4'd2);
+  f_constant: assert property (@(posedge clk) larger(4'd3, 4'd5) == 4'd5);
+  f_member: assert property (@(posedge clk) swapped(a) == {a[1:0], a[3:2]});
+  f_parts: assert property (@(posedge clk) pieces(a) == swapped(a));
+  always_ff @(posedge clk) i_call: assert (larger(a, b) >= b);
+  bad_bound: assert property (@(posedge clk) larger(a, b) == a);
+  bad_body: assert property (@(posedge clk) mixed == blend(b, a));
+  bad_loop: assert property (@(posedge clk) ones(a) == ones(b));
+  bad_early: assert property (@(posedge clk) lowest == first_set(~a));
+  bad_nested: assert property (@(posedge clk) both == masked(b));
+  bad_member: assert property (@(posedge clk) swapped(a) == a);
+endmodule
+)sv";
+
+const char* kFunctionsRefused = R"sv(
+// Calls outside the subset: each is reported, and the others still run.
+module top(input logic clk, input logic [3:0] a, input logic [3:0] b, output logic [3:0] same);
+  logic [3:0] store [4];
+  function automatic logic [3:0] to_signal(logic [3:0] x);
+    logic [3:0] total = '0;
+    for (logic [3:0] i = '0; i < x; i++) total += 4'd1;
+    return total;
+  endfunction
+  function automatic logic [3:0] unset(logic [3:0] x);
+    logic [3:0] work;
+    if (x[0]) work = x;
+    return work;
+  endfunction
+  function automatic logic [3:0] no_value(logic [3:0] x);
+    if (x[0]) return x;
+  endfunction
+  function automatic logic [3:0] again(logic [3:0] x);
+    return x[0] ? again(x >> 1) : x;
+  endfunction
+  function automatic logic [3:0] indexed(logic [1:0] at);
+    return store[at];
+  endfunction
+  function logic [3:0] seen(logic [3:0] x);
+    static logic [3:0] so_far = '0;
+    so_far = so_far | x;
+    return so_far;
+  endfunction
+  function automatic logic [3:0] by_signal(logic [3:0] x, logic [1:0] at);
+    logic [3:0] work = x;
+    work[at] = 1'b1;
+    return work;
+  endfunction
+  function automatic logic [3:0] wild(logic [3:0] x);
+    casez (x)
+      4'b1???: return 4'd1;
+      default: return 4'd0;
+    endcase
+  endfunction
+  function automatic logic [3:0] waits(logic [3:0] x);
+    logic [3:0] work = x;
+    while (work[0]) work = work >> 1;
+    return work;
+  endfunction
+  assign same = a;
+  for (genvar g = 0; g < 4; g++) begin : fill
+    assign store[g] = a;
+  end
+  good: assert property (@(posedge clk) (same ^ a) == 4'd0);
+  x_loop: assert property (@(posedge clk) to_signal(a) == a);
+  x_unset: assert property (@(posedge clk) unset(a) == a);
+  x_value: assert property (@(posedge clk) no_value(a) == a);
+  x_again: assert property (@(posedge clk) again(a) == a);
+  x_indexed: assert property (@(posedge clk) indexed(b[1:0]) == a);
+  x_static: assert property (@(posedge clk) seen(a) == a);
+  x_place: assert property (@(posedge clk) by_signal(a, b[1:0]) != 4'd0);
+  x_wild: assert property (@(posedge clk) wild(a) <= 4'd1);
+  x_while: assert property (@(posedge clk) waits(a) == a);
+endmodule
+)sv";
+
+const char* kBlockOrder = R"sv(
+// Each always_comb block writes its own bits of a shared vector and reads
+// bits that blocks further down the text write.
+module top(input logic clk, input logic [3:0] d, output logic [3:0] sum,
+           output logic [1:0] v, output logic [3:0] mix);
+  // From the top bit down: every bit is its input bit xor the bit above.
+  logic [4:0] chain;
+  for (genvar i = 0; i < 4; i++) begin : stage
+    always_comb chain[i] = d[i] ^ chain[i+1];
+  end
+  assign chain[4] = 1'b0;
+  assign sum = chain[3:0];
+  always_comb v[0] = v[1];
+  always_comb v[1] = d[0];
+  // Two blocks that each write two bits and read the two of the other.
+  always_comb begin
+    mix[1] = mix[0] & d[1];
+    mix[3] = mix[2] | d[3];
+  end
+  always_comb begin
+    mix[0] = d[0];
+    mix[2] = mix[1] ^ d[2];
+  end
+  o_chain: assert property (@(posedge clk) sum[0] == ^d && sum[3] == d[3]);
+  o_pair: assert property (@(posedge clk) v == {d[0], d[0]});
+  o_mix: assert property (@(posedge clk)
+      mix == {((d[0] & d[1]) ^ d[2]) | d[3], (d[0] & d[1]) ^ d[2], d[0] & d[1], d[0]});
+  bad_chain: assert property (@(posedge clk) sum[0] == d[0]);
+endmodule
+)sv";
+
+const char* kFreeSignals = R"sv(
+// A checker variable that nothing drives: a free value held by an
+// assumption, one for each instance of the module.
+module mirror(input logic clk, input logic [3:0] d, output logic [3:0] q);
+  // The bits in the opposite order.
+  assign q = {d[0], d[1], d[2], d[3]};
+  logic [1:0] at;
+  fixed: assume property (@(posedge clk) 1'b1 |=> $stable(at));
+  swapped: assert property (@(posedge clk) q[at] == d[2'd3 - at]);
+  wrong: assert property (@(posedge clk) q[at] == d[at]);
+endmodule
+module top(input logic clk, input logic [3:0] a, input logic [3:0] b,
+           output logic [3:0] x, output logic [3:0] y);
+  mirror first(.clk, .d(a), .q(x));
+  mirror second(.clk, .d(b), .q(y));
+  logic pick;
+  top_free: assert property (@(posedge clk) (pick ? x[0] : y[0]) == (pick ? a[3] : b[3]));
+endmodule
+)sv";
+
+const char* kStartupAndComparisons = R"sv(
+// A start-up block that asks the simulator for command-line arguments, and
+// the comparison operators of the design against the same relations written
+// bit by bit.
+module top(input logic clk, input logic [3:0] a, input logic [3:0] b,
+           input logic signed [3:0] sa, input logic signed [3:0] sb,
+           output logic lt, output logic le, output logic gt, output logic ge,
+           output logic slt, output logic sge, output logic eq, output logic ne);
+  initial begin
+    logic show;
+    void'($value$plusargs("show=%0b", show));
+    if ($test$plusargs("verbose")) $display("verbose run");
+  end
+  assign lt = a < b;
+  assign le = a <= b;
+  assign gt = a > b;
+  assign ge = a >= b;
+  assign slt = sa < sb;
+  assign sge = sa >= sb;
+  assign eq = a == b;
+  assign ne = a != b;
+  logic [4:0] diff;
+  assign diff = {1'b0, a} - {1'b0, b};
+  u_lt: assert property (@(posedge clk) lt == diff[4]);
+  u_le: assert property (@(posedge clk) le == (diff[4] | (diff[3:0] == 4'd0)));
+  u_gt: assert property (@(posedge clk) gt == (~diff[4] & (diff[3:0] != 4'd0)));
+  u_ge: assert property (@(posedge clk) ge == ~diff[4]);
+  s_lt: assert property (@(posedge clk)
+      slt == ((sa[3] & ~sb[3]) | (~(sa[3] ^ sb[3]) & (sa[2:0] < sb[2:0]))));
+  s_ge: assert property (@(posedge clk) sge == ~slt);
+  u_eq: assert property (@(posedge clk) eq == ~|(a ^ b));
+  u_ne: assert property (@(posedge clk) ne == |(a ^ b));
+  bad_sign: assert property (@(posedge clk) slt == (sa[3:0] < sb[3:0]));
+  bad_order: assert property (@(posedge clk) !(lt ^ gt));
+endmodule
+)sv";
+
 class PropertyCheckTests : public ::testing::Test {
  protected:
   void TearDown() override {
@@ -3765,7 +4113,8 @@ TEST_F(PropertyCheckTests, OperandExpressions) {
                             {"x_case_bad", kFailed},
                             {"x_case_zext", kProved},
                             {"x_case_sext", kProved},
-                            {"x_case_op", kUnsupported},
+                            {"x_case_op", kProved},
+                            {"x_case_op_bad", kFailed},
                             {"x_div_var", kUnsupported},
                             {"x_mul_wide", kUnsupported},
                             {"x_pow", kProved},
@@ -3777,7 +4126,6 @@ TEST_F(PropertyCheckTests, OperandExpressions) {
                             {"x_pow_wide", kUnsupported},
                             {"x_index_wide", kUnsupported}});
   const std::map<std::string, std::string> reasons = {
-      {"x_case_op", "differ in width"},
       {"x_div_var", "not a nonzero constant"},
       {"x_mul_wide", "wider than 64 bits"},
       {"x_pow_var", "power operator"},
@@ -4229,17 +4577,92 @@ TEST_F(PropertyCheckTests, ImmediateAssertionsOutsideTheSubset) {
        {"x_pattern", "an immediate assertion under a condition with a pattern"},
        {"x_fork", "an immediate assertion inside a fork"},
        {"x_side", "an increment or decrement operator"},
-       {"x_call", "a call to function `odd`"},
        {"x_past", "a sampled value function in an immediate assertion"},
        {"x_list", "a block that runs on a list of signals without an edge"},
        {"x_level", "a block that runs on a list of signals without an edge"},
        {"x_edge", "a block that runs on both edges of a signal"},
        {"x_two", "a block whose clock cannot be told from its event control"},
        {"x_bare", "an always block without an event control"},
-       {"x_delay", "a block whose event control is not a list of signals"},
-       {"x_below", "a hierarchical reference"},
-       {"x_below_if", "a hierarchical reference"},
-       {"x_store", "an element select on a value that is not packed"}});
+       {"x_delay", "a block whose event control is not a list of signals"}});
+}
+
+TEST_F(PropertyCheckTests, SignalsReadByPathAndElementsOfUnpackedValues) {
+  expectProvedExcept(check(kPaths, resetBy("rst", true, 1)),
+                     {{"x_whole", "an operand that is not a packed value"}},
+                     {"bad_block", "bad_deep", "bad_element", "bad_member", "bad_same_name"});
+}
+
+TEST_F(PropertyCheckTests, FunctionsCalledFromProperties) {
+  const auto outcomes = check(kFunctions, resetBy("rst", true, 1));
+  EXPECT_EQ(20u, outcomes.size());
+  expectProvedExcept(outcomes, {},
+                     {"bad_bound", "bad_body", "bad_loop", "bad_early", "bad_nested",
+                      "bad_member"});
+
+  expectProvedExcept(
+      check(kFunctionsRefused, SecResetSpec{}),
+      {{"x_loop", "a loop whose end depends on a signal"},
+       {"x_unset", "function variable `work` read before it is set"},
+       {"x_value", "function `no_value` can end without a value"},
+       {"x_again", "a call to `again`"},
+       {"x_indexed", "an element select on a value that is not packed"},
+       {"x_static", "a static function variable with a start value"},
+       {"x_place", "a write to an element that a signal chooses"},
+       {"x_wild", "a case statement with wildcards in a function"},
+       {"x_while", "a function statement that is not supported yet"}});
+}
+
+TEST_F(PropertyCheckTests, StartupBlocksAndComparisonsOfTheDesign) {
+  expectProvedExcept(check(kStartupAndComparisons, SecResetSpec{}), {},
+                     {"bad_sign", "bad_order"});
+}
+
+TEST_F(PropertyCheckTests, UndrivenSignalsThatPropertiesReadAreFreeInputs) {
+  auto* top = load(kFreeSignals);
+  PropertyCheckStrategy strategy(top, makeSvaPropertyTranslator(),
+                                 Config::SolverType::KISSAT, SecEngine::Pdr,
+                                 SecResetSpec{});
+  const auto result = strategy.run(32);
+  EXPECT_TRUE(result.error.empty()) << result.error;
+  // A second check of the same design knows the same free signals, and so
+  // does a check that starts from the module below.
+  EXPECT_EQ(result.freeSignals, strategy.run(32).freeSignals);
+  auto* mirror = top->getInstance(NLName("first"))->getModel();
+  EXPECT_EQ(std::vector<std::string>{"at"},
+            PropertyCheckStrategy(mirror, makeSvaPropertyTranslator(),
+                                  Config::SolverType::KISSAT, SecEngine::Pdr,
+                                  SecResetSpec{})
+                .run(32)
+                .freeSignals);
+  EXPECT_EQ((std::set<std::string>{"first.at", "second.at", "pick"}),
+            std::set<std::string>(result.freeSignals.begin(), result.freeSignals.end()));
+  std::map<std::string, std::string> statuses;
+  for (const auto& property : result.properties) {
+    statuses[property.name] = propertyStatusName(property.status);
+  }
+  EXPECT_EQ((std::map<std::string, std::string>{{"first/fixed", "assumed"},
+                                                {"first/swapped", "proved"},
+                                                {"first/wrong", "failed"},
+                                                {"second/fixed", "assumed"},
+                                                {"second/swapped", "proved"},
+                                                {"second/wrong", "failed"},
+                                                {"top_free", "proved"}}),
+            statuses);
+
+  // A replay on the source holds each free signal by its path: none of them
+  // is a port of the top.
+  waveforms_ = true;
+  const auto text = check(kFreeSignals, SecResetSpec{}).at("second/wrong").testbench;
+  EXPECT_NE(std::string::npos, text.find("  top dut(.clk(clk), .a(a), .b(b));\n")) << text;
+  EXPECT_NE(std::string::npos, text.find("    force dut.pick = 1'b")) << text;
+  EXPECT_NE(std::string::npos, text.find("    force dut.first.at = 2'b")) << text;
+  EXPECT_NE(std::string::npos, text.find("    force dut.second.at = 2'b")) << text;
+}
+
+TEST_F(PropertyCheckTests, CombinationalBlocksThatReadBitsWrittenFurtherDown) {
+  const auto outcomes = check(kBlockOrder, SecResetSpec{});
+  EXPECT_EQ(4u, outcomes.size());
+  expectProvedExcept(outcomes, {}, {"bad_chain"});
 }
 
 TEST_F(PropertyCheckTests, NamesOfUnlabelledAndNestedProperties) {
@@ -4310,8 +4733,9 @@ TEST_F(PropertyCheckTests, ReportsWhatTheStrategyCannotUse) {
   std::string error;
   EXPECT_EQ(0u, check(kReadLoop, SecResetSpec{}, SecEngine::Pdr, &error).size());
   EXPECT_NE(std::string::npos, error.find("Combinational loop")) << error;
-  EXPECT_EQ(0u, check(kFloating, SecResetSpec{}, SecEngine::Pdr, &error).size());
-  EXPECT_NE(std::string::npos, error.find("exactly one driver")) << error;
+
+  // A signal that nothing drives does not: it is a free input.
+  EXPECT_EQ(kProved, check(kFloating, SecResetSpec{}).at("a_float").status);
 }
 
 TEST_F(PropertyCheckTests, ShortInductionLeavesADeepPropertyOpen) {

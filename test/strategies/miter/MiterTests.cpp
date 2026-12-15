@@ -289,7 +289,7 @@ void expectGenericGateMiterEquivalent(const char* gateName,
       throw std::runtime_error("Unsupported generic type for test");
   }
 
-  auto gateModel = NLDB0::getOrCreateNInputGate(gateType, 2);
+  auto gateModel = NLDB0::getOrCreateNInputScalarGate(gateType, 2);
   ASSERT_NE(gateModel, nullptr);
   SNLBitTerm* gateOut = nullptr;
   std::vector<SNLBitTerm*> gateInputs;
@@ -1379,8 +1379,8 @@ TEST_F(
   NLLibrary* libraryDesigns =
       NLLibrary::create(db, NLLibrary::Type::Standard, NLName("designs"));
 
-  auto* andModel = NLDB0::getOrCreateNInputGate(NLDB0::GateType::And, 2);
-  auto* xnorModel = NLDB0::getOrCreateNInputGate(NLDB0::GateType::Xnor, 2);
+  auto* andModel = NLDB0::getOrCreateNInputScalarGate(NLDB0::GateType::And, 2);
+  auto* xnorModel = NLDB0::getOrCreateNInputScalarGate(NLDB0::GateType::Xnor, 2);
   ASSERT_NE(andModel, nullptr);
   ASSERT_NE(xnorModel, nullptr);
 
@@ -2734,7 +2734,7 @@ TEST_F(MiterTests, BuildPrimaryOutputClausesBuildsExplicitInternalOutputRoots) {
   NLLibrary* libraryDesigns =
       NLLibrary::create(db, NLLibrary::Type::Standard, NLName("designs"));
 
-  auto* andModel = NLDB0::getOrCreateNInputGate(NLDB0::GateType::And, 2);
+  auto* andModel = NLDB0::getOrCreateNInputScalarGate(NLDB0::GateType::And, 2);
   ASSERT_NE(andModel, nullptr);
 
   SNLBitTerm* andOut = nullptr;
