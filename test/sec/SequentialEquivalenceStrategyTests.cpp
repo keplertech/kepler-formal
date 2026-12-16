@@ -9058,6 +9058,42 @@ TEST_F(SequentialEquivalenceStrategyTests,
 }
 
 TEST_F(SequentialEquivalenceStrategyTests,
+       PDREngineFindsDeepFailureAfterSelectorEviction) {
+  // A five-bit shift register with feedback walks through all 31 non-zero
+  // states from 00001 and reaches 10000 last, after 30 steps. Blocking its
+  // states one by one fills the Q2 selector cache of the shared solver.
+  KInductionProblem problem;
+  problem.state0Symbols = {2, 3, 4, 5, 6};
+  problem.allSymbols = problem.state0Symbols;
+  problem.initialCondition = BoolExpr::Var(2);
+  problem.bad = BoolExpr::Var(6);
+  for (size_t symbol = 3; symbol <= 6; ++symbol) {
+    problem.initialCondition = BoolExpr::And(
+        problem.initialCondition, BoolExpr::Not(BoolExpr::Var(symbol)));
+    problem.bad =
+        BoolExpr::And(problem.bad, BoolExpr::Not(BoolExpr::Var(symbol - 1)));
+    problem.transitions0.emplace_back(symbol, BoolExpr::Var(symbol - 1));
+  }
+  problem.transitions0.emplace_back(
+      2, BoolExpr::Xor(BoolExpr::Var(6), BoolExpr::Var(3)));
+  problem.initializedStateCount = problem.state0Symbols.size();
+  problem.totalStateCount = problem.state0Symbols.size();
+  problem.property = BoolExpr::Not(problem.bad);
+
+  const ScopedEnvVar pdrStats("KEPLER_SEC_PDR_STATS", "1");
+  const ScopedEnvVar pdrStatsInterval("KEPLER_SEC_PDR_STATS_INTERVAL", "1");
+  testing::internal::CaptureStderr();
+  PDREngine engine(problem, KEPLER_FORMAL::Config::SolverType::KISSAT);
+  const auto result = engine.run(40);
+  const std::string stderrOutput = testing::internal::GetCapturedStderr();
+
+  EXPECT_EQ(result.status, PDRStatus::Different);
+  EXPECT_EQ(result.bound, 30u);
+  EXPECT_NE(
+      stderrOutput.find("Q2 selector cache evicted"), std::string::npos);
+}
+
+TEST_F(SequentialEquivalenceStrategyTests,
        PDREngineDualRailGeneralizationReusesSmallPersistentExactSolver) {
   const auto problem = buildSharedPdrNarrowProbeProblem();
   BoolExpr* narrowProperty = makeEqualityExpr(
