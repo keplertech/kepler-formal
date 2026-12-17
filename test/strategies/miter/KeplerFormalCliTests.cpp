@@ -8714,6 +8714,12 @@ TEST_F(KeplerFormalCliTests, PropertyCheckTellsAVacuousProof) {
   EXPECT_EQ(logLineContaining(output, "Property a_stays ").find("vacuously"),
             std::string::npos)
       << output;
+  EXPECT_NE(logLineContaining(output, "Property a_never ").find("[warning]"),
+            std::string::npos)
+      << output;
+  EXPECT_EQ(logLineContaining(output, "Property a_stays ").find("[warning]"),
+            std::string::npos)
+      << output;
 
   // The results file tells it for each proved implication, and counts them.
   std::ifstream file(folder / "results.json", std::ios::binary);

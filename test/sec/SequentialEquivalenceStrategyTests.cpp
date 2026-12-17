@@ -15219,6 +15219,37 @@ TEST_F(SequentialEquivalenceStrategyTests,
 }
 
 TEST_F(SequentialEquivalenceStrategyTests,
+       RunExtractedModelsPdrDualRailBuildsTheTraceAtTheDepthItFound) {
+  auto models = makeDelayedRailMismatchModelsForTest(/*dummyStates=*/1024);
+  const SignalKey agreeing = makeSignalKey("agreeingOutput");
+  for (SequentialDesignModel* model : {&models.model0, &models.model1}) {
+    model->allObservedOutputs.push_back(agreeing);
+    model->observedOutputs.push_back(agreeing);
+    model->observedOutputExprByKey.emplace(agreeing, BoolExpr::createTrue());
+    model->displayNameByKey.emplace(agreeing, "agreeing_out[0]");
+  }
+
+  const ScopedEnvVar kiDiag("KEPLER_SEC_KI_DIAG", "1");
+  testing::internal::CaptureStderr();
+  SequentialEquivalenceStrategy strategy(
+      nullptr,
+      nullptr,
+      KEPLER_FORMAL::Config::SolverType::KISSAT,
+      SecEngine::Pdr,
+      SecEncoding::DualRailSteady);
+  const auto result =
+      strategy.runExtractedModels(models.model0, models.model1, 40);
+  const std::string stderrOutput = testing::internal::GetCapturedStderr();
+
+  EXPECT_EQ(result.status, SequentialEquivalenceStatus::Different);
+  EXPECT_EQ(result.bound, 1u);
+  EXPECT_TRUE(result.witness.has_value());
+  // PDR found the mismatch at cycle 1; no later cycle is searched for it.
+  EXPECT_NE(stderrOutput.find("k-induction base coi k=1 "), std::string::npos);
+  EXPECT_EQ(stderrOutput.find("k-induction base coi k=33 "), std::string::npos);
+}
+
+TEST_F(SequentialEquivalenceStrategyTests,
        RunExtractedModelsPdrDualRailReportsTransientFrameZeroMismatch) {
   constexpr const char* kPrefix = "dualRailTransientStartupMismatch";
   auto models = makeHeldRailModelsForTest(kPrefix, false, true);

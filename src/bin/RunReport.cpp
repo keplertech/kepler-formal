@@ -301,7 +301,11 @@ bool reportPropertyRun(const SEC::PropertyCheckResult& result,
       }
     }
     entries += (entries.empty() ? "" : ",\n") + entry + "}";
-    SPDLOG_INFO("{}", line);
+    if (property.vacuous.value_or(false)) {
+      SPDLOG_WARN("{}", line);
+    } else {
+      SPDLOG_INFO("{}", line);
+    }
   }
 
   const size_t proved = result.count(PropertyStatus::Proved);

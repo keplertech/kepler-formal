@@ -344,6 +344,8 @@ struct PreparedProperty {
   BoolExpr* trigger = nullptr;
   std::vector<MonitorState> triggerMonitor;
   const char* vacuity = "";
+  // An assertion with a disable condition: 1 in a step where it is checked.
+  BoolExpr* enabled = nullptr;
   // Past values the property reads: these registers always run.
   std::vector<MonitorState> history;
   // Liveness part, already restricted to the steps where the property is
@@ -1058,6 +1060,10 @@ PropertyCheckResult PropertyCheckStrategy::run(size_t maxK) const {
     // and drops its pending attempts then.
     BoolExpr* active = andExpr(notExpr(inReset), notExpr(translated.disable));
     property.signal = BoolExpr::simplify(andExpr(compiled.signal, active));
+    if (property.result.kind == PropertyKind::Assert &&
+        translated.disable != constFalse()) {
+      property.enabled = BoolExpr::simplify(active);
+    }
     for (const auto& obligation : compiled.obligations) {
       BoolExpr* trigger = BoolExpr::simplify(andExpr(obligation.trigger, active));
       BoolExpr* target =
@@ -1509,6 +1515,9 @@ PropertyCheckResult PropertyCheckStrategy::run(size_t maxK) const {
     }
   };
 
+  // Disable conditions that a legal trace leaves: asked once for all the
+  // assertions that share one.
+  std::unordered_set<BoolExpr*> enabledOnce;
   for (size_t index = 0; index < prepared.size(); ++index) {
     auto& property = prepared[index];
     if (!property.usable || property.result.kind == PropertyKind::Assume) {
@@ -1576,35 +1585,65 @@ PropertyCheckResult PropertyCheckStrategy::run(size_t maxK) const {
     // Ben-David, Fisman and Ruah, "Temporal Antecedent Failure: Refining
     // Vacuity" (CONCUR 2007). The property holds for the one reason that no
     // legal trace ever matches its left side. That is one more check of the
-    // same kind: the match is never reached.
+    // same kind: the match is never reached. An assertion that is disabled in
+    // every step of every legal trace holds for no better reason, so the same
+    // is asked of the steps where it is enabled.
     const auto checkVacuity = [&]() {
-      if (property.result.status != PropertyStatus::Proved ||
-          property.trigger == nullptr) {
+      if (property.result.status != PropertyStatus::Proved) {
         return;
       }
-      SequentialDesignModel reached = base;
-      for (const auto& state : property.triggerMonitor) {
-        addState(reached, state, false);
-      }
-      for (const auto& state : property.history) {
-        addState(reached, state, false);
-      }
-      BoolExpr* matched =
-          BoolExpr::simplify(andExpr(property.trigger, notExpr(constraintBroken)));
-      SequentialEquivalenceResult never;
-      never.status = SequentialEquivalenceStatus::Equivalent;
-      std::optional<std::string> open;
-      if (matched != constFalse()) {
-        open = proveNever(reached, matched, index, never);
-      }
-      if (!open && never.status == SequentialEquivalenceStatus::Equivalent) {
-        property.result.vacuous = true;
-        property.result.detail = property.vacuity;
-      } else if (!open && never.status == SequentialEquivalenceStatus::Different) {
-        property.result.vacuous = false;
-      } else {
+      // Whether a legal trace has a step where `signal` is 1.
+      const auto isReached =
+          [&](BoolExpr* signal,
+              const std::vector<MonitorState>& monitor) -> std::optional<bool> {
+        SequentialDesignModel reached = base;
+        for (const auto& state : monitor) {
+          addState(reached, state, false);
+        }
+        for (const auto& state : property.history) {
+          addState(reached, state, false);
+        }
+        BoolExpr* legal =
+            BoolExpr::simplify(andExpr(signal, notExpr(constraintBroken)));
+        if (legal == constFalse()) {
+          return false;
+        }
+        SequentialEquivalenceResult never;
+        const auto open = proveNever(reached, legal, index, never);
+        if (!open && never.status == SequentialEquivalenceStatus::Equivalent) {
+          return false;
+        }
+        if (!open && never.status == SequentialEquivalenceStatus::Different) {
+          return true;
+        }
         property.result.detail =
             "vacuity not decided: " + (open ? *open : engineReasons(never));
+        return std::nullopt;
+      };
+      if (property.trigger != nullptr) {
+        const auto matched = isReached(property.trigger, property.triggerMonitor);
+        if (matched.has_value()) {
+          property.result.vacuous = !*matched;
+        }
+        if (matched.value_or(true)) {
+          return;
+        }
+      }
+      if (property.enabled != nullptr &&
+          enabledOnce.find(property.enabled) == enabledOnce.end()) {
+        const auto enabled = isReached(property.enabled, {});
+        if (enabled == std::optional<bool>(false)) {
+          property.result.vacuous = true;
+          property.result.detail =
+              "the property is always disabled, so nothing was checked";
+          return;
+        }
+        if (enabled.has_value()) {
+          enabledOnce.insert(property.enabled);
+        }
+      }
+      if (property.trigger != nullptr) {
+        property.result.detail = property.vacuity;
       }
     };
     if (property.obligations.empty() ||

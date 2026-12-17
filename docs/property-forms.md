@@ -962,6 +962,12 @@ the exit code is the same. The left side is the one of the outer implication:
 `a |-> (b |-> c)` is checked for `a`. An assumption is not checked, and
 neither is an implication under another operator, as `always` or `accept_on`.
 
+A proved `assert` with a `disable iff` condition, an implication or not, holds
+for no better reason when that condition is true in every step. A check of the
+same kind asks whether the property is ever enabled. When it is not, the result
+is `proved (k = n), vacuously: the property is always disabled, so nothing was
+checked`. Assertions that share a disable condition share this check.
+
 | Assertion | Result | Registers |
 | --- | --- | --- |
 | `(t == 3'd4) \|=> !run` | proved | 1 |

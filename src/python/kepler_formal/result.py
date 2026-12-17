@@ -131,7 +131,8 @@ class PropertyResult:
     ``bound`` is the proof bound of a proved assertion or an unreachable
     cover, and the cycle of the violation or of the witness for a failed
     assertion or a covered cover. ``vacuous`` is set for a proved assertion
-    whose left side was checked for a match. ``detail`` holds the trace of a
+    whose left side was checked for a match, and is ``True`` for one that is
+    disabled in every step. ``detail`` holds the trace of a
     failed assertion or of a covered cover, and the reason otherwise.
     ``waveform`` (VCD text) and ``testbench`` (a SystemVerilog testbench that
     replays the trace on the sources) are set for a failed assertion.
