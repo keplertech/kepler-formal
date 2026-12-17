@@ -257,6 +257,7 @@ class ExpressionCompiler {
         signals_(std::move(signals)),
         link_(link),
         previous_(request.previous),
+        unknown_(request.unknown),
         endpoint_(request.endpoint) {}
 
   // From here on the operands are those of the property itself, sampled at
@@ -755,7 +756,6 @@ class ExpressionCompiler {
     }
     const Bits value = compile(expr.value());
     const auto range = valueType.getFixedRange();
-    // A read outside the vector is unknown: it is reported, not given a value.
     const auto element = [&](int64_t index) {
       const auto offset = elementOffset(range, index);
       if (!offset || (*offset + 1) * width > value.size()) {
@@ -769,15 +769,14 @@ class ExpressionCompiler {
     }
     const Bits selector = compile(expr.selector());
     const bool selectorSigned = expr.selector().type->isSigned();
-    // Every value the index can take must name an element.
     const size_t indexBits = selector.size();
-    if (indexBits > 30 ||
+    const bool canLeave =
+        indexBits > 30 ||
         (selectorSigned ? -(int64_t{1} << (indexBits - 1)) : 0) < range.lower() ||
         (int64_t{1} << (selectorSigned ? indexBits - 1 : indexBits)) - 1 >
-            range.upper()) {
-      throw Unsupported{"an index that can fall outside its vector"};
-    }
+            range.upper();
     Bits result(width, constFalse());
+    Bits inside(width, constFalse());
     for (int64_t index = range.lower(); index <= range.upper(); ++index) {
       BoolExpr* selected = equalsConstant(selector, index, selectorSigned);
       if (selected == constFalse()) {
@@ -786,9 +785,22 @@ class ExpressionCompiler {
       const Bits bits = element(index);
       for (size_t i = 0; i < width; ++i) {
         result[i] = orExpr(result[i], andExpr(selected, bits[i]));
+        inside[i] = orExpr(inside[i], selected);
       }
     }
-    return result;
+    return canLeave ? unknownOutside(std::move(result), inside, valueType)
+                    : result;
+  }
+
+  // A bit read outside its vector has no value of the design. In a vector of
+  // two-state bits it is 0, as `bits` has it. Otherwise it is unknown, which
+  // is any value here: "The Dangers of Living with an X", M. Turpin (2003).
+  Bits unknownOutside(Bits bits, const Bits& inside,
+                      const slang::ast::Type& vector) {
+    for (size_t i = 0; vector.isFourState() && i < bits.size(); ++i) {
+      bits[i] = orExpr(bits[i], andExpr(notExpr(inside[i]), unknown_()));
+    }
+    return bits;
   }
 
   static BoolExpr* equalsConstant(const Bits& bits, int64_t value, bool isSigned) {
@@ -826,50 +838,55 @@ class ExpressionCompiler {
     const Bits value = compile(expr.value());
     const auto range = valueType.getFixedRange();
     const size_t elementWidth = value.size() / range.width();
-    // The bits selected when the first bound is `start`; nothing when the
-    // select leaves the vector.
-    const auto slice = [&](int64_t start) -> std::optional<Bits> {
+    // Where the bits selected when the first bound is `start` begin: outside
+    // the vector when the select leaves it.
+    const auto lowest = [&](int64_t start) {
       int64_t last = *second;
       if (kind == slang::ast::RangeSelectionKind::IndexedUp) {
         last = start + *second - 1;
       } else if (kind == slang::ast::RangeSelectionKind::IndexedDown) {
         last = start - *second + 1;
       }
-      const auto a = elementOffset(range, start);
-      const auto b = elementOffset(range, last);
-      if (!a || !b || std::min(*a, *b) * elementWidth + width > value.size()) {
-        return std::nullopt;
-      }
-      const size_t low = std::min(*a, *b) * elementWidth;
-      return Bits(value.begin() + low, value.begin() + low + width);
+      const int64_t offset = range.isDescending()
+                                 ? std::min(start, last) - range.lower()
+                                 : range.upper() - std::max(start, last);
+      return offset * static_cast<int64_t>(elementWidth);
+    };
+    const auto holds = [&](int64_t start) {
+      return lowest(start) >= 0 && lowest(start) + width <= value.size();
     };
     if (first) {
-      const auto bits = slice(*first);
-      if (!bits) {
+      if (!holds(*first)) {
         throw Unsupported{"a part select outside its vector"};
       }
-      return *bits;
+      const auto begin = value.begin() + lowest(*first);
+      return Bits(begin, begin + width);
     }
-    // A read outside the vector is unknown, so every value the base can take
-    // must keep the select inside.
     const Bits base = compile(expr.left());
     const bool baseSigned = expr.left().type->isSigned();
     const auto reached = reach(base, baseSigned);
-    if (!reached || !slice(reached->first) || !slice(reached->second)) {
-      throw Unsupported{"a part select that can fall outside its vector"};
-    }
+    const bool canLeave =
+        !reached || !holds(reached->first) || !holds(reached->second);
+    // The bounds that keep a part of the select inside the vector.
+    const int64_t span = static_cast<int64_t>(width / elementWidth);
     Bits result(width, constFalse());
-    for (int64_t start = reached->first; start <= reached->second; ++start) {
+    Bits inside(width, constFalse());
+    for (int64_t start = range.lower() - span + 1;
+         start <= range.upper() + span - 1; ++start) {
       BoolExpr* selected = equalsConstant(base, start, baseSigned);
       if (selected == constFalse()) {
         continue;
       }
-      const Bits bits = *slice(start);
       for (size_t i = 0; i < width; ++i) {
-        result[i] = orExpr(result[i], andExpr(selected, bits[i]));
+        const int64_t position = lowest(start) + static_cast<int64_t>(i);
+        if (position >= 0 && position < static_cast<int64_t>(value.size())) {
+          result[i] = orExpr(result[i], andExpr(selected, value[position]));
+          inside[i] = orExpr(inside[i], selected);
+        }
       }
     }
-    return result;
+    return canLeave ? unknownOutside(std::move(result), inside, valueType)
+                    : result;
   }
 
   // The least and the greatest value an index can take, read from its
@@ -1397,6 +1414,7 @@ class ExpressionCompiler {
   std::vector<Call*> calls_;
   const Expression* target_ = nullptr;
   const std::function<BoolExpr*(BoolExpr*, BoolExpr*)>& previous_;
+  const std::function<BoolExpr*()>& unknown_;
   const std::function<BoolExpr*(const std::string&, const std::vector<BoolExpr*>&,
                                 std::string&)>& endpoint_;
   std::map<std::pair<BoolExpr*, BoolExpr*>, BoolExpr*> previousByBit_;

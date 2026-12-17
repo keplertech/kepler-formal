@@ -99,7 +99,8 @@ static void print_usage(const char* prog) {
       "[--report-skipped-pos] [--latch-abstraction <true|false>] [--data-latch-model <true|false>] "
       "[--cex-report <file>] [--export-schematic-trace <true|false>] [--output-dir <dir>] [--dump-btor2 <file>] [--dump-only] (BTOR2 export and --output-dir require SEC) | "
       "-systemverilog/-sv -v fpv [--top <name>] [-f <flist>] [-k <max-k>] "
-      "[--sec-engine <k_induction|imc|pdr>] [--sec-reset-cycles <n>] "
+      "[--sec-engine <k_induction|imc|pdr>] [--induction-steps <n>] "
+      "[--sec-reset-cycles <n>] "
       "[--sec-reset-port <name=0|1>...] [--output-dir <dir>] "
       "[--cex-vcd-dir <dir>] <file...>",
       prog);
@@ -4161,6 +4162,7 @@ static int runPropertyVerification(int argc, char** argv,
 
   size_t maxK = 32;
   auto engine = KEPLER_FORMAL::SEC::SecEngine::Pdr;
+  size_t inductionSteps = 0;
   KEPLER_FORMAL::SEC::SecResetSpec resetSpec;
   bool resetExplicit = false;
   std::optional<std::string> topName;
@@ -4202,6 +4204,15 @@ static int runPropertyVerification(int argc, char** argv,
     if (arg == "--sec-engine") {
       if (!value(token) || !parseSecEngineToken(token, engine, error)) {
         return fail("Invalid --sec-engine: " +
+                    (error.empty() ? "missing value" : error));
+      }
+      continue;
+    }
+    if (arg == "--induction-steps") {
+      if (!value(token) ||
+          !parseNonNegativeSizeToken(token, "--induction-steps",
+                                     inductionSteps, error)) {
+        return fail("Invalid --induction-steps: " +
                     (error.empty() ? "missing value" : error));
       }
       continue;
@@ -4254,6 +4265,10 @@ static int runPropertyVerification(int argc, char** argv,
   if (sources.empty()) {
     return fail("Property verification needs SystemVerilog source files");
   }
+  if (inductionSteps > 0 &&
+      engine != KEPLER_FORMAL::SEC::SecEngine::Pdr) {
+    return fail("--induction-steps goes with --sec-engine pdr");
+  }
   if (resetExplicit) {
     std::string error;
     if (!validateSecResetSpec(resetSpec, error)) {
@@ -4289,6 +4304,9 @@ static int runPropertyVerification(int argc, char** argv,
   SPDLOG_INFO("Verification: fpv");
   SPDLOG_INFO("FPV max_k: {}", maxK);
   SPDLOG_INFO("FPV engine: {}", secEngineName(engine));
+  if (inductionSteps > 0) {
+    SPDLOG_INFO("FPV induction steps: {}", inductionSteps);
+  }
   if (resetSpec.enabled()) {
     SPDLOG_INFO("FPV reset: {} cycle(s)", resetSpec.cycles);
     for (const auto& port : resetSpec.ports) {
@@ -4341,6 +4359,7 @@ static int runPropertyVerification(int argc, char** argv,
         top, KEPLER_FORMAL::SEC::makeSvaPropertyTranslator(),
         KEPLER_FORMAL::Config::getSolverType(), engine, resetSpec);
     strategy.setWaveforms(true);
+    strategy.setInductionSteps(inductionSteps);
     result = strategy.run(maxK);
   } catch (const std::exception& e) {
     return fail(std::string("Property verification failed: ") + e.what());

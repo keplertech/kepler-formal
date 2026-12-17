@@ -37,7 +37,7 @@ are in `build/fpv-regress/<project>/<target>`.
 
 | File | Content |
 | --- | --- |
-| `regress/fpv/<project>.json` | The repository, the commit, the file list, the reset options and the targets. A path in the file list can be a pattern, and `!` leaves files out of the patterns. A target can have its own reset options, and a second top that binds the checkers to it. |
+| `regress/fpv/<project>.json` | The repository, the commit, the file list, the reset options and the targets. A path in the file list can be a pattern, and `!` leaves files out of the patterns. A target can have its own options, a second top that binds the checkers to it, and lines of its own for the file list, such as more files or a parameter value. A target can also name its top, so that one top can be checked with two settings. |
 | `regress/fpv/<project>.expected` | One line per property: target, name, kind and verdict. |
 
 ## When a verdict changes

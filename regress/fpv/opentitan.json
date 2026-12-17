@@ -1,7 +1,7 @@
 {
   "repository": "https://github.com/lowRISC/opentitan",
   "commit": "3310e7c95d005a0ef5b6e8a1576e52daae6b083a",
-  "sparse": ["hw/ip/prim", "hw/ip/prim_generic"],
+  "sparse": ["hw/ip/prim", "hw/ip/prim_generic", "hw/top_earlgrey/ip_autogen/alert_handler"],
   "options": ["--sec-reset-cycles", "2", "--sec-reset-port", "rst_ni=0"],
   "file_list": [
     "--single-unit",
@@ -23,7 +23,7 @@
     "prim_alert_receiver",
     "prim_alert_sender",
     "prim_arbiter_fixed",
-    "prim_arbiter_tree",
+    {"name": "prim_arbiter_tree", "options": ["--sec-reset-cycles", "2", "--sec-reset-port", "rst_ni=0", "--induction-steps", "8"]},
     {"name": "prim_clock_meas", "options": ["--sec-reset-cycles", "2", "--sec-reset-port", "rst_ni=0", "--sec-reset-port", "rst_ref_ni=0"]},
     "prim_count",
     "prim_diff_decode",
@@ -69,11 +69,14 @@
     "prim_alert_rxtx_fatal_tb",
     "prim_alert_rxtx_tb",
     "prim_arbiter_fixed_tb",
-    "prim_arbiter_tree_tb",
+    {"name": "prim_arbiter_ppc_tb", "options": ["--sec-reset-cycles", "2", "--sec-reset-port", "rst_ni=0", "--induction-steps", "8"]},
+    {"name": "prim_arbiter_tree_tb", "options": ["--sec-reset-cycles", "2", "--sec-reset-port", "rst_ni=0", "--induction-steps", "8"]},
     "prim_count_tb",
+    {"name": "prim_count_tb_reset_value_ones", "top": "prim_count_tb", "files": ["-GResetValue=-1"]},
     "prim_esc_rxtx_tb",
     "prim_fifo_async_sram_adapter_tb",
     "prim_fifo_sync_tb",
+    {"name": "prim_lfsr_tb", "options": ["--sec-reset-cycles", "2", "--sec-reset-port", "rst_ni=0", "-k", "3", "--induction-steps", "3"]},
     "prim_packer_tb",
     {"name": "prim_secded_137_128_tb", "bind_top": "prim_secded_137_128_bind_fpv"},
     {"name": "prim_secded_22_16_tb", "bind_top": "prim_secded_22_16_bind_fpv"},
@@ -96,6 +99,26 @@
     {"name": "prim_secded_inv_hamming_22_16_tb", "bind_top": "prim_secded_inv_hamming_22_16_bind_fpv"},
     {"name": "prim_secded_inv_hamming_39_32_tb", "bind_top": "prim_secded_inv_hamming_39_32_bind_fpv"},
     {"name": "prim_secded_inv_hamming_72_64_tb", "bind_top": "prim_secded_inv_hamming_72_64_bind_fpv"},
-    {"name": "prim_secded_inv_hamming_76_68_tb", "bind_top": "prim_secded_inv_hamming_76_68_bind_fpv"}
+    {"name": "prim_secded_inv_hamming_76_68_tb", "bind_top": "prim_secded_inv_hamming_76_68_bind_fpv"},
+    {"name": "alert_handler_esc_timer_tb", "bind_top": "alert_handler_esc_timer_bind_fpv",
+     "options": ["--sec-reset-cycles", "2", "--sec-reset-port", "rst_ni=0", "-k", "100", "--induction-steps", "16"],
+     "files": [
+       "hw/top_earlgrey/ip_autogen/alert_handler/rtl/alert_handler_reg_pkg.sv",
+       "hw/top_earlgrey/ip_autogen/alert_handler/rtl/alert_handler_pkg.sv",
+       "hw/top_earlgrey/ip_autogen/alert_handler/rtl/alert_handler_esc_timer.sv",
+       "hw/top_earlgrey/ip_autogen/alert_handler/rtl/alert_handler_ping_timer.sv",
+       "hw/top_earlgrey/ip_autogen/alert_handler/fpv/vip/alert_handler_esc_timer_assert_fpv.sv",
+       "hw/top_earlgrey/ip_autogen/alert_handler/fpv/tb/alert_handler_esc_timer_bind_fpv.sv",
+       "hw/top_earlgrey/ip_autogen/alert_handler/fpv/tb/alert_handler_esc_timer_tb.sv"]},
+    {"name": "alert_handler_ping_timer_tb", "bind_top": "alert_handler_ping_timer_bind_fpv",
+     "options": ["--sec-reset-cycles", "2", "--sec-reset-port", "rst_ni=0", "-k", "12", "--induction-steps", "12"],
+     "files": [
+       "hw/top_earlgrey/ip_autogen/alert_handler/rtl/alert_handler_reg_pkg.sv",
+       "hw/top_earlgrey/ip_autogen/alert_handler/rtl/alert_handler_pkg.sv",
+       "hw/top_earlgrey/ip_autogen/alert_handler/rtl/alert_handler_esc_timer.sv",
+       "hw/top_earlgrey/ip_autogen/alert_handler/rtl/alert_handler_ping_timer.sv",
+       "hw/top_earlgrey/ip_autogen/alert_handler/fpv/vip/alert_handler_ping_timer_assert_fpv.sv",
+       "hw/top_earlgrey/ip_autogen/alert_handler/fpv/tb/alert_handler_ping_timer_bind_fpv.sv",
+       "hw/top_earlgrey/ip_autogen/alert_handler/fpv/tb/alert_handler_ping_timer_tb.sv"]}
   ]
 }
