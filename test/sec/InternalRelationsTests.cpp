@@ -463,6 +463,109 @@ TEST_F(InternalRelationsTests, PdrProvesGuessedRegisterPairsTogetherWithTheOutpu
   EXPECT_EQ(log.find("register pairs="), std::string::npos) << log;
 }
 
+TEST_F(InternalRelationsTests, RegisterRulesCloseOutputsOverDifferentStateEncodings) {
+  // A machine goes from waiting to loading to ready and back; `start` begins a
+  // round and `clear` returns to waiting. Design 1 keeps the state in two
+  // bits, design 2 in three, one per state, and both call the register
+  // `phase`. In the ready state a data register takes an input; design 2 holds
+  // its complement in a flop named after it. Nothing is reset or initialized,
+  // so every register starts unknown.
+  const SignalKey ready{{1}, {1}}, held{{2}, {2}}, data{{3}, {3}};
+  const std::array<SignalKey, 3> phase{SignalKey{{4}, {4}}, SignalKey{{5}, {5}},
+                                       SignalKey{{6}, {6}}};
+  const std::array<SignalKey, 3> inputs{SignalKey{{7}, {7}}, SignalKey{{8}, {8}},
+                                        SignalKey{{9}, {9}}};
+  enum class Fault { None, State, Data };
+  const auto design = [&](bool oneHot, Fault fault) {
+    SequentialDesignModel model;
+    model.stateBits = {data, phase[0], phase[1]};
+    if (oneHot) {
+      model.stateBits.push_back(phase[2]);
+    }
+    for (size_t i = 0; i < model.stateBits.size(); ++i) {
+      const SignalKey& key = model.stateBits[i];
+      const std::string bit = i == 0 ? "" : "[" + std::to_string(i - 1) + "]";
+      const std::string name = i == 0 ? "data" : "phase";
+      model.inputVarByKey[key] = 2 + i;
+      model.displayNameByKey[key] = oneHot ? "unit/" + name + bit + "$_DFF_P_.Q" : "ff" + std::to_string(i);
+      model.outputNetNameByKey[key] = oneHot ? "n" + std::to_string(i) : "unit." + name + bit;
+    }
+    for (size_t i = 0; i < inputs.size(); ++i) {
+      model.environmentInputs.push_back(inputs[i]);
+      model.inputVarByKey[inputs[i]] = 10 + i;
+      model.displayNameByKey[inputs[i]] = "in" + std::to_string(i);
+    }
+    BoolExpr* run = BoolExpr::Not(BoolExpr::Var(10));
+    BoolExpr* start = BoolExpr::Var(11);
+    BoolExpr* in = BoolExpr::Var(12);
+    BoolExpr* q = BoolExpr::Var(2);
+    const auto both = [](BoolExpr* a, BoolExpr* b) { return BoolExpr::And(a, b); };
+    BoolExpr* isReady = nullptr;
+    if (oneHot) {
+      BoolExpr* waiting = BoolExpr::Var(3);
+      BoolExpr* loading = BoolExpr::Var(4);
+      isReady = BoolExpr::Var(5);
+      model.nextStateExprByStateKey[phase[0]] = BoolExpr::Or(
+          BoolExpr::Not(run), BoolExpr::Or(both(waiting, BoolExpr::Not(start)), isReady));
+      model.nextStateExprByStateKey[phase[1]] = both(run, both(waiting, start));
+      model.nextStateExprByStateKey[phase[2]] =
+          both(run, fault == Fault::State ? both(loading, start) : loading);
+      in = fault == Fault::Data ? in : BoolExpr::Not(in);
+    } else {
+      BoolExpr* loading = BoolExpr::Var(3);
+      isReady = BoolExpr::Var(4);
+      model.nextStateExprByStateKey[phase[0]] = both(
+          run, both(start, both(BoolExpr::Not(loading), BoolExpr::Not(isReady))));
+      model.nextStateExprByStateKey[phase[1]] = both(run, both(loading, BoolExpr::Not(isReady)));
+    }
+    model.nextStateExprByStateKey[data] =
+        BoolExpr::Or(both(isReady, in), both(BoolExpr::Not(isReady), q));
+    model.allObservedOutputs = model.observedOutputs = {ready, held};
+    model.displayNameByKey[ready] = "ready";
+    model.displayNameByKey[held] = "held";
+    model.observedOutputExprByKey[ready] = isReady;
+    model.observedOutputExprByKey[held] = oneHot ? BoolExpr::Not(q) : q;
+    return model;
+  };
+  const auto run = [&](Fault fault, const InternalRelationOptions& options, std::string& log) {
+    SequentialEquivalenceStrategy strategy(nullptr, nullptr, Config::SolverType::KISSAT,
+                                           SecEngine::Pdr, SecEncoding::DualRailSteady);
+    strategy.setInternalRelationOptions(options);
+    setenv("KEPLER_SEC_DIAG", "1", 1);
+    testing::internal::CaptureStdout();
+    testing::internal::CaptureStderr();
+    const auto status =
+        strategy.runExtractedModels(design(false, Fault::None), design(true, fault), 10).status;
+    log = testing::internal::GetCapturedStdout() + testing::internal::GetCapturedStderr();
+    unsetenv("KEPLER_SEC_DIAG");
+    return status;
+  };
+
+  // The rules close both outputs, with and without signal correspondence.
+  std::string log;
+  for (bool correspondence : {true, false}) {
+    InternalRelationOptions options;
+    options.signalCorrespondence = correspondence;
+    EXPECT_EQ(run(Fault::None, options, log), SequentialEquivalenceStatus::Equivalent);
+    // Ten rails give 45 clauses of two and 120 of three.
+    EXPECT_NE(log.find("state_facts=165"), std::string::npos) << log;
+    EXPECT_NE(log.find("closed_outputs=2"), std::string::npos) << log;
+  }
+
+  // A wrong design keeps the outputs it breaks open and is reported.
+  for (Fault fault : {Fault::State, Fault::Data}) {
+    EXPECT_EQ(run(fault, {}, log), SequentialEquivalenceStatus::Different);
+    EXPECT_NE(log.find("state_facts=165"), std::string::npos) << log;
+    EXPECT_EQ(log.find("closed_outputs=2"), std::string::npos) << log;
+  }
+
+  // The switch of the binary round turns the rules off too.
+  InternalRelationOptions off;
+  off.binaryRelationRound = false;
+  EXPECT_EQ(run(Fault::None, off, log), SequentialEquivalenceStatus::Equivalent);
+  EXPECT_EQ(log.find("register_rules"), std::string::npos) << log;
+}
+
 TEST_F(InternalRelationsTests, BinaryRoundRelatesPairsThatDifferOnlyInShape) {
   // Both designs hold q <= in, but design 2 writes it as a mux of in by a
   // register that is never defined; the per-gate lifting makes that X
@@ -683,7 +786,8 @@ TEST_F(InternalRelationsTests, BinaryDischargeSkipsOutputsWithoutAFunctionOnBoth
   }
   problem.observedOutputNames = {"y", "w", "z"};
   BoolExpr* yEquality = BoolExpr::Not(BoolExpr::Xor(BoolExpr::Var(10), BoolExpr::Var(14)));
-  BoolExpr* wEquality = BoolExpr::Not(BoolExpr::Xor(BoolExpr::Var(12), BoolExpr::Var(16)));
+  // An obligation nothing proves: the held X against the input.
+  BoolExpr* wEquality = BoolExpr::Not(BoolExpr::Xor(BoolExpr::Var(12), BoolExpr::Var(18)));
   problem.observedOutputExprs0 = {yEquality, wEquality, wEquality};
   problem.observedOutputExprs1 = {BoolExpr::createTrue(), BoolExpr::createTrue(),
                                   BoolExpr::createTrue()};

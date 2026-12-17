@@ -99,7 +99,9 @@ A proved rule is a constraint ([HCC01], section 5): its two clauses are
 added to every frame of the k-induction and PDR queries and of the
 signal-correspondence run on the rails. Each design keeps its own logic. A
 clause is left out where a query does not hold both symbols; that only loses
-pruning, because a rule removes states no run reaches.
+pruning, because a rule removes states no run reaches. An output whose two
+sides cannot be known and unequal in a state where every proved rule holds
+is closed as well: the rules hold in every reachable state.
 
 ## 4. Outputs closed in 0/1
 
@@ -133,6 +135,7 @@ when both are unknown at boot. What rests on it:
 
 - **The rules of section 3 do not.** They are proved on the rails, where
   every unknown register starts as X on its own.
+- **Nor do the rules of section 7 and the outputs they close.**
 - **The closed outputs of sections 4 and 5 do**, in this sense: the 0/1
   proof covers the completions in which the paired registers agree. The
   verdict is still about the rails. A known rail value holds for every
@@ -145,7 +148,48 @@ and says that these passes are on; see
 [sec-reset-bootstrap.md](sec-reset-bootstrap.md). With
 `binary_relation_round: false` none of this document runs.
 
-## 7. Diagnostics
+## 7. Rules for the outputs still open
+
+Outputs that are still open after the run of section 5 on the binary
+functions get the rules of section 3 on more registers, those the open
+outputs read:
+
+- **Every candidate pair**, not only the pairs proved equal in 0/1: a pair
+  that is not equal can still never show opposite known values. Each pair is
+  tried as complements as well.
+- **Registers of one name.** Synthesis often names a flip-flop after the
+  register it holds: `ctrl/count[1]$_DFF_P_` holds `ctrl.count[1]`. That
+  name, without the cell type after `$_` and with `/` read as `.`, is
+  matched with the net names of the other design, and a match is a pair,
+  plain and as complements, for a flip-flop that keeps the inverted value.
+- **One register stored in another encoding.** A synthesis tool may store a
+  state machine in fewer or more bits, for example in 2 bits in one design and
+  in 3, one per state, in the other, under one register name. For a register
+  of one name with another number of bits in the two designs, every clause
+  of two or three of its rails is tried, such as "design 1's bit 0 is not
+  known 0, or design 2's bit 2 is not known 0". These are the relations among
+  flip-flops of two designs with different state encodings of [GHRZ10],
+  proved together to a fixed point as there. Their number grows with the cube
+  of the bits, so they are tried only when the pairs leave outputs open,
+  smallest registers first, and no more than 2000 in all: about 11 bits of
+  one register in both designs together.
+
+An example. Design 1 holds the state waiting, loading, ready in 2 bits,
+design 2 in 3 bits, one per state, and the output "ready" is bit 1 in design
+1 and bit 2 in design 2. No bit of one design is equal to a bit of the other,
+and the output is not proved register by register. Clauses such as "bit 1 of
+design 1 is not known 1, or bit 2 of design 2 is not known 0" hold from the
+unknown boot state on, together with the others, and give the output.
+
+The proof is the one of section 3: all rules and clauses together, by
+induction from the boot state with every register unknown where a design
+gives no value, dropping what fails until nothing does. The outputs are then
+asked as in section 3. A proof that does not finish within its solver budget
+changes nothing; the rules found before stay. The pairs are guesses, and a
+wrong one ends without a rule. The logic of the open outputs is counted
+first and the step is left out above about two million nodes.
+
+## 8. Diagnostics
 
 With `KEPLER_SEC_DIAG=1` or `KEPLER_SEC_SUMMARY_STATS=1`:
 
@@ -157,6 +201,14 @@ SEC summary: binary_relation_round candidates=... binary_pairs=... covering_clau
 ones proved in 0/1, the two clause counts what section 3 proved for them
 (two clauses per rule), and `discharged_outputs` the outputs of section 4.
 Signal correspondence prints its own line per run, with `semantics=binary`.
+Each proof of rules, of section 3 and section 7, prints
+
+```text
+SEC summary: register_rules pairs=... state_facts=... proposed=... proved=... rounds=... ticks=... closed_outputs=...
+```
+
+with the register pairs and clauses of section 7 it was given, the rules
+that held at boot and those proved, and the outputs it closed.
 
 ## References
 
@@ -164,6 +216,9 @@ Signal correspondence prints its own line per run, with `semantics=binary`.
   cares", ICCAD 1995. Cited through [HCC01].
 - [BC00] P. Bjesse, K. Claessen, "SAT-based verification without state space
   traversal", FMCAD 2000.
+- [GHRZ10] N. Goel, M. S. Hsiao, N. Ramakrishnan, M. J. Zaki, "Mining
+  complex Boolean expressions for sequential equivalence checking", Asian
+  Test Symposium 2010.
 - [HCC01] S.-Y. Huang, K.-T. Cheng, K.-C. Chen, "Verifying sequential
   equivalence using ATPG techniques", ACM Transactions on Design Automation
   of Electronic Systems 6(2), 2001.

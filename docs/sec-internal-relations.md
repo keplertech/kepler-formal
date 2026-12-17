@@ -245,7 +245,10 @@ rails, one register at least as known as the other or the two never showing
 opposite known values, and the rule is added to the engines' queries as
 clauses. An output whose two functions agree in binary semantics once the
 proved pairs are read as one is discharged like a structurally identical one
-(section 9). Each step, and the article behind it, is in
+(section 9). Outputs that the run of section 11 on the binary functions leaves open get
+rules on more registers: every candidate pair, registers of one name read
+from the flip-flop's instance name, and the bits of a register the two
+designs encode differently. Each step, and the article behind it, is in
 [sec-dual-rail-binary-passes.md](sec-dual-rail-binary-passes.md). Every
 other pair and output stays with the dual-rail engines unchanged.
 
@@ -254,7 +257,8 @@ The round is on by default and switched by `binary_relation_round`
 and an engine that keeps the lazy transition store (k-induction or PDR). The
 summary line `SEC summary: binary_relation_round candidates=... binary_pairs=... covering_clauses=... compatible_clauses=... discharged_outputs=...`
 reports the pairs it retried, the pairs it proved, the clauses of the rules
-proved for them and the outputs it discharged. The same switch covers the run of section 11 on the binary
+proved for them and the outputs it discharged; each proof of rules prints a
+line `SEC summary: register_rules ...` of its own. The same switch covers the run of section 11 on the binary
 functions. The common initial state matters only for state that is unknown
 when the comparison starts: a run whose reset leaves such state says so in the
 log, and says that these passes are on (see
