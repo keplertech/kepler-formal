@@ -1427,6 +1427,11 @@ module top(input logic clk, input logic rst, input logic go, input logic far,
   v_gate:      assert property (@(posedge clk iff far) run |-> t != 3'd0);  // the clock never ticks
   v_gate_live: assert property (@(posedge clk iff go) run |-> t != 3'd0);
   m_never:     assume property ((t == 3'd7) |-> go);                  // an assumption is not reported
+  // `rst` is 0 from the first checked step on, and `far` never holds.
+  v_off:       assert property (@(posedge clk) disable iff (!rst) t > 3'd4);
+  v_off_left:  assert property (@(posedge clk) disable iff (!rst) launch |=> far);
+  v_off_wait:  assert property (@(posedge clk) disable iff (!far) run && go |=> s_eventually t > 3'd4);
+  v_part:      assert property (@(posedge clk) disable iff (run) t == 3'd0);  // at times only
 endmodule
 )sv";
 
@@ -1440,6 +1445,7 @@ module top(input logic clk, input logic rst, input logic go, output logic [2:0] 
     else if (go || t != 3'd0) t <= t + 3'd1;
   end
   d_deep: assert property (@(posedge clk) disable iff (rst) t == 3'd6 |=> t == 3'd0);
+  d_late: assert property (@(posedge clk) disable iff (t != 3'd6) t == 3'd6);
 endmodule
 )sv";
 
@@ -4648,11 +4654,22 @@ TEST_F(PropertyCheckTests, VacuityOfProvedImplications) {
                             {"v_wait_live", kProved},
                             {"v_gate", kProved},
                             {"v_gate_live", kProved},
-                            {"m_never", kAssumed}});
+                            {"m_never", kAssumed},
+                            {"v_off", kProved},
+                            {"v_off_left", kProved},
+                            {"v_off_wait", kProved},
+                            {"v_part", kProved}});
   // Proved for the one reason that the left side never matches.
   for (const char* name : {"v_never", "v_seq", "v_const", "v_assumed", "v_wait", "v_gate"}) {
     EXPECT_EQ(std::optional<bool>(true), outcomes.at(name).vacuous) << name;
     EXPECT_EQ("the left side of the implication never matches", outcomes.at(name).detail)
+        << name;
+  }
+  // Proved for the one reason that the property is disabled in every step.
+  for (const char* name : {"v_off", "v_off_left", "v_off_wait"}) {
+    EXPECT_EQ(std::optional<bool>(true), outcomes.at(name).vacuous) << name;
+    EXPECT_EQ("the property is always disabled, so nothing was checked",
+              outcomes.at(name).detail)
         << name;
   }
   // Proved, and the left side matches.
@@ -4660,7 +4677,7 @@ TEST_F(PropertyCheckTests, VacuityOfProvedImplications) {
     EXPECT_EQ(std::optional<bool>(false), outcomes.at(name).vacuous) << name;
   }
   // Nothing to tell: not an implication, not proved, or not an assertion.
-  for (const char* name : {"v_plain", "v_bad", "m_near", "m_never"}) {
+  for (const char* name : {"v_plain", "v_part", "v_bad", "m_near", "m_never"}) {
     EXPECT_FALSE(outcomes.at(name).vacuous.has_value()) << name;
   }
 
@@ -4671,7 +4688,15 @@ TEST_F(PropertyCheckTests, VacuityOfProvedImplications) {
   EXPECT_FALSE(open.at("d_deep").vacuous.has_value());
   EXPECT_EQ(0u, open.at("d_deep").detail.find("vacuity not decided: "))
       << open.at("d_deep").detail;
-  EXPECT_EQ(std::optional<bool>(false), check(kDeepTrigger, reset).at("d_deep").vacuous);
+  // The same for a property that is enabled in the sixth step only.
+  EXPECT_EQ(kProved, open.at("d_late").status);
+  EXPECT_FALSE(open.at("d_late").vacuous.has_value());
+  EXPECT_EQ(0u, open.at("d_late").detail.find("vacuity not decided: "))
+      << open.at("d_late").detail;
+  const auto decided = check(kDeepTrigger, reset);
+  EXPECT_EQ(std::optional<bool>(false), decided.at("d_deep").vacuous);
+  EXPECT_FALSE(decided.at("d_late").vacuous.has_value());
+  EXPECT_EQ("", decided.at("d_late").detail);
 }
 
 TEST_F(PropertyCheckTests, ImmediateAssertionsInProceduralBlocks) {

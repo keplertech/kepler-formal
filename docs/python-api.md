@@ -510,8 +510,9 @@ The two reset fields are given together. Without `output_dir` and
 A `PropertyResult` has `name`, `kind` (`assert`, `assume`, `cover`), `status`
 (`proved`, `failed`, `covered`, `unreachable`, `assumed`, `inconclusive`,
 `unsupported`), `source` (file and line), `bound`, `vacuous` (set for a proved
-assertion whose left side was checked for a match), `detail` (the trace or
-the reason), and for a failed assertion `waveform` (VCD text) and `testbench`.
+assertion whose left side was checked for a match, and `True` for one that is
+disabled in every step), `detail` (the trace or the reason), and for a failed
+assertion `waveform` (VCD text) and `testbench`.
 A statement without a label is named after its kind and line, for example
 `assert_line12`; the name is in the result only, the design keeps the
 instance unnamed.

@@ -49,8 +49,9 @@ struct PropertyResult {
   // Proof bound, or the cycle of the failure or of the cover hit.
   size_t bound = 0;
   // For a proved assertion that is an implication: whether its left side
-  // never matches, so that the proof says nothing about its right side.
-  // Empty when the property has no such left side or the question stays open.
+  // never matches, so that the proof says nothing about its right side. Also
+  // true for any proved assertion that is disabled in every step. Empty when
+  // neither applies or the question stays open.
   std::optional<bool> vacuous;
   // Reason for an unsupported or inconclusive result, or the input trace.
   std::string detail;

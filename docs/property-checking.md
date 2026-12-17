@@ -219,7 +219,13 @@ implication never matches`, and for an immediate assertion with `vacuously:
 the assertion is never reached`. The assertion stays `proved`: the note tells
 that nothing was asked of the right side. The summary counts these proofs:
 `3 proved (1 vacuously)`. When the engine cannot tell within its bound, the
-result says `vacuity not decided`. See
+result says `vacuity not decided`.
+
+A proved assertion whose `disable iff` condition holds in every step was never
+checked either: its result ends with `vacuously: the property is always
+disabled, so nothing was checked`. The usual cause is the wrong active value in
+`--sec-reset-port`: after the reset cycles the port rests at the other value.
+A vacuous result is logged as a warning. See
 [Vacuity](property-forms.md#vacuity).
 
 ### Files of a run
@@ -242,7 +248,8 @@ kepler_formal_results/
 status, the cycle of a failure or of a cover hit, the bound of a proof, the
 reason of an inconclusive or unsupported result, and the folder of a failed
 assertion. A proved implication also has `"vacuous": true` or `false`,
-unless that was not decided. The file also gives the exit code and the counts
+unless that was not decided. For every proved assertion that is always disabled
+it is `true`. The file also gives the exit code and the counts
 of the summary, with the number of vacuous proofs.
 
 The folder of a failed assertion is named after the property, with `.`
@@ -446,7 +453,8 @@ a_grant: assert property (@(posedge clk) disable iff (rst) req |=> gnt);
    sequence on the left the antecedent failure of S. Ben-David, D. Fisman
    and S. Ruah, "Temporal Antecedent Failure: Refining Vacuity"
    (CONCUR 2007). In the example `req` can be 1, so the proof is not
-   vacuous.
+   vacuous. A proved assertion with a disable condition is also vacuous when
+   no trace has a step where the condition is off, a cover again.
 
 8. The liveness part of an assertion is checked in two published steps, and
    then proved by the same engine:
