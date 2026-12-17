@@ -3161,7 +3161,8 @@ bool decidePdrBatchWithRegisterPairs(
         batchProblem, pairs, result.bound + 1, solverType);
     if (pairs.size() == tried) {
       return SEC::findBaseCounterexampleAtFrontier(
-                 batchProblem, solverType, result.bound).has_value();
+                 batchProblem, solverType, result.bound, result.bound)
+          .has_value();
     }
   }
   return false;
@@ -3665,8 +3666,9 @@ SequentialEquivalenceResult runPdrSecEngine(
             endOutput);
         break;
       case PDRStatus::Different: {
+        // This is the last depth that is asked, so no later one is searched.
         auto witness = SEC::findBaseCounterexampleAtFrontier(
-            exactBatchProblem, solverType, pdrResult.bound);
+            exactBatchProblem, solverType, pdrResult.bound, pdrResult.bound);
         KInductionResult witnessResult{
             KInductionStatus::Different,
             pdrResult.bound,
