@@ -45,6 +45,7 @@
 #include "model/SequentialDesignModel.h"
 #include "pdr/PDREngine.h"
 #include "proof/DualRailEncoding.h"
+#include "proof/SignalCorrespondence.h"
 #include "proof/TransitionExprResolver.h"
 #include "property/PropertyWaveform.h"
 #include "../../sat/SATSolverWrapper.h"
@@ -3116,6 +3117,56 @@ PDRResult runPdrOutputBatch(const PDREngine& engine,
   return result;
 }
 
+// Checks the outputs of a batch in one goal with the register pairs that were
+// guessed, every pair as "never opposite known values". A pair is part of
+// what is proved and is never assumed, so a wrong guess can only keep the goal
+// from being proved. When the engine finds the goal violated, the pairs that
+// fail within that many frames are dropped and the rest is tried again
+// (Seufert and Scholl, "Certified sequential sweep without unrolling", 2026,
+// whose refinement this is). If none fails, an output does, and the batch is
+// different once the solver has the counterexample. False when the batch is
+// not decided this way; it then takes its usual course.
+bool decidePdrBatchWithRegisterPairs(
+    const KInductionProblem& batchProblem,
+    Config::SolverType solverType,
+    size_t maxFrames,
+    const std::shared_ptr<PDRExactInitCache>& exactInitCache,
+    std::vector<CompatibleRegisterPair>& pairs,
+    PDRResult& result) {
+  while (!pairs.empty()) {
+    BoolExpr* goal = batchProblem.property;
+    for (const auto& pair : pairs) {
+      for (const auto& [first, second] : pair) {
+        goal = BoolExpr::And(
+            goal, BoolExpr::Or(BoolExpr::Var(first), BoolExpr::Var(second)));
+      }
+    }
+    const PDREngine engine(
+        batchProblem, solverType, kDualRailPdrBatchPredecessorQueryLimit, exactInitCache);
+    result = engine.run(maxFrames, goal, kDualRailPdrBatchProbeLimits);
+    if (isSecDiagEnabled()) {
+      emitSecDiag(
+          "SEC diag: PDR goal with register pairs=",
+          pairs.size(),
+          " status=",
+          pdrStatusName(result.status),
+          " bound=",
+          result.bound);
+    }
+    if (result.status != PDRStatus::Different) {
+      return result.status == PDRStatus::Equivalent;
+    }
+    const size_t tried = pairs.size();
+    pairs = withoutRefutedRegisterPairs(
+        batchProblem, pairs, result.bound + 1, solverType);
+    if (pairs.size() == tried) {
+      return SEC::findBaseCounterexampleAtFrontier(
+                 batchProblem, solverType, result.bound).has_value();
+    }
+  }
+  return false;
+}
+
 void applyInitialStateAssignments(
     const std::unordered_map<SignalKey, bool, SignalKeyHash>& initialValues,
     const std::unordered_map<SignalKey, size_t, SignalKeyHash>& stateSymbols,
@@ -3533,6 +3584,17 @@ SequentialEquivalenceResult runPdrSecEngine(
     exactInitCache =
         std::make_shared<PDRExactInitCache>(problem, solverType);
   }
+  // Every output is in one goal with the guessed register pairs: a batch that
+  // was split because it stayed open is not tried that way again. All these
+  // goals share the work one output is allowed, so they cannot hold up a
+  // design they do not suit.
+  std::vector<CompatibleRegisterPair> registerPairs =
+      problem.guessedCompatibleRegisters;
+  size_t outputsTriedWithRegisterPairs = 0;
+  SATSolverWrapper::CadicalWorkBudget registerPairBudget(
+      kDefaultDualRailPdrSingletonConflictBudget,
+      kDefaultDualRailPdrSingletonDecisionBudget,
+      kDefaultDualRailPdrSingletonTickBudget);
   KInductionProblem exactBatchProblem = problem;
   for (size_t batchIndex = 0; batchIndex < outputBatches.size(); ++batchIndex) {
     const auto [firstOutput, endOutput] = outputBatches[batchIndex];
@@ -3553,7 +3615,16 @@ SequentialEquivalenceResult runPdrSecEngine(
           endOutput);
     }
     PDRResult pdrResult;
-    {
+    bool decidedWithRegisterPairs = false;
+    if (firstOutput >= outputsTriedWithRegisterPairs &&
+        !registerPairs.empty() && !registerPairBudget.exhausted()) {
+      outputsTriedWithRegisterPairs = endOutput;
+      SATSolverWrapper::ScopedCadicalWorkBudget budgetScope(registerPairBudget);
+      decidedWithRegisterPairs = decidePdrBatchWithRegisterPairs(
+          exactBatchProblem, solverType, maxK, exactInitCache, registerPairs,
+          pdrResult);
+    }
+    if (!decidedWithRegisterPairs) {
       const size_t outputCount = endOutput - firstOutput;
       const size_t predecessorQueryLimit =
           problem.usesDualRailStateEncoding && outputCount > 1

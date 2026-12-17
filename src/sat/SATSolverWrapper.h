@@ -163,7 +163,6 @@ public:
     } else if (solverType_ == KEPLER_FORMAL::Config::SolverType::CADICAL) {
       cadicalSolver_ = std::make_unique<CaDiCaL::Solver>(); // LCOV_EXCL_LINE
       cadicalNumVars_ = 0; // LCOV_EXCL_LINE
-      cadicalReservedVars_ = 0; // LCOV_EXCL_LINE
       if (CaDiCaL::Solver::is_valid_option("quiet")) { // LCOV_EXCL_LINE
         // LCOV_EXCL_START
         cadicalSolver_->set("quiet", 1);  // LCOV_EXCL_LINE
@@ -266,7 +265,6 @@ public:
       reserveVars(static_cast<size_t>(kissatNumVars_) + 1);
       return kissatNumVars_++;
     } else if (solverType_ == KEPLER_FORMAL::Config::SolverType::CADICAL) { // LCOV_EXCL_LINE
-      reserveVars(static_cast<size_t>(cadicalNumVars_) + 1); // LCOV_EXCL_LINE
       const int variable = cadicalNumVars_++; // LCOV_EXCL_LINE
       if (cadicalCraigTracer_ != nullptr) { // LCOV_EXCL_LINE
         cadicalCraigTracer_->label_variable( // LCOV_EXCL_LINE
@@ -300,25 +298,7 @@ public:
       kissat_reserve(static_cast<kissat*>(kissatSolver_),
                      static_cast<int>(targetVars));
       kissatReservedVars_ = static_cast<int>(targetVars);
-    } else if (solverType_ == KEPLER_FORMAL::Config::SolverType::CADICAL) {
-      if (numVars <= static_cast<size_t>(cadicalReservedVars_)) { // LCOV_EXCL_LINE
-        return; // LCOV_EXCL_LINE
-      }
-      const size_t currentReserved = static_cast<size_t>(cadicalReservedVars_); // LCOV_EXCL_LINE
-      const size_t growthSlack = // LCOV_EXCL_LINE
-          std::max(currentReserved / 2, static_cast<size_t>(4096)); // LCOV_EXCL_LINE
-      const size_t targetVars = // LCOV_EXCL_LINE
-          currentReserved == 0 // LCOV_EXCL_LINE
-              ? numVars // LCOV_EXCL_LINE
-              : std::max(numVars, currentReserved + growthSlack); // LCOV_EXCL_LINE
-      if (targetVars > static_cast<size_t>(std::numeric_limits<int>::max())) { // LCOV_EXCL_LINE
-        // LCOV_EXCL_START
-        throw std::runtime_error("CaDiCaL variable reservation exceeds int range");  // LCOV_EXCL_LINE
-        // LCOV_EXCL_STOP
-      }
-      cadicalSolver_->resize(static_cast<int>(targetVars)); // LCOV_EXCL_LINE
-      cadicalReservedVars_ = static_cast<int>(targetVars); // LCOV_EXCL_LINE
-    } // LCOV_EXCL_LINE
+    }
   }
 
   void reserveAdditionalVars(size_t additionalVars) {
@@ -328,8 +308,6 @@ public:
       // variable count targets Kissat's variable-vector growth directly without
       // changing the external literal numbering convention.
       reserveVars(static_cast<size_t>(kissatNumVars_) + additionalVars);
-    } else if (solverType_ == KEPLER_FORMAL::Config::SolverType::CADICAL) {
-      reserveVars(static_cast<size_t>(cadicalNumVars_) + additionalVars);
     }
   }
 
@@ -424,6 +402,9 @@ public:
                 ? CaDiCraig::CraigClauseType::A_CLAUSE
                 : CaDiCraig::CraigClauseType::B_CLAUSE); // LCOV_EXCL_LINE
       } // LCOV_EXCL_LINE
+      cadicalNumVars_ =
+          std::max(cadicalNumVars_, static_cast<int>(numVariables_));
+      declareCadicalVars();
       for (int lit : lits) {
         if (lit == 0 || lit == 1) {
           // LCOV_EXCL_START
@@ -441,14 +422,7 @@ public:
           // LCOV_DISABLED_STOP
           // LCOV_EXCL_STOP
         }
-        if (var >= cadicalNumVars_) {
-          // LCOV_EXCL_START
-          cadicalNumVars_ = var + 1;  // LCOV_EXCL_LINE
-          reserveVars(static_cast<size_t>(cadicalNumVars_));  // LCOV_EXCL_LINE
-        }  // LCOV_EXCL_LINE
-        // LCOV_EXCL_STOP
-        int cadicalLit = (lit > 0 ? var + 1 : -(var + 1)); // ±(var+1)
-        cadicalSolver_->add(cadicalLit);
+        cadicalSolver_->add(cadicalLiteral(lit));
       }
       cadicalSolver_->add(0); // end of clause
     } else {
@@ -702,13 +676,9 @@ public:
           // LCOV_DISABLED_STOP
           // LCOV_EXCL_STOP
         }
-        if (var >= cadicalNumVars_) { // LCOV_EXCL_LINE
-          // LCOV_EXCL_START
-          cadicalNumVars_ = var + 1;  // LCOV_EXCL_LINE
-          reserveVars(static_cast<size_t>(cadicalNumVars_));  // LCOV_EXCL_LINE
-        }  // LCOV_EXCL_LINE
-        // LCOV_EXCL_STOP
-        cadicalSolver_->assume(lit > 0 ? var + 1 : -(var + 1)); // LCOV_EXCL_LINE
+        cadicalNumVars_ = std::max(cadicalNumVars_, var + 1);
+        declareCadicalVars();
+        cadicalSolver_->assume(cadicalLiteral(lit));
       }
       lastAssumptionSolveStatus_ = solveCadicalWithResourceLimits(
           conflictLimit,
@@ -755,9 +725,7 @@ public:
                lastAssumptionSolveStatus_ == SolveStatus::Unsat) { // LCOV_EXCL_LINE
       failed.reserve(lastAssumptions_.size()); // LCOV_EXCL_LINE
       for (int lit : lastAssumptions_) { // LCOV_EXCL_LINE
-        const int var = std::abs(lit) - 2; // LCOV_EXCL_LINE
-        const int cadicalLit = lit > 0 ? var + 1 : -(var + 1); // LCOV_EXCL_LINE
-        if (cadicalSolver_->failed(cadicalLit)) { // LCOV_EXCL_LINE
+        if (cadicalSolver_->failed(cadicalLiteral(lit))) { // LCOV_EXCL_LINE
           failed.push_back(lit); // LCOV_EXCL_LINE
         } // LCOV_EXCL_LINE
       }
@@ -804,8 +772,9 @@ public:
       }
     } else if (solverType_ == KEPLER_FORMAL::Config::SolverType::CADICAL) {
       // LCOV_EXCL_START
-      const int value = cadicalSolver_->val(var + 1);  // LCOV_EXCL_LINE
-      positiveValue = value > 0;  // LCOV_EXCL_LINE
+      // No clause reads an undeclared variable, so any value completes the model.
+      positiveValue = static_cast<size_t>(var) < cadicalVars_.size() &&
+                      cadicalSolver_->val(cadicalVars_[var]) > 0;
     } else {  // LCOV_EXCL_LINE
       throw std::runtime_error("Unknown solver type");  // LCOV_EXCL_LINE
       // LCOV_EXCL_STOP
@@ -1185,6 +1154,29 @@ private:
                          limit, std::numeric_limits<int>::max()));
   }
 
+  // Declares the variables created since the last call, and no others. CaDiCaL
+  // assigns every declared variable to complete a model, so a spare one costs a
+  // decision in each satisfiable query and uses up the decision budget.
+  // Declaring drops the current model: call this only before a clause or an
+  // assumption.
+  void declareCadicalVars() {
+    const int created = cadicalNumVars_ - static_cast<int>(cadicalVars_.size());
+    if (created <= 0) {
+      return;
+    }
+    // CaDiCaL numbers variables of its own (bounded variable addition) after
+    // the declared ones, so the numbers it returns can skip some.
+    const int last = cadicalSolver_->declare_more_variables(created);
+    for (int variable = last - created + 1; variable <= last; ++variable) {
+      cadicalVars_.push_back(variable);
+    }
+  }
+
+  int cadicalLiteral(int lit) const {
+    const int variable = cadicalVars_[std::abs(lit) - 2];
+    return lit > 0 ? variable : -variable;
+  }
+
   SolveStatus solveCadicalWithResourceLimits(
       int64_t conflictLimit,
       int64_t decisionLimit,
@@ -1261,7 +1253,8 @@ private:
   int kissatNumVars_ = 0;
   int kissatReservedVars_ = 0;
   int cadicalNumVars_ = 0;
-  int cadicalReservedVars_ = 0;
+  // CaDiCaL's number of each declared variable, by our index.
+  std::vector<int> cadicalVars_;
   std::vector<int> lastAssumptions_;
   SolveStatus lastAssumptionSolveStatus_ = SolveStatus::Unknown;
 };

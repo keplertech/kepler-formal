@@ -1349,6 +1349,17 @@ void learnInternalStateRelations(
         learned.stateEqualities.end());
     proved.insert(proved.end(), learned.stateEqualities.begin(),
                   learned.stateEqualities.end());
+    if (std::find(problem.structurallyProvedOutputs.begin(),
+                  problem.structurallyProvedOutputs.end(), false) !=
+        problem.structurallyProvedOutputs.end()) {
+      // What induction cannot close is left to PDR, with the register pairs
+      // simulation suggests as part of its goal.
+      problem.guessedCompatibleRegisters = guessCompatibleRegisters(problem);
+      if (diagnostics) {
+        printf("SEC summary: guessed_compatible_registers=%zu\n",
+               problem.guessedCompatibleRegisters.size());
+      }
+    }
   }
   // The conjunction costs nodes that are never freed for every relation, and
   // only the exact IMC engine reads it.

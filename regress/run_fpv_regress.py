@@ -48,29 +48,54 @@ def fetch(project, checkout):
     git(checkout, "checkout", "-q", "FETCH_HEAD")
 
 
-def write_file_list(project, checkout, path):
-    """Write the file list with the paths of this checkout."""
-    root = checkout.resolve().as_posix()
+def file_list(project, checkout):
+    """Return the lines of the file list, with the paths of this checkout.
+
+    A path may be a pattern: it stands for its files in order of name, without
+    those already listed and those of the entries that start with "!".
+    """
+    root = checkout.resolve()
+    left_out = {path for entry in project["file_list"] if entry.startswith("!")
+                for path in root.glob(entry[1:])}
     lines = []
     for entry in project["file_list"]:
         if entry.startswith("+incdir+"):
-            lines.append("+incdir+" + root + "/" + entry[len("+incdir+"):])
+            lines.append("+incdir+" + (root / entry[len("+incdir+"):]).as_posix())
         elif entry.startswith(("+", "-")):
             lines.append(entry)
-        else:
-            lines.append(root + "/" + entry)
-    path.write_text("\n".join(lines) + "\n")
+        elif not entry.startswith("!"):
+            paths = sorted(root.glob(entry))
+            if not paths:
+                sys.exit(f"no file for {entry} in {root}")
+            for path in paths:
+                if path not in left_out and path.as_posix() not in lines:
+                    lines.append(path.as_posix())
+    return lines
 
 
-def check(binary, project, target, file_list, folder, timeout):
+def targets_of(project):
+    """Return the bind top, if any, and the options of every target."""
+    targets = {}
+    for entry in project["targets"]:
+        if isinstance(entry, str):
+            entry = {"name": entry}
+        targets[entry["name"]] = (entry.get("bind_top"),
+                                  entry.get("options", project.get("options", [])))
+    return targets
+
+
+def check(binary, target, bind_top, options, lines, folder, timeout):
     """Run one target. Return its verdicts, or the reason there are none."""
     folder.mkdir(parents=True, exist_ok=True)
     (folder / "tmp").mkdir(exist_ok=True)
     results = folder / "out" / "results.json"
     results.unlink(missing_ok=True)
+    if bind_top:
+        lines = [f"--top {target}", f"--top {bind_top}", *lines]
+    (folder / "files.f").write_text("\n".join(lines) + "\n")
     command = [str(binary), "-sv", "-v", "fpv", "--top", target,
-               "-f", str(file_list), "--output-dir", str(folder / "out"),
-               *project.get("options", [])]
+               "-f", str(folder / "files.f"), "--output-dir", str(folder / "out"),
+               *options]
     with open(folder / "regress.log", "w") as log:
         try:
             status = subprocess.run(
@@ -127,16 +152,14 @@ def run_project(name, arguments):
     checkout = arguments.source or work / "source"
     if not arguments.source:
         fetch(project, checkout)
-    work.mkdir(parents=True, exist_ok=True)
-    file_list = work / "files.f"
-    write_file_list(project, checkout, file_list)
+    lines, targets = file_list(project, checkout), targets_of(project)
 
     expected_path = HERE / f"{name}.expected"
     expected = read_expected(expected_path)
     found, failures, problems, summary = {}, [], [], []
-    for target in project["targets"]:
-        verdicts, reason = check(arguments.kepler_formal.resolve(), project,
-                                 target, file_list, work / target,
+    for target, (bind_top, options) in targets.items():
+        verdicts, reason = check(arguments.kepler_formal.resolve(), target,
+                                 bind_top, options, lines, work / target,
                                  arguments.timeout)
         if verdicts is None:
             failures.append(f"{target}: {reason}")
@@ -151,7 +174,7 @@ def run_project(name, arguments):
         text = ", ".join(f"{counts[status]} {status}" for status in sorted(counts))
         print(f"{name}/{target}: {text}")
         summary.append(f"| {name} | {target} | {text} | {len(changed)} |")
-    for target in sorted(set(expected) - set(project["targets"])):
+    for target in sorted(set(expected) - set(targets)):
         problems.append(f"{target}: recorded but not in the target list")
 
     if arguments.update:

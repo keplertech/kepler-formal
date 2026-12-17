@@ -165,6 +165,9 @@ bool reportPropertyRun(const SEC::PropertyCheckResult& result,
     run.exitCode = 2;
     return true;
   }
+  for (const auto& name : result.freeSignals) {
+    SPDLOG_WARN("Nothing drives `{}`, which a property reads: it is a free input.", name);
+  }
   if (result.properties.empty()) {
     SPDLOG_WARN("No assert, assume or cover statement was found.");
     run.status = RunStatus::Unsupported;

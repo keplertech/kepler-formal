@@ -8757,6 +8757,21 @@ TEST_F(KeplerFormalCliTests, PropertyCheckReadsFileListsAndTheNamedTop) {
   EXPECT_EQ(run.result.unprovenOutputs, std::vector<std::string>{"a_flip_bad"});
 }
 
+TEST_F(KeplerFormalCliTests, PropertyCheckNamesTheFreeSignals) {
+  testing::internal::CaptureStdout();
+  const auto run = runPropertyCheck(
+      "module top(input logic clk);\n"
+      "  logic pick;\n"
+      "  a_pick: assert property (@(posedge clk) pick || !pick);\n"
+      "endmodule\n");
+  const std::string output = testing::internal::GetCapturedStdout();
+  EXPECT_EQ(run.exitCode, 0) << output;
+  EXPECT_NE(output.find("Nothing drives `pick`, which a property reads: it is "
+                        "a free input."),
+            std::string::npos)
+      << output;
+}
+
 TEST_F(KeplerFormalCliTests, PropertyCheckWritesCounterexampleWaveforms) {
   const std::string design =
       "module stage(input logic clk, input logic rst, input logic d,\n"

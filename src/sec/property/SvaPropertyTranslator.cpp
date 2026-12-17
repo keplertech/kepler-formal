@@ -37,6 +37,7 @@
 #include "slang/ast/expressions/OperatorExpressions.h"
 #include "slang/ast/expressions/SelectExpressions.h"
 #include "slang/ast/statements/ConditionalStatements.h"
+#include "slang/ast/statements/LoopStatements.h"
 #include "slang/ast/statements/MiscStatements.h"
 #include "slang/ast/symbols/BlockSymbols.h"
 #include "slang/ast/symbols/MemberSymbols.h"
@@ -73,6 +74,10 @@ constexpr size_t kMaxWidth = 4096;
 constexpr int64_t kMaxPastTicks = 4096;
 // A multiplier or a divider grows with the square of its width.
 constexpr size_t kMaxArithmeticWidth = 64;
+// Bounds on a function called from a property: calls inside calls, and the
+// turns of one loop.
+constexpr size_t kMaxCallDepth = 16;
+constexpr size_t kMaxLoopTurns = 4096;
 
 BoolExpr* orReduce(const Bits& bits) {
   BoolExpr* result = constFalse();
@@ -245,10 +250,12 @@ class ExpressionCompiler {
   ExpressionCompiler(const slang::ast::Scope& scope,
                      std::string bodyPrefix,
                      std::unordered_map<std::string, Bits> signals,
+                     const naja::NL::SNLSVLiveASTLink& link,
                      const PropertyTranslationRequest& request)
       : astContext_(scope, slang::ast::LookupLocation::max),
         bodyPrefix_(std::move(bodyPrefix)),
         signals_(std::move(signals)),
+        link_(link),
         previous_(request.previous),
         endpoint_(request.endpoint) {}
 
@@ -327,8 +334,18 @@ class ExpressionCompiler {
   }
 
   Bits compileNonConstant(const Expression& expr, size_t width) {
+    // An element or a member of an unpacked value comes ready from the
+    // frontend, which knows how the value is laid out.
+    if (const auto* name = link_.getOperandBinding(expr)) {
+      const auto bound = signals_.find(*name);
+      if (bound == signals_.end() || bound->second.size() != width) {
+        throw Unsupported{"operand `" + *name + "` is not bound by the frontend"};  // LCOV_EXCL_LINE
+      }
+      return bound->second;
+    }
     switch (expr.kind) {
       case ExpressionKind::NamedValue:
+      case ExpressionKind::HierarchicalValue:
         return signal(expr, width);
       case ExpressionKind::Conversion: {
         const auto& conversion = expr.as<slang::ast::ConversionExpression>();
@@ -414,8 +431,12 @@ class ExpressionCompiler {
       }
       case ExpressionKind::Call:
         return call(expr.as<slang::ast::CallExpression>(), width);
-      case ExpressionKind::HierarchicalValue:
-        throw Unsupported{"a hierarchical reference"};
+      case ExpressionKind::LValueReference:
+        // The left side of the compound assignment being run.
+        if (target_ == nullptr) {
+          throw Unsupported{"an expression form that is not supported yet"};  // LCOV_EXCL_LINE
+        }
+        return compile(*target_);
       default:
         throw Unsupported{"an expression form that is not supported yet"};
     }
@@ -423,6 +444,19 @@ class ExpressionCompiler {
 
   Bits signal(const Expression& expr, size_t width) const {
     const auto& symbol = expr.as<slang::ast::ValueExpressionBase>().symbol;
+    if (!calls_.empty()) {
+      // An argument or a variable of the function being run.
+      const auto& values = calls_.back()->values;
+      if (const auto local = values.find(&symbol); local != values.end()) {
+        if (local->second.size() != width ||
+            std::find(local->second.begin(), local->second.end(), nullptr) !=
+                local->second.end()) {
+          throw Unsupported{"function variable `" + std::string(symbol.name) +
+                            "` read before it is set"};
+        }
+        return local->second;
+      }
+    }
     // The frontend names a bound signal by its path below the module.
     std::string name = symbol.getHierarchicalPath();
     if (name.starts_with(bodyPrefix_)) {
@@ -730,7 +764,7 @@ class ExpressionCompiler {
       return Bits(value.begin() + *offset * width,
                   value.begin() + (*offset + 1) * width);
     };
-    if (const auto index = constantInt(expr.selector())) {
+    if (const auto index = fixedInt(expr.selector())) {
       return element(*index);
     }
     const Bits selector = compile(expr.selector());
@@ -783,8 +817,8 @@ class ExpressionCompiler {
       throw Unsupported{"a part select on a value that is not packed"};
     }
     const auto kind = expr.getSelectionKind();
-    const auto first = constantInt(expr.left());
-    const auto second = constantInt(expr.right());
+    const auto first = fixedInt(expr.left());
+    const auto second = fixedInt(expr.right());
     // Only the base of an indexed select may vary.
     if (!second || (!first && kind == slang::ast::RangeSelectionKind::Simple)) {
       throw Unsupported{"a part select with a variable bound"};  // LCOV_EXCL_LINE
@@ -874,7 +908,7 @@ class ExpressionCompiler {
   Bits call(const slang::ast::CallExpression& expr, size_t width) {
     const std::string name(expr.getSubroutineName());
     if (!expr.isSystemCall()) {
-      throw Unsupported{"a call to function `" + name + "`"};
+      return callFunction(expr, width);
     }
     const auto arguments = expr.arguments();
     const auto present = [&](size_t index) {
@@ -965,6 +999,385 @@ class ExpressionCompiler {
   BoolExpr* endpoint(const Expression& sequence);
 
   // Whether `clocking` is the clocking event of the property, written again.
+  // A value that is the same at every step: a constant, or inside a function
+  // what its statements compute from constants, such as a loop index.
+  std::optional<int64_t> fixedInt(const Expression& expr) {
+    if (const auto value = constantInt(expr)) {
+      return value;
+    }
+    if (calls_.empty() || !expr.type->isIntegral()) {
+      return std::nullopt;
+    }
+    const Bits bits = compile(expr);
+    int64_t value = 0;
+    for (size_t i = 0; i < bits.size(); ++i) {
+      if (bits[i] == constFalse()) {
+        continue;
+      }
+      if (bits[i] != constTrue() || i >= 62) {
+        return std::nullopt;
+      }
+      value |= int64_t{1} << i;
+    }
+    if (expr.type->isSigned() && !bits.empty() && bits.back() == constTrue()) {
+      value -= int64_t{1} << bits.size();
+    }
+    return value;
+  }
+
+  // The values of one function call while its statements run.
+  struct Call {
+    // Arguments and variables. A bit that no statement has set yet is null.
+    std::unordered_map<const slang::ast::Symbol*, Bits> values;
+    // What the return statements gave, and the paths that have returned.
+    Bits result;
+    BoolExpr* returned = constFalse();
+  };
+
+  static size_t variableWidth(const slang::ast::ValueSymbol& variable) {
+    const auto& type = variable.getType();
+    if (!type.isIntegral() || type.getBitWidth() == 0 ||
+        type.getBitWidth() > kMaxWidth) {
+      throw Unsupported{"a function variable that is not a packed value"};
+    }
+    return type.getBitWidth();
+  }
+
+  // The value of a function for these arguments. Its statements run in order
+  // on values that are logic over the signals: a branch on a signal runs both
+  // sides, each on its own copy of the values, and keeps bit by bit the side
+  // that is taken. A branch or a loop that only depends on constants runs as
+  // written.
+  Bits callFunction(const slang::ast::CallExpression& expr, size_t width) {
+    const std::string name(expr.getSubroutineName());
+    const auto* function =
+        expr.subroutine.index() == 0 ? std::get<0>(expr.subroutine) : nullptr;
+    if (function == nullptr ||
+        function->subroutineKind != slang::ast::SubroutineKind::Function ||
+        function->returnValVar == nullptr || calls_.size() >= kMaxCallDepth) {
+      throw Unsupported{"a call to `" + name + "`"};
+    }
+    Call call;
+    const auto formals = function->getArguments();
+    const auto actuals = expr.arguments();
+    for (size_t i = 0; i < formals.size(); ++i) {
+      if (i >= actuals.size() ||
+          formals[i]->direction != slang::ast::ArgumentDirection::In) {
+        throw Unsupported{"function `" + name +
+                          "` with an argument that is not an input"};
+      }
+      // The arguments are values of the caller.
+      call.values[formals[i]] =
+          resize(compile(*actuals[i]), variableWidth(*formals[i]),
+                 actuals[i]->type->isSigned());
+    }
+    call.values[function->returnValVar] =
+        Bits(variableWidth(*function->returnValVar), nullptr);
+    calls_.push_back(&call);
+    try {
+      run(function->getBody());
+    } catch (...) {
+      calls_.pop_back();
+      throw;
+    }
+    calls_.pop_back();
+    // A path that did not return gives what was assigned to the function name.
+    Bits result = call.values[function->returnValVar];
+    for (size_t i = 0; i < result.size(); ++i) {
+      BoolExpr* given = i < call.result.size() ? call.result[i] : nullptr;
+      if (call.returned == constTrue()) {
+        result[i] = given;
+      } else if (call.returned != constFalse()) {
+        result[i] = given != nullptr && result[i] != nullptr
+                        ? muxBit(call.returned, given, result[i])
+                        : nullptr;
+      }
+      if (result[i] == nullptr) {
+        throw Unsupported{"function `" + name + "` can end without a value"};
+      }
+    }
+    return resize(std::move(result), width, function->getReturnType().isSigned());
+  }
+
+  // Runs `whenTrue` or `whenFalse` when the condition is the same at every
+  // step; otherwise both, each on its own copy of the values, and joins them.
+  void choose(BoolExpr* condition,
+              const std::function<void()>& whenTrue,
+              const std::function<void()>& whenFalse) {
+    if (condition == constTrue()) {
+      return whenTrue();
+    }
+    if (condition == constFalse()) {
+      return whenFalse();
+    }
+    Call* outer = calls_.back();
+    Call yes = *outer;
+    Call no = *outer;
+    const auto side = [&](Call& values, const std::function<void()>& statements) {
+      calls_.back() = &values;
+      try {
+        statements();
+      } catch (...) {
+        calls_.back() = outer;
+        throw;
+      }
+      calls_.back() = outer;
+    };
+    side(yes, whenTrue);
+    side(no, whenFalse);
+    // A variable set on one side only is not set after the branch, unless
+    // the other side has returned and so never reads it again.
+    for (auto& [symbol, bits] : outer->values) {
+      const Bits& a = yes.values[symbol];
+      const Bits& b = no.values[symbol];
+      for (size_t i = 0; i < bits.size(); ++i) {
+        BoolExpr* x = yes.returned == constTrue() ? b[i] : a[i];
+        BoolExpr* y = no.returned == constTrue() ? a[i] : b[i];
+        bits[i] = x != nullptr && y != nullptr ? muxBit(condition, x, y) : nullptr;
+      }
+    }
+    Bits result(std::max(yes.result.size(), no.result.size()), nullptr);
+    for (size_t i = 0; i < result.size(); ++i) {
+      BoolExpr* x = i < yes.result.size() ? yes.result[i] : nullptr;
+      BoolExpr* y = i < no.result.size() ? no.result[i] : nullptr;
+      result[i] = x != nullptr && y != nullptr ? muxBit(condition, x, y)
+                                               : x != nullptr ? x : y;
+    }
+    outer->result = std::move(result);
+    outer->returned = muxBit(condition, yes.returned, no.returned);
+  }
+
+  // The items of a case statement from `index` on: the first that matches.
+  void caseFrom(const slang::ast::CaseStatement& choice, const Bits& selector,
+                size_t index) {
+    if (index == choice.items.size()) {
+      if (choice.defaultCase != nullptr) {
+        run(*choice.defaultCase);
+      }
+      return;
+    }
+    const auto& item = choice.items[index];
+    BoolExpr* match = constFalse();
+    for (const auto* expression : item.expressions) {
+      const Bits value = compile(*expression);
+      const size_t width = std::max(selector.size(), value.size());
+      match = orExpr(match,
+                     equalBits(resize(selector, width, choice.expr.type->isSigned()),
+                               resize(value, width, expression->type->isSigned())));
+    }
+    choose(match, [&] { run(*item.stmt); },
+           [&] { caseFrom(choice, selector, index + 1); });
+  }
+
+  void run(const slang::ast::Statement& statement) {
+    using slang::ast::StatementKind;
+    Call& call = *calls_.back();
+    if (call.returned == constTrue()) {
+      return;
+    }
+    switch (statement.kind) {
+      case StatementKind::Empty:
+        return;
+      case StatementKind::List:
+        for (const auto* item : statement.as<slang::ast::StatementList>().list) {
+          run(*item);
+        }
+        return;
+      case StatementKind::Block:
+        return run(statement.as<slang::ast::BlockStatement>().body);
+      case StatementKind::VariableDeclaration:
+        return declare(statement.as<slang::ast::VariableDeclStatement>().symbol);
+      case StatementKind::ExpressionStatement:
+        return effect(statement.as<slang::ast::ExpressionStatement>().expr);
+      case StatementKind::Conditional: {
+        const auto& conditional = statement.as<slang::ast::ConditionalStatement>();
+        if (conditional.conditions.size() != 1 ||
+            conditional.conditions.front().pattern != nullptr) {
+          throw Unsupported{"a conditional statement with a pattern"};
+        }
+        return choose(truth(*conditional.conditions.front().expr),
+                      [&] { run(conditional.ifTrue); },
+                      [&] {
+                        if (conditional.ifFalse != nullptr) {
+                          run(*conditional.ifFalse);
+                        }
+                      });
+      }
+      case StatementKind::Case: {
+        const auto& choice = statement.as<slang::ast::CaseStatement>();
+        if (choice.condition != slang::ast::CaseStatementCondition::Normal) {
+          throw Unsupported{"a case statement with wildcards in a function"};
+        }
+        return caseFrom(choice, compile(choice.expr), 0);
+      }
+      case StatementKind::ForLoop: {
+        const auto& loop = statement.as<slang::ast::ForLoopStatement>();
+        for (const auto* variable : loop.loopVars) {
+          declare(*variable);
+        }
+        for (const auto* initializer : loop.initializers) {
+          effect(*initializer);
+        }
+        for (size_t turn = 0; call.returned != constTrue(); ++turn) {
+          BoolExpr* more =
+              loop.stopExpr != nullptr ? truth(*loop.stopExpr) : constTrue();
+          if (more == constFalse()) {
+            break;
+          }
+          if (more != constTrue() || turn >= kMaxLoopTurns) {
+            throw Unsupported{"a loop whose end depends on a signal"};
+          }
+          run(loop.body);
+          for (const auto* step : loop.steps) {
+            effect(*step);
+          }
+        }
+        return;
+      }
+      case StatementKind::Return: {
+        const auto* value = statement.as<slang::ast::ReturnStatement>().expr;
+        if (value == nullptr) {
+          throw Unsupported{"a return without a value"};
+        }
+        // The paths that returned earlier keep what they returned.
+        Bits bits = compile(*value);
+        for (size_t i = 0; i < bits.size() && i < call.result.size(); ++i) {
+          bits[i] = muxBit(call.returned, call.result[i], bits[i]);
+        }
+        call.result = std::move(bits);
+        call.returned = constTrue();
+        return;
+      }
+      default:
+        throw Unsupported{"a function statement that is not supported yet"};
+    }
+  }
+
+  void declare(const slang::ast::ValueSymbol& variable) {
+    const size_t width = variableWidth(variable);
+    const auto* initializer = variable.getInitializer();
+    // A static variable takes its start value once, not at each call.
+    if (initializer != nullptr && variable.kind == SymbolKind::Variable &&
+        variable.as<slang::ast::VariableSymbol>().lifetime ==
+            slang::ast::VariableLifetime::Static) {
+      throw Unsupported{"a static function variable with a start value"};
+    }
+    calls_.back()->values[&variable] =
+        initializer != nullptr
+            ? resize(compile(*initializer), width, initializer->type->isSigned())
+            : Bits(width, nullptr);
+  }
+
+  // An expression used as a statement: an assignment, a step of a variable,
+  // or a system task, which prints or stops a simulation and computes nothing.
+  void effect(const Expression& expr) {
+    if (expr.kind == ExpressionKind::Conversion) {
+      return effect(expr.as<slang::ast::ConversionExpression>().operand());
+    }
+    if (expr.kind == ExpressionKind::Call &&
+        expr.as<slang::ast::CallExpression>().isSystemCall()) {
+      return;
+    }
+    if (expr.kind == ExpressionKind::Assignment) {
+      const auto& assignment = expr.as<slang::ast::AssignmentExpression>();
+      if (assignment.isNonBlocking() || assignment.timingControl != nullptr ||
+          !assignment.left().type->isIntegral()) {
+        throw Unsupported{"a function statement that is not supported yet"};
+      }
+      const Expression* outer = target_;
+      target_ = &assignment.left();
+      Bits value;
+      try {
+        value = compile(assignment.right());
+      } catch (...) {
+        target_ = outer;
+        throw;
+      }
+      target_ = outer;
+      return store(assignment.left(),
+                   resize(std::move(value), assignment.left().type->getBitWidth(),
+                          assignment.right().type->isSigned()));
+    }
+    if (expr.kind == ExpressionKind::UnaryOp) {
+      const auto& step = expr.as<slang::ast::UnaryExpression>();
+      const bool up = step.op == UnaryOperator::Preincrement ||
+                      step.op == UnaryOperator::Postincrement;
+      if (up || step.op == UnaryOperator::Predecrement ||
+          step.op == UnaryOperator::Postdecrement) {
+        const Bits old = compile(step.operand());
+        Bits one(old.size(), constFalse());
+        one[0] = constTrue();
+        return store(step.operand(), up ? addBits(old, one, constFalse())
+                                        : addBits(old, invert(one), constTrue()));
+      }
+    }
+    throw Unsupported{"a function statement that is not supported yet"};
+  }
+
+  // Writes a variable of the function: all of it, or a part whose place is
+  // the same at every step.
+  void store(const Expression& target, const Bits& value) {
+    size_t offset = 0;
+    const Expression* root = &target;
+    for (;;) {
+      if (root->kind == ExpressionKind::ElementSelect) {
+        const auto& select = root->as<slang::ast::ElementSelectExpression>();
+        const auto& type = *select.value().type;
+        const auto index = fixedInt(select.selector());
+        const auto element = type.isIntegral() && type.hasFixedRange() && index
+                                 ? elementOffset(type.getFixedRange(), *index)
+                                 : std::nullopt;
+        if (!element) {
+          throw Unsupported{"a write to an element that a signal chooses"};
+        }
+        offset += *element * select.type->getBitWidth();
+        root = &select.value();
+      } else if (root->kind == ExpressionKind::RangeSelect) {
+        const auto& select = root->as<slang::ast::RangeSelectExpression>();
+        const auto& type = *select.value().type;
+        const auto first = fixedInt(select.left());
+        const auto second = fixedInt(select.right());
+        if (!type.isIntegral() || !type.hasFixedRange() || !first || !second) {
+          throw Unsupported{"a write to a part that a signal chooses"};
+        }
+        int64_t last = *second;
+        if (select.getSelectionKind() == slang::ast::RangeSelectionKind::IndexedUp) {
+          last = *first + *second - 1;
+        } else if (select.getSelectionKind() ==
+                   slang::ast::RangeSelectionKind::IndexedDown) {
+          last = *first - *second + 1;
+        }
+        const auto range = type.getFixedRange();
+        const auto a = elementOffset(range, *first);
+        const auto b = elementOffset(range, last);
+        if (!a || !b) {
+          throw Unsupported{"a part select outside its vector"};
+        }
+        offset += std::min(*a, *b) * (type.getBitWidth() / range.width());
+        root = &select.value();
+      } else if (root->kind == ExpressionKind::MemberAccess &&
+                 root->as<slang::ast::MemberAccessExpression>().member.kind ==
+                     SymbolKind::Field &&
+                 root->as<slang::ast::MemberAccessExpression>().value().type->isIntegral()) {
+        const auto& access = root->as<slang::ast::MemberAccessExpression>();
+        offset += static_cast<size_t>(
+            access.member.as<slang::ast::FieldSymbol>().bitOffset);
+        root = &access.value();
+      } else {
+        break;
+      }
+    }
+    auto& values = calls_.back()->values;
+    const auto variable =
+        root->kind == ExpressionKind::NamedValue
+            ? values.find(&root->as<slang::ast::NamedValueExpression>().symbol)
+            : values.end();
+    if (variable == values.end() || offset + value.size() > variable->second.size()) {
+      throw Unsupported{"a function that writes outside its own variables"};
+    }
+    std::copy(value.begin(), value.end(), variable->second.begin() + offset);
+  }
+
   bool isPropertyClock(const slang::ast::TimingControl& clocking) {
     if (clocking.kind != slang::ast::TimingControlKind::SignalEvent) {
       return false;
@@ -978,6 +1391,11 @@ class ExpressionCompiler {
   slang::ast::ASTContext astContext_;
   std::string bodyPrefix_;
   std::unordered_map<std::string, Bits> signals_;
+  const naja::NL::SNLSVLiveASTLink& link_;
+  // The function calls being run, innermost last, and the left side of the
+  // compound assignment being run.
+  std::vector<Call*> calls_;
+  const Expression* target_ = nullptr;
   const std::function<BoolExpr*(BoolExpr*, BoolExpr*)>& previous_;
   const std::function<BoolExpr*(const std::string&, const std::vector<BoolExpr*>&,
                                 std::string&)>& endpoint_;
@@ -1290,6 +1708,14 @@ void collectNamed(const Node& node, Names& names) {
       },
       [&](auto&, const slang::ast::HierarchicalValueExpression& value) {
         names.insert(&value.symbol);
+      },
+      [&](auto& visitor, const slang::ast::CallExpression& call) {
+        // What a called function reads, it reads for its caller.
+        if (!call.isSystemCall() && call.subroutine.index() == 0 &&
+            names.insert(std::get<0>(call.subroutine)).second) {
+          collectNamed(std::get<0>(call.subroutine)->getBody(), names);
+        }
+        visitor.visitDefault(call);
       }));
 }
 
@@ -1630,7 +2056,7 @@ TranslatedProperty translate(const PropertyTranslationRequest& request) {
                            request.data.begin() + binding.offset + binding.width));
     }
     ExpressionCompiler compiler(*scope, std::move(bodyPrefix), std::move(signals),
-                                request);
+                                *link, request);
 
     if (assertion == nullptr) {
       // An immediate assertion: the one of the block that stands where the

@@ -7,16 +7,18 @@ of every property with a recorded one. It runs in the `regress-fpv` workflow,
 on every pull request and on demand.
 
 Each project is fetched at a pinned commit; nothing of it is stored in this
-repository. Each target is one module, checked alone with the assertions
-written in it:
+repository. Each target is one module, or one of the project's own
+property-checking testbenches, checked alone with the assertions written in
+it or bound to it:
 
 - The inputs of the module are free. An assertion that relies on the rest of
   the design can therefore fail. The recorded verdicts describe the checker,
   not the design.
-- The reset is held for two steps, as in the property-checking examples.
-- The targets are a selection of the modules that the frontend can read. It
-  cannot read yet a module whose assertions call a function or read an
-  unpacked array.
+- The reset is held for two steps, as in the property-checking examples. A
+  module with two resets has both held.
+- A property that the checker does not support is recorded as `unsupported`,
+  for example in a module with two clocks. It stays in the list, so that a
+  change of support shows.
 
 ## Run it
 
@@ -35,7 +37,7 @@ are in `build/fpv-regress/<project>/<target>`.
 
 | File | Content |
 | --- | --- |
-| `regress/fpv/<project>.json` | The repository, the commit, the file list, the reset options and the targets. |
+| `regress/fpv/<project>.json` | The repository, the commit, the file list, the reset options and the targets. A path in the file list can be a pattern, and `!` leaves files out of the patterns. A target can have its own reset options, and a second top that binds the checkers to it. |
 | `regress/fpv/<project>.expected` | One line per property: target, name, kind and verdict. |
 
 ## When a verdict changes

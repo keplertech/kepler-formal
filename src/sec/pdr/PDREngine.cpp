@@ -3108,7 +3108,10 @@ int PredecessorAssumptionSolver::q2SelectorFor(
     // Figure 6 blocking targets recur while obligations move through frames.
     // Prefer retiring least-recently-used status-only targets from Figures 7
     // and 9; this changes cache retention only, never the exact SAT query.
-    const bool retireStatusOnly = !q2StatusSelectorRecency.empty();
+    // The selector created above is returned to the caller and must stay usable:
+    // a query under a retired selector is always UNSAT.
+    const bool retireStatusOnly =
+        q2StatusSelectorRecency.size() > (blockingQuery ? 0 : 1);
     auto& retiredRecency = retireStatusOnly
                                ? q2StatusSelectorRecency
                                : q2BlockingSelectorRecency;

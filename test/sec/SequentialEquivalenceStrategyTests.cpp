@@ -6982,6 +6982,109 @@ TEST_F(SequentialEquivalenceStrategyTests,
 }
 
 TEST_F(SequentialEquivalenceStrategyTests,
+       CadicalReservedVariablesCostNoDecisions) {
+  SATSolverWrapper solver(KEPLER_FORMAL::Config::SolverType::CADICAL);
+  // Six queens on a 6x6 board.
+  constexpr int size = 6;
+  std::vector<int> queens;
+  for (int square = 0; square < size * size; ++square) {
+    queens.push_back(solver.newVar() + 2);
+  }
+  // The hint of a formula encoder, far above what it creates afterwards.
+  solver.reserveAdditionalVars(100000);
+  for (int row = 0; row < size; ++row) {
+    solver.addClause(std::vector<int>(queens.begin() + row * size,
+                                      queens.begin() + (row + 1) * size));
+  }
+  for (int first = 0; first < size * size; ++first) {
+    for (int second = first + 1; second < size * size; ++second) {
+      const int rows = second / size - first / size;
+      const int columns = std::abs(second % size - first % size);
+      if (rows == 0 || columns == 0 || rows == columns) {
+        solver.addClause({-queens[first], -queens[second]});
+      }
+    }
+  }
+
+  ASSERT_EQ(solver.solveStatus(), SATSolverWrapper::SolveStatus::Sat);
+
+  // A second solution takes a real search, of a few decisions.
+  std::vector<int> otherSolution;
+  for (const int queen : queens) {
+    otherSolution.push_back(solver.getLiteralValue(queen) ? -queen : queen);
+  }
+  solver.addClause(otherSolution);
+  EXPECT_EQ(solver.solveWithResourceLimits(
+                /*conflictLimit=*/10000,
+                /*decisionLimit=*/10000),
+            SATSolverWrapper::SolveStatus::Sat);
+}
+
+TEST_F(SequentialEquivalenceStrategyTests,
+       CadicalModelStaysReadableWhileVariablesAreCreated) {
+  SATSolverWrapper solver(KEPLER_FORMAL::Config::SolverType::CADICAL);
+  const int x = solver.newVar() + 2;
+  const int y = solver.newVar() + 2;
+  solver.addClause({x});
+  solver.addClause({-x, -y});
+  ASSERT_EQ(solver.solveStatus(), SATSolverWrapper::SolveStatus::Sat);
+
+  int created = 0;
+  for (int count = 0; count < 10000; ++count) {
+    created = solver.newVar() + 2;
+  }
+  EXPECT_TRUE(solver.getLiteralValue(x));
+  EXPECT_FALSE(solver.getLiteralValue(y));
+  // Nothing constrains the new variable yet.
+  EXPECT_NE(solver.getLiteralValue(created), solver.getLiteralValue(-created));
+
+  solver.addClause({created});
+  ASSERT_EQ(solver.solveStatus(), SATSolverWrapper::SolveStatus::Sat);
+  EXPECT_TRUE(solver.getLiteralValue(created));
+}
+
+TEST_F(SequentialEquivalenceStrategyTests,
+       CadicalVariablesStayApartFromTheSolversOwn) {
+  SATSolverWrapper solver(KEPLER_FORMAL::Config::SolverType::CADICAL);
+  // Nine pigeons in eight holes when `active` holds. CaDiCaL shortens the many
+  // pairwise clauses with variables that it numbers after the declared ones.
+  constexpr int pigeons = 9;
+  constexpr int holes = 8;
+  const int active = solver.newVar() + 2;
+  std::vector<std::vector<int>> in(pigeons);
+  for (auto& pigeon : in) {
+    std::vector<int> somewhere{-active};
+    for (int hole = 0; hole < holes; ++hole) {
+      pigeon.push_back(solver.newVar() + 2);
+      somewhere.push_back(pigeon.back());
+    }
+    solver.addClause(somewhere);
+  }
+  for (int hole = 0; hole < holes; ++hole) {
+    for (int first = 0; first < pigeons; ++first) {
+      for (int second = first + 1; second < pigeons; ++second) {
+        solver.addClause({-in[first][hole], -in[second][hole]});
+      }
+    }
+  }
+  ASSERT_EQ(solver.solveWithAssumptionsStatus({active}),
+            SATSolverWrapper::SolveStatus::Unsat);
+
+  // New variables are free of everything above.
+  const int x = solver.newVar() + 2;
+  const int y = solver.newVar() + 2;
+  solver.addClause({x, y});
+  for (const auto& [assumed, implied] : {std::pair{-x, y}, std::pair{-y, x}}) {
+    ASSERT_EQ(solver.solveWithAssumptionsStatus({assumed}),
+              SATSolverWrapper::SolveStatus::Sat);
+    EXPECT_TRUE(solver.getLiteralValue(implied));
+  }
+  EXPECT_EQ(solver.solveWithAssumptionsStatus({-x, -y}),
+            SATSolverWrapper::SolveStatus::Unsat);
+  EXPECT_EQ(solver.failedAssumptions(), (std::vector<int>{-x, -y}));
+}
+
+TEST_F(SequentialEquivalenceStrategyTests,
        CadicalAssumptionQueriesDoNotPersistAssumptions) {
   EXPECT_EQ(
       SATSolverWrapper::assumptionSolverTypeFor(
@@ -8952,6 +9055,42 @@ TEST_F(SequentialEquivalenceStrategyTests,
           "Q2 status selectors retired after generalization count="),
       std::string::npos)
       << stderrOutput;
+}
+
+TEST_F(SequentialEquivalenceStrategyTests,
+       PDREngineFindsDeepFailureAfterSelectorEviction) {
+  // A five-bit shift register with feedback walks through all 31 non-zero
+  // states from 00001 and reaches 10000 last, after 30 steps. Blocking its
+  // states one by one fills the Q2 selector cache of the shared solver.
+  KInductionProblem problem;
+  problem.state0Symbols = {2, 3, 4, 5, 6};
+  problem.allSymbols = problem.state0Symbols;
+  problem.initialCondition = BoolExpr::Var(2);
+  problem.bad = BoolExpr::Var(6);
+  for (size_t symbol = 3; symbol <= 6; ++symbol) {
+    problem.initialCondition = BoolExpr::And(
+        problem.initialCondition, BoolExpr::Not(BoolExpr::Var(symbol)));
+    problem.bad =
+        BoolExpr::And(problem.bad, BoolExpr::Not(BoolExpr::Var(symbol - 1)));
+    problem.transitions0.emplace_back(symbol, BoolExpr::Var(symbol - 1));
+  }
+  problem.transitions0.emplace_back(
+      2, BoolExpr::Xor(BoolExpr::Var(6), BoolExpr::Var(3)));
+  problem.initializedStateCount = problem.state0Symbols.size();
+  problem.totalStateCount = problem.state0Symbols.size();
+  problem.property = BoolExpr::Not(problem.bad);
+
+  const ScopedEnvVar pdrStats("KEPLER_SEC_PDR_STATS", "1");
+  const ScopedEnvVar pdrStatsInterval("KEPLER_SEC_PDR_STATS_INTERVAL", "1");
+  testing::internal::CaptureStderr();
+  PDREngine engine(problem, KEPLER_FORMAL::Config::SolverType::KISSAT);
+  const auto result = engine.run(40);
+  const std::string stderrOutput = testing::internal::GetCapturedStderr();
+
+  EXPECT_EQ(result.status, PDRStatus::Different);
+  EXPECT_EQ(result.bound, 30u);
+  EXPECT_NE(
+      stderrOutput.find("Q2 selector cache evicted"), std::string::npos);
 }
 
 TEST_F(SequentialEquivalenceStrategyTests,
@@ -17280,15 +17419,18 @@ TEST_F(SequentialEquivalenceStrategyTests,
   KInductionProblem problem;
   constexpr size_t targetState = 2;
   constexpr size_t gateState = 3;
+  constexpr size_t otherGateState = 4;
   constexpr size_t firstRailState = 10;
   constexpr size_t railPairCount = 16;
 
   problem.usesDualRailStateEncoding = true;
-  problem.state0Symbols = {targetState, gateState};
+  problem.state0Symbols = {targetState, gateState, otherGateState};
   problem.allSymbols = problem.state0Symbols;
   problem.transitions0 = {
-      {targetState, BoolExpr::Var(gateState)},
-      {gateState, BoolExpr::Var(gateState)}};
+      {targetState,
+       BoolExpr::Or(BoolExpr::Var(gateState), BoolExpr::Var(otherGateState))},
+      {gateState, BoolExpr::Var(gateState)},
+      {otherGateState, BoolExpr::Var(otherGateState)}};
   for (size_t pair = 0; pair < railPairCount; ++pair) {
     const size_t mayBeOne = firstRailState + pair * 2;
     const size_t mayBeZero = mayBeOne + 1;
@@ -17304,7 +17446,8 @@ TEST_F(SequentialEquivalenceStrategyTests,
   problem.totalStateCount = problem.state0Symbols.size();
   problem.initialCondition = BoolExpr::And(
       BoolExpr::Not(BoolExpr::Var(targetState)),
-      BoolExpr::Not(BoolExpr::Var(gateState)));
+      BoolExpr::And(BoolExpr::Not(BoolExpr::Var(gateState)),
+                    BoolExpr::Not(BoolExpr::Var(otherGateState))));
   problem.bad = BoolExpr::Var(targetState);
   problem.property = BoolExpr::Not(problem.bad);
   problem.inductionProperty = problem.property;

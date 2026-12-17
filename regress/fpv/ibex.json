@@ -20,6 +20,7 @@
     "rtl/ibex_decoder.sv",
     "rtl/ibex_dummy_instr.sv",
     "rtl/ibex_ex_block.sv",
+    "rtl/ibex_fetch_fifo.sv",
     "rtl/ibex_icache.sv",
     "rtl/ibex_id_stage.sv",
     "rtl/ibex_if_stage.sv",
@@ -42,13 +43,18 @@
     "ibex_branch_predict",
     "ibex_compressed_decoder",
     "ibex_controller",
+    "ibex_core",
     "ibex_cs_registers",
     "ibex_csr",
     "ibex_ex_block",
+    "ibex_fetch_fifo",
     "ibex_icache",
     "ibex_id_stage",
+    "ibex_if_stage",
     "ibex_load_store_unit",
     "ibex_multdiv_fast",
-    "ibex_multdiv_slow"
+    "ibex_multdiv_slow",
+    "ibex_prefetch_buffer",
+    "ibex_wb_stage"
   ]
 }
