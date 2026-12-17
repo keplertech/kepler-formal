@@ -579,6 +579,85 @@ std::optional<size_t> firstCycleWith(const std::string& reason,
   return std::nullopt;
 }
 
+// Finds the registers and inputs of a model that a signal depends on. The
+// others take no part in any value of it.
+class ConeFinder {
+ public:
+  // Positions in the registers and in the inputs of the model, ascending.
+  struct Cone {
+    std::vector<size_t> states;
+    std::vector<size_t> inputs;
+  };
+
+  explicit ConeFinder(const SequentialDesignModel& model) : model_(model) {
+    for (size_t i = 0; i < model.stateBits.size(); ++i) {
+      stateByVar_.emplace(model.inputVarByKey.at(model.stateBits[i]), i);
+    }
+    for (size_t i = 0; i < model.environmentInputs.size(); ++i) {
+      inputByVar_.emplace(
+          model.inputVarByKey.at(model.environmentInputs[i]), i);
+    }
+  }
+
+  Cone find(std::vector<const BoolExpr*> roots) const {
+    Cone cone;
+    std::unordered_set<const BoolExpr*> visited;
+    while (!roots.empty()) {
+      const BoolExpr* node = roots.back();
+      roots.pop_back();
+      if (node == nullptr || !visited.insert(node).second) {
+        continue;
+      }
+      if (node->getOp() != Op::VAR) {
+        roots.push_back(node->getLeft());
+        roots.push_back(node->getRight());
+      } else if (const auto state = stateByVar_.find(node->getId());
+                 state != stateByVar_.end()) {
+        cone.states.push_back(state->second);
+        roots.push_back(
+            model_.nextStateExprByStateKey.at(model_.stateBits[state->second]));
+      } else if (const auto input = inputByVar_.find(node->getId());
+                 input != inputByVar_.end()) {
+        cone.inputs.push_back(input->second);
+      }
+    }
+    std::sort(cone.states.begin(), cone.states.end());
+    std::sort(cone.inputs.begin(), cone.inputs.end());
+    return cone;
+  }
+
+  // The model with only the cone of `signal`.
+  SequentialDesignModel reduce(const BoolExpr* signal) const {
+    const Cone cone = find({signal});
+    SequentialDesignModel reduced;
+    reduced.syntheticVarFloor = model_.syntheticVarFloor;
+    for (const size_t input : cone.inputs) {
+      const SignalKey& key = model_.environmentInputs[input];
+      reduced.environmentInputs.push_back(key);
+      reduced.inputVarByKey.emplace(key, model_.inputVarByKey.at(key));
+      if (const auto name = model_.displayNameByKey.find(key);
+          name != model_.displayNameByKey.end()) {
+        reduced.displayNameByKey.emplace(key, name->second);
+      }
+    }
+    reduced.topInputKeys = reduced.environmentInputs;
+    for (const size_t state : cone.states) {
+      const SignalKey& key = model_.stateBits[state];
+      addState(reduced,
+               {key, model_.inputVarByKey.at(key),
+                model_.nextStateExprByStateKey.at(key),
+                model_.displayNameByKey.at(key)},
+               model_.initialStateValueByKey.at(key));
+    }
+    return reduced;
+  }
+
+ private:
+  const SequentialDesignModel& model_;
+  std::unordered_map<size_t, size_t> stateByVar_;
+  std::unordered_map<size_t, size_t> inputByVar_;
+};
+
 }  // namespace
 
 const char* propertyKindName(PropertyKind kind) {
@@ -950,6 +1029,17 @@ PropertyCheckResult PropertyCheckStrategy::run(size_t maxK) const {
       property.history.push_back(std::move(state));
       return value;
     };
+    size_t unknownCount = 0;
+    request.unknown = [&]() {
+      InitialInput input;
+      input.key = propertyInitialKey(initialInputs.size());
+      input.var = nextVar++;
+      input.displayName = site.displayName + " unknown value " +
+                          std::to_string(unknownCount++);
+      BoolExpr* value = BoolExpr::Var(input.var);
+      initialInputs.push_back(std::move(input));
+      return value;
+    };
     // The detector of a sequence end point runs like a past value: its bits
     // start at zero and neither reset nor disable clears them.
     bool readsEndpoint = false;
@@ -1001,6 +1091,7 @@ PropertyCheckResult PropertyCheckStrategy::run(size_t maxK) const {
       }
       property.history.clear();
       initialInputs.resize(firstInitialInput);
+      unknownCount = 0;
       syntheticStateCount = firstState;
       readsEndpoint = false;
       translated = translator_(request);
@@ -1246,6 +1337,19 @@ PropertyCheckResult PropertyCheckStrategy::run(size_t maxK) const {
     sticky.next = BoolExpr::simplify(andExpr(notExpr(inReset), constraintBroken));
     addState(base, sticky, false);
   }
+  // The monitors of all the checks: each check gets those that it reads.
+  for (const auto& property : prepared) {
+    if (!property.usable || property.result.kind == PropertyKind::Assume) {
+      continue;
+    }
+    for (const auto* states :
+         {&property.monitor, &property.history, &property.triggerMonitor}) {
+      for (const auto& state : *states) {
+        addState(base, state, false);
+      }
+    }
+  }
+  const ConeFinder cones(base);
 
   const std::string unsupportedAssumptionNote =
       unsupportedAssumptions == 0
@@ -1261,11 +1365,14 @@ PropertyCheckResult PropertyCheckStrategy::run(size_t maxK) const {
     return joinReasons(reasons);
   };
 
-  // Proves with the selected engine that `bad` is 0 in every step of
-  // `candidate`. Returns the reason when the engine gives up.
-  const auto proveNever = [&](SequentialDesignModel candidate, BoolExpr* bad,
-                              size_t index, SequentialEquivalenceResult& sec)
+  // Proves with the selected engine, after induction when asked for PDR,
+  // that `bad` is 0 in every step of the model of `cones`. Returns the reason when the
+  // engine gives up.
+  const auto proveNever = [&](const ConeFinder& cones,
+                              BoolExpr* bad, size_t index,
+                              SequentialEquivalenceResult& sec)
       -> std::optional<std::string> {
+    SequentialDesignModel candidate = cones.reduce(bad);
     const SignalKey outputKey = propertyOutputKey(index);
     const std::string outputName = prepared[index].result.name + "[0]";
     candidate.observedOutputs.push_back(outputKey);
@@ -1297,14 +1404,24 @@ PropertyCheckResult PropertyCheckStrategy::run(size_t maxK) const {
     try {
       // No reset specification here: the reset sequence is already in the
       // model, and every state bit has an initial value.
-      SequentialEquivalenceStrategy strategy(
-          nullptr, nullptr, solverType_, engine_, SecEncoding::Binary,
-          SecResetSpec{});
-      InternalRelationOptions relationOptions;
-      relationOptions.learnInternalRelations = false;
-      relationOptions.binaryRelationRound = false;
-      strategy.setInternalRelationOptions(relationOptions);
-      sec = strategy.runExtractedModels(candidate, reference, maxK);
+      const auto prove = [&](SecEngine engine, size_t steps) {
+        SequentialEquivalenceStrategy strategy(
+            nullptr, nullptr, solverType_, engine, SecEncoding::Binary,
+            SecResetSpec{});
+        InternalRelationOptions relationOptions;
+        relationOptions.learnInternalRelations = false;
+        relationOptions.binaryRelationRound = false;
+        strategy.setInternalRelationOptions(relationOptions);
+        sec = strategy.runExtractedModels(candidate, reference, steps);
+        return sec.status != SequentialEquivalenceStatus::Inconclusive;
+      };
+      // Induction over a few steps decides some checks that PDR does not
+      // finish: Sheeran, Singh and Stalmarck, "Checking Safety Properties
+      // Using Induction and a SAT-Solver" (2000). PDR takes the others.
+      if (engine_ != SecEngine::Pdr || inductionSteps_ == 0 ||
+          !prove(SecEngine::KInduction, std::min(maxK, inductionSteps_))) {
+        prove(engine_, maxK);
+      }
     } catch (const std::exception& error) {
       return std::string(error.what());
     }
@@ -1328,8 +1445,12 @@ PropertyCheckResult PropertyCheckStrategy::run(size_t maxK) const {
   //    "Liveness Checking as Safety Checking" (2002): a free `save` input
   //    records the state once, one bit per fairness constraint remembers that
   //    it held since then, and the step is bad when the state equals the
-  //    record and every bit is set. The state is every variable of the model,
-  //    inputs included.
+  //    record and every bit is set. The state is every variable, inputs
+  //    included, that the check depends on: the cone of influence reduction
+  //    for loop detection of Schuppan, "Liveness Checking as Safety Checking
+  //    to Find Shortest Counterexamples to Linear Time Properties" (2005),
+  //    section 6.4. The other variables follow from any of their values, so
+  //    the trace goes on forever whatever they are.
   struct LivenessCheck {
     BoolExpr* bad = nullptr;
     // Input that marks the first cycle of the loop in a trace.
@@ -1421,13 +1542,21 @@ PropertyCheckResult PropertyCheckStrategy::run(size_t maxK) const {
         addState(candidate, running, false);
         addState(candidate, tableauBroken, false);
 
-        // Loop check over every variable of the model built so far.
-        std::vector<BoolExpr*> recorded;
-        for (const auto& key : candidate.stateBits) {
-          recorded.push_back(BoolExpr::Var(candidate.inputVarByKey.at(key)));
+        // Loop check over the variables that the check depends on.
+        std::vector<const BoolExpr*> read{tableauBrokenNow, constraintBroken};
+        for (const auto& eventuality : eventualities) {
+          read.push_back(eventuality.holds);
+          read.push_back(eventuality.operand);
         }
-        for (const auto& key : candidate.environmentInputs) {
-          recorded.push_back(BoolExpr::Var(candidate.inputVarByKey.at(key)));
+        const auto cone = ConeFinder(candidate).find(std::move(read));
+        std::vector<BoolExpr*> recorded;
+        for (const size_t state : cone.states) {
+          recorded.push_back(BoolExpr::Var(
+              candidate.inputVarByKey.at(candidate.stateBits[state])));
+        }
+        for (const size_t input : cone.inputs) {
+          recorded.push_back(BoolExpr::Var(
+              candidate.inputVarByKey.at(candidate.environmentInputs[input])));
         }
         check.loopStartName = "__kepler_loop_start[0]";
         BoolExpr* save = newInput(check.loopStartName);
@@ -1500,8 +1629,9 @@ PropertyCheckResult PropertyCheckStrategy::run(size_t maxK) const {
     request.fallingEdge = anyFalling;
     if (loop != nullptr) {
       request.signals.push_back({scope + ".loop", loop, false});
-      request.comment.push_back("The steps where `loop` is 1 go on forever: "
-                                "the last step repeats the first of them.");
+      request.comment.push_back(
+          "The steps where `loop` is 1 go on forever: in the signals that the "
+          "property depends on, the last step repeats the first of them.");
     }
     if (found.witness.has_value()) {
       failed.waveform =
@@ -1523,13 +1653,6 @@ PropertyCheckResult PropertyCheckStrategy::run(size_t maxK) const {
     if (!property.usable || property.result.kind == PropertyKind::Assume) {
       continue;
     }
-    SequentialDesignModel candidate = base;
-    for (const auto& state : property.monitor) {
-      addState(candidate, state, false);
-    }
-    for (const auto& state : property.history) {
-      addState(candidate, state, false);
-    }
     // The checked signal is 1 in a legal step: no violation (or no cover hit)
     // on a trace that kept every assumption so far.
     BoolExpr* bad = andExpr(property.signal, notExpr(constraintBroken));
@@ -1537,7 +1660,7 @@ PropertyCheckResult PropertyCheckStrategy::run(size_t maxK) const {
     if (bad == constFalse() && !property.obligations.empty()) {
       // Liveness only: no step can violate the property.
       sec.status = SequentialEquivalenceStatus::Equivalent;
-    } else if (const auto error = proveNever(candidate, bad, index, sec)) {
+    } else if (const auto error = proveNever(cones, bad, index, sec)) {
       property.result.status = PropertyStatus::Inconclusive;
       property.result.detail = *error;
       continue;
@@ -1566,7 +1689,7 @@ PropertyCheckResult PropertyCheckStrategy::run(size_t maxK) const {
               "this trace may break them.";
         }
         if (waveforms_ && !isCover) {
-          addWaveform(candidate, sec, property.result, property.signals, bad,
+          addWaveform(base, sec, property.result, property.signals, bad,
                       nullptr, property.falling);
         }
         break;
@@ -1593,23 +1716,14 @@ PropertyCheckResult PropertyCheckStrategy::run(size_t maxK) const {
         return;
       }
       // Whether a legal trace has a step where `signal` is 1.
-      const auto isReached =
-          [&](BoolExpr* signal,
-              const std::vector<MonitorState>& monitor) -> std::optional<bool> {
-        SequentialDesignModel reached = base;
-        for (const auto& state : monitor) {
-          addState(reached, state, false);
-        }
-        for (const auto& state : property.history) {
-          addState(reached, state, false);
-        }
+      const auto isReached = [&](BoolExpr* signal) -> std::optional<bool> {
         BoolExpr* legal =
             BoolExpr::simplify(andExpr(signal, notExpr(constraintBroken)));
         if (legal == constFalse()) {
           return false;
         }
         SequentialEquivalenceResult never;
-        const auto open = proveNever(reached, legal, index, never);
+        const auto open = proveNever(cones, legal, index, never);
         if (!open && never.status == SequentialEquivalenceStatus::Equivalent) {
           return false;
         }
@@ -1621,7 +1735,7 @@ PropertyCheckResult PropertyCheckStrategy::run(size_t maxK) const {
         return std::nullopt;
       };
       if (property.trigger != nullptr) {
-        const auto matched = isReached(property.trigger, property.triggerMonitor);
+        const auto matched = isReached(property.trigger);
         if (matched.has_value()) {
           property.result.vacuous = !*matched;
         }
@@ -1631,7 +1745,7 @@ PropertyCheckResult PropertyCheckStrategy::run(size_t maxK) const {
       }
       if (property.enabled != nullptr &&
           enabledOnce.find(property.enabled) == enabledOnce.end()) {
-        const auto enabled = isReached(property.enabled, {});
+        const auto enabled = isReached(property.enabled);
         if (enabled == std::optional<bool>(false)) {
           property.result.vacuous = true;
           property.result.detail =
@@ -1652,10 +1766,12 @@ PropertyCheckResult PropertyCheckStrategy::run(size_t maxK) const {
       continue;
     }
 
+    SequentialDesignModel candidate = base;
     const LivenessCheck check =
         addLivenessCheck(candidate, property.obligations);
     SequentialEquivalenceResult live;
-    if (const auto error = proveNever(candidate, check.bad, index, live)) {
+    if (const auto error =
+            proveNever(ConeFinder(candidate), check.bad, index, live)) {
       property.result.status = PropertyStatus::Inconclusive;
       property.result.detail = *error;
       continue;

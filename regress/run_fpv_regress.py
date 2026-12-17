@@ -48,17 +48,17 @@ def fetch(project, checkout):
     git(checkout, "checkout", "-q", "FETCH_HEAD")
 
 
-def file_list(project, checkout):
-    """Return the lines of the file list, with the paths of this checkout.
+def file_list(entries, checkout):
+    """Return the lines of a file list, with the paths of this checkout.
 
     A path may be a pattern: it stands for its files in order of name, without
     those already listed and those of the entries that start with "!".
     """
     root = checkout.resolve()
-    left_out = {path for entry in project["file_list"] if entry.startswith("!")
+    left_out = {path for entry in entries if entry.startswith("!")
                 for path in root.glob(entry[1:])}
     lines = []
-    for entry in project["file_list"]:
+    for entry in entries:
         if entry.startswith("+incdir+"):
             lines.append("+incdir+" + (root / entry[len("+incdir+"):]).as_posix())
         elif entry.startswith(("+", "-")):
@@ -74,13 +74,17 @@ def file_list(project, checkout):
 
 
 def targets_of(project):
-    """Return the bind top, if any, and the options of every target."""
+    """Return the top, the bind top if any, the options and the file-list lines
+    of its own of every target. A target is its top unless it names another
+    one: one top can be checked with two settings."""
     targets = {}
     for entry in project["targets"]:
         if isinstance(entry, str):
             entry = {"name": entry}
-        targets[entry["name"]] = (entry.get("bind_top"),
-                                  entry.get("options", project.get("options", [])))
+        targets[entry["name"]] = (entry.get("top", entry["name"]),
+                                  entry.get("bind_top"),
+                                  entry.get("options", project.get("options", [])),
+                                  entry.get("files", []))
     return targets
 
 
@@ -152,15 +156,16 @@ def run_project(name, arguments):
     checkout = arguments.source or work / "source"
     if not arguments.source:
         fetch(project, checkout)
-    lines, targets = file_list(project, checkout), targets_of(project)
+    lines, targets = file_list(project["file_list"], checkout), targets_of(project)
 
     expected_path = HERE / f"{name}.expected"
     expected = read_expected(expected_path)
     found, failures, problems, summary = {}, [], [], []
-    for target, (bind_top, options) in targets.items():
-        verdicts, reason = check(arguments.kepler_formal.resolve(), target,
-                                 bind_top, options, lines, work / target,
-                                 arguments.timeout)
+    for target, (top, bind_top, options, files) in targets.items():
+        verdicts, reason = check(arguments.kepler_formal.resolve(), top,
+                                 bind_top, options,
+                                 lines + file_list(files, checkout),
+                                 work / target, arguments.timeout)
         if verdicts is None:
             failures.append(f"{target}: {reason}")
             summary.append(f"| {name} | {target} | | {reason} |")
