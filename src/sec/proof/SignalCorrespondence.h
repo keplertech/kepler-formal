@@ -202,4 +202,31 @@ SignalCorrespondenceLearning learnSignalCorrespondence(
     SignalCorrespondenceLimits limits = {},
     const BinarySignalCorrespondenceInput* binary = nullptr);
 
+// Guesses which registers of the two designs hold one value, or complementary
+// values, from the same random sequential simulation (van Eijk, TCAD 2000,
+// section V). No name is read and nothing is chosen at power-up: the
+// simulation starts with every unknown register unknown. Two registers are
+// paired when they take the same values once both are known; before that one
+// may be unknown where the other is not, so what is guessed about a pair is
+// only that it never shows opposite known values (Khasidashvili and Hanna,
+// ENTCS 2003, section 6.1). Pairs that certified equalities already relate
+// are left out. Empty when the model is over a limit.
+//
+// A guess is an obligation and never an assumption. Such pairs often hold
+// only together with facts about other registers, a state machine encoded
+// differently for example, which plain induction does not supply; a PDR
+// engine finds them when the pairs are part of its goal (Seufert and Scholl,
+// "Certified sequential sweep without unrolling", arXiv 2607.27498, 2026).
+std::vector<CompatibleRegisterPair> guessCompatibleRegisters(
+    const KInductionProblem& problem, const SignalCorrespondenceLimits& limits = {});
+
+// The pairs that hold in the first `frames` frames from the start state, as
+// far as the solver can tell; the others are dropped. Empty at a limit.
+std::vector<CompatibleRegisterPair> withoutRefutedRegisterPairs(
+    const KInductionProblem& problem,
+    const std::vector<CompatibleRegisterPair>& pairs,
+    size_t frames,
+    Config::SolverType solverType,
+    const SignalCorrespondenceLimits& limits = {});
+
 }  // namespace KEPLER_FORMAL::SEC

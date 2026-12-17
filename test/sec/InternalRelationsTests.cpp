@@ -389,6 +389,80 @@ TEST_F(InternalRelationsTests, SameNamesAndMatchingStartupXCannotHideBinaryMisma
   }
 }
 
+TEST_F(InternalRelationsTests, PdrProvesGuessedRegisterPairsTogetherWithTheOutputs) {
+  // No reset, no boot value, and no register has the same name in both
+  // designs. `mode` is loaded from outside; the data register takes one of
+  // two inputs by it. Design 2 computes the data with a redundant term, so it
+  // is known there while `mode` is still unknown and both inputs are 1. The
+  // data registers are then not equal on the rails, only never opposite.
+  // A third register, which no output reads, is loaded alike in both designs
+  // except when forty inputs are all 1.
+  const SignalKey mode{{1}, {1}}, data{{2}, {2}}, spare{{3}, {3}}, y{{4}, {4}};
+  const auto design = [&](bool second, bool broken) {
+    SequentialDesignModel model;
+    const std::string prefix = second ? "v" : "u";
+    model.stateBits = {mode, data, spare};
+    model.inputVarByKey = {{mode, 2}, {data, 3}, {spare, 4}};
+    model.displayNameByKey = {{mode, prefix + "1"}, {data, prefix + "2"},
+                              {spare, prefix + "3"}, {y, "y"}};
+    BoolExpr* all = BoolExpr::createTrue();
+    for (size_t i = 0; i < 44; ++i) {
+      const SignalKey input{{static_cast<unsigned>(10 + i)}, {static_cast<unsigned>(10 + i)}};
+      model.environmentInputs.push_back(input);
+      model.inputVarByKey[input] = 10 + i;
+      model.displayNameByKey[input] = "in" + std::to_string(i);
+      all = i < 4 ? all : BoolExpr::And(all, BoolExpr::Var(10 + i));
+    }
+    BoolExpr* load = BoolExpr::Var(10);
+    BoolExpr* select = BoolExpr::Var(11);
+    BoolExpr* a = BoolExpr::Var(12);
+    BoolExpr* b = BoolExpr::Var(13);
+    BoolExpr* held = BoolExpr::Var(2);
+    BoolExpr* picked = BoolExpr::Or(BoolExpr::And(held, a),
+                                    BoolExpr::And(BoolExpr::Not(held), broken ? a : b));
+    model.nextStateExprByStateKey[mode] = BoolExpr::Or(
+        BoolExpr::And(load, select), BoolExpr::And(BoolExpr::Not(load), held));
+    model.nextStateExprByStateKey[data] =
+        second ? BoolExpr::Or(picked, BoolExpr::And(a, b)) : picked;
+    model.nextStateExprByStateKey[spare] = second ? BoolExpr::Xor(a, all) : a;
+    model.allObservedOutputs = model.observedOutputs = {y};
+    model.observedOutputExprByKey[y] = BoolExpr::Var(3);
+    return model;
+  };
+  const auto run = [&](bool broken, bool correspondence, std::string& log) {
+    SequentialEquivalenceStrategy strategy(nullptr, nullptr, Config::SolverType::KISSAT,
+                                           SecEngine::Pdr, SecEncoding::DualRailSteady);
+    InternalRelationOptions options;
+    options.signalCorrespondence = correspondence;
+    strategy.setInternalRelationOptions(options);
+    setenv("KEPLER_SEC_DIAG", "1", 1);
+    testing::internal::CaptureStdout();
+    testing::internal::CaptureStderr();
+    const auto status = strategy.runExtractedModels(design(false, false),
+                                                    design(true, broken), 10).status;
+    log = testing::internal::GetCapturedStdout() + testing::internal::GetCapturedStderr();
+    unsetenv("KEPLER_SEC_DIAG");
+    return status;
+  };
+
+  std::string log;
+  EXPECT_EQ(run(false, true, log), SequentialEquivalenceStatus::Equivalent);
+  // The wrong guess is refuted once, and the rest is proved with the output.
+  EXPECT_NE(log.find("guessed_compatible_registers=2"), std::string::npos) << log;
+  EXPECT_NE(log.find("PDR goal with register pairs=2 status=different"), std::string::npos) << log;
+  EXPECT_NE(log.find("PDR goal with register pairs=1 status=equivalent"), std::string::npos) << log;
+
+  // A design that is wrong is reported from the goal in which every pair
+  // holds, without another PDR run.
+  EXPECT_EQ(run(true, true, log), SequentialEquivalenceStatus::Different);
+  EXPECT_NE(log.find("PDR goal with register pairs="), std::string::npos) << log;
+  EXPECT_EQ(log.find("status=inconclusive"), std::string::npos) << log;
+
+  // The switch of the pass turns the guesses off too.
+  EXPECT_EQ(run(false, false, log), SequentialEquivalenceStatus::Equivalent);
+  EXPECT_EQ(log.find("register pairs="), std::string::npos) << log;
+}
+
 TEST_F(InternalRelationsTests, BinaryRoundRelatesPairsThatDifferOnlyInShape) {
   // Both designs hold q <= in, but design 2 writes it as a mux of in by a
   // register that is never defined; the per-gate lifting makes that X

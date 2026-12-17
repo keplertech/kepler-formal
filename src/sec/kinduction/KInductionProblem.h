@@ -180,6 +180,10 @@ struct LazyTransitionStore {
   }
 };
 
+// Two registers that never show opposite known values, in the dual-rail
+// encoding: two clauses, each "first rail symbol or second".
+using CompatibleRegisterPair = std::array<std::pair<size_t, size_t>, 2>;
+
 struct KInductionProblem {
   std::vector<SignalKey> environmentInputs;
   std::vector<SignalKey> observedOutputs;
@@ -218,6 +222,10 @@ struct KInductionProblem {
   // Cheng and Chen, ACM TODAES 2001, section 5).
   std::vector<std::pair<size_t, size_t>> sameFrameStateImplicationPairs;
   std::vector<std::pair<size_t, size_t>> sameFrameStateDisjunctionPairs;
+  // Register pairs of the two designs that simulation never saw on opposite
+  // known values. Guesses, not facts: no engine may assume one. PDR takes
+  // them into the goal it proves, see guessCompatibleRegisters.
+  std::vector<CompatibleRegisterPair> guessedCompatibleRegisters;
   // Only independently certified learned relations, for exact IMC queries.
   // Null when learning is disabled or no candidate was proved.
   // With learning enabled, allow_x_equality_in_internal_relations=false still

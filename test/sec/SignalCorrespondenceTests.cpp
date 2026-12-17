@@ -254,6 +254,72 @@ TEST_F(SignalCorrespondenceTests, LearningStopsWhenNothingMoreCanBeProved) {
   EXPECT_EQ(openLog.find("scope=all_signals"), std::string::npos) << openLog;
 }
 
+TEST_F(SignalCorrespondenceTests, GuessesRegistersThatNeverShowOppositeKnownValues) {
+  // Every register is unknown until `load` writes it, no name is given and no
+  // reset is declared. Design 1 stores `in`. Design 2 stores its complement
+  // in one register, and in another one `in` again, but wrongly when forty
+  // inputs are all 1, which random simulation does not reach. The last
+  // register of each design only ever becomes 0.
+  //   rails 2, 3 and 4, 5: design 1   6, 7, 8, 9 and 10, 11: design 2
+  //   12: load   13: in   20..59: the forty inputs
+  KInductionProblem problem;
+  problem.usesDualRailStateEncoding = true;
+  problem.state0Symbols = {2, 3, 4, 5};
+  problem.state1Symbols = {6, 7, 8, 9, 10, 11};
+  problem.dualRailStatePairs = {{2, 3}, {4, 5}, {6, 7}, {8, 9}, {10, 11}};
+  problem.inputSymbols = {12, 13};
+  BoolExpr* all = BoolExpr::createTrue();
+  for (size_t input = 20; input < 60; ++input) {
+    problem.inputSymbols.push_back(input);
+    all = BoolExpr::And(all, BoolExpr::Var(input));
+  }
+  BoolExpr* in = BoolExpr::Var(13);
+  const auto loaded = [](size_t rail, BoolExpr* value) {
+    return std::pair{rail, mux(BoolExpr::Var(12), value, BoolExpr::Var(rail))};
+  };
+  problem.transitions0 = {loaded(2, in), loaded(3, BoolExpr::Not(in)),
+                          loaded(4, BoolExpr::createFalse()), loaded(5, BoolExpr::createTrue())};
+  problem.transitions1 = {loaded(6, BoolExpr::Not(in)), loaded(7, in),
+                          loaded(8, BoolExpr::Xor(in, all)),
+                          loaded(9, BoolExpr::Not(BoolExpr::Xor(in, all))),
+                          loaded(10, BoolExpr::createFalse()), loaded(11, BoolExpr::createTrue())};
+  for (size_t rail = 2; rail < 12; ++rail) {
+    problem.allSymbols.push_back(rail);
+    problem.initialStateAssignments.emplace_back(rail, true);
+  }
+  problem.allSymbols.insert(problem.allSymbols.end(), problem.inputSymbols.begin(),
+                            problem.inputSymbols.end());
+
+  const CompatibleRegisterPair complement{{{3, 7}, {2, 6}}};
+  const CompatibleRegisterPair wrong{{{3, 8}, {2, 9}}};
+  const auto pairs = guessCompatibleRegisters(problem);
+  EXPECT_THAT(pairs, UnorderedElementsAre(complement, wrong));
+
+  // All registers are unknown in the first frame, and the wrong pair shows
+  // itself in the second.
+  for (auto solver : {Config::SolverType::KISSAT, Config::SolverType::GLUCOSE}) {
+    EXPECT_THAT(withoutRefutedRegisterPairs(problem, pairs, 1, solver),
+                UnorderedElementsAre(complement, wrong));
+    EXPECT_THAT(withoutRefutedRegisterPairs(problem, pairs, 2, solver),
+                UnorderedElementsAre(complement));
+  }
+
+  // At a limit nothing is guessed and nothing is kept.
+  SignalCorrespondenceLimits small;
+  small.nodes = 8;
+  EXPECT_THAT(guessCompatibleRegisters(problem, small), IsEmpty());
+  EXPECT_THAT(withoutRefutedRegisterPairs(problem, pairs, 2, Config::SolverType::KISSAT, small),
+              IsEmpty());
+
+  // A pair that is already certified equal is not guessed again.
+  problem.sameFrameStateEqualityPairs0 = {{2, 7}, {3, 6}};
+  EXPECT_THAT(guessCompatibleRegisters(problem), UnorderedElementsAre(wrong));
+
+  // "Known" has a meaning on the rails only.
+  problem.usesDualRailStateEncoding = false;
+  EXPECT_THAT(guessCompatibleRegisters(problem), IsEmpty());
+}
+
 TEST_F(SignalCorrespondenceTests, GivesUpOnAProblemWithoutUsableCones) {
   auto problem = shadowBit(/*staleCopy=*/false, /*resetPort=*/false);
   problem.observedOutputExprs1 = {BoolExpr::createInvalid()};

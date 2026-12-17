@@ -623,8 +623,13 @@ std::vector<uint32_t> equalityRoots(const Machine& machine, const KInductionProb
 //
 // A machine of the binary functions starts at boot, with the registers of a
 // common pair on one value, and is taken through the reset window first.
+//
+// `observe` is told the values of every frame, with the number of the frame
+// in its run.
+template <typename Observe>
 Classes simulate(const Machine& machine, const KInductionProblem& problem,
-                 const std::vector<uint32_t>& signals, const std::vector<uint8_t>& start) {
+                 const std::vector<uint32_t>& signals, const std::vector<uint8_t>& start,
+                 Observe observe) {
   Classes relation;
   relation.phase.assign(machine.circuit.size(), 0);
   const std::vector<uint32_t> root =
@@ -692,6 +697,7 @@ Classes simulate(const Machine& machine, const KInductionProblem& problem,
       }
       evaluate(machine.circuit, leaves, values);
       work += machine.circuit.size();
+      observe(frame, values);
       if (run == 0 && frame == 0) {
         for (const uint32_t node : signals) {
           relation.phase[node] = values[node] & 1;
@@ -1244,7 +1250,8 @@ SignalCorrespondenceResult proveSignalCorrespondence(
   result.signals = signals.size();
   const StartStates states = machine.binary ? StartStates{machine.boot, {}}
                                             : propagateResetWindow(machine, problem);
-  Classes relation = simulate(machine, problem, signals, states.start);
+  Classes relation = simulate(machine, problem, signals, states.start,
+                              [](size_t, const std::vector<uint64_t>&) {});
 
   SATSolverWrapper::CadicalWorkBudget budget(
       limits.budgetConflicts, limits.budgetDecisions, limits.budgetTicks);
@@ -1401,6 +1408,152 @@ SignalCorrespondenceLearning learnSignalCorrespondence(
       std::unique(learned.stateEqualities.begin(), learned.stateEqualities.end()),
       learned.stateEqualities.end());
   return learned;
+}
+
+std::vector<CompatibleRegisterPair> guessCompatibleRegisters(
+    const KInductionProblem& problem, const SignalCorrespondenceLimits& limits) {
+  Machine machine(limits.nodes);
+  if (!problem.usesDualRailStateEncoding || !buildMachine(problem, limits, machine)) {
+    return {};
+  }
+  // What a register shows in the last frames of each run, where the start
+  // state has worn off. The signature of a register and the one of its
+  // complement are the same two numbers exchanged.
+  struct Observed {
+    DualRailSymbolPair rails;
+    uint32_t one = 0;
+    uint32_t zero = 0;
+    size_t design = 0;
+    std::array<uint64_t, 2> earlierRuns{0, 0};
+    std::array<uint64_t, 2> signature{0, 0};
+    bool known = true;
+    bool seenZero = false;
+    bool seenOne = false;
+  };
+  const std::unordered_set<size_t> second(problem.state1Symbols.begin(),
+                                          problem.state1Symbols.end());
+  const std::unordered_set<size_t> first(problem.state0Symbols.begin(),
+                                         problem.state0Symbols.end());
+  std::vector<Observed> registers;
+  for (const auto& rails : problem.dualRailStatePairs) {
+    const auto one = machine.registerBySymbol.find(rails.mayBeOne);
+    const auto zero = machine.registerBySymbol.find(rails.mayBeZero);
+    const bool inSecond = second.contains(rails.mayBeOne);
+    if (one != machine.registerBySymbol.end() && zero != machine.registerBySymbol.end() &&
+        (inSecond || first.contains(rails.mayBeOne))) {
+      Observed added;
+      added.rails = rails;
+      added.one = machine.registers[one->second].node;
+      added.zero = machine.registers[zero->second].node;
+      added.design = inSecond ? 1 : 0;
+      registers.push_back(added);
+    }
+  }
+  simulate(machine, problem, selectSignals(machine, SignalCorrespondenceScope::RegistersAndOutputs),
+           propagateResetWindow(machine, problem).start,
+           [&](size_t frame, const std::vector<uint64_t>& values) {
+             for (auto& entry : registers) {
+               if (frame == 0) {
+                 entry.earlierRuns = entry.signature;
+               }
+               if (frame % kSimulationLook == 0) {
+                 entry.signature = entry.earlierRuns;
+                 entry.known = true;
+               }
+               const uint64_t one = values[entry.one];
+               const uint64_t zero = values[entry.zero];
+               entry.known = entry.known && (one ^ zero) == kAllPatterns;
+               entry.signature = {mix(entry.signature[0] + one),
+                                  mix(entry.signature[1] + ~one)};
+               entry.seenOne |= (one & ~zero) != 0;
+               entry.seenZero |= (zero & ~one) != 0;
+             }
+           });
+  std::map<std::array<uint64_t, 2>, std::array<std::vector<const Observed*>, 2>> classes;
+  for (const auto& entry : registers) {
+    // A register that kept one value tells nothing: many do that.
+    if (entry.known && entry.seenZero && entry.seenOne) {
+      const auto [low, high] = std::minmax(entry.signature[0], entry.signature[1]);
+      classes[{low, high}][entry.design].push_back(&entry);
+    }
+  }
+  const std::vector<uint32_t> root = equalityRoots(machine, problem);
+  const auto rootOf = [&](size_t symbol) { return root[machine.registerBySymbol.at(symbol)]; };
+  std::vector<CompatibleRegisterPair> pairs;
+  const auto append = [&](const Observed& a, const Observed& b) {
+    const bool same = a.signature[0] == b.signature[0];
+    const size_t one = same ? b.rails.mayBeOne : b.rails.mayBeZero;
+    const size_t zero = same ? b.rails.mayBeZero : b.rails.mayBeOne;
+    if (rootOf(a.rails.mayBeOne) != rootOf(one) || rootOf(a.rails.mayBeZero) != rootOf(zero)) {
+      pairs.push_back({{{a.rails.mayBeZero, one}, {a.rails.mayBeOne, zero}}});
+    }
+  };
+  for (const auto& [_, members] : classes) {
+    // One representative on each side, so the pairs grow with the registers
+    // and not with their square.
+    if (members[0].empty() || members[1].empty()) {
+      continue;
+    }
+    for (const Observed* other : members[1]) {
+      append(*members[0].front(), *other);
+    }
+    for (size_t i = 1; i < members[0].size(); ++i) {
+      append(*members[0][i], *members[1].front());
+    }
+  }
+  return pairs;
+}
+
+std::vector<CompatibleRegisterPair> withoutRefutedRegisterPairs(
+    const KInductionProblem& problem,
+    const std::vector<CompatibleRegisterPair>& pairs,
+    size_t frames,
+    Config::SolverType solverType,
+    const SignalCorrespondenceLimits& limits) {
+  Machine machine(limits.nodes);
+  if (!buildMachine(problem, limits, machine) || machine.circuit.size() > limits.nodes / frames) {
+    return {};
+  }
+  // Every clause is a signal that must equal the constant: the check of the
+  // first frames then tells which clauses a run from the start state breaks.
+  Classes relation;
+  relation.members.push_back({machine.constantTrue});
+  std::vector<std::array<uint32_t, 2>> nodes;
+  for (const auto& pair : pairs) {
+    auto& clauses = nodes.emplace_back();
+    for (size_t i = 0; i < pair.size(); ++i) {
+      if (!machine.circuit.add(BoolExpr::Or(BoolExpr::Var(pair[i].first),
+                                            BoolExpr::Var(pair[i].second)), clauses[i])) {
+        return {};
+      }
+      relation.members.front().push_back(clauses[i]);
+    }
+  }
+  auto& members = relation.members.front();
+  std::sort(members.begin(), members.end());
+  members.erase(std::unique(members.begin(), members.end()), members.end());
+  relation.phase.assign(machine.circuit.size(), 0);
+  SATSolverWrapper::CadicalWorkBudget budget(
+      limits.budgetConflicts, limits.budgetDecisions, limits.budgetTicks);
+  SATSolverWrapper::ScopedCadicalWorkBudget budgetScope(budget);
+  size_t solverCalls = 0;
+  if (!refineAtStart(machine, problem, propagateResetWindow(machine, problem).start, frames,
+                     solverType, limits, budget, relation, solverCalls)) {
+    return {};
+  }
+  std::unordered_set<uint32_t> holding;
+  for (const auto& kept : relation.members) {
+    if (std::find(kept.begin(), kept.end(), machine.constantTrue) != kept.end()) {
+      holding.insert(kept.begin(), kept.end());
+    }
+  }
+  std::vector<CompatibleRegisterPair> result;
+  for (size_t i = 0; i < pairs.size(); ++i) {
+    if (holding.contains(nodes[i][0]) && holding.contains(nodes[i][1])) {
+      result.push_back(pairs[i]);
+    }
+  }
+  return result;
 }
 
 }  // namespace KEPLER_FORMAL::SEC

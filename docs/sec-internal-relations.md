@@ -30,8 +30,9 @@ only after a proof over the original transitions and the boot state.
 - **Same driver.** Inside one design, both have the identical next-state
   expression.
 
-Candidates are not guessed from simulation. After the first proof the
-candidates are extended by propagation, see section 7.
+Candidates of this kind are not guessed from simulation; sections 11 and 12
+do that. After the first proof the candidates are extended by propagation, see
+section 7.
 
 In the dual-rail encoding a candidate equates both rails of the two registers.
 With `allow_x_equality_in_internal_relations: false` it also requires both
@@ -432,6 +433,54 @@ user and not detected; a wrong `n` only proves less. The rail runs keep one
 cycle per frame, so the register pairs they hand to the engines hold in every
 cycle.
 
+## 12. Register pairs proved by PDR
+
+Sections 1 to 11 prove a relation by induction before the engine starts. Two
+things can leave them with nothing: the registers have other names in the two
+designs, so no pair is proposed, and the pairs hold only together with facts
+no relation states, such as which states of a state machine can occur when
+the two designs encode them differently. Without a declared reset there is a
+third: one design can know a register's value earlier than the other, so the
+pair is not equal on the rails.
+
+For the outputs still open, the pairs are then guessed and left to PDR:
+
+1. **Guess.** The random simulation of section 11 runs both designs from the
+   boot state, with every register unknown that has no boot value. Two
+   registers, one per design, are paired when they take the same values, or
+   complementary ones, once both are known (van Eijk, TCAD 2000, for
+   candidates from simulation). No name is read, no reset is needed and no
+   power-up value is chosen.
+2. **Claim.** What is claimed about a pair is only that it never shows
+   opposite known values. While one register is unknown, nothing is claimed
+   about the other. This is the criterion the outputs are held to
+   (Khasidashvili and Hanna, ENTCS 2003, section 6.1).
+3. **Proof.** PDR gets one goal: the outputs and all claims together. It
+   finds the missing facts, about the state machines for example, itself. A
+   claim is part of what is proved and is never assumed.
+4. **Wrong guesses.** A pair can be wrong in a state simulation did not reach,
+   or in the first frames, which the guess does not compare. PDR then reports
+   the goal violated after some number of steps. The
+   solver checks the claims over that many frames from the boot state, every
+   claim that fails there is dropped, and the goal is tried again.
+
+Steps 3 and 4 follow the sequential sweep with IC3 of Seufert and Scholl
+("Certified sequential sweep without unrolling", arXiv 2607.27498, 2026),
+where suspected relations from simulation strengthen IC3 and refuted ones are
+removed. The difference is that the claims are in the goal here and not in the
+transition relation, so a finished proof needs no second check of the claims.
+
+If every claim holds over those frames, an output fails, and the solver looks
+for its counterexample at that depth. A difference is reported only with that
+counterexample. In every other case, for example when PDR runs out of its
+allowance, nothing is concluded and the outputs are checked without pairs as
+before. Each output is in such a goal once, and all these goals share the work
+one output is allowed.
+
+The pass needs the dual-rail encoding and PDR, and is switched with
+`signal_correspondence`. The summary line
+`SEC summary: guessed_compatible_registers=...` reports the number of pairs.
+
 ## What it does and does not help
 
 - Two designs with the same register names and near-identical logic behind
@@ -471,3 +520,7 @@ cycle.
   section 11 prove nothing at any depth. The binary runs prove it, with
   enough frames for the longest path from a value stored to the same value
   read.
+- Two netlists of one design with renamed registers, a state machine encoded
+  differently and no reset give sections 1 to 11 nothing to start from.
+  Section 12 proves such a pair when the registers besides the state machine
+  correspond one to one.
