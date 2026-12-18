@@ -4,7 +4,7 @@
 
 ## Introduction
 
-Kepler-Formal is an equivalence checking tool for digital designs. It
+Kepler-Formal is a formal verification tool for digital designs. It
 operates on Verilog, SystemVerilog, and the
 [Naja interchange format](https://github.com/najaeda/naja-if), and supports:
 
@@ -12,6 +12,8 @@ operates on Verilog, SystemVerilog, and the
 - Gate-level Sequential Equivalence Checking (SEC).
 - RTL-level Sequential Equivalence Checking (SEC), including SystemVerilog
   file-list flows with explicit tops.
+- Formal Property Verification (FPV) of the `assert`, `assume` and `cover`
+  statements of one SystemVerilog design. Under development.
 
 ### Acknowledgement
 
@@ -28,11 +30,14 @@ This project is supported and funded by NLNet through the [NGI0 Entrust](https:/
 | Gate-level SEC | Sequential gate-level netlists plus Liberty libraries | `sec` |
 | RTL-level SEC | RTL Verilog/SystemVerilog sources or SystemVerilog flists | `sec` |
 | RTL to Gate SEC | SystemVerilog design 1 and Verilog design 2, plus Liberty libraries; with `-sv`, either design can be a netlist of the Liberty cells | `sec` |
+| Property checking (FPV), under development | One SystemVerilog design with `assert`, `assume` and `cover` statements | `fpv` |
 
 LEC is the default verification mode. SEC is selected with
 `verification: sec` in YAML or `-v sec` / `--verification sec` on the command
 line. SEC-specific engines, encodings, and skipped-output reports are documented
-in [docs/sec-flags-spec.md](docs/sec-flags-spec.md).
+in [docs/sec-flags-spec.md](docs/sec-flags-spec.md). Property checking is
+selected with `-v fpv` on the command line only; see
+[Property Checking](#property-checking-fpv).
 
 ## Requirements
 
@@ -51,6 +56,8 @@ The property of stable indices is employed to localize the scopes affected by ed
 
 ## Distribution
 
+### Command line (Nix)
+
 Install Nix using the [official installation instructions](https://nixos.org/download/).
 
 Enable the `keplertech` Cachix binary cache, then install the CLI
@@ -62,6 +69,30 @@ nix profile install 'git+https://github.com/keplertech/kepler-formal?ref=main&su
 ```
 
 On NixOS, run `sudo nixos-rebuild switch` between these two commands.
+
+### Python package
+
+The [`kepler-formal` package](https://pypi.org/project/kepler-formal/) runs
+the same checks from Python, as the module `kepler_formal`. It carries its own
+NajaEDA and needs no other package. Wheels are published for Python 3.10 to
+3.15 on Linux x86_64/aarch64, macOS arm64 and Windows AMD64:
+
+```bash
+python -m pip install kepler-formal
+```
+
+```python
+from kepler_formal import load_design, verify_designs
+
+reference = load_design("design1.v", liberty=["cells.lib"])
+implementation = load_design("design2.v", liberty=["cells.lib"])
+result = verify_designs(reference, implementation)
+print(result.status, result.reason)
+```
+
+The package does not install the `kepler-formal` command. The
+[Python API](docs/python-api.md) describes every function and how to build
+the package from this repository.
 
 ## Build Instructions
 
@@ -137,9 +168,43 @@ module are described in [docs/bcr-roadmap.md](docs/bcr-roadmap.md).
 
 ## Usage
 
-Proving the `assert`, `assume` and `cover` statements of one SystemVerilog design (`-v fpv`) is described in [docs/property-checking.md](docs/property-checking.md).
-
 The full binary and YAML flag reference is tracked in [docs/flags-spec.md](docs/flags-spec.md). SEC-specific flags, engine behavior, encoding defaults, and skipped-output reports are documented in [docs/sec-flags-spec.md](docs/sec-flags-spec.md). Latch handling is described in [docs/sec-latch-support.md](docs/sec-latch-support.md) and the expansion of word-level primitives and read-only memories in [docs/sec-primitive-expansion.md](docs/sec-primitive-expansion.md).
+
+### Property Checking (FPV)
+
+Property checking is under development. It proves the `assert`, `assume` and
+`cover` statements of one SystemVerilog design; it does not compare two
+designs.
+
+```bash
+build/src/bin/kepler-formal -sv -v fpv \
+  --sec-reset-cycles 1 --sec-reset-port rst=1 \
+  counter.sv
+```
+
+Each property gets one verdict: `proved`, `failed` with a trace, `covered`,
+`unreachable`, `assumed`, `inconclusive` or `unsupported`. A property outside
+the supported subset is reported `unsupported` with the reason, never proved.
+The exit code is `0` when every assertion is proved and every cover is
+reached, `3` when an assertion fails or a cover is unreachable, and `1` or `2`
+when some or all results are left open.
+
+The run writes its files into `kepler_formal_results/`, or the folder
+`--output-dir <dir>` names: `run.log`, `results.json` and, for each failed
+assertion, the trace as a waveform (`trace.vcd`), a testbench that replays it
+on the source, and a `debug.sh` script that runs that testbench in
+[Verilator](https://verilator.org) and opens a waveform viewer. Verilator and
+the viewer are installed separately.
+
+Not supported yet: properties in a design with more than one clock, unknown
+(`x`) values (each one is an arbitrary 0 or 1), local variables, some
+liveness forms, and the YAML configuration. In Python the same check is
+`check_properties()`.
+
+The supported properties, the model and the results are described in
+[docs/property-checking.md](docs/property-checking.md), and each property
+form with the monitor it becomes in
+[docs/property-forms.md](docs/property-forms.md).
 
 ## Custom Python Primitives
 
@@ -195,7 +260,7 @@ build/src/bin/kepler-formal -v sec \
 | `--help`, `-h` | Print usage. |
 | `--version`, `-V` | Print Kepler Formal and Naja versions and build Git hashes, then exit. |
 | `--config <file>`, `-c <file>` | Load a YAML config. Config mode cannot be combined with other CLI options. |
-| `--verification <lec\|sec>`, `-v <lec\|sec>` | Select combinational LEC or sequential SEC. Defaults to `lec`. |
+| `--verification <lec\|sec\|fpv>`, `-v <lec\|sec\|fpv>` | Select combinational LEC, sequential SEC or property checking (FPV, under development). Defaults to `lec`. |
 | `--cex-report <file>` | Write a JSON counterexample report after an SEC or LEC difference. See [report format](docs/cex-report.md). |
 | `--dump-btor2 <file>` | Export the prepared SEC equivalence problem as BTOR2 before solving. |
 | `--dump-only` | Stop after BTOR2 export without a proof verdict; requires `--dump-btor2`. |
@@ -203,7 +268,7 @@ build/src/bin/kepler-formal -v sec \
 | `--ignore-unconnected-ports <true\|false>` | Leave top-level input and inout ports that connect to nothing out of the compared ports, in LEC and SEC, for example the supply ports of a power-aware netlist. Defaults to `false`. |
 | `-verilog` | Parse both designs as Verilog. |
 | `-naja_if` | Parse both designs as Naja IF. |
-| `-systemverilog`, `-sv` | Parse both designs as SystemVerilog. Requires SEC. |
+| `-systemverilog`, `-sv` | Parse both designs as SystemVerilog. Requires SEC or FPV. |
 | `-sv2v` | Parse design 1 as SystemVerilog and design 2 as Verilog for SEC RTL-vs-gate comparison. |
 | `-vhdl` | Parse both designs as VHDL. Requires SEC. Experimental; see [VHDL support](docs/vhdl/README.md). |
 | `-python`, `-py` | Build both designs from Python scripts through the Naja Python API; see [Python design input](docs/python-design-input.md). |
