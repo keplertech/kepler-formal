@@ -472,6 +472,32 @@ module top(input logic clk, input logic rst, input logic go, input logic hold,
 endmodule
 )sv";
 
+const char* kLivenessBesideACounter = R"sv(
+// A lamp that a button turns on and off, next to a counter of elapsed time
+// that no property of the lamp depends on and that never repeats soon.
+module top(input logic clk, input logic rst, input logic press, input logic dim,
+           output logic lit, output logic [23:0] elapsed);
+  always_ff @(posedge clk) begin
+    if (rst) begin
+      lit <= 1'b0;
+      elapsed <= 24'd0;
+    end else begin
+      elapsed <= elapsed + 24'd1;
+      if (press) lit <= !lit;
+      else if (dim) lit <= 1'b0;
+    end
+  end
+
+  default clocking cb @(posedge clk); endclocking
+  default disable iff (rst);
+
+  b_off_bad:  assert property (lit |-> s_eventually !lit);                  // false: nobody has to press
+  b_late_bad: assert property (s_eventually (elapsed[1:0] == 2'd3 && lit)); // false, reads two bits of the counter
+  b_dimmed:   assert property (dim && !press |=> s_eventually !lit);        // true
+  b_count:    assert property (s_eventually elapsed[2]);                    // true, reads the low bits of the counter
+endmodule
+)sv";
+
 const char* kLivenessForms = R"sv(
 module top(input logic clk, input logic rst, input logic a, output logic q);
   always_ff @(posedge clk) q <= rst ? 1'b0 : a;
@@ -900,7 +926,7 @@ module top(input logic clk, input logic en,
   x_pow_var:    assert property ((4'd2 ** sh) != 4'd3);                     // unsupported: the exponent varies
   x_pow_neg:    assert property ((a ** -1) != 4'd2);                        // unsupported: a negative exponent
   x_pow_wide:   assert property (({w, w, w, w, w, w, w, w, w} ** 2) != 72'd3); // unsupported: 72 bits
-  x_index_wide: assert property (a[w[2:0]] || !a[w[2:0]]);                  // unsupported: index up to 7
+  x_index_wide_bad: assert property (a[w[2:0]] || !a[w[2:0]]);              // false: a[7] is unknown twice
 endmodule
 )sv";
 
@@ -934,10 +960,11 @@ module top(input logic clk, input logic en,
   y_zero_rep:  assert property ({a, {0{1'b0}}} == a);          // zero copies contribute nothing
   y_history:   assert property ($rose(en) |-> !$past(en));     // one history bit, read twice
   y_gated_bad: assert property ($past(a, 1, en) == a);         // false: a is free
+  // A read outside the vector is unknown: two reads of it may differ.
+  y_var_part_bad:  assert property (a[sh +: 2] == a[sh +: 2]); // sh = 3 leaves the vector
+  y_neg_base_bad:  assert property (a[s +: 1] == a[s +: 1]);   // a signed base may be negative
+  y_base_wrap_bad: assert property (a[sh - 1 +: 1] == a[sh - 1 +: 1]); // sh = 0 wraps to a huge base
   // Not translated.
-  n_var_part:  assert property (a[sh +: 2] == a[sh +: 2]);     // sh = 3 leaves the vector
-  n_neg_base:  assert property (a[s +: 1] == a[s +: 1]);       // a signed base may be negative
-  n_base_wrap: assert property (a[sh - 1 +: 1] == a[sh - 1 +: 1]); // sh = 0 wraps to a huge base
   n_past_clock: assert property ($past(a, 1, en, @(posedge clk)) == a);
   n_far:       assert property ($past(a, 5000) == a);
   n_own_clock: assert property ($rose(en, @(posedge clk)) || !en);
@@ -4087,6 +4114,25 @@ TEST_F(PropertyCheckTests, LivenessObligationsAndAssumptions) {
   EXPECT_EQ(kUnsupported, free.at("m_release").status);
 }
 
+TEST_F(PropertyCheckTests, LivenessLoopIgnoresUnrelatedRegisters) {
+  // The counter takes 2^24 steps to repeat: a loop of the whole design is out
+  // of reach, a loop of the lamp is not.
+  const auto outcomes =
+      check(kLivenessBesideACounter, resetBy("rst", true, 1));
+  expectStatuses(outcomes, {{"b_off_bad", kFailed},
+                            {"b_late_bad", kFailed},
+                            {"b_dimmed", kProved},
+                            {"b_count", kProved}});
+  EXPECT_LE(outcomes.at("b_off_bad").bound, 4u);
+  // This one does read two bits of the counter, so its loop is a multiple of
+  // four steps.
+  const auto& loop = outcomes.at("b_late_bad").detail;
+  const std::regex cycles("Loop: cycle ([0-9]+) repeats cycle ([0-9]+),");
+  std::smatch match;
+  ASSERT_TRUE(std::regex_search(loop, match, cycles)) << loop;
+  EXPECT_EQ(0, (std::stoi(match[1]) - std::stoi(match[2])) % 4) << loop;
+}
+
 TEST_F(PropertyCheckTests, InterpolationEngineFindsLivenessFailures) {
   const auto outcomes = check(kLiveness, resetBy("rst", true, 1), SecEngine::Imc);
   EXPECT_EQ(kFailed, outcomes.at("l_go_bad").status);
@@ -4303,14 +4349,13 @@ TEST_F(PropertyCheckTests, OperandExpressions) {
                             {"x_pow_var", kUnsupported},
                             {"x_pow_neg", kUnsupported},
                             {"x_pow_wide", kUnsupported},
-                            {"x_index_wide", kUnsupported}});
+                            {"x_index_wide_bad", kFailed}});
   const std::map<std::string, std::string> reasons = {
       {"x_div_var", "not a nonzero constant"},
       {"x_mul_wide", "wider than 64 bits"},
       {"x_pow_var", "power operator"},
       {"x_pow_neg", "power operator"},
-      {"x_pow_wide", "a power wider than 64 bits"},
-      {"x_index_wide", "outside its vector"}};
+      {"x_pow_wide", "a power wider than 64 bits"}};
   for (const auto& [name, reason] : reasons) {
     EXPECT_NE(std::string::npos, outcomes.at(name).detail.find(reason))
         << name << ": " << outcomes.at(name).detail;
@@ -4396,10 +4441,7 @@ TEST_F(PropertyCheckTests, ReportsDesignLevelProblems) {
 TEST_F(PropertyCheckTests, MoreOperandFormsAndTheirLimits) {
   const auto outcomes = check(kOperandForms, SecResetSpec{});
   EXPECT_EQ(32u, outcomes.size());
-  expectProvedExcept(outcomes, {{"n_var_part", "can fall outside its vector"},
-                                {"n_neg_base", "can fall outside its vector"},
-                                {"n_base_wrap", "can fall outside its vector"},
-                                {"n_past_clock", "$past with its own clock"},
+  expectProvedExcept(outcomes, {{"n_past_clock", "$past with its own clock"},
                                 {"n_far", "number of ticks"},
                                 {"n_own_clock", "its own clock"},
                                 {"n_function", "$countbits"},
@@ -4410,7 +4452,34 @@ TEST_F(PropertyCheckTests, MoreOperandFormsAndTheirLimits) {
                                 {"n_pattern", "pattern"},
                                 {"n_form", "expression form"},
                                 {"n_bare_call", "without an argument"}},
-                     {"y_gated_bad"});
+                     {"y_gated_bad", "y_var_part_bad", "y_neg_base_bad",
+                      "y_base_wrap_bad"});
+}
+
+TEST_F(PropertyCheckTests, ReadsOutsideAVector) {
+  const auto outcomes = check(R"sv(
+module top(input logic tick, input logic [2:0] j, input logic [31:0] k,
+           input logic [3:0] a, input bit [3:0] b, input logic [0:3] u);
+  default clocking cb @(posedge tick); endclocking
+  o_range:         assume property (k < 4);
+  o_kept:          assert property (a[k] == a[k[1:0]]);   // the assumption keeps k inside
+  o_two_state:     assert property (j >= 4 |-> !b[j]);    // a bit vector reads 0 outside
+  o_four_state_bad: assert property (j >= 4 |-> !a[j]);   // a logic vector reads anything
+  o_part_edge:     assert property (j == 3 |-> (a[j +: 2] & 2'b01) == {1'b0, a[3]});
+  o_part_up:       assert property (j == 1 |-> u[j +: 2] == u[1:2]);
+  o_part_up_edge:  assert property (j == 3 |-> (u[j +: 2] & 2'b10) == {u[3], 1'b0});
+  o_part_up_bad:   assert property (j == 3 |-> u[j +: 2] == {u[3], 1'b0});
+endmodule
+)sv",
+                              SecResetSpec{});
+  expectStatuses(outcomes, {{"o_range", kAssumed},
+                            {"o_kept", kProved},
+                            {"o_two_state", kProved},
+                            {"o_four_state_bad", kFailed},
+                            {"o_part_edge", kProved},
+                            {"o_part_up", kProved},
+                            {"o_part_up_edge", kProved},
+                            {"o_part_up_bad", kFailed}});
 }
 
 TEST_F(PropertyCheckTests, TemporalFormsAndClockingEvents) {
@@ -5212,8 +5281,9 @@ TEST_F(PropertyCheckTests, LivenessWaveformsMarkTheLoop) {
   ASSERT_EQ(kFailed, failure.status);
   EXPECT_NE(std::string::npos,
             failure.waveform.find("  The steps where `loop` is 1 go on "
-                                  "forever: the last step repeats the first "
-                                  "of them.\n"))
+                                  "forever: in the signals that the property "
+                                  "depends on, the last step repeats the "
+                                  "first of them.\n"))
       << failure.waveform;
   const Dump dump = readVcd(failure.waveform);
   EXPECT_EQ(1u, dump.names.count("top.l_go_bad.failed"));
@@ -5238,9 +5308,18 @@ TEST_F(PropertyCheckTests, LivenessWaveformsMarkTheLoop) {
       EXPECT_EQ("0", dump.before("top.go", edge)) << cycle;
     }
   }
-  // The last step repeats the first step of the loop.
-  for (const char* name : {"top.div [1:0]", "top.left [1:0]", "top.busy"}) {
-    EXPECT_EQ(dump.before(name, edgeOf(first + 1)), dump.before(name, edgeOf(last + 1)))
+  // In what the property depends on, the last step repeats the first step of
+  // the loop: this one reads the divider.
+  const auto& both = outcomes.at("l_both_bad");
+  ASSERT_EQ(kFailed, both.status);
+  const Dump bothDump = readVcd(both.waveform);
+  const auto bothPosition = both.detail.find(marker);
+  ASSERT_NE(std::string::npos, bothPosition) << both.detail;
+  const size_t bothFirst =
+      std::stoul(both.detail.substr(bothPosition + marker.size()));
+  for (const char* name : {"top.div [1:0]", "top.go"}) {
+    EXPECT_EQ(bothDump.before(name, edgeOf(bothFirst + 1)),
+              bothDump.before(name, edgeOf(both.bound + 1)))
         << name;
   }
   // A safety failure of the same design has no loop.

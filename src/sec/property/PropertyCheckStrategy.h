@@ -85,6 +85,9 @@ struct PropertyTranslationRequest {
   // adds one history register that runs in every step, whatever the reset or
   // disable condition.
   std::function<BoolExpr*(BoolExpr* bit, BoolExpr* enable)> previous;
+  // A new bit that can have any value in every step, for a value that the
+  // design does not define.
+  std::function<BoolExpr*()> unknown;
   // 1 in a step where a match of the sequence `expression` over `leaves`
   // ends, whenever it began. Each call adds one detector that runs in every
   // step, whatever the reset or disable condition. Returns null, with the
@@ -139,6 +142,10 @@ class PropertyCheckStrategy {
   // Asks for the counterexample of every failed assertion as a waveform.
   void setWaveforms(bool enabled) { waveforms_ = enabled; }
 
+  // With PDR, first tries induction over at most `steps` steps on every
+  // check. 0 leaves PDR alone.
+  void setInductionSteps(size_t steps) { inductionSteps_ = steps; }
+
   PropertyCheckResult run(size_t maxK) const;
 
  private:
@@ -148,6 +155,7 @@ class PropertyCheckStrategy {
   SecEngine engine_;
   SecResetSpec resetSpec_;
   bool waveforms_ = false;
+  size_t inductionSteps_ = 0;
 };
 
 }  // namespace KEPLER_FORMAL::SEC

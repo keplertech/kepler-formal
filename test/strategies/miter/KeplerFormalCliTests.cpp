@@ -8645,6 +8645,17 @@ TEST_F(KeplerFormalCliTests, PropertyCheckExitCodesFollowTheVerdicts) {
   EXPECT_EQ(run.result.status, KEPLER_FORMAL::RunStatus::Equivalent);
   EXPECT_EQ(run.result.unprovenOutputs.size(), 0u);
 
+  // Induction before PDR gives the same verdicts, a failure included.
+  options = kCounterReset;
+  options.insert(options.end(), {"--induction-steps", "2"});
+  run = runPropertyCheck(
+      propertyCounter(proved + "  a_low_bad: assert property (n <= 2'd1);\n"),
+      options);
+  EXPECT_EQ(run.exitCode, kSecCounterexampleExitCode);
+  EXPECT_EQ(run.result.status, KEPLER_FORMAL::RunStatus::Different);
+  run = runPropertyCheck(propertyCounter(proved), options);
+  EXPECT_EQ(run.exitCode, kSecProvedExitCode);
+
   // A result next to a property that could not be checked.
   run = runPropertyCheck(propertyCounter(proved + unsupported), kCounterReset);
   EXPECT_EQ(run.exitCode, kSecPartiallyProvedExitCode);
@@ -9260,6 +9271,9 @@ TEST_F(KeplerFormalCliTests, PropertyCheckRejectsUnusableCommandLines) {
       {{"top.sv", "--top"}, "--top requires a module name"},
       {{"top.sv", "-k", "many"}, "Invalid -k"},
       {{"top.sv", "--sec-engine", "guess"}, "Invalid --sec-engine"},
+      {{"top.sv", "--induction-steps", "few"}, "Invalid --induction-steps"},
+      {{"top.sv", "--sec-engine", "imc", "--induction-steps", "2"},
+       "--induction-steps goes with --sec-engine pdr"},
       {{"top.sv", "--sec-reset-cycles", "few"}, "Invalid --sec-reset-cycles"},
       {{"top.sv", "--sec-reset-port", "rst"}, "Invalid --sec-reset-port"},
       {{"top.sv", "--sec-reset-cycles", "1"}, "Invalid reset specification"},

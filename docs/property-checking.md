@@ -26,6 +26,7 @@ kepler-formal -sv -v fpv \
 | `-f <file>` | | SystemVerilog file list, passed to the frontend. |
 | `-k <n>`, `--max-k <n>` | `32` | Proof and search bound of the engine. |
 | `--sec-engine <engine>` | `pdr` | `pdr`, `k_induction` or `imc`. |
+| `--induction-steps <n>` | `0` | With `pdr`, each check first tries induction over at most `n` steps, and no more than the bound. |
 | `--sec-reset-cycles <n>` | none | Number of cycles the reset ports are held active, at most 4096. |
 | `--sec-reset-port <name=0\|1>` | none | A reset input and its active value. Repeatable. |
 | `--output-dir <dir>` | `kepler_formal_results` | Folder that receives the files of the run. See [Files of a run](#files-of-a-run). |
@@ -56,7 +57,7 @@ open-source projects is described in
 | Statements | `assert property`, `assume property` and `cover property` written as module items. Immediate assertions `assert (expr)`, `assume (expr)` and `cover (expr)` in an `always` block, also deferred (`#0`, `final`) and as module items. The label is the property name; without a label the name is the kind and the line, for example `assert_line42`. Action blocks are ignored. |
 | Clock | `@(posedge clk)` or `@(negedge clk)` on the design clock, written in the property or taken from `default clocking`, also with a condition: `@(posedge clk iff expr)`. An immediate assertion has the clock of its block. |
 | Disable | `disable iff (expr)` and `default disable iff`. |
-| Expressions | Packed signals of the module, constants and parameters; logical, bitwise and reduction operators; `==`, `!=`, `==?`, `!=?`, `<`, `<=`, `>`, `>=`; `+`, `-`, `*`, `**` with a constant exponent that is not negative, and `/` and `%` by a constant that is not zero; shifts; `?:`; `inside`, also with wildcard bits; concatenation and replication; casts to a size, a sign or a packed type; a `min:typ:max` expression, which takes its middle value; bit selects, part selects with constant bounds or with a variable base that stays inside the vector, and packed structure fields; `$past(x)`, `$past(x, n)`, `$past(x, n, enable)`, `$rose`, `$fell`, `$stable`, `$changed`, `$onehot`, `$onehot0`, `$countones`, `$isunknown`, `$sampled`, `$signed`, `$unsigned`; `s.triggered` for a named sequence `s`. Widths and signs follow the SystemVerilog rules. |
+| Expressions | Packed signals of the module, constants and parameters; logical, bitwise and reduction operators; `==`, `!=`, `==?`, `!=?`, `<`, `<=`, `>`, `>=`; `+`, `-`, `*`, `**` with a constant exponent that is not negative, and `/` and `%` by a constant that is not zero; shifts; `?:`; `inside`, also with wildcard bits; concatenation and replication; casts to a size, a sign or a packed type; a `min:typ:max` expression, which takes its middle value; bit selects, part selects with constant bounds or with a variable base, and packed structure fields; `$past(x)`, `$past(x, n)`, `$past(x, n, enable)`, `$rose`, `$fell`, `$stable`, `$changed`, `$onehot`, `$onehot0`, `$countones`, `$isunknown`, `$sampled`, `$signed`, `$unsigned`; `s.triggered` for a named sequence `s`. Widths and signs follow the SystemVerilog rules. |
 | Sequences on the left of `\|->` or `\|=>` | Boolean, `##N`, `##[M:N]`, `##[M:$]`, `[*N]`, `[*M:N]`, `[*M:$]`, also on a sequence and with a count of zero, `[->N]`, `[->M:N]`, `[->M:$]`, `[=N]`, `[=M:N]`, `[=M:$]`, `or`, `throughout`. `intersect`, `and`, `within` and `first_match`, when their matches have an upper bound on their length. |
 | Sequences on the right | Boolean, `##N`, `[*N]`, and one final delay window `##[M:N] expr`. Any sequence of the row above whose matches have an upper bound on their length, with windows and repetition ranges in any place. Also inside `strong(...)` or `weak(...)`. Without such a bound, in the weak form: delays, `[*M:$]`, `[->N]`, `[=N]`, `or` and `throughout` in any place, as in `expr[->1] ##1 expr`. |
 | Properties | Boolean, `seq \|-> prop`, `seq \|=> prop`, `not seq`, `and`, `or` with a Boolean on one side, `implies` with a Boolean on the left, `iff` between two Booleans, `if`/`else`, `case`, `nexttime` and `s_nexttime`, also with `[N]`, `always`, `always [M:N]`, `always [M:$]`, `s_always [M:N]`, `eventually [M:N]` and `s_eventually [M:N]` on a Boolean or on a sequence of fixed length, weak `until` and `until_with` with a Boolean on the right, `accept_on`, `reject_on`, `sync_accept_on` and `sync_reject_on`. Named `property` and `sequence` declarations with arguments. |
@@ -84,8 +85,8 @@ whose left side has matches of several lengths, and in expressions: a power
 with an exponent that is a signal or is negative, a multiplication, power,
 division or modulo wider than 64 bits, a division or modulo by a signal or by
 zero, `$past` with its own clock, `triggered` on a sequence with a local
-variable or with another clock, an index or a part select that can fall
-outside its vector, and constants with unknown bits outside a wildcard
+variable or with another clock, an index or a part select with constant
+bounds outside its vector, and constants with unknown bits outside a wildcard
 comparison.
 
 Under a clock with `iff`, these are not supported yet: the strong forms other
@@ -148,7 +149,9 @@ A [free signal](#model) gets one added input per level in the same way.
 - **Nothing is assumed about any step.** In particular, the first step after
   reset is checked like every other one.
 - **Values are two-valued.** An unknown value is an arbitrary 0 or 1,
-  `!==`/`===` behave as `!=`/`==`, and `$isunknown` is always 0.
+  `!==`/`===` behave as `!=`/`==`, and `$isunknown` is always 0. A property
+  that reads a bit outside its vector reads such a value, a new one at each
+  read. A vector of two-state bits reads 0 there.
 - **Clock with `iff`.** The property advances only in the steps where the
   condition is 1. The design advances in every step.
 - **History.** `$past` and the other sampled-value functions keep their
@@ -433,13 +436,17 @@ a_grant: assert property (@(posedge clk) disable iff (rst) req |=> gnt);
    failure trace. For a cover, a counterexample is a trace that reaches the
    cover, and a proof means that the cover is unreachable.
 
-   Properties are proved one at a time. The design model is shared; each
-   assertion and each cover adds its own monitor to a copy of it, and gets
-   its own proof and its own result. The monitors of the assumptions are
-   part of every proof: a trace must keep every assumption up to the step
-   where it violates the assertion or reaches the cover. Only the logic that
-   can influence a monitor matters for its proof: the rest of the design is
-   in the model, but the engine can leave it out.
+   Properties are proved one at a time. The design model and every monitor
+   are built once, and each assertion and each cover gets its own proof and
+   its own result. When asked, a proof with PDR starts with induction over
+   a few steps, after M. Sheeran, S. Singh and G. Stalmarck, "Checking
+   Safety Properties Using Induction and a SAT-Solver" (FMCAD 2000), and
+   PDR takes what it leaves open. Some properties that PDR does not finish
+   are proved this way; on a large design it costs time on every other
+   property. The monitors of the assumptions are part of every proof: a
+   trace must keep every assumption up to the step where it violates the
+   assertion or reaches the cover. Only the logic that can influence a
+   monitor matters for its proof: the rest of the design is left out of it.
 
    In the example, the output of the monitor can never be 1, so `a_grant` is
    proved. With `req |=> !gnt` instead, the engine returns a trace where
@@ -468,9 +475,13 @@ a_grant: assert property (@(posedge clk) disable iff (rst) req |=> gnt);
    - A trace that satisfies every fairness condition forever is a loop. It
      is found as a safety property, as in A. Biere, C. Artho and V. Schuppan,
      "Liveness Checking as Safety Checking" (FMICS 2002): a free input saves
-     a copy of all registers and inputs once, one bit per fairness condition
-     records that it held since then, and the check fails in the step where
-     the model is back at the copy with every bit set.
+     a copy of the registers and inputs that the check depends on once, one
+     bit per fairness condition records that it held since then, and the
+     check fails in the step where the model is back at the copy with every
+     bit set. Leaving the others out of the copy is the reduction of
+     V. Schuppan, "Liveness Checking as Safety Checking to Find Shortest
+     Counterexamples to Linear Time Properties" (thesis, ETH Zurich 2005),
+     section 6.4.
 
 Set `KEPLER_FPV_DIAG=1` to print the transcribed expression and the monitor
 size of every property.
