@@ -104,6 +104,9 @@ struct SequentialEquivalenceResult {  // LCOV_EXCL_LINE
   SequentialEquivalenceStatus status = SequentialEquivalenceStatus::Unsupported;
   size_t bound = 0;
   std::string reason;
+  // Inconclusive because the engine reached max_k: no difference within
+  // `bound` steps.
+  bool reachedMaxK = false;
   size_t coveredOutputs = 0;
   size_t totalOutputs = 0;
   std::optional<SequentialEquivalenceProofProgress> proofProgress;

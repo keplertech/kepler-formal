@@ -8818,8 +8818,8 @@ TEST_F(KeplerFormalCliTests, PropertyCheckWritesCounterexampleWaveforms) {
             0u)
       << run.result.reason;
 
-  // One file per failed assertion, in a directory that did not exist, and
-  // each result names its file. The levels of a hierarchical name are joined
+  // One file per failed assertion and covered cover, in a directory that did
+  // not exist, and each result names its file. The levels of a hierarchical name are joined
   // by a dot; names that differ by case only still get a file each.
   std::vector<std::string> written;
   for (const auto& entry : std::filesystem::directory_iterator(directory)) {
@@ -8838,13 +8838,13 @@ TEST_F(KeplerFormalCliTests, PropertyCheckWritesCounterexampleWaveforms) {
   }
   std::sort(written.begin(), written.end());
   EXPECT_EQ(written, (std::vector<std::string>{"a_low.vcd", "a_low_.vcd",
-                                               "u_s.a_low.vcd"}));
+                                               "c_high.vcd", "u_s.a_low.vcd"}));
   size_t named = 0;
   for (auto at = output.find("Waveform: "); at != std::string::npos;
        at = output.find("Waveform: ", at + 1)) {
     ++named;
   }
-  EXPECT_EQ(named, 3u) << output;
+  EXPECT_EQ(named, 4u) << output;
 
   // A file that cannot be written stops the run.
   std::filesystem::remove_all(directory);
@@ -8922,15 +8922,18 @@ TEST_F(KeplerFormalCliTests, PropertyCheckWritesTheFilesOfARun) {
                          "\"cycle\": 2, \"directory\": \"a_low_bad\"},\n"
                          "    {\"name\": \"c_two\", \"kind\": \"cover\", "
                          "\"status\": \"covered\", \"source\": \"top.sv:11\", "
-                         "\"cycle\": 2}\n  ]\n}\n"),
+                         "\"cycle\": 2, \"directory\": \"c_two\"}\n  ]\n}\n"),
             std::string::npos)
       << results;
 
   // The failed assertion has a folder with its three files, and its result
-  // names the two to open; the other properties have none.
+  // names the two to open. The covered cover has one too, the proved
+  // assertion none.
   EXPECT_EQ(read(folder / "a_low_bad" / "trace.vcd")
                 .find("$version kepler-formal $end\n"),
             0u);
+  EXPECT_NE(read(folder / "c_two" / "trace.vcd").find(": covered at cycle 2.\n"),
+            std::string::npos);
   const std::string testbench = read(folder / "a_low_bad" / "replay.sv");
   EXPECT_NE(testbench.find("module kepler_formal_replay;\n"), std::string::npos)
       << testbench;
@@ -8960,7 +8963,7 @@ TEST_F(KeplerFormalCliTests, PropertyCheckWritesTheFilesOfARun) {
     (void)entry;
     ++entries;
   }
-  EXPECT_EQ(entries, 3u);
+  EXPECT_EQ(entries, 4u);
 
   // Another folder on request, made when it is missing. The waveforms also
   // go to the directory asked for them, and the result names that copy.

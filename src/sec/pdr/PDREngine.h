@@ -27,6 +27,9 @@ enum class PDRStatus {
 struct PDRResult {
   PDRStatus status = PDRStatus::Inconclusive;
   size_t bound = 0;
+  // Inconclusive because every frame up to the cap was built: no bad state
+  // is reachable within `bound` steps.
+  bool frameLimit = false;
 };
 
 struct PDRQueryLimits {

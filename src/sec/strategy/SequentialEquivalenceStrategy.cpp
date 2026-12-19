@@ -3580,6 +3580,7 @@ SequentialEquivalenceResult runPdrSecEngine(
       presetDualRailSkipReasons;
   size_t provedBound = 0;
   bool stopAfterInconclusiveBatch = false;
+  bool reachedMaxK = false;
   std::shared_ptr<PDRExactInitCache> exactInitCache;
   if (problem.usesDualRailStateEncoding) {
     exactInitCache =
@@ -3717,6 +3718,7 @@ SequentialEquivalenceResult runPdrSecEngine(
                 outputIndex, "exact PDR proof was inconclusive");
           }
         }
+        reachedMaxK = pdrResult.frameLimit;
         stopAfterInconclusiveBatch = true;
         break;
     }
@@ -3734,7 +3736,7 @@ SequentialEquivalenceResult runPdrSecEngine(
     if (finalCoverage.checkedOutputs.names.empty()) {
       const OutputCoverageSelection& noProofCoverage =
           problem.usesDualRailStateEncoding ? finalCoverage : outputCoverage;
-      return makeSecResult(
+      auto result = makeSecResult(
           SequentialEquivalenceStatus::Inconclusive,
           provedBound,
           problem.usesDualRailStateEncoding
@@ -3742,6 +3744,8 @@ SequentialEquivalenceResult runPdrSecEngine(
               : "Exact PDR did not prove any observed output",
           noProofCoverage,
           extractedBoundaryReports);
+      result.reachedMaxK = reachedMaxK;
+      return result;
     }
     if (coveredOutputCount != pdrCoveredOutputs.size()) {
       return makeSecResult(

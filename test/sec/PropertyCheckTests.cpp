@@ -4397,6 +4397,40 @@ TEST_F(PropertyCheckTests, FirstCycleAfterResetIsChecked) {
   }
 }
 
+TEST_F(PropertyCheckTests, StopAtMaxKSaysHowFarTheSearchWent) {
+  // A counter that wraps at 7: PDR needs 8 frames to prove that it never
+  // reaches 15, and the cover is hit at cycle 7.
+  const char* text = R"sv(
+module top(input logic clk, input logic rst, output logic [3:0] cnt);
+  always_ff @(posedge clk) begin
+    if (rst) cnt <= 4'd0;
+    else if (cnt == 4'd7) cnt <= 4'd0;
+    else cnt <= cnt + 4'd1;
+  end
+  a_low: assert property (@(posedge clk) disable iff (rst) cnt != 4'd15);
+  c_top: cover property (@(posedge clk) disable iff (rst) cnt == 4'd7);
+endmodule
+)sv";
+  const auto reset = resetBy("rst", true, 1);
+  // Three steps from power-up: the reset cycle, then cycles 0 to 2.
+  auto outcomes = check(text, reset, SecEngine::Pdr, nullptr, 3);
+  expectStatuses(outcomes, {{"a_low", PropertyStatus::Inconclusive},
+                            {"c_top", PropertyStatus::Inconclusive}});
+  EXPECT_EQ("No failure found up to cycle 2. Raise max_k to finish the proof.",
+            outcomes.at("a_low").detail);
+  EXPECT_EQ("Not covered up to cycle 2. Raise max_k to finish the search.",
+            outcomes.at("c_top").detail);
+  // No step after the reset.
+  outcomes = check(text, reset, SecEngine::Pdr, nullptr, 0);
+  EXPECT_EQ("No cycle after the reset was checked. Raise max_k to finish the "
+            "proof.",
+            outcomes.at("a_low").detail);
+  // Deep enough.
+  outcomes = check(text, reset, SecEngine::Pdr, nullptr, 8);
+  expectStatuses(outcomes, {{"a_low", kProved}, {"c_top", kCovered}});
+  EXPECT_EQ(7u, outcomes.at("c_top").bound);
+}
+
 TEST_F(PropertyCheckTests, WithoutResetEveryRegisterStartsFree) {
   const auto outcomes = check(kCounter, SecResetSpec{});
   // From an arbitrary start the counter may already be above its limit.
@@ -5089,7 +5123,7 @@ size_t edgeOf(size_t step) {
 
 }  // namespace
 
-TEST_F(PropertyCheckTests, FailedAssertionsGetAWaveformOnRequest) {
+TEST_F(PropertyCheckTests, FailedAssertionsAndCoversGetAWaveformOnRequest) {
   // Not without the request.
   EXPECT_TRUE(
       check(kCounter, resetBy("rst", true, 1)).at("a_range_bad").waveform.empty());
@@ -5098,10 +5132,26 @@ TEST_F(PropertyCheckTests, FailedAssertionsGetAWaveformOnRequest) {
   for (const auto engine :
        {SecEngine::Pdr, SecEngine::KInduction, SecEngine::Imc}) {
     const auto outcomes = check(kCounter, resetBy("rst", true, 1), engine);
-    // Failed assertions only: no proof and no cover.
+    // Failed assertions and covered covers only: no proof.
     for (const auto& [name, outcome] : outcomes) {
-      EXPECT_EQ(outcome.status == kFailed, !outcome.waveform.empty()) << name;
+      EXPECT_EQ(outcome.status == kFailed || outcome.status == kCovered,
+                outcome.waveform.rfind("$version kepler-formal $end", 0) == 0)
+          << name;
     }
+    // The cover's trace ends in the step where the counter reaches 5.
+    const auto& hit = outcomes.at("c_limit");
+    ASSERT_EQ(kCovered, hit.status);
+    EXPECT_NE(std::string::npos, hit.waveform.find(": covered at cycle 5.\n"))
+        << hit.waveform;
+    const Dump covered = readVcd(hit.waveform);
+    EXPECT_EQ(1u, covered.names.count("top.c_limit.covered")) << hit.waveform;
+    EXPECT_EQ(0u, covered.names.count("top.c_limit.failed")) << hit.waveform;
+    for (size_t cycle = 0; cycle <= 5; ++cycle) {
+      EXPECT_EQ(cycle == 5 ? "1" : "0",
+                covered.before("top.c_limit.covered", edgeOf(cycle + 1)))
+          << cycle;
+    }
+    EXPECT_EQ("101", covered.before("top.cnt [2:0]", edgeOf(6)));
     const auto& failure = outcomes.at("a_range_bad");
     ASSERT_EQ(kFailed, failure.status);
     ASSERT_EQ(5u, failure.bound);
@@ -5216,9 +5266,11 @@ TEST_F(PropertyCheckTests, WaveformsComeWithATestbenchForTheSource) {
 
   waveforms_ = true;
   auto outcomes = check(kCounter, resetBy("rst", true, 1));
-  // Failed assertions only, like the waveform.
+  // Failed assertions and covered covers only, like the waveform.
   for (const auto& [name, outcome] : outcomes) {
-    EXPECT_EQ(outcome.status == kFailed, !outcome.testbench.empty()) << name;
+    EXPECT_EQ(outcome.status == kFailed || outcome.status == kCovered,
+              outcome.testbench.rfind("// Written by kepler-formal.\n", 0) == 0)
+        << name;
   }
   std::string text = outcomes.at("a_range_bad").testbench;
   const auto has = [&](const std::string& part) {

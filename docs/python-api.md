@@ -486,8 +486,8 @@ the process that loaded it, before the database is destroyed or loaded again.
 | `sec_engine` | `pdr` | `pdr`, `k_induction`, or `imc` |
 | `sec_reset_cycles` | `None` | Cycles the reset ports are held active before the properties are checked, at most 4096 |
 | `sec_reset_ports` | `()` | `(name, active_value)` pairs naming top-level reset inputs |
-| `output_dir` | `None` | Run folder: `run.log`, `results.json` and one folder per failed assertion with `trace.vcd`, `debug.sh` and, when `sources` is given, `replay.sv` |
-| `cex_vcd_dir` | `None` | Folder that also receives the waveform of every failed assertion, as one flat set of files |
+| `output_dir` | `None` | Run folder: `run.log`, `results.json` and one folder per failed assertion or covered cover with `trace.vcd`, `debug.sh` and, when `sources` is given, `replay.sv` |
+| `cex_vcd_dir` | `None` | Folder that also receives the waveform of every failed assertion and covered cover, as one flat set of files |
 | `sources` | `()` | Files the design was loaded from, which the replay testbench and `debug.sh` run on |
 | `log_file` | `None` | Log path; `run.log` of the run folder when omitted |
 | `log_level` | `info` | `debug` or `info` |

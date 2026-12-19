@@ -8042,7 +8042,7 @@ PDRResult PDREngine::runWithQueryLimits(
   }
 
   if (maxFrames == 0) {
-    return {PDRStatus::Inconclusive, 0};
+    return {PDRStatus::Inconclusive, 0, true};
   }
 
   // Init/bootstrap facts are static for a PDR run. Wide dual-rail SEC problems
@@ -8139,7 +8139,7 @@ PDRResult PDREngine::runWithQueryLimits(
         "SEC PDR stats: max frame budget exhausted max_frames=",
         maxFrames);
   }  // LCOV_EXCL_LINE
-  return {PDRStatus::Inconclusive, maxFrames};  // LCOV_EXCL_LINE
+  return {PDRStatus::Inconclusive, maxFrames, true};
 }
 
 }  // namespace KEPLER_FORMAL::SEC

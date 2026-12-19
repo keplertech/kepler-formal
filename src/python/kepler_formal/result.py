@@ -135,7 +135,8 @@ class PropertyResult:
     disabled in every step. ``detail`` holds the trace of a
     failed assertion or of a covered cover, and the reason otherwise.
     ``waveform`` (VCD text) and ``testbench`` (a SystemVerilog testbench that
-    replays the trace on the sources) are set for a failed assertion.
+    replays the trace on the sources) are set for a failed assertion and a
+    covered cover.
     """
 
     name: str

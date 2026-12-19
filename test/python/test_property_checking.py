@@ -141,15 +141,18 @@ class PropertyCheckingTest(unittest.TestCase):
         for item in result.properties:
             self.assertRegex(item.source, r"top\.sv:\d+$")
 
-        # Only the failed assertion carries a waveform and a replay testbench.
-        failed = verdicts["a_low_bad"]
-        self.assertGreater(failed.bound, 0)
-        self.assertTrue(failed.waveform.startswith("$version kepler-formal $end"))
-        self.assertIn("module", failed.testbench)
-        self.assertTrue(failed.detail)
-        self.assertTrue(verdicts["c_two"].detail)
+        # Only the failed assertion and the covered cover carry a waveform and
+        # a replay testbench.
+        for name in ("a_low_bad", "c_two"):
+            traced = verdicts[name]
+            self.assertGreater(traced.bound, 0, name)
+            self.assertTrue(
+                traced.waveform.startswith("$version kepler-formal $end"), name
+            )
+            self.assertIn("module", traced.testbench, name)
+            self.assertTrue(traced.detail, name)
         self.assertTrue(verdicts["a_ratio"].detail)
-        for name in ("a_max", "c_two", "c_three", "m_pause"):
+        for name in ("a_max", "c_three", "m_pause"):
             self.assertIsNone(verdicts[name].waveform, name)
             self.assertIsNone(verdicts[name].testbench, name)
 
