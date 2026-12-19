@@ -8,10 +8,12 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <map>
 #include <optional>
 #include <random>
 #include <set>
 #include <span>
+#include <string>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -499,6 +501,40 @@ BinarySignalCorrespondenceInput binarySignalCorrespondenceInput(
   return input;
 }
 
+// Discharges the outputs marked as proved like structurally identical ones, see
+// dischargeStructurallyEquivalentOutputs. Returns their number.
+size_t dischargeProvedOutputs(const std::vector<char>& proved, KInductionProblem& problem) {
+  if (problem.structurallyProvedOutputs.size() != problem.observedOutputExprs0.size()) {
+    problem.structurallyProvedOutputs.assign(problem.observedOutputExprs0.size(), false);
+  }
+  size_t dischargedCount = 0;
+  for (size_t i = 0; i < proved.size(); ++i) {
+    if (!proved[i]) {
+      continue;
+    }
+    ++dischargedCount;
+    problem.observedOutputExprs0[i] = BoolExpr::createTrue();
+    problem.observedOutputExprs1[i] = BoolExpr::createTrue();
+    if (i < problem.dualRailOutputStrictEqualityExprs.size()) {
+      problem.dualRailOutputStrictEqualityExprs[i] = BoolExpr::createTrue();
+    }
+    problem.structurallyProvedOutputs[i] = true;
+  }
+  if (dischargedCount > 0) {
+    BoolExpr* property = BoolExpr::createTrue();
+    for (size_t i = 0; i < problem.observedOutputExprs0.size(); ++i) {
+      property = BoolExpr::And(
+          property,
+          makeEqualityExpr(problem.observedOutputExprs0[i], problem.observedOutputExprs1[i]));
+    }
+    problem.property = BoolExpr::simplify(property);
+    problem.bad = BoolExpr::simplify(BoolExpr::Not(problem.property));
+    problem.inductionProperty = problem.property;
+    problem.inductionBad = problem.bad;
+  }
+  return dischargedCount;
+}
+
 // Outputs whose two functions agree in binary semantics over the merged
 // registers are one Boolean function, so their exact ternary values agree
 // as well; the rail obligation of such an output is discharged.
@@ -574,62 +610,42 @@ size_t dischargeBinaryEqualOutputs(
               SATSolverWrapper::SolveStatus::Unsat;
     }
   }
-  // Discharged like a structurally identical output, see
-  // dischargeStructurallyEquivalentOutputs.
-  if (problem.structurallyProvedOutputs.size() != problem.observedOutputExprs0.size()) {
-    problem.structurallyProvedOutputs.assign(problem.observedOutputExprs0.size(), false);
-  }
-  size_t dischargedCount = 0;
-  for (size_t i = 0; i < count; ++i) {
-    if (!discharged[i]) {
-      continue;
-    }
-    ++dischargedCount;
-    problem.observedOutputExprs0[i] = BoolExpr::createTrue();
-    problem.observedOutputExprs1[i] = BoolExpr::createTrue();
-    if (i < problem.dualRailOutputStrictEqualityExprs.size()) {
-      problem.dualRailOutputStrictEqualityExprs[i] = BoolExpr::createTrue();
-    }
-    problem.structurallyProvedOutputs[i] = true;
-  }
-  if (dischargedCount > 0) {
-    BoolExpr* property = BoolExpr::createTrue();
-    for (size_t i = 0; i < problem.observedOutputExprs0.size(); ++i) {
-      property = BoolExpr::And(
-          property,
-          makeEqualityExpr(problem.observedOutputExprs0[i], problem.observedOutputExprs1[i]));
-    }
-    problem.property = BoolExpr::simplify(property);
-    problem.bad = BoolExpr::simplify(BoolExpr::Not(problem.property));
-    problem.inductionProperty = problem.property;
-    problem.inductionBad = problem.bad;
-  }
-  return dischargedCount;
+  return dischargeProvedOutputs(discharged, problem);
 }
 
-// A rule on the rails of two registers, weaker than their equality: two
-// clauses, each "first implies second" or "first or second".
+// What may hold on the rails of registers, as clauses over the rails. On a
+// pair of registers it is weaker than their equality: two clauses, each "first
+// implies second" or "first or second". On the registers of a state machine it
+// is one clause, "one of these rails is set".
 struct RailRule {
   size_t pair = 0;
   bool implication = false;
-  std::array<std::pair<size_t, size_t>, 2> clauses;
+  std::vector<std::vector<size_t>> clauses;
+  // Literals of the proof: switches the rule on now; the rule one step later.
+  int assumed = 0;
+  int next = 0;
 };
 
-// What holds on the rails between the two registers of each pair, a register
-// of design 1 and one of design 2 that are equal in 0/1 but not on the rails.
-// Such a pair is not merged: in three-valued logic that would exclude a
-// register showing X where the other shows a value (Huang, Cheng and Chen,
+// What holds on the rails between the two registers of each pair. The pairs
+// are guesses, so a wrong one ends without a rule. A pair that is equal in 0/1
+// but not on the rails is not merged: in three-valued logic that would exclude
+// a register showing X where the other shows a value (Huang, Cheng and Chen,
 // ACM TODAES 2001, section 5; Wang et al., ICCAD 2021, section V). It gets
 // the strongest rule that is proved: one register is at least as known as
 // the other (their covering relation), or else the two never show opposite
 // known values (the steady-state equivalence of Khasidashvili and Hanna,
-// ENTCS 2003, section 6.1, on the pair). The rules are proved together by
-// induction from the boot state, with the certified equalities as
-// hypotheses (van Eijk, TCAD 2000).
+// ENTCS 2003, section 6.1, on the pair). `stateFacts` are clauses over the
+// registers of a state machine the two designs encode differently (Goel,
+// Hsiao, Ramakrishnan and Zaki, ATS 2010). All are proved together by
+// induction from the boot state, with the certified equalities as hypotheses
+// (van Eijk, TCAD 2000). Outputs that are equal wherever the proved rules hold
+// are discharged. A proof that does not finish changes nothing.
 void proveRailRules(
     const std::vector<std::pair<DualRailSymbolPair, DualRailSymbolPair>>& pairs,
+    const std::vector<std::vector<size_t>>& stateFacts,
     const std::vector<std::pair<size_t, size_t>>& equalities,
     Config::SolverType solverType,
+    bool diagnostics,
     KInductionProblem& problem) {
   const std::unordered_map<size_t, bool> initial(
       problem.initialStateAssignments.begin(), problem.initialStateAssignments.end());
@@ -659,48 +675,65 @@ void proveRailRules(
   }
   const auto holds = [](const RailRule& rule, const auto& value) {
     BoolExpr* all = BoolExpr::createTrue();
-    for (const auto& [first, second] : rule.clauses) {
-      BoolExpr* head = value(first);
-      all = BoolExpr::And(all, BoolExpr::Or(
-          rule.implication ? BoolExpr::Not(head) : head, value(second)));
+    for (const auto& clause : rule.clauses) {
+      BoolExpr* any = value(clause.front());
+      any = rule.implication ? BoolExpr::Not(any) : any;
+      for (size_t i = 1; i < clause.size(); ++i) {
+        any = BoolExpr::Or(any, value(clause[i]));
+      }
+      all = BoolExpr::And(all, any);
     }
     return all;
   };
   // The rules that hold at boot, strongest first for each pair.
   std::vector<RailRule> active;
+  const auto propose = [&](RailRule rule) {
+    for (const auto& clause : rule.clauses) {
+      bool base = false;
+      for (size_t i = 0; i < clause.size(); ++i) {
+        if (!transitions.contains(clause[i]) || !initial.contains(clause[i])) {
+          return;
+        }
+        base |= initial.at(clause[i]) != (rule.implication && i == 0);
+      }
+      if (!base) {
+        return;
+      }
+    }
+    active.push_back(std::move(rule));
+  };
   for (size_t i = 0; i < pairs.size(); ++i) {
     const auto& [a, b] = pairs[i];
-    for (const RailRule& rule : {
-             RailRule{i, true, {{{b.mayBeOne, a.mayBeOne}, {b.mayBeZero, a.mayBeZero}}}},
-             RailRule{i, true, {{{a.mayBeOne, b.mayBeOne}, {a.mayBeZero, b.mayBeZero}}}},
-             RailRule{i, false, {{{a.mayBeZero, b.mayBeOne}, {a.mayBeOne, b.mayBeZero}}}}}) {
-      bool base = true;
-      for (const auto& [first, second] : rule.clauses) {
-        base &= transitions.contains(first) && transitions.contains(second) &&
-                initial.contains(first) && initial.contains(second) &&
-                ((rule.implication ? !initial.at(first) : initial.at(first)) ||
-                 initial.at(second));
-      }
-      if (base) {
-        active.push_back(rule);
-      }
+    // Registers already proved equal need no rule.
+    if (merged.contains(a.mayBeOne) && merged.contains(b.mayBeOne) &&
+        merged.at(a.mayBeOne) == merged.at(b.mayBeOne)) {
+      continue;
     }
+    propose({i, true, {{b.mayBeOne, a.mayBeOne}, {b.mayBeZero, a.mayBeZero}}});
+    propose({i, true, {{a.mayBeOne, b.mayBeOne}, {a.mayBeZero, b.mayBeZero}}});
+    propose({i, false, {{a.mayBeZero, b.mayBeOne}, {a.mayBeOne, b.mayBeZero}}});
   }
-  bool certified = false;
-  for (size_t round = 0; round < 64 && !active.empty() && !certified; ++round) {
-    SATSolverWrapper::CadicalWorkBudget budget(100000, 10000000, 100000000);
-    SATSolverWrapper::ScopedCadicalWorkBudget budgetScope(budget);
-    SATSolverWrapper solver(SATSolverWrapper::assumptionSolverTypeFor(solverType));
-    FrameFormulaEncoder current(solver, {}, &merged, true, 0);
-    std::vector<int> conclusions;
-    std::vector<int> badClause;
-    for (const RailRule& rule : active) {
-      solver.addClause({current.encode(
-          holds(rule, [](size_t symbol) { return BoolExpr::Var(symbol); }))});
-      conclusions.push_back(current.encode(
-          holds(rule, [&](size_t symbol) { return transitions.at(symbol); })));
-      badClause.push_back(-conclusions.back());
-    }
+  for (const auto& fact : stateFacts) {
+    propose({pairs.size(), false, {fact}});
+  }
+  const size_t proposed = active.size();
+  if (proposed == 0) {
+    return;
+  }
+  // One solver serves every round, and one budget all of them: a large design
+  // drops its wrong guesses over many rounds.
+  SATSolverWrapper::CadicalWorkBudget budget(1000000, 100000000, 1000000000);
+  SATSolverWrapper::ScopedCadicalWorkBudget budgetScope(budget);
+  SATSolverWrapper solver(SATSolverWrapper::assumptionSolverTypeFor(solverType));
+  FrameFormulaEncoder current(solver, {}, &merged, true, 0);
+  for (RailRule& rule : active) {
+    rule.assumed = solver.newVar() + 2;
+    solver.addClause({-rule.assumed, current.encode(holds(rule, [](size_t symbol) {
+                        return BoolExpr::Var(symbol);
+                      }))});
+    rule.next = current.encode(holds(rule, [&](size_t symbol) { return transitions.at(symbol); }));
+  }
+  const auto excludeEmptyRailValue = [&]() {
     for (const auto& value : problem.dualRailStatePairs) {
       if (current.leafLits().contains(merged.at(value.mayBeOne)) ||
           current.leafLits().contains(merged.at(value.mayBeZero))) {
@@ -708,28 +741,91 @@ void proveRailRules(
                           current.encode(BoolExpr::Var(value.mayBeZero))});
       }
     }
+  };
+  excludeEmptyRailValue();
+  // Which of the conclusions the active rules do not imply: those a
+  // counterexample breaks, or those the solver cannot prove one by one. None
+  // means that all of them hold.
+  const auto failing = [&](const std::vector<int>& conclusions) {
     const int anyFails = solver.newVar() + 2;
-    badClause.push_back(-anyFails);
+    std::vector<int> badClause{-anyFails};
+    for (int conclusion : conclusions) {
+      badClause.push_back(-conclusion);
+    }
     solver.addClause(badClause);
+    std::vector<int> assumptions{anyFails};
+    for (const RailRule& rule : active) {
+      assumptions.push_back(rule.assumed);
+    }
     const auto status =
-        solver.solveWithAssumptionsStatus({anyFails}, 10000, 1000000, 10000000);
-    // A rule is dropped when the next frame can break it, or when the solver
-    // cannot tell. The rest is a certificate once a round drops nothing.
+        solver.solveWithAssumptionsStatus(assumptions, 100000, 10000000, 100000000);
+    std::vector<char> fails(conclusions.size(), 0);
+    for (size_t i = 0; i < conclusions.size(); ++i) {
+      if (status == SATSolverWrapper::SolveStatus::Sat) {
+        fails[i] = !solver.getLiteralValue(conclusions[i]);
+      } else if (status == SATSolverWrapper::SolveStatus::Unknown) {
+        assumptions.front() = -conclusions[i];
+        fails[i] = solver.solveWithAssumptionsStatus(assumptions, 1000, 100000, 1000000) !=
+                   SATSolverWrapper::SolveStatus::Unsat;
+      }
+    }
+    solver.addClause({-anyFails});
+    return fails;
+  };
+  // A rule is dropped when the next frame can break it, or when the solver
+  // cannot tell. The rest is a certificate once a round drops nothing.
+  bool certified = false;
+  size_t rounds = 0;
+  for (; !active.empty() && !certified; ++rounds) {
+    std::vector<int> conclusions;
+    for (const RailRule& rule : active) {
+      conclusions.push_back(rule.next);
+    }
+    const auto fails = failing(conclusions);
     std::vector<RailRule> kept;
     for (size_t i = 0; i < active.size(); ++i) {
-      const bool dropped =
-          status == SATSolverWrapper::SolveStatus::Sat
-              ? !solver.getLiteralValue(conclusions[i])
-              : status == SATSolverWrapper::SolveStatus::Unknown &&
-                    solver.solveWithAssumptionsStatus({-conclusions[i]}, 1000, 100000,
-                                                      1000000) !=
-                        SATSolverWrapper::SolveStatus::Unsat;
-      if (!dropped) {
-        kept.push_back(active[i]);
+      if (!fails[i]) {
+        kept.push_back(std::move(active[i]));
       }
     }
     certified = kept.size() == active.size();
     active = std::move(kept);
+  }
+  size_t closed = 0;
+  if (certified) {
+    // The rules hold in every reachable state, so an output that is equal
+    // wherever they hold is proved.
+    std::vector<char> proved(problem.observedOutputExprs0.size(), 1);
+    std::vector<size_t> open;
+    std::vector<int> equal;
+    for (size_t i = 0; i < proved.size(); ++i) {
+      if (i < problem.structurallyProvedOutputs.size() && problem.structurallyProvedOutputs[i]) {
+        continue;
+      }
+      open.push_back(i);
+      equal.push_back(current.encode(makeEqualityExpr(problem.observedOutputExprs0[i],
+                                                      problem.observedOutputExprs1[i])));
+    }
+    excludeEmptyRailValue();
+    for (bool settled = false; !open.empty() && !settled;) {
+      const auto fails = failing(equal);
+      size_t kept = 0;
+      for (size_t i = 0; i < open.size(); ++i) {
+        if (fails[i]) {
+          proved[open[i]] = 0;
+        } else {
+          open[kept] = open[i];
+          equal[kept++] = equal[i];
+        }
+      }
+      settled = kept == open.size();
+      open.resize(kept);
+      equal.resize(kept);
+    }
+    closed = open.size();
+    dischargeProvedOutputs(proved, problem);
+    problem.sameFrameStateImplicationPairs.clear();
+    problem.sameFrameStateDisjunctionPairs.clear();
   }
   // The compatibility rule follows from a covering rule of the same pair.
   std::unordered_set<size_t> covered;
@@ -742,7 +838,172 @@ void proveRailRules(
     }
     auto& target = rule.implication ? problem.sameFrameStateImplicationPairs
                                     : problem.sameFrameStateDisjunctionPairs;
-    target.insert(target.end(), rule.clauses.begin(), rule.clauses.end());
+    for (const auto& clause : rule.clauses) {
+      // The engines take clauses of two rails; a longer one has served the
+      // outputs above.
+      if (clause.size() == 2) {
+        target.emplace_back(clause[0], clause[1]);
+      }
+    }
+  }
+  if (diagnostics) {
+    printf("SEC summary: register_rules pairs=%zu state_facts=%zu proposed=%zu proved=%zu "
+           "rounds=%zu ticks=%llu closed_outputs=%zu\n",
+           pairs.size(), stateFacts.size(), proposed, certified ? active.size() : 0, rounds,
+           static_cast<unsigned long long>(budget.ticksUsed()), closed);
+    fflush(stdout);
+  }
+}
+
+bool hasOpenOutput(const KInductionProblem& problem) {
+  return problem.structurallyProvedOutputs.size() < problem.observedOutputExprs0.size() ||
+         std::find(problem.structurallyProvedOutputs.begin(),
+                   problem.structurallyProvedOutputs.end(), false) !=
+             problem.structurallyProvedOutputs.end();
+}
+
+// The registers the open outputs read, directly or through other registers, or
+// none when their logic is too large for the rules to pay off. Counting stops
+// at the limit, so a large design is never built just to be measured.
+std::unordered_set<size_t> registersOfOpenOutputs(const KInductionProblem& problem) {
+  constexpr size_t kLogicNodeLimit = size_t{1} << 21;
+  const TransitionExprResolver transitions(problem);
+  std::unordered_set<size_t> registers;
+  std::unordered_set<BoolExpr*> seen;
+  std::vector<BoolExpr*> stack;
+  const auto visit = [&](BoolExpr* node) {
+    if (node != nullptr && seen.insert(node).second) {
+      stack.push_back(node);
+    }
+  };
+  for (size_t i = 0; i < problem.observedOutputExprs0.size(); ++i) {
+    visit(problem.observedOutputExprs0[i]);
+    visit(problem.observedOutputExprs1[i]);
+  }
+  while (!stack.empty()) {
+    if (seen.size() > kLogicNodeLimit) {
+      return {};
+    }
+    BoolExpr* node = stack.back();
+    stack.pop_back();
+    if (node->getOp() != Op::VAR) {
+      visit(node->getLeft());
+      visit(node->getOp() == Op::NOT ? nullptr : node->getRight());
+    } else if (transitions.contains(node->getId()) && registers.insert(node->getId()).second) {
+      visit(transitions.at(node->getId()));
+    }
+  }
+  return registers;
+}
+
+// A register's name as both designs can have it. Synthesis often names a flop
+// after the register it holds, as in `core/state[1]$_DFF_P_`.
+std::string registerName(std::string name) {
+  name.resize(std::min(name.size(), name.find("$_")));
+  std::erase(name, '\\');
+  std::replace(name.begin(), name.end(), '/', '.');
+  return name;
+}
+
+// The second try for outputs that are still open: every candidate pair, not
+// only those equal in 0/1, and the pairs of registers of one name, also as
+// complements. What stays open after that gets the state facts of registers
+// that have one name but another number of bits in the two designs.
+void proveRulesForOpenOutputs(
+    const std::array<const SequentialDesignModel*, 2>& models,
+    const std::array<const std::vector<size_t>*, 2>& symbols,
+    const std::vector<InternalRelationCandidate>& candidates,
+    std::vector<std::pair<DualRailSymbolPair, DualRailSymbolPair>> pairs,
+    const std::vector<std::pair<size_t, size_t>>& equalities,
+    Config::SolverType solverType,
+    bool diagnostics,
+    KInductionProblem& problem) {
+  const auto registers = registersOfOpenOutputs(problem);
+  const auto read = [&registers](const DualRailSymbolPair& rails) {
+    return registers.contains(rails.mayBeOne) || registers.contains(rails.mayBeZero);
+  };
+  const size_t given = pairs.size();
+  std::set<std::pair<size_t, size_t>> known;
+  for (const auto& [a, b] : pairs) {
+    known.insert({a.mayBeOne, b.mayBeOne});
+  }
+  const auto add = [&](const DualRailSymbolPair& a, const DualRailSymbolPair& b) {
+    if (read(a) && read(b) && known.insert({a.mayBeOne, b.mayBeOne}).second) {
+      pairs.emplace_back(a, b);
+    }
+  };
+  for (const auto& candidate : candidates) {
+    const auto& one = candidate.equalities.front();
+    const auto& zero = candidate.equalities.back();
+    add({one.first, zero.first}, {one.second, zero.second});
+  }
+  std::unordered_map<std::string, DualRailSymbolPair> first;
+  std::map<std::string, std::array<std::set<size_t>, 2>> vectors;
+  for (size_t side = 0; side < models.size(); ++side) {
+    const auto& model = *models[side];
+    for (size_t i = 0; i < model.stateBits.size(); ++i) {
+      const DualRailSymbolPair rails{symbols[side]->at(2 * i), symbols[side]->at(2 * i + 1)};
+      if (!read(rails)) {
+        continue;
+      }
+      std::set<std::string> names;
+      if (auto net = model.outputNetNameByKey.find(model.stateBits[i]);
+          net != model.outputNetNameByKey.end()) {
+        names.insert(registerName(net->second));
+      }
+      if (auto name = model.displayNameByKey.find(model.stateBits[i]);
+          name != model.displayNameByKey.end() && name->second.find("$_") != std::string::npos) {
+        names.insert(registerName(name->second));
+      }
+      names.erase("");
+      for (const std::string& name : names) {
+        if (name.back() == ']') {
+          vectors[name.substr(0, name.rfind('['))][side].insert({rails.mayBeOne, rails.mayBeZero});
+        }
+        if (side == 0) {
+          first.emplace(name, rails);
+        } else if (auto match = first.find(name); match != first.end()) {
+          add(match->second, rails);
+          add(match->second, {rails.mayBeZero, rails.mayBeOne});
+        }
+      }
+    }
+  }
+  if (pairs.size() > given) {
+    proveRailRules(pairs, {}, equalities, solverType, diagnostics, problem);
+  }
+
+  // Every clause of two or three rails over the registers of such a vector,
+  // two bits or more in each design. Their number grows with the cube of the
+  // bits, and every one costs proof rounds, so the smallest vectors come
+  // first and no more than 2000 clauses are tried: a state register is small.
+  constexpr size_t kStateFactLimit = 2000;
+  std::vector<std::vector<size_t>> machines;
+  for (const auto& [name, sides] : vectors) {
+    if (sides[0].size() != sides[1].size() && std::min(sides[0].size(), sides[1].size()) >= 4) {
+      machines.emplace_back(sides[0].begin(), sides[0].end());
+      machines.back().insert(machines.back().end(), sides[1].begin(), sides[1].end());
+    }
+  }
+  std::stable_sort(machines.begin(), machines.end(),
+                   [](const auto& a, const auto& b) { return a.size() < b.size(); });
+  std::vector<std::vector<size_t>> facts;
+  for (const auto& rails : machines) {
+    const size_t n = rails.size();
+    if (facts.size() + n * (n - 1) / 2 + n * (n - 1) * (n - 2) / 6 > kStateFactLimit) {
+      break;
+    }
+    for (size_t a = 0; a < rails.size(); ++a) {
+      for (size_t b = a + 1; b < rails.size(); ++b) {
+        facts.push_back({rails[a], rails[b]});
+        for (size_t c = b + 1; c < rails.size(); ++c) {
+          facts.push_back({rails[a], rails[b], rails[c]});
+        }
+      }
+    }
+  }
+  if (!facts.empty() && hasOpenOutput(problem)) {
+    proveRailRules(pairs, facts, equalities, solverType, diagnostics, problem);
   }
 }
 
@@ -1232,8 +1493,11 @@ void learnInternalStateRelations(
   size_t binaryRoundCandidates = 0;
   size_t binaryRoundProved = 0;
   size_t dischargedOutputs = 0;
-  if (options.binaryRelationRound && problem.usesDualRailStateEncoding &&
-      problem.lazyTransitions != nullptr) {
+  std::vector<std::pair<DualRailSymbolPair, DualRailSymbolPair>> binaryOnly;
+  const bool binaryFunctions = options.binaryRelationRound &&
+                               problem.usesDualRailStateEncoding &&
+                               problem.lazyTransitions != nullptr;
+  if (binaryFunctions) {
     // Shapes of one function propagate X differently, so a true register
     // pair can fail the rail check. Retry those pairs in binary semantics,
     // which proves equality from any common initial state. Such a pair
@@ -1287,7 +1551,6 @@ void learnInternalStateRelations(
       zeroRail.emplace(rails.mayBeOne, rails.mayBeZero);
     }
     auto binaryEqual = proved;
-    std::vector<std::pair<DualRailSymbolPair, DualRailSymbolPair>> binaryOnly;
     for (const auto& [lhs, rhs] : provedBinary) {
       if (railProved(lhs, rhs)) {
         continue;
@@ -1298,13 +1561,19 @@ void learnInternalStateRelations(
       }
     }
     binaryRoundProved = binaryOnly.size();
-    proveRailRules(binaryOnly, proved, solverType, problem);
     dischargedOutputs = dischargeBinaryEqualOutputs(
         model0, model1, binaryEqual, binary, solverType, problem);
+    proveRailRules(binaryOnly, {}, proved, solverType, diagnostics, problem);
   }
   problem.sameFrameStateEqualityPairs0.insert(
       problem.sameFrameStateEqualityPairs0.end(), proved.begin(), proved.end());
   const size_t provedByRegisterLearner = proved.size();
+  const auto proveOpenOutputsByRules = [&]() {
+    if (binaryFunctions && hasOpenOutput(problem)) {
+      proveRulesForOpenOutputs(models, symbols, candidates, binaryOnly, proved, solverType,
+                               diagnostics, problem);
+    }
+  };
   // Its classes may relate signals that are X on both sides, so the pass is
   // left out when X equality is disallowed.
   if (options.signalCorrespondence && options.allowXEqualityInInternalRelations &&
@@ -1336,12 +1605,13 @@ void learnInternalStateRelations(
     // two shapes of one function need not agree on the rails, and the binary
     // logic is half the size. The rail run then takes what is left, outputs
     // that are equal only because both sides are unknown.
-    if (options.binaryRelationRound && problem.lazyTransitions != nullptr) {
+    if (binaryFunctions) {
       auto input = binarySignalCorrespondenceInput(model0, model1, candidates, problem);
       input.stepCycles = options.signalCorrespondenceStep;
       discharge(learnSignalCorrespondence(problem, solverType, diagnostics, {}, &input)
                     .provedOutputs);
     }
+    proveOpenOutputsByRules();
     const auto learned = learnSignalCorrespondence(problem, solverType, diagnostics);
     discharge(learned.provedOutputs);
     problem.sameFrameStateEqualityPairs0.insert(
@@ -1349,9 +1619,7 @@ void learnInternalStateRelations(
         learned.stateEqualities.end());
     proved.insert(proved.end(), learned.stateEqualities.begin(),
                   learned.stateEqualities.end());
-    if (std::find(problem.structurallyProvedOutputs.begin(),
-                  problem.structurallyProvedOutputs.end(), false) !=
-        problem.structurallyProvedOutputs.end()) {
+    if (hasOpenOutput(problem)) {
       // What induction cannot close is left to PDR, with the register pairs
       // simulation suggests as part of its goal.
       problem.guessedCompatibleRegisters = guessCompatibleRegisters(problem);
@@ -1360,6 +1628,8 @@ void learnInternalStateRelations(
                problem.guessedCompatibleRegisters.size());
       }
     }
+  } else {
+    proveOpenOutputsByRules();
   }
   // The conjunction costs nodes that are never freed for every relation, and
   // only the exact IMC engine reads it.
