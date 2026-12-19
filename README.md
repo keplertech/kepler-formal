@@ -127,10 +127,31 @@ print(result.status, result.reason)
 
 `check_properties()` runs FPV. See [docs/python-api.md](docs/python-api.md).
 
+## YAML configuration
+
+For LEC and SEC, a YAML file can replace the command line:
+
+```bash
+kepler-formal --config run.yaml
+```
+
+```yaml
+format: verilog
+verification: lec           # Optional: lec by default, or sec
+input_paths:
+  - [design0_part1.v, design0_part2.v] # design 0
+  - [design1_part1.v, design1_part2.v] # design 1
+liberty_files:
+  - library_file0.lib
+  - library_file1.lib
+py_tech_files:
+  - primitives.py             # Optional: Python tech loaders are YAML-only
+verilog_preprocessing: true   # Optional: enables Verilog preprocessor
+```
+
 ## Options
 
 Every flag and YAML key is listed in [docs/flags-spec.md](docs/flags-spec.md).
-A YAML file can replace the command line: `kepler-formal --config run.yaml`.
 Custom cells can be described in Python:
 [docs/python-primitives.md](docs/python-primitives.md) and the
 [Xilinx example](examples/xilinx). More [examples](examples).
