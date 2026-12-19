@@ -644,6 +644,24 @@ BoolExpr* buildWordTruthTableExpr(
       outputs = word.subtract ? subtractBits(first, second).difference
                               : addBits(first, second);
       break;
+    case SNLTruthTable::GenericType::EQUAL:
+    case SNLTruthTable::GenericType::LESS_THAN: {
+      auto* equal = BoolExpr::createTrue();
+      auto* less = BoolExpr::createFalse();
+      for (size_t bit = 0; bit < word.width; ++bit) {
+        auto* a = first[bit];
+        auto* b = second[bit];
+        if (word.isSigned && bit + 1 == word.width) {
+          a = BoolExpr::Not(a);
+          b = BoolExpr::Not(b);
+        }
+        auto* same = BoolExpr::Not(BoolExpr::Xor(a, b));
+        less = BoolExpr::Or(BoolExpr::And(BoolExpr::Not(a), b), BoolExpr::And(same, less));
+        equal = BoolExpr::And(equal, same);
+      }
+      outputs = {type == SNLTruthTable::GenericType::EQUAL ? equal : less};
+      break;
+    }
     case SNLTruthTable::GenericType::MULTIPLY:
       outputs = multiplyBits(first, second);
       break;
@@ -881,6 +899,8 @@ BoolExpr* buildGenericTruthTableExpr(
       return buildVectorUpdateTruthTableExpr(tbl, k);
     case SNLTruthTable::GenericType::DIVMOD:
       return buildDivModTruthTableExpr(tbl, k, node, isoID);
+    case SNLTruthTable::GenericType::EQUAL:
+    case SNLTruthTable::GenericType::LESS_THAN:
     case SNLTruthTable::GenericType::ADD_SUB:
     case SNLTruthTable::GenericType::MULTIPLY:
     case SNLTruthTable::GenericType::SHIFT:
