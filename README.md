@@ -34,7 +34,8 @@ nix profile install 'git+https://github.com/keplertech/kepler-formal?ref=main&su
 ```
 
 Python package, for Python 3.10 to 3.15 on Linux x86_64/aarch64, macOS arm64
-and Windows AMD64. It does not install the command; see [Python](#python).
+and Windows AMD64. It does not install the command; each mode below has a
+Python example, and [docs/python-api.md](docs/python-api.md) has the rest.
 
 ```bash
 python -m pip install kepler-formal
@@ -64,29 +65,62 @@ Or with Bazel, which needs no host packages on Linux:
 
 Compares the logic between the registers of two netlists. The registers,
 hierarchical instances and top ports must keep their names; a mismatch stops
-the run unless `--allow-boundary-mismatch` is given.
+the run unless `allow-boundary-mismatch: true` is set.
 
-```bash
-kepler-formal -verilog design1.v design2.v cells.lib
+```yaml
+# lec.yaml, run with: kepler-formal --config lec.yaml
+format: verilog
+input_paths:
+  - [design1_part1.v, design1_part2.v]   # design 1
+  - [design2_part1.v, design2_part2.v]   # design 2
+liberty_files: [cells.lib]
+py_tech_files: [primitives.py]           # optional, YAML only: cells described in Python
+verilog_preprocessing: true              # optional
 ```
+
+```python
+from kepler_formal import load_design, verify_designs
+
+reference = load_design(["design1_part1.v", "design1_part2.v"], liberty=["cells.lib"])
+implementation = load_design(["design2_part1.v", "design2_part2.v"], liberty=["cells.lib"])
+result = verify_designs(reference, implementation)
+print(result.status, result.reason)
+```
+
+Command line: `kepler-formal -verilog design1.v design2.v cells.lib`.
 
 ## SEC
 
 Compares the outputs of two designs over time, RTL or netlist in any
 combination. Internal names may differ; top port names must match.
 
-```bash
-kepler-formal -sv -v sec design1.sv design2.sv
-kepler-formal -v sec --design1_format sv --design2_format verilog \
-  --design1 rtl.sv --design2 netlist.v --liberty cells.lib
+```yaml
+# sec.yaml, run with: kepler-formal --config sec.yaml
+verification: sec
+design1_format: systemverilog
+design2_format: verilog
+input_paths: [rtl.sv, netlist.v]
+liberty_files: [cells.lib]
 ```
+
+```python
+from kepler_formal import VerificationOptions, load_design, verify_designs
+
+rtl = load_design("rtl.sv")
+netlist = load_design("netlist.v", liberty=["cells.lib"])
+result = verify_designs(rtl, netlist, options=VerificationOptions(mode="sec"))
+print(result.status, result.reason)
+```
+
+Command line: `kepler-formal -sv -v sec design1.sv design2.sv` for two
+SystemVerilog designs.
 
 Exit code: `0` proved, `1` partially proved, `2` inconclusive, `3`
 counterexample. A counterexample is written to `kepler_formal_results/cex/`
-as a waveform of both designs, with a testbench that replays it. Engines,
-encodings, reset options and result files are in
-[docs/sec-flags-spec.md](docs/sec-flags-spec.md); see also
-[VHDL](docs/vhdl/README.md) (experimental),
+(from Python, to the folder `output_dir` names) as a waveform of both
+designs, with a testbench that replays it. Engines, encodings, reset options
+and result files are in [docs/sec-flags-spec.md](docs/sec-flags-spec.md); see
+also [VHDL](docs/vhdl/README.md) (experimental),
 [designs built in Python](docs/python-design-input.md),
 [latches](docs/sec-latch-support.md) and
 [word-level primitives](docs/sec-primitive-expansion.md).
@@ -94,60 +128,32 @@ encodings, reset options and result files are in
 ## FPV (under development)
 
 Proves the `assert`, `assume` and `cover` statements of one SystemVerilog
-design:
+design. It has no YAML form yet:
 
-```bash
-kepler-formal -sv -v fpv --sec-reset-cycles 1 --sec-reset-port rst=1 counter.sv
+```python
+from kepler_formal import PropertyCheckOptions, check_properties, load_design
+
+design = load_design("counter.sv", properties=True)
+options = PropertyCheckOptions(sec_reset_cycles=1, sec_reset_ports=[("rst", True)])
+result = check_properties(design, options=options)
+print(result.status, result.reason)
 ```
+
+Command line:
+`kepler-formal -sv -v fpv --sec-reset-cycles 1 --sec-reset-port rst=1 counter.sv`.
 
 Each property ends `proved`, `failed` with a trace, `covered`, `unreachable`,
 `assumed`, `inconclusive` or `unsupported`; a property outside the supported
 subset is never counted as proved. Exit code: `0` all proved or covered, `3`
 a failed assertion or an unreachable cover, `1` or `2` results left open.
 Each failed assertion gets a waveform, a testbench and a `debug.sh` that
-replays it in [Verilator](https://verilator.org), in `kepler_formal_results/`.
+replays it in [Verilator](https://verilator.org), in `kepler_formal_results/`
+(from Python, in the folder `output_dir` names).
 
 Not supported yet: more than one clock, unknown (`x`) values, local
-variables, some liveness forms, YAML configuration. Details are in
+variables, some liveness forms. Details are in
 [docs/property-checking.md](docs/property-checking.md) and
 [docs/property-forms.md](docs/property-forms.md).
-
-## Python
-
-The package runs the same checks on designs loaded in Python:
-
-```python
-from kepler_formal import load_design, verify_designs
-
-reference = load_design("design1.v", liberty=["cells.lib"])
-implementation = load_design("design2.v", liberty=["cells.lib"])
-result = verify_designs(reference, implementation)
-print(result.status, result.reason)
-```
-
-`check_properties()` runs FPV. See [docs/python-api.md](docs/python-api.md).
-
-## YAML configuration
-
-For LEC and SEC, a YAML file can replace the command line:
-
-```bash
-kepler-formal --config run.yaml
-```
-
-```yaml
-format: verilog
-verification: lec           # Optional: lec by default, or sec
-input_paths:
-  - [design0_part1.v, design0_part2.v] # design 0
-  - [design1_part1.v, design1_part2.v] # design 1
-liberty_files:
-  - library_file0.lib
-  - library_file1.lib
-py_tech_files:
-  - primitives.py             # Optional: Python tech loaders are YAML-only
-verilog_preprocessing: true   # Optional: enables Verilog preprocessor
-```
 
 ## Options
 
