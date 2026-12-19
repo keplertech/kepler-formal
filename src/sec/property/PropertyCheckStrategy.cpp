@@ -1596,25 +1596,28 @@ PropertyCheckResult PropertyCheckStrategy::run(size_t maxK) const {
                   [](const PreparedProperty& property) {
                     return property.usable && property.falling;
                   });
-  // Adds the trace of a failed check as a waveform: the design signals, the
-  // nets the property reads, and a marker of the failing step.
+  // Adds the trace of a failed check, or of a covered cover, as a waveform:
+  // the design signals, the nets the property reads, and a marker of the
+  // last step.
   const auto addWaveform = [&](const SequentialDesignModel& checked,
                                const SequentialEquivalenceResult& found,
                                PropertyResult& failed,
                                const std::vector<WaveformSignal>& read,
                                BoolExpr* bad, BoolExpr* loop, bool falling) {
+    const std::string outcome =
+        failed.status == PropertyStatus::Covered ? "covered" : "failed";
     WaveformRequest request;
     request.top = top_->getName().getString();
     request.signals = designSignals;
     request.signals.insert(request.signals.end(), read.begin(), read.end());
     std::string scope = failed.name;
     std::replace(scope.begin(), scope.end(), '/', '.');
-    request.signals.push_back({scope + ".failed", bad, false});
+    request.signals.push_back({scope + "." + outcome, bad, false});
     request.bad = bad;
     request.comment.push_back(
         "Property " + failed.name + " [" + propertyKindName(failed.kind) + "]" +
         (failed.source.empty() ? "" : " " + failed.source) +
-        ": failed at cycle " + std::to_string(failed.bound) + ".");
+        ": " + outcome + " at cycle " + std::to_string(failed.bound) + ".");
     if (resetCycles != 0) {
       request.comment.push_back("The first " + std::to_string(resetCycles) +
                                 " clock period(s) are the reset cycles; "
@@ -1688,7 +1691,7 @@ PropertyCheckResult PropertyCheckStrategy::run(size_t maxK) const {
               " liveness assumption(s) apply to liveness assertions only, so "
               "this trace may break them.";
         }
-        if (waveforms_ && !isCover) {
+        if (waveforms_) {
           addWaveform(base, sec, property.result, property.signals, bad,
                       nullptr, property.falling);
         }
@@ -1700,6 +1703,17 @@ PropertyCheckResult PropertyCheckStrategy::run(size_t maxK) const {
       default:
         property.result.status = PropertyStatus::Inconclusive;
         property.result.detail = sec.reason;
+        if (sec.reachedMaxK) {
+          // The engine saw no hit within max_k steps, reset cycles included.
+          property.result.detail =
+              sec.bound < resetCycles
+                  ? "No cycle after the reset was checked."
+                  : (isCover ? "Not covered" : "No failure found") +
+                        std::string(" up to cycle ") +
+                        std::to_string(sec.bound - resetCycles) + ".";
+          property.result.detail += " Raise max_k to finish the " +
+                                    std::string(isCover ? "search." : "proof.");
+        }
         break;
     }
     // Vacuity of a proved implication: the vacuous pass of Beer, Ben-David,

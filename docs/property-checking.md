@@ -30,7 +30,7 @@ kepler-formal -sv -v fpv \
 | `--sec-reset-cycles <n>` | none | Number of cycles the reset ports are held active, at most 4096. |
 | `--sec-reset-port <name=0\|1>` | none | A reset input and its active value. Repeatable. |
 | `--output-dir <dir>` | `kepler_formal_results` | Folder that receives the files of the run. See [Files of a run](#files-of-a-run). |
-| `--cex-vcd-dir <dir>` | none | Also writes the waveform of every failed assertion into `<dir>`, as one flat set of files. See [Counterexample waveforms](#counterexample-waveforms). |
+| `--cex-vcd-dir <dir>` | none | Also writes the waveform of every failed assertion and covered cover into `<dir>`, as one flat set of files. See [Counterexample waveforms](#counterexample-waveforms). |
 
 The reset flags are the ones of SEC, with the same syntax. Other flags are not
 accepted with `-v fpv`, and the mode is not available yet from a YAML
@@ -204,7 +204,7 @@ Property l_vary [assert] forms.sv:8: unsupported: s_eventually is supported on a
 | `covered` | A trace reaches the cover. |
 | `unreachable` | The cover is proved impossible. |
 | `assumed` | The assumption was applied to every other property. |
-| `inconclusive` | Neither a proof nor a trace within the bound. |
+| `inconclusive` | Neither a proof nor a trace within the bound. When `pdr` stops at the bound, the reason names the last cycle it searched. |
 | `unsupported` | The property is outside the supported subset. |
 
 Cycle numbers count from the first cycle after reset. A trace lists the input
@@ -241,7 +241,7 @@ created when it is missing.
 kepler_formal_results/
   run.log            the log of the run
   results.json       the verdict of every property
-  u_core.a_next_bad/ one folder per failed assertion
+  u_core.a_next_bad/ one folder per failed assertion or covered cover
     trace.vcd        the counterexample as a waveform
     replay.sv        a testbench that replays it on the source
     debug.sh         a script that runs the testbench and opens the waveform
@@ -250,15 +250,15 @@ kepler_formal_results/
 `results.json` gives, for every property, its name, kind, source line and
 status, the cycle of a failure or of a cover hit, the bound of a proof, the
 reason of an inconclusive or unsupported result, and the folder of a failed
-assertion. A proved implication also has `"vacuous": true` or `false`,
+assertion or a covered cover. A proved implication also has `"vacuous": true` or `false`,
 unless that was not decided. For every proved assertion that is always disabled
 it is `true`. The file also gives the exit code and the counts
 of the summary, with the number of vacuous proofs.
 
-The folder of a failed assertion is named after the property, with `.`
+The folder of a failed assertion or a covered cover is named after the property, with `.`
 between the levels of a hierarchical name. The result of the property ends
 with two lines that name what to open: `Waveform: <file>` and
-`Debug: <file>`. A proved property and a cover get no folder. A folder left
+`Debug: <file>`. A proved property and a cover that is not covered get no folder. A folder left
 by an earlier run is not removed.
 
 `debug.sh` takes no argument. It simulates the source with the testbench
@@ -284,7 +284,8 @@ as they stay in place.
 
 ### Counterexample waveforms
 
-`trace.vcd` is the counterexample of a failed assertion as a waveform. With
+`trace.vcd` is the counterexample of a failed assertion as a waveform, or
+the trace that reaches a covered cover. With
 `--cex-vcd-dir <dir>`, a copy of every waveform also goes to `<dir>`, which
 is created when it is missing; the copy is named after the property, for
 example `u_core.a_next_bad.vcd`, and the result names it.
@@ -294,7 +295,7 @@ that every waveform viewer reads. The tool writes it from its own model: it
 replays the trace step by step, from the initial values and with the input
 values of the trace, and records the value of each signal in each step. No
 simulator runs. A file is written only when the replay ends in the reported
-failure.
+failure or hit.
 
 | In the file | Content |
 | --- | --- |
@@ -302,7 +303,7 @@ failure.
 | Inputs | The values of the trace. A reset port has the values of the reset sequence. |
 | Registers | Every register of the design, under the name of its signal and in the scope of its module. |
 | Signals of the property | The signals the property reads, registers or not. |
-| `failed` | In a scope named after the property: 1 in the step where the property fails. |
+| `failed` | In a scope named after the property: 1 in the step where the property fails. For a cover it is named `covered`, 1 in the step of the hit. |
 | `loop` | Next to `failed`, for a liveness failure only: 1 in the steps that go on forever. |
 
 Bits of one signal are shown as a vector. A memory is shown word by word, in
@@ -311,8 +312,7 @@ edge samples the values shown before it. Steps are 10 ns long and the first
 rising edge is at 5 ns, so with two reset cycles, cycle 4 is sampled at
 65 ns. The header of the file gives the time of the failing edge.
 
-Combinational signals the property does not read are not in the file. A cover
-gets no file.
+Combinational signals the property does not read are not in the file.
 
 For a property on the falling clock edge the file is the same, and its header
 says how to read it: the property is sampled on the falling edge that ends

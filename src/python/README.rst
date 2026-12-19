@@ -135,7 +135,7 @@ SystemVerilog design, loaded with ``properties=True``:
        print(item.name, item.status.value)
 
 Each ``PropertyResult`` has the verdict of one statement, and for a failed
-assertion its waveform and a replay testbench. ``output_dir`` writes the run
+assertion or a covered cover its waveform and a replay testbench. ``output_dir`` writes the run
 folder of the standalone program. Property checking is available on every
 platform the package is built for.
 
