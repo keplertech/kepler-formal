@@ -69,13 +69,13 @@ the run unless `allow-boundary-mismatch: true` is set.
 
 ```yaml
 # lec.yaml, run with: kepler-formal --config lec.yaml
+design0:
+  format: verilog
+  files: [design0_part1.v, design0_part2.v]
+  liberty: [cells.lib]
 design1:
   format: verilog
   files: [design1_part1.v, design1_part2.v]
-  liberty: [cells.lib]
-design2:
-  format: verilog
-  files: [design2_part1.v, design2_part2.v]
   liberty: [cells.lib]
 py_tech_files: [primitives.py]   # optional, YAML only: cells described in Python
 verilog_preprocessing: true      # optional
@@ -84,13 +84,13 @@ verilog_preprocessing: true      # optional
 ```python
 from kepler_formal import load_design, verify_designs
 
-reference = load_design(["design1_part1.v", "design1_part2.v"], liberty=["cells.lib"])
-implementation = load_design(["design2_part1.v", "design2_part2.v"], liberty=["cells.lib"])
-result = verify_designs(reference, implementation)
+design0 = load_design(["design0_part1.v", "design0_part2.v"], liberty=["cells.lib"])
+design1 = load_design(["design1_part1.v", "design1_part2.v"], liberty=["cells.lib"])
+result = verify_designs(design0, design1)
 print(result.status, result.reason)
 ```
 
-Command line: `kepler-formal -verilog design1.v design2.v cells.lib`.
+Command line: `kepler-formal -verilog design0.v design1.v cells.lib`.
 
 ## SEC
 
@@ -100,10 +100,10 @@ combination. Internal names may differ; top port names must match.
 ```yaml
 # sec.yaml, run with: kepler-formal --config sec.yaml
 verification: sec
-design1:          # RTL
+design0:          # RTL
   format: systemverilog
   files: [rtl.sv]
-design2:          # gate level
+design1:          # gate level
   format: verilog
   files: [netlist.v]
   liberty: [cells.lib]
@@ -112,13 +112,13 @@ design2:          # gate level
 ```python
 from kepler_formal import VerificationOptions, load_design, verify_designs
 
-rtl = load_design("rtl.sv")
-netlist = load_design("netlist.v", liberty=["cells.lib"])
-result = verify_designs(rtl, netlist, options=VerificationOptions(mode="sec"))
+design0 = load_design("rtl.sv")                             # RTL
+design1 = load_design("netlist.v", liberty=["cells.lib"])   # gate level
+result = verify_designs(design0, design1, options=VerificationOptions(mode="sec"))
 print(result.status, result.reason)
 ```
 
-Command line: `kepler-formal -sv -v sec design1.sv design2.sv` for two
+Command line: `kepler-formal -sv -v sec design0.sv design1.sv` for two
 SystemVerilog designs.
 
 Exit code: `0` proved, `1` partially proved, `2` inconclusive, `3`
@@ -134,7 +134,20 @@ also [VHDL](docs/vhdl/README.md) (experimental),
 ## FPV (under development)
 
 Proves the `assert`, `assume` and `cover` statements of one SystemVerilog
-design. It has no YAML form yet:
+design.
+
+```yaml
+# fpv.yaml, run with: kepler-formal --config fpv.yaml
+verification: fpv
+design:
+  format: systemverilog
+  files: [counter.sv]
+sec_reset:
+  cycles: 1
+  ports:
+    - name: rst
+      active_value: 1
+```
 
 ```python
 from kepler_formal import PropertyCheckOptions, check_properties, load_design

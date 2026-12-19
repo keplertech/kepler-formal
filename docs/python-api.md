@@ -98,9 +98,9 @@ import:
 ```python
 from kepler_formal import load_design, verify_designs
 
-reference = load_design(["top.v", "blocks.v"], liberty=["cells.lib"])
-implementation = load_design("implementation.v", liberty=["cells.lib"])
-result = verify_designs(reference, implementation)
+design0 = load_design(["top.v", "blocks.v"], liberty=["cells.lib"])
+design1 = load_design("design1.v", liberty=["cells.lib"])
+result = verify_designs(design0, design1)
 print(result.status, result.reason)
 ```
 
@@ -153,17 +153,17 @@ from kepler_formal.najaeda import naja
 from kepler_formal import VerificationOptions, verify_designs
 
 universe = naja.NLUniverse.create()
-reference_db = naja.NLDB.create(universe)
-reference_db.loadGateLevelVerilog(["reference.v"])
-reference = reference_db.getTopDesign()
+design0_db = naja.NLDB.create(universe)
+design0_db.loadGateLevelVerilog(["design0.v"])
+design0 = design0_db.getTopDesign()
 
-implementation_db = naja.NLDB.create(universe)
-implementation_db.loadGateLevelVerilog(["implementation.v"])
-implementation = implementation_db.getTopDesign()
+design1_db = naja.NLDB.create(universe)
+design1_db.loadGateLevelVerilog(["design1.v"])
+design1 = design1_db.getTopDesign()
 
 result = verify_designs(
-    reference,
-    implementation,
+    design0,
+    design1,
     options=VerificationOptions(log_file="verification.log"),
 )
 print(result.status, result.reason)
@@ -182,11 +182,11 @@ For a high-level `najaeda.netlist.Instance`, capture its current model with
 from kepler_formal.najaeda import netlist
 from kepler_formal import from_najaeda
 
-universe.setTopDesign(reference)
-reference_handle = from_najaeda(netlist.get_top())
-universe.setTopDesign(implementation)
-implementation_handle = from_najaeda(netlist.get_top())
-result = verify_designs(reference_handle, implementation_handle)
+universe.setTopDesign(design0)
+design0_handle = from_najaeda(netlist.get_top())
+universe.setTopDesign(design1)
+design1_handle = from_najaeda(netlist.get_top())
+result = verify_designs(design0_handle, design1_handle)
 ```
 
 `from_najaeda(Instance)` resolves the instance's current model immediately.
@@ -286,8 +286,8 @@ A SEC difference is also returned as data, with no option: the cycle in
 
 ```python
 result = verify_designs(
-    reference,
-    implementation,
+    design0,
+    design1,
     options=VerificationOptions(
         mode=VerificationMode.SEC,
         output_dir="sec-run",
@@ -312,8 +312,8 @@ verdict; see [BTOR2 export](btor2-export.md).
 
 ```python
 exported = verify_designs(
-    reference,
-    implementation,
+    design0,
+    design1,
     options=VerificationOptions(
         mode=VerificationMode.SEC,
         sec_reset_cycles=4,
@@ -343,7 +343,7 @@ options = VerificationOptions(
     ],
     log_file="boundary-verification.log",
 )
-result = verify_designs(reference, implementation, options=options)
+result = verify_designs(design0, design1, options=options)
 ```
 
 The outer collection and each pair may be a list or tuple. Every pair must

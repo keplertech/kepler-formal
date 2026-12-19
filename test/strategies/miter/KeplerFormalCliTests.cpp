@@ -2996,7 +2996,7 @@ TEST_F(KeplerFormalCliTests,
   std::filesystem::remove_all(tmpDir);
 }
 
-// design1 and design2 give each design its format, files and Liberty files,
+// design0 and design1 give each design its format, files and Liberty files,
 // in place of input_paths: SEC of RTL against a netlist, LEC of two netlists
 // that both name the same Liberty file, and the rejected combinations.
 TEST_F(KeplerFormalCliTests, ConfigDesignSections) {
@@ -3035,8 +3035,8 @@ TEST_F(KeplerFormalCliTests, ConfigDesignSections) {
   };
   const auto sec = [&](const std::string& rtl, const std::string& extra) {
     return run("verification: sec\nmax_k: 2\n" + extra +
-               section("design1", "systemverilog", rtl, "") +
-               section("design2", "verilog", netlist, liberty));
+               section("design0", "systemverilog", rtl, "") +
+               section("design1", "verilog", netlist, liberty));
   };
 
   const auto same = sec(inverter, "");
@@ -3045,8 +3045,8 @@ TEST_F(KeplerFormalCliTests, ConfigDesignSections) {
   EXPECT_EQ(same.result.inputFormat, "systemverilog+verilog");
   EXPECT_EQ(sec(wire, "").result.status, KEPLER_FORMAL::RunStatus::Different);
 
-  const auto lec = run(section("design1", "", netlist, liberty) +
-                       section("design2", "verilog", netlist, liberty));
+  const auto lec = run(section("design0", "", netlist, liberty) +
+                       section("design1", "verilog", netlist, liberty));
   EXPECT_EQ(lec.exitCode, EXIT_SUCCESS);
   EXPECT_EQ(lec.result.status, KEPLER_FORMAL::RunStatus::Equivalent);
   EXPECT_EQ(lec.result.inputFormat, "verilog");
@@ -3054,16 +3054,17 @@ TEST_F(KeplerFormalCliTests, ConfigDesignSections) {
   const std::vector<std::string> rejected = {
       "input_paths:\n  - " + netlist + "\n  - " + netlist + "\n",
       "design1_format: systemverilog\n",
+      "design2_format: verilog\n",
       "format: sv2v\n",
   };
   for (const auto& extra : rejected) {
     SCOPED_TRACE(extra);
     EXPECT_EQ(sec(inverter, extra).exitCode, EXIT_FAILURE);
   }
-  EXPECT_EQ(run(section("design1", "verilog", netlist, liberty)).exitCode,
+  EXPECT_EQ(run(section("design0", "verilog", netlist, liberty)).exitCode,
             EXIT_FAILURE);
-  EXPECT_EQ(run(section("design1", "verilog", netlist, liberty) +
-                section("design2", "verilog", netlist, liberty) +
+  EXPECT_EQ(run(section("design0", "verilog", netlist, liberty) +
+                section("design1", "verilog", netlist, liberty) +
                 "  top: top\n")
                 .exitCode,
             EXIT_FAILURE);
@@ -8646,7 +8647,68 @@ StructuredRun runPropertyCheck(const std::string& design,
   return runPropertyCheck(files, options);
 }
 
+// Runs the given config from a scratch directory that holds top.sv.
+StructuredRun runPropertyConfig(const std::string& design,
+                                const std::string& config) {
+  const auto directory = makeUniqueTempDir("kepler_formal_cli_fpv_config");
+  std::ofstream(directory / "top.sv") << design;
+  std::ofstream(directory / "fpv.yaml") << config;
+  StructuredRun run;
+  {
+    CurrentPathGuard currentPathGuard;
+    std::filesystem::current_path(directory);
+    run = runStructuredWithArgs({"kepler-formal", "--config", "fpv.yaml"});
+  }
+  std::filesystem::remove_all(directory);
+  return run;
+}
+
 }  // namespace
+
+// A config with `verification: fpv` runs the same check as the command line:
+// its design section gives the files, sec_reset the reset.
+TEST_F(KeplerFormalCliTests, PropertyCheckFromConfig) {
+  const std::string section =
+      "design:\n  format: systemverilog\n  files:\n    - top.sv\n";
+  const std::string reset =
+      "sec_reset:\n  cycles: 1\n  ports:\n    - name: rst\n"
+      "      active_value: 1\n";
+  const auto run = [&](const std::string& properties,
+                       const std::string& config) {
+    return runPropertyConfig(propertyCounter(properties),
+                             "verification: fpv\n" + config);
+  };
+
+  testing::internal::CaptureStdout();
+  const auto proved = run("  a_max: assert property (n <= 2'd2);\n",
+                          section + reset + "max_k: 8\nsec_engine: pdr\n");
+  const std::string output = testing::internal::GetCapturedStdout();
+  EXPECT_EQ(proved.exitCode, EXIT_SUCCESS);
+  EXPECT_EQ(proved.result.verification, "fpv");
+  EXPECT_EQ(proved.result.status, KEPLER_FORMAL::RunStatus::Equivalent);
+  EXPECT_NE(output.find("FPV reset: 1 cycle(s)"), std::string::npos) << output;
+
+  const auto failed = run("  a_low_bad: assert property (n <= 2'd1);\n",
+                          section + reset);
+  EXPECT_EQ(failed.exitCode, kSecCounterexampleExitCode);
+  EXPECT_EQ(failed.result.unprovenOutputs,
+            (std::vector<std::string>{"a_low_bad"}));
+
+  const std::vector<std::string> rejected = {
+      reset,
+      "design:\n  format: verilog\n  files:\n    - top.sv\n",
+      section + "  liberty:\n    - cells.lib\n",
+      "design0:\n  files:\n    - top.sv\n",
+      section + "log_level: info\n",
+  };
+  for (const auto& config : rejected) {
+    SCOPED_TRACE(config);
+    const auto refused = run("  a_max: assert property (n <= 2'd2);\n", config);
+    EXPECT_EQ(refused.exitCode, EXIT_FAILURE);
+    EXPECT_EQ(refused.result.verification, "fpv");
+    EXPECT_EQ(refused.result.status, KEPLER_FORMAL::RunStatus::Error);
+  }
+}
 
 TEST_F(KeplerFormalCliTests, PropertyCheckReportsEveryVerdict) {
   testing::internal::CaptureStdout();
