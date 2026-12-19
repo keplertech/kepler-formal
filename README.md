@@ -56,6 +56,17 @@ cmake .. -DCMAKE_BUILD_TYPE=Release
 make
 ```
 
+For best runtime performance:
+
+```bash
+cmake .. \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_CXX_STANDARD=20 \
+  -DCMAKE_CXX_FLAGS="-O3 -march=native -ffast-math -flto -DNDEBUG" \
+  -DCMAKE_CXX_FLAGS_RELEASE="-Ofast -march=native -ffast-math -flto -DNDEBUG" \
+  -DCMAKE_EXE_LINKER_FLAGS="-flto"
+```
+
 Or with Bazel, which needs no host packages on Linux:
 `bazelisk build //src/bin:kepler-formal`, and
 `bazelisk run -c opt //:install -- <prefix>` to install. See
