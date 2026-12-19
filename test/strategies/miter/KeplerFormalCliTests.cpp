@@ -2996,6 +2996,80 @@ TEST_F(KeplerFormalCliTests,
   std::filesystem::remove_all(tmpDir);
 }
 
+// design1 and design2 give each design its format, files and Liberty files,
+// in place of input_paths: SEC of RTL against a netlist, LEC of two netlists
+// that both name the same Liberty file, and the rejected combinations.
+TEST_F(KeplerFormalCliTests, ConfigDesignSections) {
+  const auto tmpDir = makeUniqueTempDir("kepler_formal_cli_design_sections");
+  const auto liberty = (repoRoot() / "examples" / "tinyrocket" /
+                        "NangateOpenCellLibrary_typical.lib")
+                           .string();
+  ASSERT_TRUE(std::filesystem::exists(liberty));
+  const auto netlist = writeDesignSource(
+      tmpDir / "netlist.v",
+      "module top(input a, output y);\n"
+      "  INV_X1 u_inv(.A(a), .ZN(y));\n"
+      "endmodule\n").string();
+  const auto inverter = writeDesignSource(
+      tmpDir / "inverter.sv",
+      "module top(input logic a, output logic y);\n"
+      "  assign y = ~a;\n"
+      "endmodule\n").string();
+  const auto wire = writeDesignSource(
+      tmpDir / "wire.sv",
+      "module top(input logic a, output logic y);\n"
+      "  assign y = a;\n"
+      "endmodule\n").string();
+  const auto section = [](const std::string& name, const std::string& format,
+                          const std::string& file,
+                          const std::string& libertyFile) {
+    return name + ":\n" + (format.empty() ? "" : "  format: " + format + "\n") +
+           "  files:\n    - " + file + "\n" +
+           (libertyFile.empty() ? "" : "  liberty:\n    - " + libertyFile + "\n");
+  };
+  const auto run = [](const std::string& contents) {
+    const auto cfgPath = writeTempConfig(contents);
+    auto structuredRun = runStructuredWithConfigFile(cfgPath);
+    std::filesystem::remove(cfgPath);
+    return structuredRun;
+  };
+  const auto sec = [&](const std::string& rtl, const std::string& extra) {
+    return run("verification: sec\nmax_k: 2\n" + extra +
+               section("design1", "systemverilog", rtl, "") +
+               section("design2", "verilog", netlist, liberty));
+  };
+
+  const auto same = sec(inverter, "");
+  EXPECT_EQ(same.exitCode, EXIT_SUCCESS);
+  EXPECT_EQ(same.result.status, KEPLER_FORMAL::RunStatus::Equivalent);
+  EXPECT_EQ(same.result.inputFormat, "systemverilog+verilog");
+  EXPECT_EQ(sec(wire, "").result.status, KEPLER_FORMAL::RunStatus::Different);
+
+  const auto lec = run(section("design1", "", netlist, liberty) +
+                       section("design2", "verilog", netlist, liberty));
+  EXPECT_EQ(lec.exitCode, EXIT_SUCCESS);
+  EXPECT_EQ(lec.result.status, KEPLER_FORMAL::RunStatus::Equivalent);
+  EXPECT_EQ(lec.result.inputFormat, "verilog");
+
+  const std::vector<std::string> rejected = {
+      "input_paths:\n  - " + netlist + "\n  - " + netlist + "\n",
+      "design1_format: systemverilog\n",
+      "format: sv2v\n",
+  };
+  for (const auto& extra : rejected) {
+    SCOPED_TRACE(extra);
+    EXPECT_EQ(sec(inverter, extra).exitCode, EXIT_FAILURE);
+  }
+  EXPECT_EQ(run(section("design1", "verilog", netlist, liberty)).exitCode,
+            EXIT_FAILURE);
+  EXPECT_EQ(run(section("design1", "verilog", netlist, liberty) +
+                section("design2", "verilog", netlist, liberty) +
+                "  top: top\n")
+                .exitCode,
+            EXIT_FAILURE);
+  std::filesystem::remove_all(tmpDir);
+}
+
 // A design that names no format is Verilog, and two designs of one format run
 // in that format's own mode: LEC on two Verilog netlists with no format at
 // all, with one design format, with both, and from a config.

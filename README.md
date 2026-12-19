@@ -69,13 +69,16 @@ the run unless `allow-boundary-mismatch: true` is set.
 
 ```yaml
 # lec.yaml, run with: kepler-formal --config lec.yaml
-format: verilog
-input_paths:
-  - [design1_part1.v, design1_part2.v]   # design 1
-  - [design2_part1.v, design2_part2.v]   # design 2
-liberty_files: [cells.lib]
-py_tech_files: [primitives.py]           # optional, YAML only: cells described in Python
-verilog_preprocessing: true              # optional
+design1:
+  format: verilog
+  files: [design1_part1.v, design1_part2.v]
+  liberty: [cells.lib]
+design2:
+  format: verilog
+  files: [design2_part1.v, design2_part2.v]
+  liberty: [cells.lib]
+py_tech_files: [primitives.py]   # optional, YAML only: cells described in Python
+verilog_preprocessing: true      # optional
 ```
 
 ```python
@@ -97,10 +100,13 @@ combination. Internal names may differ; top port names must match.
 ```yaml
 # sec.yaml, run with: kepler-formal --config sec.yaml
 verification: sec
-design1_format: systemverilog
-design2_format: verilog
-input_paths: [rtl.sv, netlist.v]
-liberty_files: [cells.lib]
+design1:          # RTL
+  format: systemverilog
+  files: [rtl.sv]
+design2:          # gate level
+  format: verilog
+  files: [netlist.v]
+  liberty: [cells.lib]
 ```
 
 ```python
@@ -157,7 +163,8 @@ variables, some liveness forms. Details are in
 
 ## Options
 
-Every flag and YAML key is listed in [docs/flags-spec.md](docs/flags-spec.md).
+Every flag and YAML key is listed in [docs/flags-spec.md](docs/flags-spec.md),
+including the older `input_paths` and `liberty_files` form of the designs.
 Custom cells can be described in Python:
 [docs/python-primitives.md](docs/python-primitives.md) and the
 [Xilinx example](examples/xilinx). More [examples](examples).

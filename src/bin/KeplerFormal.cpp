@@ -533,6 +533,8 @@ static bool validateConfigKeys(const YAML::Node& cfg) {
       "python_design2_top",
       "design1_format",
       "design2_format",
+      "design1",
+      "design2",
   };
 
   for (auto it = cfg.begin(); it != cfg.end(); ++it) {
@@ -1647,6 +1649,61 @@ static int KeplerFormalMainImpl(
         // liberty_files
         libertyFiles = yamlToVector(cfg["liberty_files"]);
         pythonFiles = yamlToVector(cfg["py_tech_files"]);
+
+        // design1 / design2: the format, files and Liberty files of each
+        // design, in place of input_paths. The Liberty files of both form
+        // one list that both designs use, with no file twice.
+        if (cfg["design1"] || cfg["design2"]) {
+          if (!cfg["design1"] || !cfg["design2"] || cfg["input_paths"]) {
+            SPDLOG_CRITICAL(
+                "design1 and design2 must be given together, without "
+                "input_paths");
+            return EXIT_FAILURE;
+          }
+          for (int designIndex = 0; designIndex < 2; ++designIndex) {
+            const std::string name = designIndex == 0 ? "design1" : "design2";
+            const YAML::Node section = cfg[name];
+            if (!section.IsMap()) {
+              SPDLOG_CRITICAL("{} must be a map", name);
+              return EXIT_FAILURE;
+            }
+            for (const auto& entry : section) {
+              const std::string key = entry.first.as<std::string>();
+              if (key != "format" && key != "files" && key != "liberty") {
+                SPDLOG_CRITICAL("Unknown config option: {}.{}", name, key);
+                return EXIT_FAILURE;
+              }
+              if (key != "format" && !entry.second.IsSequence()) {
+                SPDLOG_CRITICAL("{}.{} must be a list", name, key);
+                return EXIT_FAILURE;
+              }
+            }
+            if (section["format"]) {
+              if (cfg[name + "_format"]) {
+                SPDLOG_CRITICAL("{}.format cannot be combined with {}_format",
+                                name, name);
+                return EXIT_FAILURE;
+              }
+              const std::string token = section["format"].IsScalar()
+                                            ? section["format"].as<std::string>()
+                                            : std::string();
+              designFormatOptions[designIndex] = parseDesignFormatToken(token);
+              if (!designFormatOptions[designIndex]) {
+                SPDLOG_CRITICAL("Unrecognized {}.format in config: {}", name,
+                                token);
+                return EXIT_FAILURE;
+              }
+            }
+            (designIndex == 0 ? designInputs.design0 : designInputs.design1) =
+                yamlToVector(section["files"]);
+            for (const auto& libertyFile : yamlToVector(section["liberty"])) {
+              if (std::find(libertyFiles.begin(), libertyFiles.end(),
+                            libertyFile) == libertyFiles.end()) {
+                libertyFiles.push_back(libertyFile);
+              }
+            }
+          }
+        }
 
         // log level
         if (cfg["log_level"] && cfg["log_level"].IsScalar()) {

@@ -107,7 +107,8 @@ SAT solver finished: UNSAT in <s> s
 | `allow-boundary-mismatch` | bool | Allow an LEC boundary mismatch. Defaults to `false`; ignored for SEC. |
 | `ignore_unconnected_ports` | bool | Defaults to `false`. Same as `--ignore-unconnected-ports`. |
 | `set_as_boundary` | list[list[string, string]] | Paired, top-relative instance paths to turn into proof boundaries, for example `[[u_core/u_mem, u_core/u_mem_impl]]`. |
-| `input_paths` | list | Required for normal runs. Accepts either `[design0, design1]` or `[[design0_file...], [design1_file...]]`. The nested form is for multi-file Verilog. |
+| `design1`, `design2` | map | One design each, given together in place of `input_paths`: `format` (as `design1_format`, `design2_format`), `files` (list) and `liberty` (list). The Liberty files of both form one list that both designs use, with no file twice. See [Per-design formats](#per-design-formats). |
+| `input_paths` | list | Required for normal runs without `design1` and `design2`. Accepts either `[design0, design1]` or `[[design0_file...], [design1_file...]]`. The nested form is for multi-file Verilog. |
 | `liberty_files` | list[string] | Liberty libraries loaded through `SNLLibertyConstructor`. |
 | `py_tech_files` | list[string] | Python primitive loaders loaded through `SNLPyLoader`. |
 | `verilog_preprocessing` | bool | Enable preprocessing for Verilog inputs. |
@@ -192,6 +193,18 @@ input_paths:
   - [netlist.v]
   - [rtl/top.sv]
 liberty_files: [cells.lib]
+```
+
+The same run with one section per design:
+
+```yaml
+verification: sec
+design1:
+  files: [netlist.v]
+  liberty: [cells.lib]
+design2:
+  format: systemverilog
+  files: [rtl/top.sv]
 ```
 
 - A design format is `verilog`, `systemverilog`, `vhdl`, `python` or
