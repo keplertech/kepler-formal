@@ -3055,7 +3055,6 @@ TEST_F(KeplerFormalCliTests, ConfigDesignSections) {
       "input_paths:\n  - " + netlist + "\n  - " + netlist + "\n",
       "design1_format: systemverilog\n",
       "design2_format: verilog\n",
-      "format: sv2v\n",
   };
   for (const auto& extra : rejected) {
     SCOPED_TRACE(extra);
@@ -3068,6 +3067,19 @@ TEST_F(KeplerFormalCliTests, ConfigDesignSections) {
                 "  top: top\n")
                 .exitCode,
             EXIT_FAILURE);
+  // A section that is not a map, files that are not a list, and a format
+  // that is not one of a single design.
+  const std::vector<std::string> badDesign0 = {
+      "design0: " + inverter + "\n",
+      "design0:\n  files: " + inverter + "\n",
+      section("design0", "sv2v", inverter, ""),
+  };
+  for (const auto& design0 : badDesign0) {
+    SCOPED_TRACE(design0);
+    EXPECT_EQ(run(design0 + section("design1", "verilog", netlist, liberty))
+                  .exitCode,
+              EXIT_FAILURE);
+  }
   std::filesystem::remove_all(tmpDir);
 }
 
@@ -8700,6 +8712,7 @@ TEST_F(KeplerFormalCliTests, PropertyCheckFromConfig) {
       section + "  liberty:\n    - cells.lib\n",
       "design0:\n  files:\n    - top.sv\n",
       section + "log_level: info\n",
+      section + "sec_reset: 3\n",
   };
   for (const auto& config : rejected) {
     SCOPED_TRACE(config);
