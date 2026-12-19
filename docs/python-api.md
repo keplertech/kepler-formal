@@ -237,7 +237,7 @@ Enum fields accept either the exported enum member or its exact string value.
 | `latch_abstraction` | `True` | Phase-abstract clock-driven latches; `False` keeps every latch output opaque |
 | `data_latch_model` | `True` | Model data-enabled latches as step-transparent state; `False` leaves them opaque |
 | `sec_reset_cycles` | `None` | Hold the listed reset ports asserted for this many SEC cycles |
-| `sec_reset_ports` | `()` | `(name, active_value)` pairs naming top-level reset inputs and their asserted value |
+| `sec_reset_ports` | `()` | `(name, active_value)` pairs naming top-level reset inputs and their asserted value: `("rst_n", False)` for an active-low reset, `("rst", True)` for an active-high one |
 | `btor2_export_path` | `None` | Write the prepared SEC obligation as BTOR2 to this path before solving |
 | `btor2_dump_only` | `False` | Stop after the BTOR2 export; the result status is `EXPORTED` |
 | `allow_boundary_mismatch` | `False` | Permit supported extracted-boundary mismatches |
@@ -485,7 +485,7 @@ the process that loaded it, before the database is destroyed or loaded again.
 | `max_k` | 32 | Proof and search bound of the engine |
 | `sec_engine` | `pdr` | `pdr`, `k_induction`, or `imc` |
 | `sec_reset_cycles` | `None` | Cycles the reset ports are held active before the properties are checked, at most 4096 |
-| `sec_reset_ports` | `()` | `(name, active_value)` pairs naming top-level reset inputs |
+| `sec_reset_ports` | `()` | `(name, active_value)` pairs naming top-level reset inputs and the value that puts the design in reset: `("rst_n", False)` for an active-low reset, `("rst", True)` for an active-high one. The port has this value in the reset cycles and the other value afterwards |
 | `output_dir` | `None` | Run folder: `run.log`, `results.json` and one folder per failed assertion or covered cover with `trace.vcd`, `debug.sh` and, when `sources` is given, `replay.sv` |
 | `cex_vcd_dir` | `None` | Folder that also receives the waveform of every failed assertion and covered cover, as one flat set of files |
 | `sources` | `()` | Files the design was loaded from, which the replay testbench and `debug.sh` run on |
@@ -511,8 +511,11 @@ A `PropertyResult` has `name`, `kind` (`assert`, `assume`, `cover`), `status`
 (`proved`, `failed`, `covered`, `unreachable`, `assumed`, `inconclusive`,
 `unsupported`), `source` (file and line), `bound`, `vacuous` (set for a proved
 assertion whose left side was checked for a match, and `True` for one that is
-disabled in every step), `detail` (the trace or the reason), and for a failed
-assertion `waveform` (VCD text) and `testbench`.
+disabled in every step), `detail` (the trace or the reason), for a failed
+assertion or a covered cover `waveform` (VCD text) and `testbench`, and
+`file_name`, the name to give the files of the property: the name with `.`
+between the levels of a hierarchical name instead of `/`, without characters
+that a file name cannot hold, and unique in the result.
 A statement without a label is named after its kind and line, for example
 `assert_line12`; the name is in the result only, the design keeps the
 instance unnamed.

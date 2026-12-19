@@ -4,12 +4,10 @@
 #include "RunReport.h"
 
 #include <algorithm>
-#include <cctype>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
 #include <system_error>
-#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -184,8 +182,6 @@ bool reportPropertyRun(const SEC::PropertyCheckResult& result,
   }
   const std::string debugScript = replayDebugScript(sourceArguments, false);
   std::string entries;
-  // The folder of a property never takes the name of a file of the run.
-  std::unordered_set<std::string> waveformNames = {"run.log", "results.json"};
   for (const auto& property : result.properties) {
     std::string entry =
         std::string("    {\"name\": ") + json(property.name) + ", \"kind\": " +
@@ -234,25 +230,8 @@ bool reportPropertyRun(const SEC::PropertyCheckResult& result,
       }
     }
     if (!property.waveform.empty()) {
-      // One folder per failed property, named after it. Names that differ
-      // only by a replaced character or by case still get a folder each.
-      std::string fileName;
-      for (const char character : property.name) {
-        const bool plain =
-            std::isalnum(static_cast<unsigned char>(character)) != 0 ||
-            character == '_' || character == '-' || character == '.';
-        fileName += plain ? character : character == '/' ? '.' : '_';
-      }
-      const auto folded = [](std::string text) {
-        std::transform(text.begin(), text.end(), text.begin(),
-                       [](unsigned char character) {
-                         return static_cast<char>(std::tolower(character));
-                       });
-        return text;
-      };
-      while (!waveformNames.insert(folded(fileName)).second) {
-        fileName += "_";
-      }
+      // One folder per failed property, named after it.
+      const std::string& fileName = property.fileName;
       // The folder holds the waveform, a testbench that replays it on the
       // source and a script that runs the two. A caller that reads the trace
       // from the result itself asks for no folder.
@@ -301,7 +280,8 @@ bool reportPropertyRun(const SEC::PropertyCheckResult& result,
       }
     }
     entries += (entries.empty() ? "" : ",\n") + entry + "}";
-    if (property.vacuous.value_or(false)) {
+    if (property.vacuous.value_or(false) ||
+        property.status == PropertyStatus::Unreachable) {
       SPDLOG_WARN("{}", line);
     } else {
       SPDLOG_INFO("{}", line);
@@ -328,6 +308,17 @@ bool reportPropertyRun(const SEC::PropertyCheckResult& result,
       " assumed, " + std::to_string(inconclusive) + " inconclusive, " +
       std::to_string(unsupported) + " unsupported";
   SPDLOG_INFO("FPV summary: {}", summary);
+  const size_t covers = static_cast<size_t>(std::count_if(
+      result.properties.begin(), result.properties.end(),
+      [](const auto& property) {
+        return property.kind == SEC::PropertyKind::Cover;
+      }));
+  if (covers != 0 && unreachable == covers) {
+    SPDLOG_WARN(
+        "Every cover is unreachable. A reset port given with the wrong active "
+        "value holds the design in reset: check the active value of each "
+        "reset port.");
+  }
 
   run.reason = summary;
   run.totalOutputs = result.properties.size() - assumed;

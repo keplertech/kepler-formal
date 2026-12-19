@@ -28,7 +28,7 @@ kepler-formal -sv -v fpv \
 | `--sec-engine <engine>` | `pdr` | `pdr`, `k_induction` or `imc`. |
 | `--induction-steps <n>` | `0` | With `pdr`, each check first tries induction over at most `n` steps, and no more than the bound. |
 | `--sec-reset-cycles <n>` | none | Number of cycles the reset ports are held active, at most 4096. |
-| `--sec-reset-port <name=0\|1>` | none | A reset input and its active value. Repeatable. |
+| `--sec-reset-port <name=0\|1>` | none | A reset input and the value that puts the design in reset: `rst_n=0` for an active-low reset, `rst=1` for an active-high one. The port has this value in the reset cycles and the other value afterwards. Repeatable. |
 | `--output-dir <dir>` | `kepler_formal_results` | Folder that receives the files of the run. See [Files of a run](#files-of-a-run). |
 | `--cex-vcd-dir <dir>` | none | Also writes the waveform of every failed assertion and covered cover into `<dir>`, as one flat set of files. See [Counterexample waveforms](#counterexample-waveforms). |
 
@@ -204,7 +204,7 @@ Property l_vary [assert] forms.sv:8: unsupported: s_eventually is supported on a
 | `covered` | A trace reaches the cover. |
 | `unreachable` | The cover is proved impossible. |
 | `assumed` | The assumption was applied to every other property. |
-| `inconclusive` | Neither a proof nor a trace within the bound. When `pdr` stops at the bound, the reason names the last cycle it searched. |
+| `inconclusive` | Neither a proof nor a trace within the bound. When the engine tells how far it searched, the reason names the last cycle: `No failure found up to cycle 10. Raise max_k to finish the proof.` at the bound, or, when `pdr` stopped at its work limit first, `... The search stopped at its work limit, before max_k.` |
 | `unsupported` | The property is outside the supported subset. |
 
 Cycle numbers count from the first cycle after reset. A trace lists the input
@@ -230,6 +230,12 @@ disabled, so nothing was checked`. The usual cause is the wrong active value in
 `--sec-reset-port`: after the reset cycles the port rests at the other value.
 A vacuous result is logged as a warning. See
 [Vacuity](property-forms.md#vacuity).
+
+An unreachable cover whose `disable iff` condition holds in every step ends
+with `the cover is always disabled, so nothing was searched`. Every unreachable
+cover is logged as a warning, and when every cover of the design is
+unreachable, the run ends with a warning to check the active value of each
+reset port.
 
 ### Files of a run
 

@@ -3581,6 +3581,7 @@ SequentialEquivalenceResult runPdrSecEngine(
   size_t provedBound = 0;
   bool stopAfterInconclusiveBatch = false;
   bool reachedMaxK = false;
+  std::optional<size_t> searchedSteps;
   std::shared_ptr<PDRExactInitCache> exactInitCache;
   if (problem.usesDualRailStateEncoding) {
     exactInitCache =
@@ -3719,6 +3720,11 @@ SequentialEquivalenceResult runPdrSecEngine(
           }
         }
         reachedMaxK = pdrResult.frameLimit;
+        // Stopped at its work limit in frame `bound`: every earlier frame had
+        // no bad state left.
+        if (reachedMaxK || pdrResult.bound != 0) {
+          searchedSteps = pdrResult.bound - (reachedMaxK ? 0 : 1);
+        }
         stopAfterInconclusiveBatch = true;
         break;
     }
@@ -3745,6 +3751,7 @@ SequentialEquivalenceResult runPdrSecEngine(
           noProofCoverage,
           extractedBoundaryReports);
       result.reachedMaxK = reachedMaxK;
+      result.searchedSteps = searchedSteps;
       return result;
     }
     if (coveredOutputCount != pdrCoveredOutputs.size()) {
@@ -3816,16 +3823,22 @@ SequentialEquivalenceResult runKInductionSecEngine(
           outputCoverage,
           extractedBoundaryReports,
           result.witness);
-    case KInductionStatus::Inconclusive:  // LCOV_EXCL_LINE
-    default:
+    case KInductionStatus::Inconclusive:
+    default: {
       // Honor the selected SEC engine.  KI must not silently invoke PDR as a
       // secondary prover; callers can rerun with sec_engine=pdr if desired.
-      return makeSecResult(  // LCOV_EXCL_LINE
+      auto secResult = makeSecResult(
           SequentialEquivalenceStatus::Inconclusive,
-          result.bound,  // LCOV_EXCL_LINE
-          "Reached max_k without a proof or counterexample",  // LCOV_EXCL_LINE
-          outputCoverage,  // LCOV_EXCL_LINE
-          extractedBoundaryReports);  // LCOV_EXCL_LINE
+          result.bound,
+          "Reached max_k without a proof or counterexample",
+          outputCoverage,
+          extractedBoundaryReports);
+      if (result.frameLimit) {
+        secResult.reachedMaxK = true;
+        secResult.searchedSteps = result.bound;
+      }
+      return secResult;
+    }
   }
 }
 
@@ -3954,16 +3967,21 @@ SequentialEquivalenceResult runImcSecEngine(
           extractedBoundaryReports,
           witnessResult.witness);  // LCOV_EXCL_LINE
     }  // LCOV_EXCL_LINE
-    case IMCStatus::Inconclusive:  // LCOV_EXCL_LINE
+    case IMCStatus::Inconclusive:
     default: {
       // Honor the selected SEC engine.  IMC must not silently invoke PDR as a
       // secondary prover; callers can rerun with sec_engine=pdr if desired.
-      return makeSecResult(  // LCOV_EXCL_LINE
+      auto secResult = makeSecResult(
           SequentialEquivalenceStatus::Inconclusive,
-          result.bound,  // LCOV_EXCL_LINE
-          "Reached max_k without a proof or counterexample",  // LCOV_EXCL_LINE
-          outputCoverage,  // LCOV_EXCL_LINE
-          extractedBoundaryReports);  // LCOV_EXCL_LINE
+          result.bound,
+          "Reached max_k without a proof or counterexample",
+          outputCoverage,
+          extractedBoundaryReports);
+      if (result.frameLimit) {
+        secResult.reachedMaxK = true;
+        secResult.searchedSteps = result.bound;
+      }
+      return secResult;
     }
   }
 }

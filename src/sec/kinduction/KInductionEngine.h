@@ -44,6 +44,9 @@ struct KInductionResult {
   };
 
   std::optional<CounterexampleWitness> witness;
+  // Inconclusive after the base case was checked in every frame up to the
+  // cap: no bad state is reachable within `bound` steps.
+  bool frameLimit = false;
 };
 
 // Top-level k-induction strategy for SEC: a BMC-style base search for concrete
