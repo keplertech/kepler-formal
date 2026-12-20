@@ -54,6 +54,8 @@ constexpr uint64_t kPropertyInitialTag = uint64_t{1} << 58;
 constexpr size_t kMaxResetCycles = 4096;
 // Display name of the free value a register without initial value starts at.
 constexpr const char* kInitialValuePrefix = "__kepler_initial(";
+// Display name of the free value a clock takes in the next step.
+constexpr const char* kClockNextPrefix = "__kepler_clock_next(";
 
 SignalKey propertyStateKey(size_t index) {
   return {{kPropertyStateTag, static_cast<uint64_t>(index)}, {0}};
@@ -355,6 +357,9 @@ struct PreparedProperty {
   std::vector<WaveformSignal> signals;
   // Sampled on the falling clock edge.
   bool falling = false;
+  // Reads every value one step after the model has it: its verdict for a
+  // step comes in the next step.
+  bool delayed = false;
 };
 
 // Every state bit of a checked model has an initial value: the engines then
@@ -367,6 +372,40 @@ void addState(SequentialDesignModel& model,
   model.displayNameByKey[state.key] = state.displayName;
   model.nextStateExprByStateKey[state.key] = state.next;
   model.initialStateValueByKey[state.key] = initialValue;
+}
+
+// Whether the design state runs on more than one clock, so that one step of
+// the model cannot be one cycle of a single clock. A design with latches stays
+// on one clock: a latch is read by clock phase.
+bool needsSeveralClocks(const SequentialDesignModel& model) {
+  if (model.hasLatches) {
+    return false;
+  }
+  // State that reads another clock domain is left out of a model of one
+  // clock.
+  for (const auto& [key, skip] : model.connectivitySkipInfoByKey) {
+    if (skip.origin == ConnectivitySkipOrigin::MultiClockDomain) {
+      return true;
+    }
+  }
+  std::set<size_t> clockInputs;
+  std::set<BoolExpr*> otherClocks;
+  for (const auto& [key, event] : model.clockEventByStateKey) {
+    const auto var = model.inputVarByKey.find(event.domain);
+    if (var == model.inputVarByKey.end()) {
+      return false;  // LCOV_EXCL_LINE
+    }
+    clockInputs.insert(var->second);
+  }
+  for (const auto& [key, clock] : model.clockExprByStateKey) {
+    if (clock == nullptr) {
+      return false;  // LCOV_EXCL_LINE
+    }
+    if (clock->getOp() != Op::VAR || clockInputs.count(clock->getId()) == 0) {
+      otherClocks.insert(clock);
+    }
+  }
+  return clockInputs.size() + otherClocks.size() > 1;
 }
 
 // The single clock a property may be sampled on: the clock that drives the
@@ -465,9 +504,14 @@ std::string joinReasons(const std::vector<std::string>& reasons) {
 // reset cycles are labelled as such, later cycles count from the first one
 // after reset, clocks are dropped, and the free initial value of a register
 // is shown once, in the first step.
+// With several clocks, `clocks` names the clock inputs: a cycle of the trace
+// is then a step of the model, and a clock is shown by its level in each
+// step, the one its edges take it to. The free value a clock takes in the
+// next step is not shown.
 std::string formatInputTrace(const std::string& reason,
                              size_t resetCycles,
-                             const std::vector<std::string>& hiddenNames) {
+                             const std::vector<std::string>& hiddenNames,
+                             const std::vector<std::string>& clocks = {}) {
   const auto begin = reason.find("Input trace:");
   if (begin == std::string::npos) {
     return "No input trace is available.";
@@ -476,7 +520,78 @@ std::string formatInputTrace(const std::string& reason,
   const std::string block = reason.substr(
       begin, end == std::string::npos ? std::string::npos : end - begin);
 
+  // Level of each clock by step: in the reset window the clocks rise at the
+  // end of the even steps and fall at the end of the odd ones, and they start
+  // low; after it a clock takes the value the trace gives it.
+  std::map<std::string, std::map<size_t, std::string>> levels;
+  size_t lastCycle = 0;
+  bool anyCycle = false;
+  if (!clocks.empty()) {
+    size_t position = 0;
+    while (position < block.size()) {
+      auto lineEnd = block.find('\n', position);
+      if (lineEnd == std::string::npos) {
+        lineEnd = block.size();
+      }
+      const std::string line = block.substr(position, lineEnd - position);
+      position = lineEnd + 1;
+      const std::string prefix = "  cycle ";
+      const auto colon = line.find(':');
+      if (line.compare(0, prefix.size(), prefix) != 0 ||
+          colon == std::string::npos) {
+        continue;
+      }
+      size_t cycle = 0;
+      try {
+        cycle = static_cast<size_t>(
+            std::stoull(line.substr(prefix.size(), colon - prefix.size())));
+      } catch (const std::exception&) {
+        continue;
+      }
+      lastCycle = anyCycle ? std::max(lastCycle, cycle) : cycle;
+      anyCycle = true;
+      for (const auto& clock : clocks) {
+        if (resetCycles != 0) {
+          levels[clock][0] = "0";
+          if (cycle < resetCycles) {
+            levels[clock][cycle + 1] = cycle % 2 == 0 ? "1" : "0";
+          }
+        }
+        for (const std::string& lead :
+             {std::string(kClockNextPrefix), std::string(kInitialValuePrefix)}) {
+          const std::string token = lead + clock + ")=";
+          const auto at = line.find(token, colon);
+          if (at == std::string::npos || at + token.size() >= line.size()) {
+            continue;
+          }
+          const std::string value = line.substr(at + token.size(), 1);
+          if (lead == kClockNextPrefix && cycle >= resetCycles) {
+            levels[clock][cycle + 1] = value;
+          } else if (lead == kInitialValuePrefix && cycle == 0) {
+            levels[clock][0] = value;
+          }
+        }
+      }
+    }
+  }
+  const auto clockLevels = [&](size_t cycle) {
+    std::string shown;
+    for (const auto& clock : clocks) {
+      const auto& byStep = levels[clock];
+      if (const auto found = byStep.find(cycle); found != byStep.end()) {
+        shown += (shown.empty() ? " " : ", ") + clock + "=" + found->second;
+      }
+    }
+    return shown;
+  };
+
   std::string formatted;
+  if (!clocks.empty()) {
+    formatted +=
+        "With several clocks a cycle is a step between two changes of the "
+        "clocks: a clock edge at the end of a cycle samples it, and the "
+        "registers on that clock show their new values in the next cycle.\n";
+  }
   size_t position = 0;
   while (position < block.size()) {
     auto lineEnd = block.find('\n', position);
@@ -517,7 +632,15 @@ std::string formatInputTrace(const std::string& reason,
       }
       const std::string name = token.substr(0, token.rfind('='));
       const bool isInitial = name.rfind(kInitialValuePrefix, 0) == 0;
-      if (token.empty() || (isInitial && cycle != 0) ||
+      const bool isClock =
+          name.rfind(kClockNextPrefix, 0) == 0 ||
+          (isInitial &&
+           std::find(clocks.begin(), clocks.end(),
+                     name.substr(std::string(kInitialValuePrefix).size(),
+                                 name.size() -
+                                     std::string(kInitialValuePrefix).size() -
+                                     1)) != clocks.end());
+      if (token.empty() || isClock || (isInitial && cycle != 0) ||
           std::find(hiddenNames.begin(), hiddenNames.end(), name) !=
               hiddenNames.end()) {
         continue;
@@ -533,10 +656,22 @@ std::string formatInputTrace(const std::string& reason,
       }
       values += (values.empty() ? " " : ", ") + token;
     }
+    if (!clocks.empty()) {
+      const std::string shown = clockLevels(cycle);
+      values = shown + (values.empty() || shown.empty() ? "" : ",") + values;
+    }
     formatted += cycle < resetCycles
                      ? "  reset cycle " + std::to_string(cycle) + ":"
                      : "  cycle " + std::to_string(cycle - resetCycles) + ":";
     formatted += values + "\n";
+  }
+  if (!clocks.empty() && anyCycle) {
+    // The edges that end the last cycle.
+    const size_t next = lastCycle + 1;
+    formatted += (next < resetCycles
+                      ? "  reset cycle " + std::to_string(next)
+                      : "  cycle " + std::to_string(next - resetCycles)) +
+                 " (clocks only):" + clockLevels(next) + "\n";
   }
   while (!formatted.empty() && formatted.back() == '\n') {
     formatted.pop_back();
@@ -713,6 +848,46 @@ PropertyCheckStrategy::PropertyCheckStrategy(
       resetSpec_(std::move(resetSpec)) {}
 
 PropertyCheckResult PropertyCheckStrategy::run(size_t maxK) const {
+  // A design on one clock is checked over the model of that clock. A
+  // property that reads another clock is checked again over the model of
+  // several clocks, with every assumption; when an assumption reads another
+  // clock, every property is.
+  std::vector<bool> wanted;
+  bool everyProperty = false;
+  PropertyCheckResult result = run(maxK, false, nullptr, &wanted, &everyProperty);
+  if (everyProperty) {
+    return run(maxK, true, nullptr, nullptr, nullptr);
+  }
+  if (std::find(wanted.begin(), wanted.end(), true) == wanted.end()) {
+    return result;
+  }
+  PropertyCheckResult again = run(maxK, true, &wanted, nullptr, nullptr);
+  if (!again.error.empty() ||
+      again.properties.size() != result.properties.size()) {
+    return again;  // LCOV_EXCL_LINE
+  }
+  const size_t first = result.properties.size() - wanted.size();
+  for (size_t i = 0; i < wanted.size(); ++i) {
+    if (wanted[i]) {
+      result.properties[first + i] = std::move(again.properties[first + i]);
+    }
+  }
+  for (auto& signal : again.freeSignals) {
+    if (std::find(result.freeSignals.begin(), result.freeSignals.end(),
+                  signal) == result.freeSignals.end()) {
+      result.freeSignals.push_back(std::move(signal));
+    }
+  }
+  return result;
+}
+
+PropertyCheckResult PropertyCheckStrategy::run(size_t maxK,
+                                               bool severalClocksWanted,
+                                               const std::vector<bool>* only,
+                                               std::vector<bool>* wanted,
+                                               bool* everyProperty,
+                                               std::vector<std::string> clockInputs,
+                                               bool delayEvery) const {
   PropertyCheckResult result;
   if (top_ == nullptr) {
     result.error = "no top design";
@@ -725,6 +900,9 @@ PropertyCheckResult PropertyCheckStrategy::run(size_t maxK) const {
   {
     std::unordered_map<const SNLDesign*, bool> memo;
     collectProperties(top_, "", "", memo, sites, unaddressable);
+  }
+  if (wanted != nullptr) {
+    wanted->assign(sites.size(), false);
   }
   for (const auto& name : unaddressable) {
     PropertyResult property;
@@ -751,9 +929,22 @@ PropertyCheckResult PropertyCheckStrategy::run(size_t maxK) const {
   }
   SequentialDesignModel model;
   std::vector<BoundaryPort> ports;
+  // Several clocks. One step of the model is then an instant at which any
+  // clock may change, and a register takes its next value only in a step
+  // that ends with an edge of its own clock: the edge-triggered register of
+  // Melham, Cambridge technical report UCAM-CL-TR-201 (1990), section 3.1.3,
+  // whose clock is a signal like any other, over the global tick of Clarke,
+  // Kroening and Yorav (ICCD 2003), at which each clock may change or not.
+  // With one clock, one step is one cycle of it, as before.
+  bool severalClocks = severalClocksWanted;
   try {
     ports = BoundarySelection(top_, pairs, 0).getPorts();
-    model = SequentialDesignModel::extract(top_, pairs, 0);
+    model = SequentialDesignModel::extract(top_, pairs, 0, severalClocks);
+    if (!severalClocks && needsSeveralClocks(model)) {
+      // The registers of each clock read the values of the step as they are.
+      severalClocks = true;
+      model = SequentialDesignModel::extract(top_, pairs, 0, true);
+    }
   } catch (const std::exception& error) {
     result.error = error.what();
     return result;
@@ -818,21 +1009,31 @@ PropertyCheckResult PropertyCheckStrategy::run(size_t maxK) const {
                    " cycles is not supported";
     return result;
   }
-  if (resetCycles != 0) {
+  // Steps of the reset window: with several clocks a cycle is two steps, one
+  // that ends with the rising edges and one that ends with the falling ones.
+  const size_t resetSteps = severalClocks ? 2 * resetCycles : resetCycles;
+  if (resetSteps != 0) {
     // `reached` is 1 from step `cycle` on.
     BoolExpr* reached = started;
-    for (size_t cycle = 2; cycle <= resetCycles; ++cycle) {
+    for (size_t cycle = 2; cycle <= resetSteps; ++cycle) {
       sequenceState.push_back(newState(
           "__kepler_reset_stage_" + std::to_string(cycle) + "[0]", reached));
       reached = BoolExpr::Var(sequenceState.back().var);
     }
     inReset = notExpr(reached);
   }
+  // 1 in the odd steps of the reset window.
+  BoolExpr* resetPhase = constFalse();
+  if (severalClocks && resetSteps != 0) {
+    sequenceState.push_back(newState("__kepler_reset_phase[0]", nullptr));
+    resetPhase = BoolExpr::Var(sequenceState.back().var);
+    sequenceState.back().next = andExpr(inReset, notExpr(resetPhase));
+  }
 
   std::unordered_map<size_t, BoolExpr*> replacements;
   std::unordered_set<SignalKey, SignalKeyHash> resetPortKeys;
   for (const auto& port : resetSpec_.ports) {
-    if (resetCycles == 0) {
+    if (resetSteps == 0) {
       break;
     }
     const SignalKey* found = nullptr;
@@ -917,6 +1118,206 @@ PropertyCheckResult PropertyCheckStrategy::run(size_t maxK) const {
                  andExpr(notExpr(started), initial));
     }
   }
+  // The clocks of the model, with several clocks. Each clock input becomes a
+  // register whose next value is a free input, so a step may end with any set
+  // of edges, simultaneous ones included. In the reset window all clocks run
+  // together: they rise at the end of the even steps and fall at the end of
+  // the odd ones, so each rises once per reset cycle.
+  struct ModelClock {
+    SignalKey key;
+    size_t level = 0;
+    // Value in the step, and in the next step.
+    BoolExpr* now = nullptr;
+    BoolExpr* next = nullptr;
+    std::string name;
+    // A clock that only properties read: it may change at any step, the
+    // reset window included, and it may stop.
+    bool free = false;
+  };
+  std::vector<ModelClock> modelClocks;
+  std::unordered_map<size_t, size_t> modelClockByLevel;
+  // Adds the top-level input `key` as a clock; returns its index.
+  const auto addClock = [&](const SignalKey& key,
+                            bool propertiesOnly = false) -> size_t {
+    const size_t level = model.inputVarByKey.at(key);
+    if (const auto found = modelClockByLevel.find(level);
+        found != modelClockByLevel.end()) {
+      return found->second;
+    }
+    ModelClock clock;
+    clock.key = key;
+    clock.level = level;
+    const auto name = model.displayNameByKey.find(key);
+    clock.name = name == model.displayNameByKey.end() ? "?" : name->second;
+    InitialInput free;
+    free.key = propertyInitialKey(initialInputs.size());
+    free.var = nextVar++;
+    free.displayName = kClockNextPrefix + clock.name + ")";
+    clock.free = propertiesOnly;
+    clock.next = clock.free
+                     ? BoolExpr::Var(free.var)
+                     : orExpr(andExpr(inReset, notExpr(resetPhase)),
+                              andExpr(notExpr(inReset), BoolExpr::Var(free.var)));
+    initialInputs.push_back(std::move(free));
+    clock.now = BoolExpr::Var(level);
+    if (resetSteps == 0) {
+      // Without a reset window a clock starts at either value.
+      InitialInput start;
+      start.key = propertyInitialKey(initialInputs.size());
+      start.var = nextVar++;
+      start.displayName =
+          std::string(kInitialValuePrefix) + clock.name + ")";
+      clock.now = orExpr(andExpr(started, clock.now),
+                         andExpr(notExpr(started), BoolExpr::Var(start.var)));
+      replacements[level] = clock.now;
+      initialInputs.push_back(std::move(start));
+    }
+    modelClocks.push_back(std::move(clock));
+    modelClockByLevel.emplace(level, modelClocks.size() - 1);
+    return modelClocks.size() - 1;
+  };
+  // 1 in a step that ends with an edge of the clock.
+  const auto clockEdge = [&](size_t index, bool rising) {
+    const auto& clock = modelClocks[index];
+    return rising ? andExpr(notExpr(clock.now), clock.next)
+                  : andExpr(clock.now, notExpr(clock.next));
+  };
+  // Registers that a derived clock moves (a clock made by logic or by another
+  // register): the edge is seen in the step after it, from the clock value
+  // kept in a register, and the register then shows the data value kept from
+  // the step before the edge. Both values change at the same time, as with
+  // the other clocks.
+  struct DerivedClock {
+    BoolExpr* clock = nullptr;
+    MonitorState before;
+  };
+  std::vector<DerivedClock> derivedClocks;
+  std::unordered_map<BoolExpr*, size_t> derivedClockByExpr;
+  std::unordered_map<SignalKey, MonitorState, SignalKeyHash> dataBeforeEdge;
+  std::string severalClocksProblem;
+  if (severalClocks) {
+    for (const auto& [key, event] : model.clockEventByStateKey) {
+      addClock(event.domain);
+    }
+    for (const auto& key : model.environmentInputs) {
+      const auto name = model.displayNameByKey.find(key);
+      if (name != model.displayNameByKey.end() &&
+          std::find(clockInputs.begin(), clockInputs.end(), name->second) !=
+              clockInputs.end()) {
+        addClock(key, true);
+      }
+    }
+    for (const auto& [key, clock] : model.clockExprByStateKey) {
+      if (clock->getOp() == Op::VAR) {
+        // A clock input that is also read as data.
+        bool input = false;
+        for (const auto& inputKey : model.environmentInputs) {
+          const auto var = model.inputVarByKey.find(inputKey);
+          if (var != model.inputVarByKey.end() && var->second == clock->getId()) {
+            addClock(inputKey);
+            input = true;
+            break;
+          }
+        }
+        if (input) {
+          continue;
+        }
+      }
+      if (derivedClockByExpr.emplace(clock, derivedClocks.size()).second) {
+        DerivedClock derived;
+        derived.clock = clock;
+        derived.before = newState(
+            "__kepler_clock_before_" + std::to_string(derivedClocks.size()) +
+                "[0]",
+            nullptr);
+        derivedClocks.push_back(std::move(derived));
+      }
+      MonitorState data = newState(
+          "__kepler_data_before_edge_" + std::to_string(dataBeforeEdge.size()) +
+              "[0]",
+          nullptr);
+      dataBeforeEdge.emplace(key, std::move(data));
+    }
+    // What a register shows in a step: its asynchronous clear or preset while
+    // one is active, the data kept for an edge of a derived clock, and its
+    // value otherwise. These values read one another, so they are built in
+    // the order they read one another; a loop is not supported.
+    std::unordered_map<size_t, SignalKey> stateKeyByVar;
+    for (const auto& key : model.stateBits) {
+      const auto var = model.inputVarByKey.find(key);
+      if (var != model.inputVarByKey.end() &&
+          (model.asyncControlByStateKey.count(key) != 0 ||
+           dataBeforeEdge.count(key) != 0)) {
+        stateKeyByVar.emplace(var->second, key);
+      }
+    }
+    std::unordered_map<size_t, int> visit;
+    const auto resolve = [&](const auto& self, size_t var) -> void {
+      const auto owner = stateKeyByVar.find(var);
+      if (owner == stateKeyByVar.end() || visit[var] == 2 ||
+          !severalClocksProblem.empty()) {
+        return;
+      }
+      if (visit[var] == 1) {
+        severalClocksProblem = "a register whose clock or asynchronous clear reads "
+                       "itself without a register in between";
+        return;
+      }
+      visit[var] = 1;
+      const auto& key = owner->second;
+      const auto control = model.asyncControlByStateKey.find(key);
+      const auto data = dataBeforeEdge.find(key);
+      std::vector<BoolExpr*> read;
+      if (control != model.asyncControlByStateKey.end()) {
+        read = {control->second.active, control->second.value};
+      }
+      if (data != dataBeforeEdge.end()) {
+        read.push_back(model.clockExprByStateKey.at(key));
+      }
+      for (BoolExpr* expr : read) {
+        for (const size_t other : expr->getSupportVars()) {
+          self(self, other);
+        }
+      }
+      if (!severalClocksProblem.empty()) {
+        return;
+      }
+      // Everything this register reads is final now.
+      std::unordered_map<BoolExpr*, BoolExpr*> memo;
+      const auto shown = [&](BoolExpr* expr) {
+        return substituteBoolExprVariableExpressions(expr, replacements, memo);
+      };
+      const auto own = replacements.find(var);
+      BoolExpr* value =
+          own == replacements.end() ? BoolExpr::Var(var) : own->second;
+      if (data != dataBeforeEdge.end()) {
+        auto& derived = derivedClocks[derivedClockByExpr.at(
+            model.clockExprByStateKey.at(key))];
+        BoolExpr* clock = shown(derived.clock);
+        if (derived.before.next == nullptr) {
+          derived.before.next = clock;
+        }
+        BoolExpr* edge = andExpr(
+            started, andExpr(notExpr(BoolExpr::Var(derived.before.var)), clock));
+        std::unordered_map<size_t, BoolExpr*> held{
+            {var, orExpr(andExpr(edge, BoolExpr::Var(data->second.var)),
+                         andExpr(notExpr(edge), BoolExpr::Var(var)))}};
+        std::unordered_map<BoolExpr*, BoolExpr*> heldMemo;
+        value = substituteBoolExprVariableExpressions(value, held, heldMemo);
+      }
+      if (control != model.asyncControlByStateKey.end()) {
+        BoolExpr* active = shown(control->second.active);
+        value = orExpr(andExpr(active, shown(control->second.value)),
+                       andExpr(notExpr(active), value));
+      }
+      replacements[var] = value;
+      visit[var] = 2;
+    };
+    for (const auto& [var, key] : stateKeyByVar) {
+      resolve(resolve, var);
+    }
+  }
+
   std::unordered_map<BoolExpr*, BoolExpr*> substitutionMemo;
   const auto substitute = [&](BoolExpr* expr) {
     return substituteBoolExprVariableExpressions(expr, replacements,
@@ -935,6 +1336,99 @@ PropertyCheckResult PropertyCheckStrategy::run(size_t maxK) const {
   }
   std::unordered_map<BoolExpr*, BoolExpr*> fallingEdgeMemo;
 
+  // The model value behind a value a property reads, for its clock.
+  std::unordered_map<BoolExpr*, BoolExpr*> modelValueOf;
+  // The property being translated reads a falling clock edge.
+  bool fallingTick = false;
+  // With several clocks, a property whose clock is not a clock of the model
+  // (an expression, a register, the reset port) reads every value one step
+  // late: the edge of its clock is then the change from the value it reads
+  // to the value the model has in the step (IEEE 1800-2017, 9.4.2), and what
+  // it reads is the value just before that edge (16.5.1). Every value moves
+  // by the same step, so the property sees the same trace, one step later.
+  bool delayedProperty = false;
+  bool wantsDelay = false;
+  std::unordered_map<size_t, BoolExpr*> undelayed;
+  std::unordered_map<BoolExpr*, BoolExpr*> undelayMemo;
+  // Top-level inputs that clock a property and no register, met for the
+  // first time: the model gets them as clocks in a new run.
+  std::vector<std::string> moreClockInputs;
+  // With several clocks: the steps that end with a rising edge of `level`.
+  const auto clockTick = [&](BoolExpr* level, bool& endless,
+                             std::string& tickProblem) -> BoolExpr* {
+    if (!severalClocksProblem.empty()) {
+      tickProblem = severalClocksProblem;
+      return nullptr;
+    }
+    if (delayedProperty) {
+      BoolExpr* now =
+          substituteBoolExprVariableExpressions(level, undelayed, undelayMemo);
+      // A clock of the model keeps running.
+      bool up = true;
+      BoolExpr* bare = now;
+      while (bare->getOp() == Op::NOT) {
+        bare = bare->getLeft();
+        up = !up;
+      }
+      const auto clock = bare->getOp() == Op::VAR
+                             ? modelClockByLevel.find(bare->getId())
+                             : modelClockByLevel.end();
+      endless = clock != modelClockByLevel.end() &&
+                !modelClocks[clock->second].free;
+      fallingTick = fallingTick || !up;
+      return andExpr(notExpr(level), now);
+    }
+    bool rising = true;
+    while (level->getOp() == Op::NOT) {
+      level = level->getLeft();
+      rising = !rising;
+    }
+    if (const auto raw = modelValueOf.find(level); raw != modelValueOf.end()) {
+      level = raw->second;
+    }
+    while (level->getOp() == Op::NOT) {
+      level = level->getLeft();
+      rising = !rising;
+    }
+    if (level->getOp() == Op::VAR) {
+      if (const auto clock = modelClockByLevel.find(level->getId());
+          clock != modelClockByLevel.end()) {
+        endless = !modelClocks[clock->second].free;
+        fallingTick = fallingTick || !rising;
+        return clockEdge(clock->second, rising);
+      }
+      for (const auto& key : model.environmentInputs) {
+        const auto var = model.inputVarByKey.find(key);
+        const auto name = model.displayNameByKey.find(key);
+        if (var == model.inputVarByKey.end() ||
+            var->second != level->getId() ||
+            name == model.displayNameByKey.end()) {
+          continue;
+        }
+        if (resetPortKeys.count(key) != 0) {
+          wantsDelay = true;
+          tickProblem = "a property clock that is a declared reset port";
+          return nullptr;
+        }
+        moreClockInputs.push_back(name->second);
+        tickProblem = "a property clock that clocks no register";
+        return nullptr;
+      }
+      for (const auto& carrier : model.clockCarrierClasses) {
+        if (carrier.varID == level->getId() &&
+            model.inputVarByKey.count(carrier.domain) != 0) {
+          endless = true;
+          rising = (carrier.phase == ClockPhase::Pos) == rising;
+          fallingTick = fallingTick || !rising;
+          return clockEdge(addClock(carrier.domain), rising);
+        }
+      }
+    }
+    wantsDelay = true;
+    tickProblem = "a property clock that is not a clock of the model";
+    return nullptr;
+  };
+
   std::vector<PreparedProperty> prepared;
   prepared.reserve(sites.size());
   for (size_t siteIndex = 0; siteIndex < sites.size(); ++siteIndex) {
@@ -952,11 +1446,53 @@ PropertyCheckResult PropertyCheckStrategy::run(size_t maxK) const {
       unsupported("no translator is available for this property");
       continue;
     }
+    if (only != nullptr && !(*only)[siteIndex] &&
+        site.kind != PropertyKind::Assume) {
+      // Checked over the model of one clock.
+      unsupported("not checked again");
+      continue;
+    }
+    // The property reads another clock than the one of the model: it is
+    // checked again over the model of several clocks.
+    const auto otherClock = [&](const std::string& reason) {
+      (*wanted)[siteIndex] = true;
+      *everyProperty = *everyProperty || site.kind == PropertyKind::Assume;
+      unsupported(reason);
+    };
 
     // The property reads the design through the same substitution as the
     // design itself.
     PropertyTranslationRequest request;
     request.instance = site.instance;
+    fallingTick = false;
+    wantsDelay = false;
+    delayedProperty = delayEvery;
+    // The value one step before, for a property read one step late.
+    std::unordered_map<BoolExpr*, BoolExpr*> delayedValue;
+    const auto delay = [&](BoolExpr* value) -> BoolExpr* {
+      if (value == constTrue() || value == constFalse()) {
+        return value;
+      }
+      if (const auto found = delayedValue.find(value);
+          found != delayedValue.end()) {
+        return found->second;
+      }
+      MonitorState state = newState("__kepler_property_state_" +
+                                        std::to_string(syntheticStateCount) +
+                                        "[0]",
+                                    value);
+      BoolExpr* read = BoolExpr::Var(state.var);
+      undelayed[state.var] = value;
+      property.history.push_back(std::move(state));
+      return delayedValue.emplace(value, read).first->second;
+    };
+    BoolExpr* propertyStarted = started;
+    if (severalClocks) {
+      request.tick = [&](BoolExpr* level, bool& endless,
+                         std::string& tickProblem) -> BoolExpr* {
+        return clockTick(level, endless, tickProblem);
+      };
+    }
     std::string problem;
     const std::string dataName =
         NLDB0::getFormalPropertyData(site.instance->getModel())
@@ -969,6 +1505,9 @@ PropertyCheckResult PropertyCheckStrategy::run(size_t maxK) const {
                                  static_cast<int32_t>(bit), problem);
       modelData.push_back(value);
       request.data.push_back(value != nullptr ? substitute(value) : nullptr);
+      if (value != nullptr) {
+        modelValueOf.emplace(request.data.back(), value);
+      }
     }
     if (!problem.empty()) {
       unsupported(problem);
@@ -1021,8 +1560,8 @@ PropertyCheckResult PropertyCheckStrategy::run(size_t maxK) const {
                           " past value " +
                           std::to_string(property.history.size()) + ")";
       BoolExpr* value =
-          orExpr(andExpr(started, BoolExpr::Var(state.var)),
-                 andExpr(notExpr(started), BoolExpr::Var(input.var)));
+          orExpr(andExpr(propertyStarted, BoolExpr::Var(state.var)),
+                 andExpr(notExpr(propertyStarted), BoolExpr::Var(input.var)));
       // In a step that is not enabled the register keeps the value it shows.
       state.next = orExpr(andExpr(enable, bit), andExpr(notExpr(enable), value));
       initialInputs.push_back(std::move(input));
@@ -1071,13 +1610,83 @@ PropertyCheckResult PropertyCheckStrategy::run(size_t maxK) const {
       readsEndpoint = true;
       return detector.signal;
     };
+    request.align = [&](BoolExpr* events, BoolExpr* ticks) -> BoolExpr* {
+      if (events == constFalse() || ticks == constTrue()) {
+        return andExpr(events, ticks);
+      }
+      MonitorState waiting = newState(
+          "__kepler_property_state_" + std::to_string(syntheticStateCount) +
+              "[0]",
+          nullptr);
+      BoolExpr* pending = orExpr(events, BoolExpr::Var(waiting.var));
+      waiting.next = andExpr(pending, notExpr(ticks));
+      property.history.push_back(std::move(waiting));
+      return andExpr(ticks, pending);
+    };
+    // A value at the next tick (IEEE 1800-2017, 16.9.4): in a model whose
+    // steps are the ticks of the property clock, read one step late, it is
+    // the value of the step.
+    request.future = [&](BoolExpr* bit, std::string& futureProblem) -> BoolExpr* {
+      if (severalClocks) {
+        futureProblem = "a value of the next tick of the global clock in a "
+                        "design with several clocks";
+        return nullptr;
+      }
+      if (!delayedProperty) {
+        wantsDelay = true;
+        futureProblem = "a value of the next tick of the global clock";
+        return nullptr;
+      }
+      return substituteBoolExprVariableExpressions(bit, undelayed, undelayMemo);
+    };
     const size_t firstInitialInput = initialInputs.size();
     const size_t firstState = syntheticStateCount;
+    // Reads the data, and the start of the trace, one step late.
+    const auto readLate = [&]() {
+      for (size_t bit = 0; bit < site.width; ++bit) {
+        request.data[bit] = delay(substitute(modelData[bit]));
+      }
+      propertyStarted = delay(started);
+    };
+    if (delayedProperty) {
+      readLate();
+    }
     TranslatedProperty translated = translator_(request);
+    if (wantsDelay && !delayedProperty) {
+      property.history.clear();
+      initialInputs.resize(firstInitialInput);
+      unknownCount = 0;
+      syntheticStateCount = firstState;
+      readsEndpoint = false;
+      fallingTick = false;
+      delayedValue.clear();
+      delayedProperty = true;
+      readLate();
+      translated = translator_(request);
+    }
+    if (delayedProperty && translated.clock != nullptr) {
+      // The clock as the model has it.
+      translated.clock = substituteBoolExprVariableExpressions(
+          translated.clock, undelayed, undelayMemo);
+    }
+    if (translated.severalClocks && !severalClocks && wanted != nullptr &&
+        !model.hasLatches) {
+      otherClock(translated.unsupportedReason);
+      continue;
+    }
     std::optional<std::string> clockProblem;
-    if (translated.unsupportedReason.empty()) {
+    if (translated.unsupportedReason.empty() && !severalClocks) {
       clockProblem =
           describeClockProblem(model, translated.clock, property.falling);
+      if (clockProblem && wanted != nullptr && !model.hasLatches) {
+        otherClock(*clockProblem);
+        continue;
+      }
+    }
+    if (property.falling && delayedProperty && !clockProblem) {
+      unsupported("a value of the next tick of the global clock on the "
+                  "falling clock edge");
+      continue;
     }
     if (property.falling && !clockProblem) {
       // A step of the model holds the values the rising clock edge samples.
@@ -1122,7 +1731,7 @@ PropertyCheckResult PropertyCheckStrategy::run(size_t maxK) const {
       unsupported(compiled.unsupportedReason);
       continue;
     }
-    if (property.falling && !compiled.obligations.empty()) {
+    if ((property.falling || fallingTick) && !compiled.obligations.empty()) {
       unsupported("a property with a liveness part is not supported on the "
                   "falling clock edge");
       continue;
@@ -1149,7 +1758,20 @@ PropertyCheckResult PropertyCheckStrategy::run(size_t maxK) const {
     }
     // A property makes no claim during the reset window or while disabled,
     // and drops its pending attempts then.
-    BoolExpr* active = andExpr(notExpr(inReset), notExpr(translated.disable));
+    BoolExpr* propertyInReset = inReset;
+    if (delayedProperty) {
+      // Before its first step the property has no earlier step to read.
+      MonitorState live = newState("__kepler_property_state_" +
+                                       std::to_string(syntheticStateCount) +
+                                       "[0]",
+                                   constTrue());
+      propertyInReset =
+          orExpr(notExpr(BoolExpr::Var(live.var)), delay(inReset));
+      property.history.push_back(std::move(live));
+      property.delayed = true;
+    }
+    BoolExpr* active =
+        andExpr(notExpr(propertyInReset), notExpr(translated.disable));
     property.signal = BoolExpr::simplify(andExpr(compiled.signal, active));
     if (property.result.kind == PropertyKind::Assert &&
         translated.disable != constFalse()) {
@@ -1180,7 +1802,8 @@ PropertyCheckResult PropertyCheckStrategy::run(size_t maxK) const {
     gated(compiled.monitor, property.monitor);
     // The left side of an implication, under the clock of the property, as a
     // sequence of its own: the vacuity check asks whether it ever matches.
-    const bool clocked = term.op() == "clock_iff" && term.items.size() == 3;
+    const bool clocked = (term.op() == "clock_iff" || term.op() == "clock_edge") &&
+                         term.items.size() == 3;
     const PropertyTerm& body = clocked ? term.items[2] : term;
     if (property.result.kind == PropertyKind::Assert &&
         (body.op() == "implies" || body.op() == "implies_next") &&
@@ -1201,9 +1824,30 @@ PropertyCheckResult PropertyCheckStrategy::run(size_t maxK) const {
     property.usable = true;
     prepared.push_back(std::move(property));
   }
+  if (!moreClockInputs.empty()) {
+    clockInputs.insert(clockInputs.end(), moreClockInputs.begin(),
+                       moreClockInputs.end());
+    return run(maxK, true, only, wanted, everyProperty, std::move(clockInputs),
+               delayEvery);
+  }
+  // An assumption read one step late rules out a trace one step late: every
+  // property is then read one step late, so that no check ends a step early.
+  if (!delayEvery &&
+      std::any_of(prepared.begin(), prepared.end(),
+                  [](const PreparedProperty& property) {
+                    return property.usable && property.delayed &&
+                           property.result.kind == PropertyKind::Assume;
+                  })) {
+    return run(maxK, severalClocks, only, wanted, everyProperty,
+               std::move(clockInputs), true);
+  }
 
   // Shared part of every check: the design with its reset sequence, without
   // its own outputs, plus the monitors of the assumptions.
+  std::vector<std::string> clockNames;
+  for (const auto& clock : modelClocks) {
+    clockNames.push_back(clock.name);
+  }
   SequentialDesignModel base;
   base.syntheticVarFloor = model.syntheticVarFloor;
   std::vector<std::string> hiddenInputNames;
@@ -1217,7 +1861,8 @@ PropertyCheckResult PropertyCheckStrategy::run(size_t maxK) const {
   for (const auto& key : model.environmentInputs) {
     const auto var = model.inputVarByKey.find(key);
     if (var == model.inputVarByKey.end() ||
-        resetPortKeys.find(key) != resetPortKeys.end()) {
+        resetPortKeys.find(key) != resetPortKeys.end() ||
+        modelClockByLevel.count(var->second) != 0) {
       continue;
     }
     base.environmentInputs.push_back(key);
@@ -1249,6 +1894,30 @@ PropertyCheckResult PropertyCheckStrategy::run(size_t maxK) const {
     state.key = key;
     state.var = var->second;
     state.next = substitute(next->second);
+    if (severalClocks) {
+      // The register takes the next value in a step that ends with an edge
+      // of its clock, and keeps the value it shows otherwise.
+      BoolExpr* shown = substitute(BoolExpr::Var(var->second));
+      if (const auto event = model.clockEventByStateKey.find(key);
+          event != model.clockEventByStateKey.end()) {
+        BoolExpr* edge = clockEdge(addClock(event->second.domain),
+                                   event->second.phase == ClockPhase::Pos);
+        state.next = orExpr(andExpr(edge, state.next),
+                            andExpr(notExpr(edge), shown));
+      } else if (const auto data = dataBeforeEdge.find(key);
+                 data != dataBeforeEdge.end()) {
+        MonitorState kept = data->second;
+        kept.next = state.next;
+        addState(base, kept, false);
+        state.next = shown;
+      } else if (const auto clock = model.clockExprByStateKey.find(key);
+                 clock != model.clockExprByStateKey.end()) {
+        BoolExpr* edge =
+            clockEdge(modelClockByLevel.at(clock->second->getId()), true);
+        state.next = orExpr(andExpr(edge, state.next),
+                            andExpr(notExpr(edge), shown));
+      }
+    }
     if (const auto name = model.displayNameByKey.find(key);
         name != model.displayNameByKey.end()) {
       state.displayName = name->second;
@@ -1258,6 +1927,21 @@ PropertyCheckResult PropertyCheckStrategy::run(size_t maxK) const {
   }
   for (const auto& state : sequenceState) {
     addState(base, state, false);
+  }
+  for (const auto& derived : derivedClocks) {
+    MonitorState before = derived.before;
+    if (before.next == nullptr) {
+      before.next = substitute(derived.clock);  // LCOV_EXCL_LINE
+    }
+    addState(base, before, false);
+  }
+  for (const auto& clock : modelClocks) {
+    MonitorState level;
+    level.key = clock.key;
+    level.var = clock.level;
+    level.next = clock.next;
+    level.displayName = clock.name;
+    addState(base, level, false);
   }
 
   // Design part of a waveform: the clock, the inputs, the reset ports as the
@@ -1288,6 +1972,7 @@ PropertyCheckResult PropertyCheckStrategy::run(size_t maxK) const {
       signal.clock = std::find(hiddenInputNames.begin(), hiddenInputNames.end(),
                                inputName(name->second)) !=
                      hiddenInputNames.end();
+      signal.clockLevel = modelClockByLevel.count(var->second) != 0;
       designSignals.push_back(std::move(signal));
     }
     for (const auto& key : model.stateBits) {
@@ -1331,8 +2016,12 @@ PropertyCheckResult PropertyCheckStrategy::run(size_t maxK) const {
   }
   // An assumption broken in an earlier step rules the trace out for good.
   BoolExpr* constraintBroken = assumptionViolated;
+  // Broken before the step: what a property read one step late, whose
+  // verdict in a step is the one of the step before, is checked against.
+  BoolExpr* brokenBefore = constFalse();
   if (assumptionViolated != constFalse()) {
     MonitorState sticky = newState("__kepler_assumption_broken[0]", nullptr);
+    brokenBefore = BoolExpr::Var(sticky.var);
     constraintBroken = orExpr(BoolExpr::Var(sticky.var), assumptionViolated);
     sticky.next = BoolExpr::simplify(andExpr(notExpr(inReset), constraintBroken));
     addState(base, sticky, false);
@@ -1548,6 +2237,9 @@ PropertyCheckResult PropertyCheckStrategy::run(size_t maxK) const {
           read.push_back(eventuality.holds);
           read.push_back(eventuality.operand);
         }
+        for (const auto& clock : modelClocks) {
+          read.push_back(BoolExpr::Var(clock.level));
+        }
         const auto cone = ConeFinder(candidate).find(std::move(read));
         std::vector<BoolExpr*> recorded;
         for (const size_t state : cone.states) {
@@ -1587,6 +2279,27 @@ PropertyCheckResult PropertyCheckStrategy::run(size_t maxK) const {
           check.bad = andExpr(check.bad, isSeen);
           addState(candidate, seen, false);
         }
+        // Every clock of the design keeps running: on the loop each one is
+        // 1 in some step and 0 in some step, two fairness conditions of the
+        // same loop check (Biere, Artho and Schuppan, 2002). A clock that
+        // only properties read may stop.
+        for (size_t i = 0; i < modelClocks.size(); ++i) {
+          if (modelClocks[i].free) {
+            continue;
+          }
+          for (const bool level : {true, false}) {
+            MonitorState seen = newState("__kepler_loop_clock_" +
+                                             std::to_string(i) +
+                                             (level ? "_high" : "_low") + "[0]",
+                                         nullptr);
+            BoolExpr* isSeen = BoolExpr::Var(seen.var);
+            BoolExpr* now = level ? modelClocks[i].now
+                                  : notExpr(modelClocks[i].now);
+            seen.next = orExpr(isSeen, andExpr(now, orExpr(save, isSaved)));
+            check.bad = andExpr(check.bad, isSeen);
+            addState(candidate, seen, false);
+          }
+        }
         addState(candidate, saved, false);
         return check;
       };
@@ -1618,10 +2331,14 @@ PropertyCheckResult PropertyCheckStrategy::run(size_t maxK) const {
         "Property " + failed.name + " [" + propertyKindName(failed.kind) + "]" +
         (failed.source.empty() ? "" : " " + failed.source) +
         ": " + outcome + " at cycle " + std::to_string(failed.bound) + ".");
-    if (resetCycles != 0) {
-      request.comment.push_back("The first " + std::to_string(resetCycles) +
-                                " clock period(s) are the reset cycles; "
-                                "cycle 0 follows them.");
+    if (resetSteps != 0) {
+      request.comment.push_back(
+          "The first " + std::to_string(resetSteps) +
+          (severalClocks ? " step(s) are the reset window, in which every "
+                           "clock rises once in two steps; cycle 0 follows "
+                           "them."
+                         : " clock period(s) are the reset cycles; cycle 0 "
+                           "follows them."));
     }
     if (falling) {
       request.comment.push_back(
@@ -1658,7 +2375,9 @@ PropertyCheckResult PropertyCheckStrategy::run(size_t maxK) const {
     }
     // The checked signal is 1 in a legal step: no violation (or no cover hit)
     // on a trace that kept every assumption so far.
-    BoolExpr* bad = andExpr(property.signal, notExpr(constraintBroken));
+    BoolExpr* broken =
+        property.delayed && !delayEvery ? brokenBefore : constraintBroken;
+    BoolExpr* bad = andExpr(property.signal, notExpr(broken));
     SequentialEquivalenceResult sec;
     if (bad == constFalse() && !property.obligations.empty()) {
       // Liveness only: no step can violate the property.
@@ -1681,10 +2400,18 @@ PropertyCheckResult PropertyCheckStrategy::run(size_t maxK) const {
             isCover ? PropertyStatus::Covered : PropertyStatus::Failed;
         // Steps are counted from the first cycle after the reset window.
         property.result.bound =
-            sec.bound >= resetCycles ? sec.bound - resetCycles : 0;
+            sec.bound >= resetSteps ? sec.bound - resetSteps : 0;
         property.result.detail =
-            formatInputTrace(sec.reason, resetCycles, hiddenInputNames) +
+            formatInputTrace(sec.reason, resetSteps, hiddenInputNames,
+                             clockNames) +
             unsupportedAssumptionNote;
+        if (property.delayed && property.result.bound != 0) {
+          --property.result.bound;
+          property.result.detail +=
+              "\nNote: the property reads every value one step late, to see "
+              "the edges of its clock: the trace goes one cycle past the "
+              "cycle reported, to show the edge that ends it.";
+        }
         if (livenessAssumptions != 0) {
           property.result.detail +=
               "\nNote: " + std::to_string(livenessAssumptions) +
@@ -1706,11 +2433,11 @@ PropertyCheckResult PropertyCheckStrategy::run(size_t maxK) const {
         if (sec.reachedMaxK) {
           // The engine saw no hit within max_k steps, reset cycles included.
           property.result.detail =
-              sec.bound < resetCycles
+              sec.bound < resetSteps
                   ? "No cycle after the reset was checked."
                   : (isCover ? "Not covered" : "No failure found") +
                         std::string(" up to cycle ") +
-                        std::to_string(sec.bound - resetCycles) + ".";
+                        std::to_string(sec.bound - resetSteps) + ".";
           property.result.detail += " Raise max_k to finish the " +
                                     std::string(isCover ? "search." : "proof.");
         }
@@ -1732,7 +2459,7 @@ PropertyCheckResult PropertyCheckStrategy::run(size_t maxK) const {
       // Whether a legal trace has a step where `signal` is 1.
       const auto isReached = [&](BoolExpr* signal) -> std::optional<bool> {
         BoolExpr* legal =
-            BoolExpr::simplify(andExpr(signal, notExpr(constraintBroken)));
+            BoolExpr::simplify(andExpr(signal, notExpr(broken)));
         if (legal == constFalse()) {
           return false;
         }
@@ -1798,16 +2525,16 @@ PropertyCheckResult PropertyCheckStrategy::run(size_t maxK) const {
         property.result.status = PropertyStatus::Failed;
         // The trace ends in the step that repeats the first step of its loop.
         const size_t last =
-            live.bound >= resetCycles ? live.bound - resetCycles : 0;
+            live.bound >= resetSteps ? live.bound - resetSteps : 0;
         property.result.bound = last;
         std::vector<std::string> hidden = hiddenInputNames;
         hidden.insert(hidden.end(), check.hiddenNames.begin(),
                       check.hiddenNames.end());
         property.result.detail =
-            formatInputTrace(live.reason, resetCycles, hidden);
+            formatInputTrace(live.reason, resetSteps, hidden, clockNames);
         if (const auto start = firstCycleWith(live.reason, check.loopStartName);
-            start && *start >= resetCycles && *start - resetCycles < last) {
-          const size_t first = *start - resetCycles;
+            start && *start >= resetSteps && *start - resetSteps < last) {
+          const size_t first = *start - resetSteps;
           property.result.detail +=
               "\nLoop: cycle " + std::to_string(last) + " repeats cycle " +
               std::to_string(first) + ", so cycles " + std::to_string(first) +

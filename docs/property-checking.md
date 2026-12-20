@@ -42,8 +42,8 @@ Without reset flags, `imc` finds failures but leaves every other property
 
 ## Supported properties
 
-A property is supported when it is a safety property on one clock, or uses
-one of the liveness forms listed below. Anything else is reported as
+A property is supported when it is a safety property, or uses one of the
+liveness forms listed below. Anything else is reported as
 `unsupported` with the reason; it is never dropped and never counted as
 proved.
 
@@ -55,9 +55,9 @@ open-source projects is described in
 | Part | Supported |
 | --- | --- |
 | Statements | `assert property`, `assume property` and `cover property` written as module items. Immediate assertions `assert (expr)`, `assume (expr)` and `cover (expr)` in an `always` block, also deferred (`#0`, `final`) and as module items. The label is the property name; without a label the name is the kind and the line, for example `assert_line42`. Action blocks are ignored. |
-| Clock | `@(posedge clk)` or `@(negedge clk)` on the design clock, written in the property or taken from `default clocking`, also with a condition: `@(posedge clk iff expr)`. An immediate assertion has the clock of its block. |
+| Clock | `@(posedge c)`, `@(negedge c)` and `@(edge c)` of a signal or of an expression, `@(c)`, lists with `or` or a comma, a condition with `iff`, the name of a clocking block and `$global_clock`; written in the property or taken from `default clocking`, also several in one property. An immediate assertion has the clock of its block. |
 | Disable | `disable iff (expr)` and `default disable iff`. |
-| Expressions | Packed signals of the module, constants and parameters; logical, bitwise and reduction operators; `==`, `!=`, `==?`, `!=?`, `<`, `<=`, `>`, `>=`; `+`, `-`, `*`, `**` with a constant exponent that is not negative, and `/` and `%` by a constant that is not zero; shifts; `?:`; `inside`, also with wildcard bits; concatenation and replication; casts to a size, a sign or a packed type; a `min:typ:max` expression, which takes its middle value; bit selects, part selects with constant bounds or with a variable base, and packed structure fields; `$past(x)`, `$past(x, n)`, `$past(x, n, enable)`, `$rose`, `$fell`, `$stable`, `$changed`, `$onehot`, `$onehot0`, `$countones`, `$isunknown`, `$sampled`, `$signed`, `$unsigned`; `s.triggered` for a named sequence `s`. Widths and signs follow the SystemVerilog rules. |
+| Expressions | Packed signals of the module, constants and parameters; logical, bitwise and reduction operators; `==`, `!=`, `==?`, `!=?`, `<`, `<=`, `>`, `>=`; `+`, `-`, `*`, `**` with a constant exponent that is not negative, and `/` and `%` by a constant that is not zero; shifts; `?:`; `inside`, also with wildcard bits; concatenation and replication; casts to a size, a sign or a packed type; a `min:typ:max` expression, which takes its middle value; bit selects, part selects with constant bounds or with a variable base, and packed structure fields; `$past(x)`, `$past(x, n)`, `$past(x, n, enable)`, `$rose`, `$fell`, `$stable`, `$changed`, also with their own clocking event, `$onehot`, `$onehot0`, `$countones`, `$isunknown`, `$sampled`, `$signed`, `$unsigned`; the functions of the global clock `$past_gclk`, `$rose_gclk`, `$fell_gclk`, `$stable_gclk`, `$changed_gclk`, `$future_gclk`, `$rising_gclk`, `$falling_gclk`, `$steady_gclk` and `$changing_gclk`; `s.triggered` and `s.matched` for a named sequence `s`. Widths and signs follow the SystemVerilog rules. |
 | Sequences on the left of `\|->` or `\|=>` | Boolean, `##N`, `##[M:N]`, `##[M:$]`, `[*N]`, `[*M:N]`, `[*M:$]`, also on a sequence and with a count of zero, `[->N]`, `[->M:N]`, `[->M:$]`, `[=N]`, `[=M:N]`, `[=M:$]`, `or`, `throughout`. `intersect`, `and`, `within` and `first_match`, when their matches have an upper bound on their length. |
 | Sequences on the right | Boolean, `##N`, `[*N]`, and one final delay window `##[M:N] expr`. Any sequence of the row above whose matches have an upper bound on their length, with windows and repetition ranges in any place. Also inside `strong(...)` or `weak(...)`. Without such a bound, in the weak form: delays, `[*M:$]`, `[->N]`, `[=N]`, `or` and `throughout` in any place, as in `expr[->1] ##1 expr`. |
 | Properties | Boolean, `seq \|-> prop`, `seq \|=> prop`, `not seq`, `and`, `or` with a Boolean on one side, `implies` with a Boolean on the left, `iff` between two Booleans, `if`/`else`, `case`, `nexttime` and `s_nexttime`, also with `[N]`, `always`, `always [M:N]`, `always [M:$]`, `s_always [M:N]`, `eventually [M:N]` and `s_eventually [M:N]` on a Boolean or on a sequence of fixed length, weak `until` and `until_with` with a Boolean on the right, `accept_on`, `reject_on`, `sync_accept_on` and `sync_reject_on`. Named `property` and `sequence` declarations with arguments. |
@@ -67,10 +67,10 @@ open-source projects is described in
 Not supported yet: the other liveness forms (`s_eventually` on a sequence
 whose matches differ in length, `s_eventually [M:N]` on `always`, a strong
 sequence, a strong `until` form or `s_eventually always` in an `assume`),
-a liveness form on the falling clock edge, more than one clock in a property,
-local variables, the followed-by operators `#-#` and `#=#`, a sequence that is
-followed by the length of its matches (`intersect`, `and`, `within`,
-`first_match`) when that length has no upper bound or can exceed 128 steps,
+a liveness form on the falling clock edge, local variables, the followed-by
+operators `#-#` and `#=#`, a sequence that is followed by the length of its
+matches (`intersect`, `and`, `within`, `first_match`) when that length has no
+upper bound or can exceed 128 steps,
 or under `reject_on`: so `intersect` of two sequences without a bound and
 `first_match` of one; on the right of an implication, a choice of matches
 that can exceed 128 steps and still has an upper bound, and a sequence
@@ -84,19 +84,21 @@ that are not Booleans,
 whose left side has matches of several lengths, and in expressions: a power
 with an exponent that is a signal or is negative, a multiplication, power,
 division or modulo wider than 64 bits, a division or modulo by a signal or by
-zero, `$past` with its own clock, `triggered` on a sequence with a local
-variable or with another clock, an index or a part select with constant
-bounds outside its vector, and constants with unknown bits outside a wildcard
-comparison.
+zero, `triggered` on a sequence with a local variable, an index or a part
+select with constant bounds outside its vector, and constants with unknown
+bits outside a wildcard comparison.
 
-Under a clock with `iff`, these are not supported yet: the strong forms other
-than `s_eventually expr`, `s_until` and `s_until_with`; `not` of a sequence;
-`accept_on` and `reject_on`, while `sync_accept_on` and `sync_reject_on` are
-supported; a past value in the `iff` condition or in the `disable iff`
-condition.
+With several clocks, these are not supported yet: a choice of matches before
+a change of clock on the right of an implication, an operator followed by a
+part on another clock right after a change of clock, and the functions on the
+next tick of the global clock in a design with several clocks, on the falling
+edge or in a property that is not on the global clock. Under a clock with
+`iff`, a past value in the `iff` condition or in the `disable iff` condition is
+not supported.
 
-In a design with latches, a property on the falling clock edge and an
-immediate assertion of a block without a clock are not supported yet. An
+In a design with latches, a property on the falling clock edge, a property
+with a clock that is not the one of the design state, and an immediate
+assertion of a block without a clock are not supported yet. An
 immediate assertion is supported when its block has one clock edge or none,
 and when it reads no variable that the block itself assigns; every case is
 listed in [Property Forms](property-forms.md#immediate-assertions).
@@ -124,8 +126,13 @@ A [free signal](#model) gets one added input per level in the same way.
 
 - **One step is one rising edge of the design clock.** Signals in a property
   have the value they hold just before that edge.
-- **One clock.** A property is unsupported when the model has registers on
-  another clock than the property, also when that clock is read as data.
+- **Several clocks.** When the design has registers on more than one clock,
+  or a property has another clock than the design, a step is an instant where
+  any clock may change, and each clock may change at any step: the clocks
+  run at any rate against each other. Registers change at the edges of their
+  clock. A counterexample with a loop keeps every clock of a register
+  running. The reset window of `N` cycles takes `2N` steps. The model is in
+  [Property Forms](property-forms.md#several-clocks).
 - **Falling edge.** A property on `@(negedge clk)` is read on the falling
   edge of the same clock period, half a period later. A register that the
   rising edge updates has its new value there. Inputs and all other signals

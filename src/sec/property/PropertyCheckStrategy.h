@@ -96,6 +96,22 @@ struct PropertyTranslationRequest {
                           const std::vector<BoolExpr*>& leaves,
                           std::string& problem)>
       endpoint;
+  // Set when the design has several clocks, so that a step is not one cycle
+  // of a clock: 1 in a step that ends with a rising edge of `level`, a value
+  // the property reads. `endless` tells whether that clock keeps running in
+  // every trace. Returns null, with the reason in `problem`, for a signal
+  // whose edges the model does not have.
+  std::function<BoolExpr*(BoolExpr* level, bool& endless,
+                          std::string& problem)>
+      tick;
+  // 1 in a step where `ticks` is 1 and `events` was 1 in a step since the
+  // last earlier one where `ticks` was 1, this one included. Each call adds
+  // one register that runs in every step, whatever the reset or disable
+  // condition.
+  std::function<BoolExpr*(BoolExpr* events, BoolExpr* ticks)> align;
+  // The value `bit` has at the next tick of the clock of the property, or
+  // null with `problem` set.
+  std::function<BoolExpr*(BoolExpr* bit, std::string& problem)> future;
 };
 
 // A captured property reduced to logic over its DATA bits.
@@ -113,6 +129,9 @@ struct TranslatedProperty {
   std::vector<BoolExpr*> leaves;
   // Non-empty when the property cannot be translated; the rest is unused.
   std::string unsupportedReason;
+  // The property reads the ticks of another clock than its own, which a
+  // model whose steps are the cycles of one clock does not have.
+  bool severalClocks = false;
 };
 
 // A frontend captures a property without giving it a meaning. The translator
@@ -149,6 +168,21 @@ class PropertyCheckStrategy {
   PropertyCheckResult run(size_t maxK) const;
 
  private:
+  // With `severalClocksWanted` one step of the model is an instant at which
+  // any clock may change, even in a design on one clock. With `only`, checks
+  // the properties it marks and uses every assumption. With `wanted`, marks
+  // there the properties that need several clocks in a design on one clock,
+  // and sets `everyProperty` when one of them is an assumption.
+  // `clockInputs` names the top-level inputs that clock no register but a
+  // property: with several clocks they are clocks of the model too. With
+  // `delayEvery` every property reads its values one step late.
+  PropertyCheckResult run(size_t maxK,
+                          bool severalClocksWanted,
+                          const std::vector<bool>* only,
+                          std::vector<bool>* wanted,
+                          bool* everyProperty,
+                          std::vector<std::string> clockInputs = {},
+                          bool delayEvery = false) const;
   naja::NL::SNLDesign* top_;
   PropertyTranslator translator_;
   KEPLER_FORMAL::Config::SolverType solverType_;

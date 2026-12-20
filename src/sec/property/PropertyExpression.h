@@ -8,6 +8,7 @@
 #include <map>
 #include <optional>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -144,24 +145,104 @@ class PropertyCompiler {
   BoolExpr* failWindow(BoolExpr* start, size_t low, size_t high,
                        const std::vector<BoolExpr*>& steps);
 
+  // Parts of a property on another clock: (clock ticks part), or
+  // (clock_gated ticks part) for ticks that may stop.
+  struct ClockScope {
+    BoolExpr* clock = nullptr;
+    BoolExpr* guard = nullptr;
+    bool endless = false;
+  };
+  ClockScope enterClock(const PropertyTerm& node);
+  void leaveClock(const ClockScope& outer);
+  void markBitClock(BoolExpr* clock);
+  void addFreeBit(size_t var, BoolExpr* next);
+  BoolExpr* clockOf(BoolExpr* token) const;
+  void track(BoolExpr* token, BoolExpr* clock);
+  BoolExpr* alignTo(BoolExpr* token, BoolExpr* from, BoolExpr* to);
+  BoolExpr* here(BoolExpr* token);
+  BoolExpr* nextStep(BoolExpr* token);
+  BoolExpr* acrossClocks(BoolExpr* token, const PropertyTerm& element,
+                         bool leading);
+  PropertyTerm partOf(const PropertyTerm& sequence, size_t first, size_t end,
+                      bool fromHere) const;
+  BoolExpr* matchClocked(const PropertyTerm& sequence, BoolExpr* start);
+  BoolExpr* failClocked(const PropertyTerm& sequence, BoolExpr* start,
+                        bool strong, BoolExpr** match);
+  BoolExpr* failUnderClock(const PropertyTerm& node, BoolExpr* start,
+                           bool property, bool strong, BoolExpr** match);
+  BoolExpr* failOneWay(const PropertyTerm& part, BoolExpr* start, bool strong,
+                       BoolExpr** match);
+  CompiledProperty finishCover(BoolExpr* match);
+
   const PropertyTerm& begin(const PropertyTerm& property);
-  void requireFreeClock(const std::string& what) const;
+  bool mayStop() const;
+  std::vector<BoolExpr*>* beginWait(std::vector<BoolExpr*>& carried);
+  void endWait(const std::vector<BoolExpr*>& carried,
+               std::vector<BoolExpr*>* outer);
+  BoolExpr* carryOne(BoolExpr* signal);
+  BoolExpr* carryExact(BoolExpr* signal, size_t steps);
   CompiledProperty finish(BoolExpr* signal);
 
   std::vector<BoolExpr*> leaves_;
   VarAllocator allocateVar_;
   std::vector<PropertyMonitorBit> monitor_;
-  // The monitor bit that holds the last value of a signal, for `earlier`.
-  std::map<BoolExpr*, size_t> history_;
+  // The monitor bit that holds the last value of a signal, for `earlier`, by
+  // the signal and the clock of the part that reads it.
+  std::map<std::pair<BoolExpr*, BoolExpr*>, size_t> history_;
   std::vector<PropertyObligation> obligations_;
   // 1 in a step where the property clock ticks: every step without a gate.
   BoolExpr* tick_ = BoolExpr::createTrue();
+  // The ticks are those of a clock that never stops.
+  bool endless_ = false;
   // What an attempt being compiled needs in a step to live through it: a tick
   // of the clock, the left side of an enclosing `throughout`, and no abort
   // condition.
   BoolExpr* guard_ = BoolExpr::createTrue();
   // Inside `reject_on`: every attempt that is under way must own a monitor bit.
   bool rejecting_ = false;
+  // Asynchronous aborts under a clock that does not tick in every step: the
+  // monitor bits and obligations of their operand, from `first` up to `end`,
+  // and the condition that ends those attempts in any step.
+  struct AbortScope {
+    size_t firstBit = 0;
+    size_t endBit = 0;
+    size_t firstObligation = 0;
+    size_t endObligation = 0;
+    BoolExpr* condition = nullptr;
+    bool reject = false;
+  };
+  std::vector<AbortScope> aborts_;
+  // Failures seen outside the ticks of the clock, by `reject_on`.
+  BoolExpr* betweenTicks_ = BoolExpr::createFalse();
+  // The ticks of the clock of the part being compiled, whether they never
+  // stop, and the guard without them: what an attempt needs in a step to
+  // live through it whatever the clock.
+  BoolExpr* clock_ = BoolExpr::createTrue();
+  bool clockEndless_ = false;
+  // While a strong operator under a clock that may stop is compiled: the
+  // monitor bits that carry its attempts as they wait for ticks.
+  std::vector<BoolExpr*>* waiting_ = nullptr;
+  BoolExpr* conditions_ = BoolExpr::createTrue();
+  // From the monitor bit or obligation at `first` on, until the next entry:
+  // the ticks at which they move. A constant 1 for those that move in every
+  // step.
+  std::vector<std::pair<size_t, BoolExpr*>> bitClocks_;
+  std::vector<std::pair<size_t, BoolExpr*>> obligationClocks_;
+  // The signals that mark where attempts are, when they are not at the
+  // ticks of the clock of the part being compiled: by signal, the ticks at
+  // which they are, or a constant 1 for any step.
+  std::map<BoolExpr*, BoolExpr*> tokenClock_;
+  // A signal of nextStep, by the signal it is one step after.
+  std::map<BoolExpr*, BoolExpr*> nextOf_;
+  std::map<std::tuple<BoolExpr*, BoolExpr*, BoolExpr*>, BoolExpr*> aligned_;
+  std::map<std::pair<BoolExpr*, BoolExpr*>, BoolExpr*> nextSteps_;
+  // What parts on other clocks report, already limited to the ticks of their
+  // clock: violations for an assertion, matches for a cover.
+  std::vector<BoolExpr*> elsewhere_;
+  bool severalClocks_ = false;
+  // The conditions of the asynchronous aborts around the attempt being
+  // compiled: none of them holds in a step it lives through.
+  BoolExpr* notAborted_ = BoolExpr::createTrue();
 };
 
 }  // namespace KEPLER_FORMAL::SEC

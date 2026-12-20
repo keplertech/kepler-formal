@@ -23,6 +23,13 @@ struct ComplementedStateRelation {  // LCOV_EXCL_LINE
   SignalKey complementedKey;
 };
 
+// Asynchronous clear and preset of a register: while `active` is 1 its output
+// is `value`, whatever its clock does.
+struct AsyncStateControl {  // LCOV_EXCL_LINE
+  BoolExpr* active = nullptr;
+  BoolExpr* value = nullptr;
+};
+
 enum class ConnectivitySkipOrigin {
   NoDriver,
   MultiDriver,
@@ -79,6 +86,14 @@ struct SequentialDesignModel {  // LCOV_EXCL_LINE
   // Clock pins of the registers without a clock event: their clock is not a
   // recognized clock input, for example one that is also read as data.
   std::vector<BoolExpr*> unclassifiedClocks;
+  // The same clock pins by register: the register takes its next value on a
+  // rising edge of the expression.
+  std::unordered_map<SignalKey, BoolExpr*, SignalKeyHash> clockExprByStateKey;
+  // The registers with an asynchronous clear or preset. The next-state
+  // formula already holds them, as of the next clock edge; this is their
+  // effect between edges.
+  std::unordered_map<SignalKey, AsyncStateControl, SignalKeyHash>
+      asyncControlByStateKey;
   // Whether a latch of the design is part of the model. What reads a latch
   // sees it by clock phase, so a value at the falling edge is not derived
   // from the step values of such a model.
@@ -90,9 +105,14 @@ struct SequentialDesignModel {  // LCOV_EXCL_LINE
 
   // Extract the model from the given top design. Opaque per-output cones are
   // skipped; globally unsupported structures are recorded in unsupportedReasons.
+  // With `clockEdgesApart`, the next value of every register reads the
+  // values of the current step, whatever its clock edge, and a register that
+  // reads another clock domain is kept: the caller then decides in which
+  // step each clock edge happens.
   static SequentialDesignModel extract(naja::NL::SNLDesign* top,
                                        const BoundaryPairs& pairs = {},
-                                       size_t side = 0);
+                                       size_t side = 0,
+                                       bool clockEdgesApart = false);
 
   bool hasUnsupportedFeatures() const {
     return !unsupportedReasons.empty();

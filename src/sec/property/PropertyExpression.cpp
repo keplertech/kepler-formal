@@ -170,6 +170,39 @@ bool hasOpenCount(const PropertyTerm& term) {
   return std::any_of(term.items.begin(), term.items.end(), hasOpenCount);
 }
 
+// (clock ticks part) or (clock_gated ticks part): a part of a property on
+// another clock than the part around it.
+bool isClockNode(const PropertyTerm& term) {
+  return isOp(term, "clock", 3) || isOp(term, "clock_gated", 3);
+}
+
+bool containsClock(const PropertyTerm& term) {
+  return isClockNode(term) ||
+         std::any_of(term.items.begin(), term.items.end(), containsClock);
+}
+
+// A repetition of a part on another clock repeats the part on that clock
+// (IEEE 1800-2017, Annex F, rewrite rules for clocks: a clock applies to every
+// operand of a repetition).
+PropertyTerm repeatUnderClock(const PropertyTerm& repetition) {
+  PropertyTerm node = repetition.items[4];
+  PropertyTerm inner = repetition;
+  inner.items[4] = node.items[2];
+  node.items[2] = std::move(inner);
+  return node;
+}
+
+PropertyTerm atom(const std::string& text) {
+  PropertyTerm term;
+  term.isAtom = true;
+  term.atom = text;
+  return term;
+}
+
+const char* const kOnlyConcatAcrossClocks =
+    "only ##0 and ##1 join sequences of different clocks (IEEE 1800-2017, "
+    "16.13.1)";
+
 // Whether the term is written with sequence operators only.
 bool isSequence(const PropertyTerm& term) {
   const auto& op = term.op();
@@ -178,6 +211,9 @@ bool isSequence(const PropertyTerm& term) {
   }
   if (op == "weak" || op == "strong" || op == "first_match") {
     return term.items.size() == 2 && isSequence(term.items[1]);
+  }
+  if (isClockNode(term)) {
+    return isSequence(term.items[2]);
   }
   if (op == "throughout") {
     return term.items.size() == 3 && isSequence(term.items[2]);
@@ -393,6 +429,30 @@ BoolExpr* PropertyCompiler::delayExact(BoolExpr* signal, size_t steps) {
   return signal;
 }
 
+// delayOne and delayExact for a signal that marks attempts: while a strong
+// operator waits for ticks, the bits that carry them are noted.
+// A noted bit is read as it is between ticks too.
+BoolExpr* PropertyCompiler::carryOne(BoolExpr* signal) {
+  if (waiting_ == nullptr || signal == constFalse()) {
+    return delayOne(signal);
+  }
+  const size_t var = allocateVar_();
+  monitor_.push_back({var, signal});
+  waiting_->push_back(BoolExpr::Var(var));
+  return state(var);
+}
+
+BoolExpr* PropertyCompiler::carryExact(BoolExpr* signal, size_t steps) {
+  if (steps > kMaxDelay) {
+    throw Unsupported{"a delay longer than " + std::to_string(kMaxDelay) +
+                      " cycles is not supported"};
+  }
+  for (size_t step = 0; step < steps; ++step) {
+    signal = carryOne(signal);
+  }
+  return signal;
+}
+
 // 1 when `signal` was 1 between `low` and `high` steps ago (inclusive), or at
 // least `low` steps ago when the window is unbounded.
 BoolExpr* PropertyCompiler::delayWindow(BoolExpr* signal,
@@ -429,6 +489,9 @@ bool PropertyCompiler::admitsEmpty(const PropertyTerm& sequence) const {
   const auto& items = sequence.items;
   if (op == "weak" || op == "strong" || op == "first_match") {
     return items.size() == 2 && admitsEmpty(items[1]);
+  }
+  if (isClockNode(sequence)) {
+    return admitsEmpty(items[2]);
   }
   if (op == "throughout") {
     return items.size() == 3 && admitsEmpty(items[2]);
@@ -553,7 +616,8 @@ BoolExpr* PropertyCompiler::earlier(BoolExpr* signal) {
       (signal == constTrue() && guard_ == constTrue())) {
     return signal;
   }
-  const auto [entry, added] = history_.try_emplace(signal, 0);
+  const auto [entry, added] =
+      history_.try_emplace(std::make_pair(signal, clock_), 0);
   if (added) {
     if (history_.size() > kMaxHistory) {
       throw Unsupported{"a property that needs more than " +
@@ -715,9 +779,12 @@ PropertyCompiler::LengthTable PropertyCompiler::unroll(
       malformed(op);
     }
     BoolExpr* outer = guard_;
+    BoolExpr* outerConditions = conditions_;
     guard_ = andExpr(outer, boolean(items[1]));
+    conditions_ = andExpr(outerConditions, boolean(items[1]));
     LengthTable result = unroll(items[2], limit);
     guard_ = outer;
+    conditions_ = outerConditions;
     return result;
   }
   if (op == "first_match" && items.size() == 2) {
@@ -836,7 +903,7 @@ BoolExpr* PropertyCompiler::failBounded(const LengthTable& table,
     if (match != table.end()) {
       possible = andExpr(possible, notExpr(match->second.back()));
     }
-    owed = delayOne(andExpr(owed, possible));
+    owed = carryOne(andExpr(owed, possible));
   }
 }
 
@@ -1258,6 +1325,10 @@ BoolExpr* PropertyCompiler::failUnbounded(const PropertyTerm& sequence,
 // only the existence of a match matters to the caller.
 BoolExpr* PropertyCompiler::matchSequence(const PropertyTerm& sequence,
                                           BoolExpr* start) {
+  if (containsClock(sequence)) {
+    return matchClocked(sequence, start);
+  }
+  start = here(start);
   if (isBoolean(sequence)) {
     return andExpr(start, boolean(sequence));
   }
@@ -1419,9 +1490,12 @@ BoolExpr* PropertyCompiler::matchSequence(const PropertyTerm& sequence,
     // The left side must hold in every step of the match: an attempt is
     // dropped in the first step where it does not.
     BoolExpr* outer = guard_;
+    BoolExpr* outerConditions = conditions_;
     guard_ = andExpr(outer, boolean(sequence.items[1]));
+    conditions_ = andExpr(outerConditions, boolean(sequence.items[1]));
     BoolExpr* match = matchSequence(sequence.items[2], andExpr(start, guard_));
     guard_ = outer;
+    conditions_ = outerConditions;
     return match;
   }
   if (op == "intersect" || op == "within" || op == "first_match" ||
@@ -1475,7 +1549,7 @@ BoolExpr* PropertyCompiler::failWindow(BoolExpr* start,
       // A match that ends in this step settles the attempt.
       owed = andExpr(owed, notExpr(alive[length]));
     }
-    owed = delayOne(owed);
+    owed = carryOne(owed);
   }
 }
 
@@ -1488,6 +1562,10 @@ BoolExpr* PropertyCompiler::failWindow(BoolExpr* start,
 BoolExpr* PropertyCompiler::failSequence(const PropertyTerm& sequence,
                                          BoolExpr* start,
                                          bool strong) {
+  if (containsClock(sequence)) {
+    return failClocked(sequence, start, strong, nullptr);
+  }
+  start = here(start);
   if (isBoolean(sequence)) {
     return andExpr(start, notExpr(boolean(sequence)));
   }
@@ -1498,8 +1576,14 @@ BoolExpr* PropertyCompiler::failSequence(const PropertyTerm& sequence,
     }
     return failSequence(sequence.items[1], start, op == "strong");
   }
-  if (strong) {
-    requireFreeClock("a strong sequence");
+  if (strong && mayStop() && waiting_ == nullptr) {
+    // Strong under a clock that may stop: the weak monitor, whose bits
+    // carry the attempts that have no match yet, and a tick while one does.
+    std::vector<BoolExpr*> carried;
+    auto* outer = beginWait(carried);
+    BoolExpr* fail = failSequence(sequence, start, true);
+    endWait(carried, outer);
+    return fail;
   }
 
   BoolExpr* fail = constFalse();
@@ -1508,7 +1592,7 @@ BoolExpr* PropertyCompiler::failSequence(const PropertyTerm& sequence,
   const auto requireSteps = [&](BoolExpr* value, size_t count) {
     for (size_t step = 0; step < count; ++step) {
       if (step != 0) {
-        current = delayOne(current);
+        current = carryOne(current);
       }
       fail = orExpr(fail, andExpr(current, notExpr(value)));
       current = andExpr(current, value);
@@ -1580,7 +1664,7 @@ BoolExpr* PropertyCompiler::failSequence(const PropertyTerm& sequence,
     const bool last = i + 1 == sequence.items.size();
     const auto steps = fixedCount(element.items[2]);
     if (range->exact() && steps) {
-      current = delayExact(current, range->low);
+      current = carryExact(current, range->low);
       requireSteps(steps->first, steps->second);
       continue;
     }
@@ -1594,7 +1678,7 @@ BoolExpr* PropertyCompiler::failSequence(const PropertyTerm& sequence,
     if (range->unbounded) {
       // A sequence that may wait forever cannot be violated here.
       if (strong) {
-        obligations_.push_back({delayExact(current, range->low), value});
+        obligations_.push_back({carryExact(current, range->low), value});
       } else if (rejecting_) {
         throw Unsupported{"a delay without an upper bound under `reject_on` is "
                           "not supported yet"};
@@ -1609,14 +1693,369 @@ BoolExpr* PropertyCompiler::failSequence(const PropertyTerm& sequence,
   return fail;
 }
 
+// Parts on another clock. A signal that marks where attempts are is 1 in
+// the steps where they are there; within a part it is 1 at the ticks of the
+// clock of that part only. A part on another clock begins at the first tick
+// of its clock at or after the step where it is reached, as a Boolean `b`
+// under clock `c` reads as `!c[*0:$] ##1 c && b` (IEEE 1800-2017, Annex F,
+// rewrite rules for clocks; Clarke, Kroening and Yorav, ICCD 2003, for the
+// steps of a model of several clocks). Its monitor bits move at its ticks
+// only, and what it reports is limited to them.
+
+PropertyCompiler::ClockScope PropertyCompiler::enterClock(
+    const PropertyTerm& node) {
+  if (!isBoolean(node.items[1])) {
+    malformed("clock ticks");
+  }
+  const ClockScope outer{clock_, guard_, clockEndless_};
+  severalClocks_ = true;
+  clock_ = boolean(node.items[1]);
+  clockEndless_ = node.op() == "clock";
+  guard_ = andExpr(conditions_, clock_);
+  markBitClock(clock_);
+  return outer;
+}
+
+void PropertyCompiler::leaveClock(const ClockScope& outer) {
+  clock_ = outer.clock;
+  guard_ = outer.guard;
+  clockEndless_ = outer.endless;
+  markBitClock(clock_);
+}
+
+// The monitor bits and obligations added from now on move at `clock`.
+void PropertyCompiler::markBitClock(BoolExpr* clock) {
+  const auto mark = [clock](std::vector<std::pair<size_t, BoolExpr*>>& marks,
+                            size_t at) {
+    if (!marks.empty() && marks.back().first == at) {
+      marks.back().second = clock;
+    } else if (marks.empty() || marks.back().second != clock) {
+      marks.emplace_back(at, clock);
+    }
+  };
+  mark(bitClocks_, monitor_.size());
+  mark(obligationClocks_, obligations_.size());
+}
+
+// A monitor bit that moves in every step.
+void PropertyCompiler::addFreeBit(size_t var, BoolExpr* next) {
+  markBitClock(constTrue());
+  monitor_.push_back({var, next});
+  markBitClock(clock_);
+}
+
+// The ticks at which the attempts that `token` marks are.
+BoolExpr* PropertyCompiler::clockOf(BoolExpr* token) const {
+  const auto found = tokenClock_.find(token);
+  return found != tokenClock_.end() ? found->second : clock_;
+}
+
+void PropertyCompiler::track(BoolExpr* token, BoolExpr* clock) {
+  if (token != constFalse() && token != constTrue()) {
+    tokenClock_.insert_or_assign(token, clock);
+  }
+}
+
+// The attempts that `token` marks at the ticks `from`, moved to the first
+// tick `to` at or after their step, or strictly after the step before for a
+// signal of nextStep. One monitor bit, set while they wait, moves in every
+// step: the attempts that reach the same step of `to` go on as one.
+BoolExpr* PropertyCompiler::alignTo(BoolExpr* token, BoolExpr* from,
+                                    BoolExpr* to) {
+  if (token == constFalse() || from == to) {
+    return token;
+  }
+  const auto key = std::make_tuple(token, to, conditions_);
+  if (const auto found = aligned_.find(key); found != aligned_.end()) {
+    return found->second;
+  }
+  BoolExpr* source = token;
+  const auto before = nextOf_.find(token);
+  if (before != nextOf_.end()) {
+    source = before->second;
+  }
+  const size_t var = allocateVar_();
+  BoolExpr* waiting = andExpr(BoolExpr::Var(var), conditions_);
+  BoolExpr* result = nullptr;
+  if (before != nextOf_.end()) {
+    addFreeBit(var, orExpr(source, andExpr(waiting, notExpr(to))));
+    result = andExpr(to, waiting);
+  } else {
+    BoolExpr* pending = orExpr(source, waiting);
+    addFreeBit(var, andExpr(pending, notExpr(to)));
+    result = andExpr(to, pending);
+  }
+  aligned_.emplace(key, result);
+  return result;
+}
+
+BoolExpr* PropertyCompiler::here(BoolExpr* token) {
+  return alignTo(token, clockOf(token), clock_);
+}
+
+// One step after the attempts that `token` marks, whatever the clocks: what
+// `##1` and `|=>` lead to when the clock changes (IEEE 1800-2017, 16.13.1
+// and 16.13.2).
+BoolExpr* PropertyCompiler::nextStep(BoolExpr* token) {
+  if (token == constFalse()) {
+    return token;
+  }
+  const auto key = std::make_pair(token, conditions_);
+  if (const auto found = nextSteps_.find(key); found != nextSteps_.end()) {
+    return found->second;
+  }
+  const size_t var = allocateVar_();
+  addFreeBit(var, token);
+  BoolExpr* next = andExpr(BoolExpr::Var(var), conditions_);
+  track(next, constTrue());
+  nextOf_.insert_or_assign(next, token);
+  nextSteps_.emplace(key, next);
+  return next;
+}
+
+// The attempts that reach an element of a concatenation next to a change of
+// clock. Only `##0` and `##1` join sequences of different clocks
+// (IEEE 1800-2017, 16.13.1): `##1` leads to the first tick strictly after
+// the end of the part before, `##0` to the first tick at or after it. In
+// front of the first element, `##1` first takes a tick of the clock of the
+// concatenation.
+BoolExpr* PropertyCompiler::acrossClocks(BoolExpr* token,
+                                         const PropertyTerm& element,
+                                         bool leading) {
+  const auto range = parseRange(element.items[0], element.items[1]);
+  if (!range) {
+    malformed("concat delay");
+  }
+  if (!range->exact() || range->low > 1) {
+    throw Unsupported{kOnlyConcatAcrossClocks};
+  }
+  if (range->low == 0) {
+    return token;
+  }
+  return nextStep(leading ? here(token) : token);
+}
+
+// The elements of a concatenation from `first` up to `end`, as one; with
+// `fromHere` the delay in front of the first one is already taken.
+PropertyTerm PropertyCompiler::partOf(const PropertyTerm& sequence,
+                                      size_t first,
+                                      size_t end,
+                                      bool fromHere) const {
+  PropertyTerm part;
+  part.items.push_back(sequence.items[0]);
+  part.items.insert(part.items.end(), sequence.items.begin() + first,
+                    sequence.items.begin() + end);
+  if (fromHere) {
+    part.items[1].items[0] = atom("0");
+    part.items[1].items[1] = atom("0");
+  }
+  return part;
+}
+
+// The concatenation `sequence` from its element `i` on: the elements up to
+// the next change of clock, or the one element with a part on another clock.
+// Returns the end of that part.
+namespace {
+size_t partEnd(const PropertyTerm& sequence, size_t i) {
+  const auto& element = sequence.items[i];
+  if (element.isAtom || element.items.size() != 3) {
+    malformed("concat element");
+  }
+  if (containsClock(element.items[2])) {
+    return i + 1;
+  }
+  size_t end = i + 1;
+  while (end < sequence.items.size() && !containsClock(sequence.items[end])) {
+    ++end;
+  }
+  return end;
+}
+}  // namespace
+
+// A sequence with a part on another clock, matched as on the left of an
+// implication.
+BoolExpr* PropertyCompiler::matchClocked(const PropertyTerm& sequence,
+                                         BoolExpr* start) {
+  const auto& op = sequence.op();
+  if (isClockNode(sequence)) {
+    // Of two clocks in a row the second one counts (IEEE 1800-2017, Annex F,
+    // rewrite rules for clocks).
+    const PropertyTerm* node = &sequence;
+    while (isClockNode(node->items[2])) {
+      node = &node->items[2];
+    }
+    BoolExpr* from = clockOf(start);
+    const ClockScope outer = enterClock(*node);
+    BoolExpr* match = matchSequence(node->items[2], alignTo(start, from, clock_));
+    BoolExpr* end = clockOf(match);
+    leaveClock(outer);
+    match = andExpr(match, end);
+    track(match, end);
+    return match;
+  }
+  if ((op == "weak" || op == "strong") && sequence.items.size() == 2) {
+    return matchSequence(sequence.items[1], start);
+  }
+  if (isOp(sequence, "repeat", 5) && isClockNode(sequence.items[4])) {
+    return matchSequence(repeatUnderClock(sequence), start);
+  }
+  if (op != "concat") {
+    throw Unsupported{kOnlyConcatAcrossClocks};
+  }
+  BoolExpr* token = start;
+  for (size_t i = 1; i < sequence.items.size();) {
+    const size_t end = partEnd(sequence, i);
+    const auto& element = sequence.items[i];
+    const bool clocked = containsClock(element.items[2]);
+    const PropertyTerm part =
+        clocked ? element.items[2] : partOf(sequence, i, end, i != 1);
+    if (admitsEmpty(part)) {
+      throw Unsupported{"a part that can match empty next to a change of "
+                        "clock is not supported"};
+    }
+    if (clocked || i != 1) {
+      token = acrossClocks(token, element, i == 1);
+    }
+    token = matchSequence(part, token);
+    i = end;
+  }
+  return token;
+}
+
+// A part on another clock, reached by the attempts that `start` marks. What
+// it finds violated is reported at its own ticks. With `match`, it is a
+// sequence with one way to match only, and *match gets where it ends.
+BoolExpr* PropertyCompiler::failUnderClock(const PropertyTerm& node,
+                                           BoolExpr* start,
+                                           bool property,
+                                           bool strong,
+                                           BoolExpr** match) {
+  const PropertyTerm* inner = &node;
+  while (isClockNode(inner->items[2])) {
+    inner = &inner->items[2];
+  }
+  BoolExpr* from = clockOf(start);
+  const ClockScope outer = enterClock(*inner);
+  BoolExpr* entry = alignTo(start, from, clock_);
+  const PropertyTerm& body = inner->items[2];
+  BoolExpr* bodyMatch = nullptr;
+  BoolExpr* fail = property          ? failProperty(body, entry)
+                   : match == nullptr ? failSequence(body, entry, strong)
+                                      : failOneWay(body, entry, strong, &bodyMatch);
+  BoolExpr* ticks = clock_;
+  BoolExpr* end = bodyMatch != nullptr ? clockOf(bodyMatch) : nullptr;
+  leaveClock(outer);
+  if (fail != constFalse()) {
+    elsewhere_.push_back(andExpr(fail, ticks));
+  }
+  if (match != nullptr) {
+    *match = andExpr(bodyMatch, end);
+    track(*match, end);
+  }
+  return constFalse();
+}
+
+// A sequence with one way to match only, on the right of an implication:
+// its steps one after the other. *match gets the step where it ends.
+BoolExpr* PropertyCompiler::failOneWay(const PropertyTerm& part,
+                                       BoolExpr* start,
+                                       bool strong,
+                                       BoolExpr** match) {
+  if (containsClock(part)) {
+    return failClocked(part, start, strong, match);
+  }
+  BoolExpr* token = here(start);
+  const auto steps = fixedSteps(part);
+  if (!steps) {
+    throw Unsupported{"a sequence with a choice of matches before a change of "
+                      "clock is not supported yet"};
+  }
+  std::vector<BoolExpr*> carried;
+  auto* outer = strong ? beginWait(carried) : waiting_;
+  BoolExpr* fail = constFalse();
+  for (size_t step = 0; step < steps->size(); ++step) {
+    if (step != 0) {
+      token = carryOne(token);
+    }
+    fail = orExpr(fail, andExpr(token, notExpr((*steps)[step])));
+    token = andExpr(token, (*steps)[step]);
+  }
+  if (strong) {
+    endWait(carried, outer);
+  }
+  *match = token;
+  return fail;
+}
+
+// A sequence with a part on another clock, on the right of an implication.
+// The parts before the last one have one way to match only.
+BoolExpr* PropertyCompiler::failClocked(const PropertyTerm& sequence,
+                                        BoolExpr* start,
+                                        bool strong,
+                                        BoolExpr** match) {
+  const auto& op = sequence.op();
+  if (isClockNode(sequence)) {
+    return failUnderClock(sequence, start, false, strong, match);
+  }
+  if ((op == "weak" || op == "strong") && sequence.items.size() == 2) {
+    return failClocked(sequence.items[1], start, op == "strong", match);
+  }
+  if (isOp(sequence, "repeat", 5) && isClockNode(sequence.items[4])) {
+    return failClocked(repeatUnderClock(sequence), start, strong, match);
+  }
+  if (op != "concat") {
+    throw Unsupported{kOnlyConcatAcrossClocks};
+  }
+  BoolExpr* fail = constFalse();
+  BoolExpr* token = start;
+  for (size_t i = 1; i < sequence.items.size();) {
+    const size_t end = partEnd(sequence, i);
+    const auto& element = sequence.items[i];
+    const bool clocked = containsClock(element.items[2]);
+    const PropertyTerm part =
+        clocked ? element.items[2] : partOf(sequence, i, end, i != 1);
+    if (admitsEmpty(part)) {
+      throw Unsupported{"a part that can match empty next to a change of "
+                        "clock is not supported"};
+    }
+    if (clocked || i != 1) {
+      token = acrossClocks(token, element, i == 1);
+    }
+    if (end == sequence.items.size() && match == nullptr) {
+      return orExpr(fail, failSequence(part, token, strong));
+    }
+    fail = orExpr(fail, failOneWay(part, token, strong, &token));
+    i = end;
+  }
+  if (match != nullptr) {
+    *match = token;
+  }
+  return fail;
+}
+
 // 1 in a step where an attempt of `property`, begun in a step where `start`
 // was 1, is found violated.
 BoolExpr* PropertyCompiler::failProperty(const PropertyTerm& property,
                                          BoolExpr* start) {
+  if (isClockNode(property)) {
+    return failUnderClock(property, start, true, false, nullptr);
+  }
   if (isBoolean(property)) {
-    return andExpr(start, notExpr(boolean(property)));
+    return andExpr(here(start), notExpr(boolean(property)));
   }
   const auto& op = property.op();
+  // These hand the attempt on as it comes: what they lead to waits for a
+  // tick of its own clock. The others begin at a tick of the clock of this
+  // part, and with a part on another clock inside they are followed only
+  // from such a tick.
+  if (op != "and" && op != "implies" && op != "implies_next" && op != "not" &&
+      (op == "or" || !isSequence(property))) {
+    if (clockOf(start) != clock_ && containsClock(property)) {
+      throw Unsupported{"`" + op + "` with a part on another clock right "
+                        "after a change of clock is not supported yet"};
+    }
+    start = here(start);
+  }
   const auto operandCount = property.items.size() - 1;
   const auto requireOperands = [&](size_t expected) {
     if (property.isAtom || operandCount != expected) {
@@ -1639,11 +2078,20 @@ BoolExpr* PropertyCompiler::failProperty(const PropertyTerm& property,
   }
   if (op == "implies_next") {
     requireOperands(2);
-    BoolExpr* matched = delayOne(matchSequence(property.items[1], start));
+    BoolExpr* match = matchSequence(property.items[1], start);
+    // With a change of clock the right side begins at the first tick of its
+    // own clock strictly after the match (IEEE 1800-2017, 16.13.2).
+    const bool acrossClocks =
+        clockOf(match) != clock_ || containsClock(property.items[2]);
+    BoolExpr* matched = acrossClocks ? nextStep(match) : delayOne(match);
     // After an empty match of the left side, the next step is the one where
     // the attempt began.
     if (admitsEmpty(property.items[1])) {
-      matched = orExpr(matched, start);
+      BoolExpr* either = orExpr(matched, start);
+      if (acrossClocks || clockOf(start) != clock_) {
+        tokenClock_.insert_or_assign(either, constTrue());
+      }
+      matched = either;
     }
     return failProperty(property.items[2], matched);
   }
@@ -1658,12 +2106,18 @@ BoolExpr* PropertyCompiler::failProperty(const PropertyTerm& property,
     const auto& operandOp = property.items[1].op();
     if (operandOp != "weak" && operandOp != "strong" &&
         isSequence(property.items[1])) {
-      // A sequence that is under way when its clock stops holds weakly, and
-      // no match shows that.
-      requireFreeClock("`not` of a sequence");
       if (hasOpenCount(property.items[1])) {
         throw Unsupported{"`not` of a goto or nonconsecutive repetition without "
                           "an upper bound is not supported yet"};
+      }
+      if (mayStop() && waiting_ == nullptr) {
+        // A sequence that is under way when its clock stops holds weakly,
+        // and its negation fails: while the bits of its weak monitor carry
+        // an attempt without a match, a tick must come.
+        std::vector<BoolExpr*> carried;
+        auto* outer = beginWait(carried);
+        failSequence(property.items[1], start, false);
+        endWait(carried, outer);
       }
       return matchSequence(property.items[1], start);
     }
@@ -1686,25 +2140,29 @@ BoolExpr* PropertyCompiler::failProperty(const PropertyTerm& property,
     }
     return fail;
   }
-  // A clock without a gate never stops, so the strong form asks no more.
+  // A clock without a gate never stops, so the strong forms ask no more.
+  // Under one that may stop, the bits that carry their attempts to the last
+  // tick they need ask for a tick while they hold one.
   if (op == "nexttime" || op == "s_nexttime") {
-    if (op == "s_nexttime") {
-      requireFreeClock("`s_nexttime`");
-    }
+    std::vector<BoolExpr*> carried;
+    auto* outer = op == "s_nexttime" ? beginWait(carried) : waiting_;
+    BoolExpr* at = nullptr;
     if (operandCount == 1) {
-      return failProperty(property.items[1], delayOne(start));
+      at = carryOne(start);
+    } else {
+      requireOperands(3);
+      const auto range = parseRange(property.items[1], property.items[2]);
+      if (!range || !range->exact()) {
+        throw Unsupported{"nexttime with a range is not supported"};
+      }
+      at = carryExact(start, range->low);
     }
-    requireOperands(3);
-    const auto range = parseRange(property.items[1], property.items[2]);
-    if (!range || !range->exact()) {
-      throw Unsupported{"nexttime with a range is not supported"};
+    if (op == "s_nexttime") {
+      endWait(carried, outer);
     }
-    return failProperty(property.items[3], delayExact(start, range->low));
+    return failProperty(property.items.back(), at);
   }
   if (op == "always" || op == "s_always") {
-    if (op == "s_always") {
-      requireFreeClock("`s_always`");
-    }
     if (operandCount != 1) {
       // Every step of the range starts an attempt of the operand.
       requireOperands(3);
@@ -1712,9 +2170,27 @@ BoolExpr* PropertyCompiler::failProperty(const PropertyTerm& property,
       if (!range) {
         malformed("always range");
       }
-      return failProperty(property.items[3],
-                          delayWindow(start, range->low, range->high,
-                                      range->unbounded));
+      if (op == "always" || !mayStop()) {
+        return failProperty(property.items[3],
+                            delayWindow(start, range->low, range->high,
+                                        range->unbounded));
+      }
+      if (range->high - range->low > kMaxDelay) {
+        throw Unsupported{"a delay window wider than " +
+                          std::to_string(kMaxDelay) +
+                          " cycles is not supported"};
+      }
+      // The window of `delayWindow`, with every bit noted.
+      std::vector<BoolExpr*> carried;
+      auto* outer = beginWait(carried);
+      BoolExpr* current = carryExact(start, range->low);
+      BoolExpr* at = current;
+      for (size_t step = range->low; step < range->high; ++step) {
+        current = carryOne(current);
+        at = orExpr(at, current);
+      }
+      endWait(carried, outer);
+      return failProperty(property.items[3], at);
     }
     // The operand must hold from the start on: keep the attempt alive.
     const size_t var = allocateVar_();
@@ -1811,33 +2287,45 @@ BoolExpr* PropertyCompiler::failProperty(const PropertyTerm& property,
     }
     // Steps from the first to the last step of a match.
     const size_t length = stays ? 0 : steps->size() - 1;
-    // The strong form also asks for every tick it waits for.
-    if (op == "s_eventually" &&
-        (stays || !range->unbounded || range->low + length != 0)) {
-      requireFreeClock("this form of `s_eventually`");
-    }
     if (rejecting_ && length != 0) {
       throw Unsupported{op + " on a sequence under `reject_on` is not "
                              "supported yet"};
     }
+    // No finite trace violates the forms without a bound: the caller gets
+    // an obligation instead. A match is seen in the step where it ends.
+    BoolExpr* value = stays ? boolean(operand.items[1])
+                    : range->unbounded ? matchSequence(operand, constTrue())
+                                       : nullptr;
+    // The strong form also asks for every tick it waits for.
+    std::vector<BoolExpr*> carried;
+    auto* outer = op == "s_eventually" ? beginWait(carried) : waiting_;
+    BoolExpr* fail = constFalse();
     if (stays) {
       // No step meets it; what meets it is that the operand stays.
-      obligations_.push_back({delayExact(start, range->low), constFalse(),
-                              boolean(operand.items[1])});
-      return constFalse();
-    }
-    if (!range->unbounded) {
+      BoolExpr* trigger = carryExact(start, range->low);
+      obligations_.push_back({trigger, constFalse(), value});
+      if (mayStop()) {
+        // If the ticks stop, the operand must hold at the last one: a bit
+        // notes that an attempt waits and the operand was 0 at the last
+        // tick.
+        const size_t var = allocateVar_();
+        BoolExpr* waits = orExpr(trigger, state(var));
+        monitor_.push_back({var, waits});
+        carryOne(andExpr(waits, notExpr(value)));
+      }
+    } else if (!range->unbounded) {
       // This is the delay window of a consequent, `##[low:high] b`, with the
       // operand in the place of b.
-      return failWindow(start, range->low, range->high, *steps);
+      fail = failWindow(start, range->low, range->high, *steps);
+    } else {
+      // The obligation begins `low` steps after the start, and as many
+      // steps later as a match lasts.
+      obligations_.push_back({carryExact(start, range->low + length), value});
     }
-    // No finite trace violates it: the caller gets an obligation instead,
-    // which begins `low` steps after the start. A match is seen in the step
-    // where it ends, so the obligation is that many steps late.
-    BoolExpr* value = matchSequence(operand, constTrue());
-    BoolExpr* trigger = delayExact(start, range->low + length);
-    obligations_.push_back({trigger, value});
-    return constFalse();
+    if (op == "s_eventually") {
+      endWait(carried, outer);
+    }
+    return fail;
   }
   if (op == "accept_on" || op == "sync_accept_on" || op == "reject_on" ||
       op == "sync_reject_on") {
@@ -1846,28 +2334,46 @@ BoolExpr* PropertyCompiler::failProperty(const PropertyTerm& property,
       malformed("abort condition");
     }
     BoolExpr* condition = boolean(property.items[1]);
-    if (op == "sync_accept_on" || op == "sync_reject_on") {
-      // Seen at the ticks of the property clock only.
-      condition = andExpr(condition, tick_);
-    } else {
-      // Seen in every step, which the monitor of a gated clock does not do.
-      requireFreeClock("`" + op + "`");
+    const bool synchronous = op == "sync_accept_on" || op == "sync_reject_on";
+    if (synchronous) {
+      // Seen at the ticks of the clock of this part only.
+      condition = andExpr(condition, clock_);
     }
     const bool reject = op == "reject_on" || op == "sync_reject_on";
     // In a step where the condition holds every attempt of the operand that
     // is under way ends: nothing started earlier is followed further, and
     // nothing starts or is reported in that step.
     BoolExpr* outer = guard_;
+    BoolExpr* outerConditions = conditions_;
+    BoolExpr* outerNotAborted = notAborted_;
     const bool wasRejecting = rejecting_;
     const size_t firstBit = monitor_.size();
     const size_t firstObligation = obligations_.size();
+    const size_t firstElsewhere = elsewhere_.size();
     guard_ = andExpr(outer, notExpr(condition));
+    conditions_ = andExpr(outerConditions, notExpr(condition));
+    if (!synchronous) {
+      notAborted_ = andExpr(outerNotAborted, notExpr(condition));
+    }
     rejecting_ = rejecting_ || reject;
     BoolExpr* fail = andExpr(
         failProperty(property.items[2], andExpr(start, notExpr(condition))),
         notExpr(condition));
     guard_ = outer;
+    conditions_ = outerConditions;
+    notAborted_ = outerNotAborted;
     rejecting_ = wasRejecting;
+    // Parts on another clock report on their own: the condition ends their
+    // attempts too.
+    for (size_t i = firstElsewhere; i < elsewhere_.size(); ++i) {
+      elsewhere_[i] = andExpr(elsewhere_[i], notExpr(condition));
+    }
+    if (!synchronous && clock_ != constTrue()) {
+      // Between two ticks the condition is seen too (IEEE 1800-2017,
+      // 16.12.14): there it ends the attempts under way at once.
+      aborts_.push_back({firstBit, monitor_.size(), firstObligation,
+                         obligations_.size(), condition, reject});
+    }
     if (!reject) {
       // An accepted attempt owes nothing more.
       for (size_t i = firstObligation; i < obligations_.size(); ++i) {
@@ -1882,8 +2388,16 @@ BoolExpr* PropertyCompiler::failProperty(const PropertyTerm& property,
     // A rejected attempt fails when it is under way: begun in this step, or
     // with a monitor bit still set.
     BoolExpr* underWay = start;
+    BoolExpr* held = constFalse();
     for (size_t i = firstBit; i < monitor_.size(); ++i) {
       underWay = orExpr(underWay, BoolExpr::Var(monitor_[i].var));
+      held = orExpr(held, BoolExpr::Var(monitor_[i].var));
+    }
+    if (!synchronous && clock_ != constTrue()) {
+      betweenTicks_ = orExpr(
+          betweenTicks_,
+          andExpr(andExpr(condition, held),
+                  andExpr(outerNotAborted, notExpr(clock_))));
     }
     return orExpr(fail, andExpr(andExpr(condition, underWay), outer));
   }
@@ -1904,33 +2418,119 @@ const PropertyTerm& PropertyCompiler::begin(const PropertyTerm& property) {
   history_.clear();
   obligations_.clear();
   rejecting_ = false;
-  const bool gated =
-      isOp(property, "clock_iff", 3) && isBoolean(property.items[1]);
+  aborts_.clear();
+  betweenTicks_ = constFalse();
+  notAborted_ = constTrue();
+  // (clock_edge ticks property): the ticks of a clock that never stops, one
+  // of several clocks of the design.
+  endless_ = isOp(property, "clock_edge", 3) && isBoolean(property.items[1]);
+  const bool gated = endless_ || (isOp(property, "clock_iff", 3) &&
+                                  isBoolean(property.items[1]));
   tick_ = gated ? boolean(property.items[1]) : constTrue();
+  const PropertyTerm* body = gated ? &property.items[2] : &property;
+  // Of two clocks in a row the second one counts (IEEE 1800-2017, Annex F,
+  // rewrite rules for clocks).
+  while (gated && isClockNode(*body)) {
+    tick_ = boolean(body->items[1]);
+    endless_ = body->op() == "clock";
+    body = &body->items[2];
+  }
   guard_ = tick_;
-  return gated ? property.items[2] : property;
+  clock_ = tick_;
+  clockEndless_ = endless_;
+  conditions_ = constTrue();
+  bitClocks_ = {{0, tick_}};
+  obligationClocks_ = {{0, tick_}};
+  tokenClock_.clear();
+  nextOf_.clear();
+  aligned_.clear();
+  nextSteps_.clear();
+  elsewhere_.clear();
+  severalClocks_ = false;
+  return *body;
 }
 
-// A strong operator also asks for every tick it waits for. A clock without a
-// gate never stops, so that asks nothing; with a gate it is not checked yet.
-void PropertyCompiler::requireFreeClock(const std::string& what) const {
-  if (tick_ != constTrue()) {
-    throw Unsupported{what + " is not supported under a clock with an iff "
-                             "condition yet"};
+// A strong operator also asks for every tick it waits for (IEEE 1800-2017,
+// Annex F, rewrite rules for clocks; Eisner, Fisman, Havlicek, McIsaac and
+// Van Campenhout, "The Definition of a Temporal Clock Operator", ICALP
+// 2003). A clock that ticks in every step or never stops asks nothing.
+bool PropertyCompiler::mayStop() const {
+  return clock_ != constTrue() && !clockEndless_;
+}
+
+// Notes in `carried` the bits that carry the attempts of a strong operator
+// as it waits for ticks, when its clock may stop. Returns what was noted
+// before.
+std::vector<BoolExpr*>* PropertyCompiler::beginWait(
+    std::vector<BoolExpr*>& carried) {
+  auto* outer = waiting_;
+  waiting_ = mayStop() ? &carried : nullptr;
+  return outer;
+}
+
+// While one of the noted bits holds an attempt, a tick must come: an
+// obligation whose target is a tick.
+void PropertyCompiler::endWait(const std::vector<BoolExpr*>& carried,
+                               std::vector<BoolExpr*>* outer) {
+  waiting_ = outer;
+  BoolExpr* waits = constFalse();
+  for (BoolExpr* bit : carried) {
+    waits = orExpr(waits, bit);
+  }
+  if (waits != constFalse()) {
+    obligations_.push_back({waits, constTrue()});
   }
 }
 
 CompiledProperty PropertyCompiler::finish(BoolExpr* signal) {
-  if (tick_ != constTrue()) {
+  if (tick_ != constTrue() || severalClocks_) {
     // Outside a tick nothing moves: nothing is reported, a monitor bit keeps
-    // its value and a target does not count.
-    signal = andExpr(signal, tick_);
-    for (auto& bit : monitor_) {
-      bit.next = orExpr(andExpr(tick_, bit.next),
-                        andExpr(notExpr(tick_), BoolExpr::Var(bit.var)));
+    // its value and a target does not count, but for an asynchronous abort.
+    // Each part counts the ticks of its own clock.
+    signal = orExpr(andExpr(signal, tick_), betweenTicks_);
+    for (BoolExpr* part : elsewhere_) {
+      signal = orExpr(signal, part);
     }
-    for (auto& obligation : obligations_) {
-      obligation.target = andExpr(obligation.target, tick_);
+    std::vector<BoolExpr*> clear(monitor_.size(), constFalse());
+    std::vector<BoolExpr*> accepted(obligations_.size(), constFalse());
+    for (const auto& abort : aborts_) {
+      for (size_t i = abort.firstBit; i < abort.endBit; ++i) {
+        clear[i] = orExpr(clear[i], abort.condition);
+      }
+      for (size_t i = abort.firstObligation;
+           !abort.reject && i < abort.endObligation; ++i) {
+        accepted[i] = orExpr(accepted[i], abort.condition);
+      }
+    }
+    size_t mark = 0;
+    BoolExpr* clock = tick_;
+    for (size_t i = 0; i < monitor_.size(); ++i) {
+      for (; mark < bitClocks_.size() && bitClocks_[mark].first <= i; ++mark) {
+        clock = bitClocks_[mark].second;
+      }
+      if (clock == constTrue()) {
+        continue;
+      }
+      auto& bit = monitor_[i];
+      bit.next = orExpr(
+          andExpr(clock, bit.next),
+          andExpr(notExpr(clock),
+                  andExpr(BoolExpr::Var(bit.var), notExpr(clear[i]))));
+    }
+    mark = 0;
+    clock = tick_;
+    for (size_t i = 0; i < obligations_.size(); ++i) {
+      for (; mark < obligationClocks_.size() &&
+             obligationClocks_[mark].first <= i;
+           ++mark) {
+        clock = obligationClocks_[mark].second;
+      }
+      obligations_[i].target =
+          orExpr(andExpr(obligations_[i].target, clock), accepted[i]);
+      // A value that must stay is read at the ticks only.
+      if (obligations_[i].stay != nullptr) {
+        obligations_[i].stay = orExpr(obligations_[i].stay, notExpr(clock));
+      }
     }
   }
   CompiledProperty result;
@@ -1957,6 +2557,16 @@ CompiledProperty PropertyCompiler::compileViolation(const PropertyTerm& property
   }
 }
 
+// A match that ends on another clock than the one of the property is
+// already limited to the ticks of its own clock.
+CompiledProperty PropertyCompiler::finishCover(BoolExpr* match) {
+  if (clockOf(match) != tick_) {
+    elsewhere_.push_back(match);
+    match = constFalse();
+  }
+  return finish(match);
+}
+
 CompiledProperty PropertyCompiler::compileCover(const PropertyTerm& property) {
   try {
     const PropertyTerm& body = begin(property);
@@ -1973,15 +2583,18 @@ CompiledProperty PropertyCompiler::compileCover(const PropertyTerm& property) {
                           "only"};
       }
       BoolExpr* matched = matchSequence(body.items[1], tick_);
-      return finish(matchSequence(
-          body.items[2],
-          body.op() == "implies_next" ? delayOne(matched) : matched));
+      if (body.op() == "implies_next") {
+        matched = clockOf(matched) != clock_ || containsClock(body.items[2])
+                      ? nextStep(matched)
+                      : delayOne(matched);
+      }
+      return finishCover(matchSequence(body.items[2], matched));
     }
     if (!isSequence(body)) {
       throw Unsupported{"cover is supported on sequences only, not on `" +
                         body.op() + "`"};
     }
-    return finish(matchSequence(body, tick_));
+    return finishCover(matchSequence(body, tick_));
   } catch (const Unsupported& unsupported) {
     CompiledProperty result;
     result.unsupportedReason = unsupported.reason;

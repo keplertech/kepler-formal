@@ -19,13 +19,14 @@ and its monitors reuse theirs.
 | [3. Properties built on the first blocks](#class-3-properties-built-on-the-first-blocks) | `\|=>`, `nexttime [N]`, `always [M:N]`, `until_with`, `or`, `implies`, `iff`, `if`, `case`. | The blocks of class 2, combined. |
 | [4. Sequences](#class-4-sequences) | Delays `##N`, repetitions `[*N]`, `[->N]`, `[=N]`, also of a sequence and with a count of zero, `throughout`, `or`, `intersect`, `and`, `within`, `first_match`. Then the forms that take a sequence: an implication with a sequence on its left, `not`, `eventually [M:N]`, `triggered`. | Atoms, and the delay register of class 2. |
 | [5. Strong forms](#class-5-strong-forms) | `s_nexttime`, `s_always`, `s_until`, `strong(s)`, and `s_eventually` with a range, on a sequence or on `always`. | A weak form of classes 2 to 4, and the obligation of `s_eventually`. |
-| [6. Operators around a property](#class-6-operators-around-a-property) | The clock, on either edge, `disable iff`, `accept_on`, `reject_on`, named declarations, the statements `assert`, `assume`, `cover`, also as immediate assertions, and the vacuity of a proof. | Any property of the classes before. |
+| [6. Operators around a property](#class-6-operators-around-a-property) | The clock, of any form and also several in one property, `disable iff`, `accept_on`, `reject_on`, named declarations, the statements `assert`, `assume`, `cover`, also as immediate assertions, and the vacuity of a proof. | Any property of the classes before. |
 
 ## Steps, attempts and meanings
 
 One step is one rising edge of the design clock. A property on the falling
 edge is read half a clock period later, in the same step
-([Clock and disable](#clock-and-disable)).
+([Clock and disable](#clock-and-disable)). A design or a property with
+several clocks takes a finer step ([Several clocks](#several-clocks)).
 
 The meanings on this page are those of the standard (IEEE 1800, clause 16 and
 Annex F), in plain words. They are written for traces that never end: the
@@ -139,6 +140,9 @@ earlier steps. Values are two-valued: no bit is `x` or `z`.
 | `$countones(x)` | The number of bits of `x` that are 1. | The sum of the bits, made with adders. |
 | `$isunknown(x)` | A bit of `x` is `x` or `z`. That is never so, since values are two-valued. | The constant 0. |
 | `$sampled(x)`, `$signed(x)`, `$unsigned(x)` | The value of `x`, read as signed or as unsigned for the last two. | The value itself. |
+| `$past(x, n, e, @(c))`, `$rose(x, @(c))` and the others with a clocking event | The same, at the ticks of that event instead of the steps of the property. | History registers that move at those ticks only. |
+| `$past_gclk(x)`, `$rose_gclk(x)`, `$fell_gclk(x)`, `$stable_gclk(x)`, `$changed_gclk(x)` | Same as `$past(x, 1, 1, @$global_clock)` and the others on the global clock: the clock of the `global clocking` declaration. | The history registers of that clock. |
+| `$future_gclk(x)`, `$rising_gclk(x)`, `$falling_gclk(x)`, `$steady_gclk(x)`, `$changing_gclk(x)` | The value of `x` at the next tick of the global clock, and whether its low bit rises, falls, stays or changes up to that tick. | The property is read one step late ([Several clocks](#several-clocks)): the value of the next tick is then the value of the step. |
 
 A history register is not a monitor register. It runs in every step, also
 during reset and while the property is disabled, and it starts from an
@@ -709,7 +713,7 @@ for.
 
 | Form | Meaning | Implementation |
 | --- | --- | --- |
-| `@(posedge clk)`, in the property or from `default clocking` | The steps of the property are the rising edges of `clk`. | No logic: one step of the model is already one rising edge of the design clock. The tool only checks that `clk` is that clock. If it is not, the property is `unsupported`. |
+| `@(posedge clk)`, in the property or from `default clocking` | The steps of the property are the rising edges of `clk`. | No logic: one step of the model is already one rising edge of the design clock. When `clk` is not that clock, the check takes the model of [several clocks](#several-clocks). |
 | `@(negedge clk)`, also with `iff` | The steps of the property are the falling edges of `clk`. | No register. A step of the model is one clock period, read just before its rising edge. The falling edge comes half a period later. There, a register that the rising edge updates is read with the value it takes at that edge, and every other signal with its value of the step. |
 | `@(posedge clk iff c)` | The steps of the property are the rising edges where `c` is 1: its *ticks*. An attempt begins at every tick, a delay of one step is the next tick, and a past value is the value at the tick before. | `c` is one more Boolean of the property. In a step where it is 0, the output is 0, and the monitor registers and the history registers of the property keep their value. |
 | `disable iff (c)`, in the property or from `default disable iff` | A step where `c` is 1 makes no claim, and the attempts that are not decided yet are dropped. A failure of an earlier step stands. | `c` is one more Boolean of the property. In a step where it is 1, the output is forced to 0 and the monitor registers are cleared. |
@@ -754,16 +758,83 @@ falling edge is `unsupported` when it has a liveness part. It is also
 period, and the values of a step do not tell what it holds at the falling
 edge.
 
-A strong operator on such a clock also asks that the ticks it waits for come.
-The tool takes the strong forms where that is the target itself:
-`s_eventually b`, `s_until` and `s_until_with`, whose target must then come at
-a tick. The others are `unsupported` under a clock with `iff`: `s_nexttime`,
-`s_always`, `s_eventually` with a range, on a sequence or on `always`,
-`strong(...)` of a sequence, and `not` of a sequence, which fails when a match
-stays possible for ever. So are `accept_on` and `reject_on`, whose
-condition is also seen between two ticks; `sync_accept_on` and
-`sync_reject_on` are taken. A past value cannot be read in the `iff` condition
-itself, nor in a `disable iff` condition under such a clock.
+A strong operator on such a clock also asks that the ticks it waits for come
+(IEEE 1800, Annex F). `s_eventually b`, `s_until` and `s_until_with` wait for
+their target, which must come at a tick. The other strong forms, and `not` of
+a sequence, which fails when a match stays possible for ever, get an
+obligation of class 2: while one of their registers carries an attempt that
+waits, a tick must come. A trace where the ticks stop then fails them with a
+loop. `s_eventually always b` also fails when the ticks stop and `b` was 0 at
+the last one. `accept_on` and `reject_on` see their condition also between two
+ticks; `sync_accept_on` and `sync_reject_on` at the ticks only. A past value
+cannot be read in the `iff` condition itself, nor in a `disable iff` condition
+under such a clock: the standard gives such a value at the ticks only, and
+these conditions are read in every step.
+
+### Several clocks
+
+When the design has registers on more than one clock, or a property has a
+clock that is not the clock of the design, the check runs on a finer model.
+
+- **A step is an instant where any clock may change.** Each clock is a value
+  of its own that may rise or fall at any step, with no rate against the
+  others: one may change many times while another stays. A register takes
+  its new value at the edge of its clock, and an asynchronous clear acts in
+  the step where it is active. A clock that clocks no register but that a
+  property names, such as a strobe input, is one more clock of the model.
+- **The clocks keep running.** In a counterexample with a loop, every clock
+  of a register rises and falls within the loop: a run where one stops is
+  not a counterexample. A clock that only properties read may stop.
+- **Reset.** The reset window of `N` cycles takes `2N` steps, where every
+  clock of a register rises `N` times.
+- **Ticks.** A property moves at the ticks of its clocking event, read on the
+  values just before the edge. The traces show the clocks in each cycle.
+
+| Clocking event | Ticks |
+| --- | --- |
+| `@(posedge c)`, `@(negedge c)`, `@(edge c)` | The steps where `c` rises, falls, or either. For a vector, the edges of its low bit. |
+| `@(c)` | The steps where any bit of `c` changes. |
+| `@(e1 or e2)`, `@(e1, e2)` | The ticks of either event. |
+| `@(posedge (a & b))`, a clock made by a register, the declared reset | The edges of that value. |
+| `@(cb)` for a clocking block `cb`, `@($global_clock)` | The event of that block, or of the `global clocking` declaration. |
+
+A property may also change clock inside itself, as in
+`@(posedge a) x |=> @(posedge b) y` (IEEE 1800, 16.13). Each part moves at
+the ticks of its own clock. After `|=>` or `##1` the next part begins at the
+first tick of its clock strictly after the step where the part before ended,
+after `|->` or `##0` at the first tick at or after it. `s.matched` reads, at a
+tick of the property, the end of a match of `s` on another clock since the
+tick before. Of two clocks in a row, the second one counts.
+
+An event whose edges are not edges of a clock of the model, as an expression,
+a clock made by a register or the declared reset, makes the property read
+every value one step late: the values just before the edge are then those of
+the step before, and the edge is seen between that step and this one. Its
+verdicts come one step later; the cycle reported is the one of the edge, and
+the trace goes one cycle further. The functions on the next tick of the
+global clock are read the same way, with one clock only: the value of the
+next tick is then the value of the step. When an assumption is read late,
+every property of the run is read late too, so that the assumptions and the
+other properties count the same steps.
+
+For example, with `qa` on `clk_a` and `qb <= qa` on `clk_b`:
+
+| Assertion | Result |
+| --- | --- |
+| `@(posedge clk_b) $past(!rst) \|-> qb == $past(qa)` | proved |
+| `@(posedge clk_a) $past(!rst) \|-> qb == $past(qa)` | failed |
+| `@(posedge clk_b) qa \|-> s_eventually qb` | proved |
+| `@(posedge clk_a) qa \|-> s_eventually qb` | failed |
+
+The second row reads `qb` at the edges of the wrong clock. The last one fails
+with a loop where `qa` drops again before `clk_b` has an edge.
+
+Not taken: a choice of matches before a change of clock on the right of an
+implication, an operator that is followed by a part on another clock right
+after a change of clock, the functions on the next tick of the global clock
+in a design with several clocks, on the falling edge or in a property that is
+not on the global clock, and a design with latches: a latch is read by clock
+phase, which the model of several clocks does not give yet.
 
 ### Abort operators
 

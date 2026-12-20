@@ -22,7 +22,7 @@ local_path_override(
 git_override(
     module_name = "naja",
     remote = "https://github.com/nanocoh/naja.git",
-    commit = "ca11db382e83e8a2f14de78385e1e9748dd23ee3",
+    commit = "b2cefe7a05b1ae7443baf2f07840bfa1d05c6583",
 )
 
 bazel_dep(name = "llvm", version = "0.8.26")

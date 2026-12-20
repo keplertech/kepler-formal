@@ -960,14 +960,14 @@ module top(input logic clk, input logic en,
   y_zero_rep:  assert property ({a, {0{1'b0}}} == a);          // zero copies contribute nothing
   y_history:   assert property ($rose(en) |-> !$past(en));     // one history bit, read twice
   y_gated_bad: assert property ($past(a, 1, en) == a);         // false: a is free
+  y_past_clock_bad: assert property ($past(a, 1, en, @(posedge clk)) == a); // the clock of the property, written again
+  y_own_clock_bad:  assert property ($rose(en, @(posedge clk)) || !en);    // false: en may stay high
   // A read outside the vector is unknown: two reads of it may differ.
   y_var_part_bad:  assert property (a[sh +: 2] == a[sh +: 2]); // sh = 3 leaves the vector
   y_neg_base_bad:  assert property (a[s +: 1] == a[s +: 1]);   // a signed base may be negative
   y_base_wrap_bad: assert property (a[sh - 1 +: 1] == a[sh - 1 +: 1]); // sh = 0 wraps to a huge base
   // Not translated.
-  n_past_clock: assert property ($past(a, 1, en, @(posedge clk)) == a);
   n_far:       assert property ($past(a, 5000) == a);
-  n_own_clock: assert property ($rose(en, @(posedge clk)) || !en);
   n_function:  assert property (($countbits(a, 1'b0) + $countones(a)) == 4);
   n_unknown:   assert property (a != 4'b1x00);
   n_wide:      assert property (!(|big));
@@ -1046,14 +1046,18 @@ module top(input logic clk, input logic rst, input logic kick, input logic [1:0]
   u_reject:     assert property (sync_reject_on (rst) fire |=> p);     // true now
   u_reject_live: assert property (reject_on (rst) fire |=> s_eventually !p);
   // Clocking events other than one edge of the design clock.
-  u_two_clocks: assert property (fire |=> @(posedge clk) p);
+  t_same_clock: assert property (fire |=> @(posedge clk) p);       // true: the clock of the property, written again
   u_iff_clock:  assert property (@(posedge clk iff kick) n != 2'd3);   // true now: such a clock is supported
-  u_iff_strong: assert property (@(posedge clk iff kick) fire |-> s_nexttime p);
-  u_any_edge:   assert property (@(clk) n != 2'd3);
-  u_or_events:  assert property (@(posedge clk or posedge rst) n != 2'd3);
-  u_wide_clock: assert property (@(posedge v) n != 2'd3);
-  u_gated:      assert property (@(posedge (clk & kick)) n != 2'd3);
-  u_input_clock: assert property (@(posedge kick) n != 2'd3);
+  t_iff_strong_bad: assert property (@(posedge clk iff kick) fire |-> s_nexttime p); // false: kick may stop
+  t_any_edge:   assert property (@(clk) n != 2'd3);                  // true: both edges of the clock
+  t_any_edge_bad: assert property (@(clk) clk != 1'b0);             // false: at a rising edge clk was low
+  t_or_events:  assert property (@(posedge clk or posedge rst) n != 2'd3); // true: an event list
+  t_or_events_bad: assert property (@(posedge clk or posedge kick) !kick); // false: kick high at a clock edge
+  t_wide_clock: assert property (@(posedge v) n != 2'd3);          // true: the edge of the low bit
+  t_wide_clock_bad: assert property (@(posedge v) v[0]);           // false: v[0] was low before it rose
+  t_gated:      assert property (@(posedge (clk & kick)) n != 2'd3); // true: an expression as clock
+  t_gated_bad:  assert property (@(posedge (clk & kick)) kick != 1'b0);    // false: kick may rise while clk is high
+  t_input_clock: assert property (@(posedge kick) n != 2'd3);     // true: an input that clocks no register
 endmodule
 )sv";
 
@@ -1168,8 +1172,8 @@ module top(input logic clk, input logic rst, input logic a, input logic b,
   tr_end_bad:          assert property (s_pair.triggered |-> a);            // false
   tr_cover:            cover property (s_pair.triggered ##1 s_pair.triggered); // covered
   tr_clocked:          assert property (s_clocked.triggered |-> $past(a));  // true: the clock of the property, written again
-  tr_falling:          assert property (s_falling.triggered |-> $past(a));  // unsupported
-  tr_events:           assert property (s_events.triggered |-> $past(a));   // unsupported
+  tr_falling:          assert property (s_falling.triggered |-> $past(a));  // true: it never ends at a rising edge
+  tr_events:           assert property (s_events.triggered |-> $past(a));   // true: the declared reset never rises after the reset window
   tr_both:             assert property (s_both.triggered |-> b);            // true: a match of both ends on a b
   tr_var:              assert property (s_var.triggered |-> b);             // unsupported
   tr_disable:          assert property (disable iff (s_pair.triggered) a |-> a); // unsupported
@@ -1317,15 +1321,24 @@ module top(input logic clk, input logic rst, input logic a, input logic b, input
   ck_until:       assert property (@(posedge clk iff en) (g == 2'd0) |-> ((g != 2'd3) s_until (g == 2'd3))); // true only under m_en
   // An abort condition of the sync form is seen at the ticks.
   ck_sync_abort:  assert property (@(posedge clk iff en) sync_accept_on (g == 2'd1) ((g == 2'd0) |=> (g == 2'd3))); // true
-  // A strong operator also asks for the ticks it waits for, and an abort
-  // condition of the other form is seen between ticks.
-  ck_strong:      assert property (@(posedge clk iff en) a |-> s_nexttime q);                // unsupported
-  ck_always:      assert property (@(posedge clk iff en) a |-> s_always [1:2] q);            // unsupported
-  ck_seq_strong:  assert property (@(posedge clk iff en) a |-> strong(##1 q));               // unsupported
-  ck_within:      assert property (@(posedge clk iff en) a |-> s_eventually [1:2] q);        // unsupported
-  ck_stays:       assert property (@(posedge clk iff en) s_eventually always q);             // unsupported
-  ck_not:         assert property (@(posedge clk iff en) not (a ##1 b));                     // unsupported
-  ck_abort:       assert property (@(posedge clk iff en) accept_on (b) (a |=> q));           // unsupported
+  // A strong operator also asks for the ticks it waits for.
+  // Strong forms: the ticks they wait for come under m_en. q holds the a of
+  // the step before, which need not be a tick.
+  ck_strong:      assert property (@(posedge clk iff en) (g == 2'd0) |-> s_nexttime (g == 2'd1));          // true
+  ck_strong_bad:  assert property (@(posedge clk iff en) a |-> s_nexttime q);                               // false
+  ck_always:      assert property (@(posedge clk iff en) (g == 2'd0) |-> s_always [1:2] (g != 2'd0));      // true
+  ck_always_bad:  assert property (@(posedge clk iff en) a |-> s_always [1:2] q);                           // false
+  ck_seq_strong:  assert property (@(posedge clk iff en) (g == 2'd0) |-> strong(##1 (g == 2'd1)));         // true
+  ck_seq_strong_bad: assert property (@(posedge clk iff en) a |-> strong(##1 q));                           // false
+  ck_within:      assert property (@(posedge clk iff en) (g == 2'd0) |-> s_eventually [1:2] (g == 2'd2)); // true
+  ck_within_bad:  assert property (@(posedge clk iff en) a |-> s_eventually [1:2] q);                       // false
+  ck_stays_bad:   assert property (@(posedge clk iff en) s_eventually always q);                            // false
+  ck_not:         assert property (@(posedge clk iff en) not ((g == 2'd0) ##1 (g == 2'd0)));               // true
+  ck_not_bad:     assert property (@(posedge clk iff en) not (a ##1 b));                                    // false
+  // An abort condition of the other form is seen between ticks as well.
+  ck_abort:       assert property (@(posedge clk iff en) accept_on (!en) (a |=> q));         // true: a step without en ends the attempt
+  ck_abort_bad:   assert property (@(posedge clk iff en) accept_on (b) (a |=> q));           // false: b need not come
+  ck_reject_bad:  assert property (@(posedge clk iff en) reject_on (!en) (a |=> q));         // false: a step without en fails it
   // A past value has no tick to count in the condition of the clock, nor in
   // a disable condition under it.
   ck_past_gate:   assert property (@(posedge clk iff $past(en)) a |-> a);                    // unsupported
@@ -3027,17 +3040,6 @@ TEST_F(PropertyExpressionTests, RefusesMalformedAndUnsupportedTerms) {
       {"(s_eventually 1 3 (always (leaf 0)))", "bounded range"},
       {"(s_eventually (always (concat (1 1 (leaf 0)))))", "`always` of a Boolean"},
       {"(eventually 1 3 (always (leaf 0)))", "eventually is supported on a Boolean"},
-      // Under a clock with an iff condition.
-      {"(clock_iff (leaf 0) (s_nexttime (leaf 1)))", "`s_nexttime` is not supported under"},
-      {"(clock_iff (leaf 0) (s_always 1 2 (leaf 1)))", "`s_always` is not supported under"},
-      {"(clock_iff (leaf 0) (strong (concat (1 1 (leaf 1)))))", "a strong sequence"},
-      {"(clock_iff (leaf 0) (s_eventually 1 2 (leaf 1)))", "this form of `s_eventually`"},
-      {"(clock_iff (leaf 0) (s_eventually 1 $ (leaf 1)))", "this form of `s_eventually`"},
-      {"(clock_iff (leaf 0) (s_eventually (always (leaf 1))))", "this form of `s_eventually`"},
-      {"(clock_iff (leaf 0) (not (concat (0 0 (leaf 1)) (1 1 (leaf 1)))))",
-       "`not` of a sequence"},
-      {"(clock_iff (leaf 0) (accept_on (leaf 1) (leaf 0)))", "`accept_on` is not supported under"},
-      {"(clock_iff (leaf 0) (reject_on (leaf 1) (leaf 0)))", "`reject_on` is not supported under"},
       // The gate belongs to the whole property.
       {"(implies (leaf 0) (clock_iff (leaf 1) (leaf 0)))", "`clock_iff`"},
       {"(clock_iff (concat (1 1 (leaf 0))) (leaf 1))", "`clock_iff`"},
@@ -3748,6 +3750,221 @@ module top(input logic clk, input logic a, output logic copy, output logic q);
 endmodule
 )sv";
 
+// Two registers on two clocks that run at any rate against each other.
+const char* kTwoClockDomains = R"sv(
+module top(input logic clk_a, input logic clk_b, input logic rst, input logic d);
+  logic qa, qb, qb2;
+  always_ff @(posedge clk_a) if (rst) qa <= 1'b0; else qa <= d;
+  always_ff @(posedge clk_b)
+    if (rst) begin qb <= 1'b0; qb2 <= 1'b0; end
+    else begin qb <= qa; qb2 <= qb; end
+  default disable iff (rst);
+  a_follow:      assert property (@(posedge clk_a) $past(!rst) |-> qa == $past(d));
+  b_follow:      assert property (@(posedge clk_b) $past(!rst) |-> qb == $past(qa));
+  b_two:         assert property (@(posedge clk_b) $past(!rst, 2) |-> qb2 == $past(qa, 2));
+  a_sees_b_bad:  assert property (@(posedge clk_a) $past(!rst) |-> qb == $past(qa));
+  b_now_bad:     assert property (@(posedge clk_b) (qb ^ qa) == 1'b0);
+  // Each clock keeps running: the next edge of b gives qb what qa holds now.
+  b_catches:     assert property (@(posedge clk_b) qa |-> s_eventually (qb != 1'b0));
+  // qa may drop again before b has a single edge.
+  a_catches_bad: assert property (@(posedge clk_a) qa |-> s_eventually (qb != 1'b0));
+  // Just before its rising edge a clock is low; the other one need not be.
+  b_stays:       assert property (@(posedge clk_b) s_eventually always !clk_b);
+  b_stays_bad:   assert property (@(posedge clk_b) s_eventually always !clk_a);
+endmodule
+)sv";
+
+// An asynchronous reset shared by two clocks, and a clock made by a register.
+const char* kAsyncResetAndDividedClock = R"sv(
+module top(input logic clk_a, input logic clk_b, input logic arst_n, input logic d);
+  logic qa, qb, half, slow;
+  always_ff @(posedge clk_a or negedge arst_n) if (!arst_n) qa <= 1'b0; else qa <= d;
+  always_ff @(posedge clk_b or negedge arst_n) if (!arst_n) qb <= 1'b1; else qb <= qa;
+  // half runs at half the rate of clk_a, and slow toggles on each rise of it.
+  always_ff @(posedge clk_a or negedge arst_n) if (!arst_n) half <= 1'b0; else half <= ~half;
+  always_ff @(posedge half or negedge arst_n) if (!arst_n) slow <= 1'b0; else slow <= ~slow;
+  // The clear acts at once, whatever the clocks do.
+  r_clear_a:    assert property (@(posedge clk_a) !arst_n |-> !qa);
+  r_set_b:      assert property (@(posedge clk_b) !arst_n |-> qb);
+  r_late_bad:   assert property (@(posedge clk_a) $fell(arst_n) |=> qa);
+  // From the second tick on, slow changes exactly when half has just risen.
+  d_toggle:     assert property (@(posedge clk_a) disable iff (!arst_n)
+                                 (1'b1 ##1 $past(arst_n) && half) |-> $changed(slow));
+  d_still:      assert property (@(posedge clk_a) disable iff (!arst_n)
+                                 (1'b1 ##1 $past(arst_n) && !half) |-> $stable(slow));
+  d_always_bad: assert property (@(posedge clk_a) disable iff (!arst_n)
+                                 (1'b1 ##1 $past(arst_n)) |-> $changed(slow));
+endmodule
+)sv";
+
+// Properties whose parts are on two clocks.
+const char* kMultiClockedProperties = R"sv(
+module top(input logic clk_a, input logic clk_b, input logic rst, input logic go);
+  logic a_q, b_q, b_q2;
+  always_ff @(posedge clk_a) if (rst) a_q <= 1'b0; else a_q <= a_q | go;
+  always_ff @(posedge clk_b)
+    if (rst) begin b_q <= 1'b0; b_q2 <= 1'b0; end
+    else begin b_q <= a_q; b_q2 <= b_q; end
+  sequence s_go; @(posedge clk_a) go; endsequence
+  // |=> towards another clock: the first tick of clk_b strictly after.
+  p_next_ok:  assert property (@(posedge clk_a) disable iff (rst) a_q |=> @(posedge clk_b) ##1 b_q);
+  p_next_bad: assert property (@(posedge clk_a) disable iff (rst) a_q |=> @(posedge clk_b) b_q);
+  // A sequence that changes clock on the left.
+  p_seq_ok:   assert property (@(posedge clk_a) disable iff (rst)
+                               (go ##1 @(posedge clk_b) 1'b1) |-> @(posedge clk_b) ##1 b_q);
+  p_seq_bad:  assert property (@(posedge clk_a) disable iff (rst)
+                               (go ##1 @(posedge clk_b) 1'b1) |-> b_q);
+  // Sampled values on their own clock.
+  p_past_ok:  assert property (@(posedge clk_b) disable iff (rst)
+                               $past(a_q, 1, 1'b1, @(posedge clk_a)) |-> ##1 b_q);
+  p_past_bad: assert property (@(posedge clk_b) disable iff (rst)
+                               $past(a_q, 1, 1'b1, @(posedge clk_a)) |-> b_q);
+  p_rose_ok:  assert property (@(posedge clk_b) disable iff (rst) $rose(a_q, @(posedge clk_a)) |-> ##1 b_q);
+  p_rose_bad: assert property (@(posedge clk_b) disable iff (rst) $rose(a_q, @(posedge clk_a)) |-> !b_q);
+  // End points of a sequence on another clock.
+  p_matched_ok:  assert property (@(posedge clk_b) disable iff (rst) s_go.matched |-> ##2 b_q);
+  p_matched_bad: assert property (@(posedge clk_b) disable iff (rst) s_go.matched |-> ##1 b_q);
+  p_trig_ok:     assert property (@(posedge clk_b) disable iff (rst) s_go.triggered |-> ##2 b_q);
+  // Operands on two clocks.
+  p_and_ok:      assert property (@(posedge clk_a) disable iff (rst) a_q |-> (a_q and @(posedge clk_b) ##1 b_q));
+  p_nexttime_ok: assert property (@(posedge clk_a) disable iff (rst) a_q |-> nexttime (@(posedge clk_b) ##1 b_q));
+  // Of two clocks in a row the second counts.
+  p_twice_ok: assert property (@(posedge clk_a) disable iff (rst) @(posedge clk_b) b_q2 == $past(b_q));
+  c_cross:    cover property (@(posedge clk_a) go ##1 @(posedge clk_b) b_q);
+endmodule
+)sv";
+
+// A global clocking and clocking blocks named as clocking events.
+const char* kGlobalClocking = R"sv(
+module top(input logic clk, input logic other, input logic rst, input logic d,
+           output logic r);
+  logic q1, q2;
+  always_ff @(posedge clk) q1 <= rst ? 1'b0 : d;
+  always_ff @(posedge clk) q2 <= rst ? 1'b0 : q1;
+  always_ff @(posedge other) r <= q2;
+  global clocking gc @(posedge clk); endclocking
+  clocking cb @(posedge clk); endclocking
+  clocking ob @(posedge other); endclocking
+  default clocking cb;
+  default disable iff (rst);
+  g_past_ok:   assert property (q2 == $past_gclk(q1));
+  g_past_bad:  assert property (q2 == $past_gclk(q2));
+  g_rose_ok:   assert property ($rose_gclk(q2) |-> $past(q1) && !$past(q2));
+  g_fell_bad:  assert property ($fell_gclk(q1) |-> !q2);
+  g_stable_ok: assert property ($stable_gclk(q1) || $changed_gclk(q1));
+  g_event_ok:  assert property (@($global_clock) q2 == $past(q1));
+  g_event_bad: assert property (@($global_clock) (q2 ^ q1) == 1'b0);
+  g_block_ok:  assert property (@(cb) q1 |=> q2);
+  g_other_ok:  assert property (@(ob) r == r);
+  g_other_bad: assert property (@(ob) (r ^ q2) == 1'b0);
+  g_gpast_other_ok: assert property (@(ob) $past_gclk(q2) == $past_gclk(q2));
+endmodule
+)sv";
+
+// Clocks of other forms: made by a register, expressions, both edges, a
+// list, a vector.
+const char* kClocksOfOtherForms = R"sv(
+module top(input logic clk, input logic rst, input logic en, input logic d,
+           input logic [1:0] v, output logic half, output logic q, output logic h);
+  always_ff @(posedge clk) half <= rst ? 1'b0 : ~half;
+  always_ff @(posedge clk) q <= rst ? 1'b0 : d;
+  always_ff @(posedge half) h <= q;
+  e_half_ok:   assert property (@(posedge half) 1'b1 |=> h == $past(q));
+  e_half_bad:  assert property (@(posedge half) 1'b1 |=> h == q);
+  // The expression also rises when en rises while clk is high.
+  e_gated_ok:  assert property (@(posedge (clk & en)) !(clk & en));
+  e_gated_bad: assert property (@(posedge (clk & en)) en != 1'b0);
+  e_any_ok:    assert property (@(clk) 1'b1 |=> clk != $past(clk));
+  e_any_bad:   assert property (@(clk) clk != 1'b0);
+  e_list_ok:   assert property (@(posedge clk or posedge half) 1'b1 |=> $past(half) || !$past(half));
+  e_list_bad:  assert property (@(posedge clk or posedge half) clk != 1'b0);
+  e_vec_ok:    assert property (@(posedge v) !v[0]);
+  e_vec_bad:   assert property (@(posedge v) !v[1]);
+  c_half:      cover property (@(posedge half) h ##1 !h);
+endmodule
+)sv";
+
+// An assumption on a clock that a register makes.
+const char* kAssumedOnADividedClock = R"sv(
+module top(input logic clk, input logic rst, input logic d,
+           output logic half, output logic q);
+  always_ff @(posedge clk) half <= rst ? 1'b0 : ~half;
+  always_ff @(posedge clk) q <= rst ? 1'b0 : d;
+  m_half:  assume property (@(posedge half) !d);   // d is low at each rise of half
+  a_ok:    assert property (@(posedge clk) disable iff (rst) $rose(half) |-> !q);
+  a_bad:   assert property (@(posedge clk) disable iff (rst) $rose(half) |-> q);
+  c_ok:    cover property (@(posedge clk) disable iff (rst) $rose(half) ##1 q);
+  c_never: cover property (@(posedge clk) disable iff (rst) $rose(half) && q);
+endmodule
+)sv";
+
+// Values of the next tick of the global clock.
+const char* kFutureValues = R"sv(
+module top(input logic clk, input logic rst, input logic d,
+           output logic q, output logic q2);
+  always_ff @(posedge clk) q <= rst ? 1'b0 : d;
+  always_ff @(posedge clk) q2 <= rst ? 1'b0 : q;
+  global clocking gc @(posedge clk); endclocking
+  default clocking cb @(posedge clk); endclocking
+  default disable iff (rst);
+  f_next_ok:     assert property ($future_gclk(q) == d);
+  f_next_bad:    assert property ($future_gclk(q) == q);
+  f_shift_ok:    assert property ($future_gclk(q2) == q);
+  f_rising_ok:   assert property ($rising_gclk(q) |-> d && !q);
+  f_rising_bad:  assert property ($rising_gclk(q) |-> q);
+  f_steady_ok:   assert property ($steady_gclk(q) == (q == d));
+  f_changing_ok: assert property ($changing_gclk(q2) == (q2 != q));
+  f_falling_bad: assert property (!$falling_gclk(q));
+  f_seq_ok:      assert property (d ##1 $steady_gclk(q) |-> d);
+  f_cover:       cover property ($rising_gclk(q) ##1 $falling_gclk(q));
+  f_event_ok:    assert property (@($global_clock) $future_gclk(q2) == q);
+  f_other_clock: assert property (@(negedge clk) $future_gclk(q) == q);
+endmodule
+)sv";
+
+// An assumption on the value of the next tick.
+const char* kFutureAssumption = R"sv(
+module top(input logic clk, input logic rst, input logic d, output logic q);
+  always_ff @(posedge clk) begin
+    if (rst) q <= 1'b0;
+    else q <= d;
+  end
+  global clocking gc @(posedge clk); endclocking
+  default clocking cb @(posedge clk); endclocking
+  default disable iff (rst);
+  m_steady: assume property ($steady_gclk(d));   // d never changes
+  a_ok:     assert property (1'b1 |=> q == d);
+  a_bad:    assert property ((q ^ d) == 1'b0);
+  c_change: cover property (d ##1 !d);
+endmodule
+)sv";
+
+// Strong forms on a clock whose ticks may stop.
+const char* kStrongFormsOnAGatedClock = R"sv(
+module top(input logic clk, input logic rst, input logic en, input logic a,
+           output logic [1:0] c);
+  always_ff @(posedge clk) begin
+    if (rst) c <= 2'd0;
+    else if (en) c <= c + 2'd1;
+  end
+  default disable iff (rst);
+  // The weak form holds also when en stays 0 for ever, the strong ones not.
+  w_next:        assert property (@(posedge clk iff en) 1'b1 |-> nexttime (c == $past(c) + 2'd1));
+  s_next_bad:    assert property (@(posedge clk iff en) 1'b1 |-> s_nexttime (c == $past(c) + 2'd1));
+  s_next2_bad:   assert property (@(posedge clk iff en) a |-> s_nexttime [2] 1'b1);
+  s_always_bad:  assert property (@(posedge clk iff en) a |-> s_always [1:2] 1'b1);
+  s_ev_open_bad: assert property (@(posedge clk iff en) a |-> s_eventually [1:$] 1'b1);
+  strong_bad:    assert property (@(posedge clk iff en) a |-> strong(##1 1'b1));
+  not_bad:       assert property (@(posedge clk iff en) a |-> not (##1 1'b0));
+  // If the ticks stop, the value must hold at the last one.
+  stays_bad:     assert property (@(posedge clk iff en) s_eventually always (c != 2'd3));
+  // Without the gate the clock never stops.
+  s_next_ok:     assert property (@(posedge clk) 1'b1 |-> s_nexttime 1'b1);
+  s_always_ok:   assert property (@(posedge clk) a |-> s_always [1:2] 1'b1);
+  not_ok:        assert property (@(posedge clk) a |-> not (##1 1'b0));
+endmodule
+)sv";
+
 // Two clocks, each the clock of a property: none of them is data for that.
 const char* kTickTock = R"sv(
 module top(input logic tick, input logic tock);
@@ -3770,7 +3987,7 @@ module top(input logic tick);
 endmodule
 )sv";
 
-// `tock` is read as data too, so it is not a clock of the model.
+// `tock` is read as data too.
 const char* kTockAsData = R"sv(
 module top(input logic tick, input logic tock, output logic seen);
   logic left = 1'b0, right = 1'b0;
@@ -4475,9 +4692,7 @@ TEST_F(PropertyCheckTests, ReportsDesignLevelProblems) {
 TEST_F(PropertyCheckTests, MoreOperandFormsAndTheirLimits) {
   const auto outcomes = check(kOperandForms, SecResetSpec{});
   EXPECT_EQ(32u, outcomes.size());
-  expectProvedExcept(outcomes, {{"n_past_clock", "$past with its own clock"},
-                                {"n_far", "number of ticks"},
-                                {"n_own_clock", "its own clock"},
+  expectProvedExcept(outcomes, {{"n_far", "number of ticks"},
                                 {"n_function", "$countbits"},
                                 {"n_unknown", "unknown bits"},
                                 {"n_wide", "unsupported width"},
@@ -4487,7 +4702,7 @@ TEST_F(PropertyCheckTests, MoreOperandFormsAndTheirLimits) {
                                 {"n_form", "expression form"},
                                 {"n_bare_call", "without an argument"}},
                      {"y_gated_bad", "y_var_part_bad", "y_neg_base_bad",
-                      "y_base_wrap_bad"});
+                      "y_base_wrap_bad", "y_past_clock_bad", "y_own_clock_bad"});
 }
 
 TEST_F(PropertyCheckTests, ReadsOutsideAVector) {
@@ -4518,7 +4733,7 @@ endmodule
 
 TEST_F(PropertyCheckTests, TemporalFormsAndClockingEvents) {
   const auto outcomes = check(kTemporalForms, resetBy("rst", true, 1));
-  EXPECT_EQ(37u, outcomes.size());
+  EXPECT_EQ(41u, outcomes.size());
   expectProvedExcept(outcomes, {{"u_local", "local variables"},
                                 {"u_seq_local", "local variables"},
                                 {"u_recursive", "recursive property"},
@@ -4527,15 +4742,9 @@ TEST_F(PropertyCheckTests, TemporalFormsAndClockingEvents) {
                                 {"u_implies", "Boolean left side only"},
                                 {"u_follow", "`followed_by`"},
                                 {"u_follow_n", "`followed_by_next`"},
-                                {"u_reject_live", "liveness part"},
-                                {"u_two_clocks", "more than one clocking event"},
-                                {"u_iff_strong", "iff condition"},
-                                {"u_any_edge", "not one posedge or negedge"},
-                                {"u_or_events", "not one posedge or negedge"},
-                                {"u_wide_clock", "not a single bit"},
-                                {"u_gated", "not a plain clock signal"},
-                                {"u_input_clock", "not the clock of the design state"}},
-                     {"t_case_bad", "t_nonconsec_bad"});
+                                {"u_reject_live", "liveness part"}},
+                     {"t_case_bad", "t_nonconsec_bad", "t_any_edge_bad", "t_or_events_bad",
+                      "t_wide_clock_bad", "t_gated_bad", "t_iff_strong_bad"});
 }
 
 TEST_F(PropertyCheckTests, AbortsOpenRepetitionsUntilAndEndPoints) {
@@ -4548,8 +4757,6 @@ TEST_F(PropertyCheckTests, AbortsOpenRepetitionsUntilAndEndPoints) {
       {"un_right", "until is supported with a Boolean right side only"},
       {"ps_range", "`s_eventually` with a bounded range on `always`"},
       {"ps_assumed", "liveness assumption"},
-      {"tr_falling", "another clocking event than the property"},
-      {"tr_events", "another clocking event than the property"},
       {"tr_var", "local variables"},
       {"tr_disable", "`triggered` outside the body of the property"},
       {"tr_assumed", "liveness assumption"},
@@ -4645,24 +4852,24 @@ TEST_F(PropertyCheckTests, ClockWithAnIffCondition) {
                             {"ck_live_bad", kFailed},
                             {"ck_until", kProved},
                             {"ck_sync_abort", kProved},
-                            {"ck_strong", kUnsupported},
-                            {"ck_always", kUnsupported},
-                            {"ck_seq_strong", kUnsupported},
-                            {"ck_within", kUnsupported},
-                            {"ck_stays", kUnsupported},
-                            {"ck_not", kUnsupported},
-                            {"ck_abort", kUnsupported},
+                            {"ck_strong", kProved},
+                            {"ck_strong_bad", kFailed},
+                            {"ck_always", kProved},
+                            {"ck_always_bad", kFailed},
+                            {"ck_seq_strong", kProved},
+                            {"ck_seq_strong_bad", kFailed},
+                            {"ck_within", kProved},
+                            {"ck_within_bad", kFailed},
+                            {"ck_stays_bad", kFailed},
+                            {"ck_not", kProved},
+                            {"ck_not_bad", kFailed},
+                            {"ck_abort", kProved},
+                            {"ck_abort_bad", kFailed},
+                            {"ck_reject_bad", kFailed},
                             {"ck_past_gate", kUnsupported},
                             {"ck_past_off", kUnsupported},
                             {"ck_plain", kProved}});
   const std::map<std::string, std::string> reasons = {
-      {"ck_strong", "`s_nexttime` is not supported under a clock with an iff condition"},
-      {"ck_always", "`s_always` is not supported under a clock with an iff condition"},
-      {"ck_seq_strong", "a strong sequence is not supported under a clock with an iff"},
-      {"ck_within", "this form of `s_eventually` is not supported under a clock with an iff"},
-      {"ck_stays", "this form of `s_eventually` is not supported under a clock with an iff"},
-      {"ck_not", "`not` of a sequence is not supported under a clock with an iff condition"},
-      {"ck_abort", "`accept_on` is not supported under a clock with an iff condition"},
       {"ck_past_gate", "a past value in the iff condition of a clocking event"},
       {"ck_past_off", "a past value in the iff condition of a clocking event"}};
   for (const auto& [name, reason] : reasons) {
@@ -4673,27 +4880,104 @@ TEST_F(PropertyCheckTests, ClockWithAnIffCondition) {
   EXPECT_NE(std::string::npos, outcomes.at("ck_live_bad").detail.find("Loop: cycle "));
 }
 
-TEST_F(PropertyCheckTests, ClockOfAPropertyMustBeTheDesignClock) {
+// A strong form waits for ticks: when they stop it fails with a loop.
+TEST_F(PropertyCheckTests, StrongFormsOnAClockThatMayStop) {
+  const auto outcomes = check(kStrongFormsOnAGatedClock, resetBy("rst", true, 1));
+  expectProvedExcept(outcomes, {},
+                     {"s_next_bad", "s_next2_bad", "s_always_bad", "s_ev_open_bad",
+                      "strong_bad", "not_bad", "stays_bad"});
+  for (const char* name : {"s_next_bad", "not_bad", "stays_bad"}) {
+    EXPECT_NE(std::string::npos, outcomes.at(name).detail.find("Loop: cycle ")) << name;
+  }
+}
+
+TEST_F(PropertyCheckTests, ClockOfAPropertyAndTwoClockDomains) {
   expectProvedExcept(check(kStateless, SecResetSpec{}),
                      {{"k_none", "no clocking event"}});
-  // An assertion of a block without a clock is read in every step, which is
-  // a step of one clock.
-  expectProvedExcept(check(kTwoClocks, SecResetSpec{}),
-                     {{"d_one", "another clock domain"},
-                      {"d_none", "state in more than one clock domain"}});
+  // With two clocks an assertion of a block without a clock is read in every
+  // step of the model, where any clock may change.
+  expectProvedExcept(check(kTwoClocks, SecResetSpec{}), {});
 }
 
 TEST_F(PropertyCheckTests, ClocksThatPropertiesNameOrTheDesignReadsAsData) {
-  expectProvedExcept(check(kTickTock, SecResetSpec{}),
-                     {{"on_tick", "another clock domain"},
-                      {"on_tock", "another clock domain"}});
+  // The two clocks run apart, and so do the registers.
+  expectProvedExcept(check(kTickTock, SecResetSpec{}), {}, {"on_tick", "on_tock"});
   expectProvedExcept(check(kTickEdges, SecResetSpec{}), {});
-  expectProvedExcept(check(kTockAsData, SecResetSpec{}),
-                     {{"on_tick", "state on a clock that is not the property clock"}});
+  expectProvedExcept(check(kTockAsData, SecResetSpec{}), {}, {"on_tick"});
   expectProvedExcept(check(kTickAsData, SecResetSpec{}), {});
-  expectProvedExcept(check(kHalvedTick, SecResetSpec{}),
-                     {{"on_tick", "state on a clock that is not the property clock"}});
+  expectProvedExcept(check(kHalvedTick, SecResetSpec{}), {}, {"on_tick"});
   expectProvedExcept(check(kGatedTick, SecResetSpec{}), {});
+}
+
+// With several clocks a step of the model is an instant where any clock may
+// change.
+TEST_F(PropertyCheckTests, TwoClockDomains) {
+  const auto outcomes = check(kTwoClockDomains, resetBy("rst", true, 2));
+  expectProvedExcept(outcomes, {},
+                     {"a_sees_b_bad", "b_now_bad", "a_catches_bad", "b_stays_bad"});
+  EXPECT_NE(std::string::npos, outcomes.at("b_now_bad").detail.find("With several clocks"));
+  EXPECT_NE(std::string::npos, outcomes.at("a_catches_bad").detail.find("Loop: cycle "));
+}
+
+TEST_F(PropertyCheckTests, AsynchronousResetAndADividedClock) {
+  expectProvedExcept(check(kAsyncResetAndDividedClock, SecResetSpec{}), {},
+                     {"r_late_bad", "d_always_bad"});
+}
+
+TEST_F(PropertyCheckTests, PropertiesWithPartsOnTwoClocks) {
+  const auto outcomes = check(kMultiClockedProperties, resetBy("rst", true, 2));
+  expectStatuses(outcomes, {{"p_next_ok", kProved},     {"p_next_bad", kFailed},
+                            {"p_seq_ok", kProved},      {"p_seq_bad", kFailed},
+                            {"p_past_ok", kProved},     {"p_past_bad", kFailed},
+                            {"p_rose_ok", kProved},     {"p_rose_bad", kFailed},
+                            {"p_matched_ok", kProved},  {"p_matched_bad", kFailed},
+                            {"p_trig_ok", kProved},     {"p_and_ok", kProved},
+                            {"p_nexttime_ok", kProved}, {"p_twice_ok", kProved},
+                            {"c_cross", kCovered}});
+}
+
+TEST_F(PropertyCheckTests, GlobalClockingAndClockingBlocks) {
+  expectProvedExcept(check(kGlobalClocking, resetBy("rst", true, 2)), {},
+                     {"g_past_bad", "g_fell_bad", "g_event_bad", "g_other_bad"});
+}
+
+// A property on a clock that is not one of the model reads every value one
+// step late, and sees the edges of that clock between the two.
+TEST_F(PropertyCheckTests, ClocksOfOtherForms) {
+  const auto outcomes = check(kClocksOfOtherForms, SecResetSpec{});
+  expectStatuses(outcomes, {{"e_half_ok", kProved},  {"e_half_bad", kFailed},
+                            {"e_gated_ok", kProved}, {"e_gated_bad", kFailed},
+                            {"e_any_ok", kProved},   {"e_any_bad", kFailed},
+                            {"e_list_ok", kProved},  {"e_list_bad", kFailed},
+                            {"e_vec_ok", kProved},   {"e_vec_bad", kFailed},
+                            {"c_half", kCovered}});
+  EXPECT_NE(std::string::npos, outcomes.at("e_gated_bad").detail.find("one step late"));
+  EXPECT_EQ(std::string::npos, outcomes.at("e_any_bad").detail.find("one step late"));
+}
+
+// An assumption read one step late: every property is then read one step
+// late.
+TEST_F(PropertyCheckTests, AssumptionOnADividedClock) {
+  expectStatuses(check(kAssumedOnADividedClock, resetBy("rst", true, 1)),
+                 {{"m_half", kAssumed}, {"a_ok", kProved}, {"a_bad", kFailed},
+                  {"c_ok", kCovered}, {"c_never", kUnreachable}});
+}
+
+TEST_F(PropertyCheckTests, ValuesOfTheNextTickOfTheGlobalClock) {
+  const auto outcomes = check(kFutureValues, resetBy("rst", true, 1));
+  expectStatuses(outcomes, {{"f_next_ok", kProved},     {"f_next_bad", kFailed},
+                            {"f_shift_ok", kProved},    {"f_rising_ok", kProved},
+                            {"f_rising_bad", kFailed},  {"f_steady_ok", kProved},
+                            {"f_changing_ok", kProved}, {"f_falling_bad", kFailed},
+                            {"f_seq_ok", kProved},      {"f_cover", kCovered},
+                            {"f_event_ok", kProved},    {"f_other_clock", kUnsupported}});
+  EXPECT_NE(std::string::npos,
+            outcomes.at("f_other_clock").detail.find("not on the global clock"));
+  // The failure is in the cycle where q rises, read one step later.
+  EXPECT_EQ(1u, outcomes.at("f_falling_bad").bound);
+  expectStatuses(check(kFutureAssumption, resetBy("rst", true, 1)),
+                 {{"m_steady", kAssumed}, {"a_ok", kProved}, {"a_bad", kFailed},
+                  {"c_change", kUnreachable}});
 }
 
 TEST_F(PropertyCheckTests, PropertiesOnTheFallingClockEdge) {
@@ -4857,10 +5141,9 @@ TEST_F(PropertyCheckTests, ImmediateAssertionsInProceduralBlocks) {
   EXPECT_EQ(std::optional<bool>(false), outcomes.at("i_then").vacuous);
   EXPECT_FALSE(outcomes.at("i_comb").vacuous.has_value());
 
-  expectProvedExcept(check(kImmediateEdges, reset),
-                     {{"e_none", "a block without a clock is not supported in a design with "
-                                 "latches or with state on both clock edges"}},
-                     {"e_fall_bad", "e_iff_bad"});
+  // With state on both clock edges, an assertion of a block without a clock
+  // is read in every step of the model of several clocks.
+  expectProvedExcept(check(kImmediateEdges, reset), {}, {"e_fall_bad", "e_iff_bad"});
 
   // The rules of a case statement: only the item that cannot be selected is
   // never reached.

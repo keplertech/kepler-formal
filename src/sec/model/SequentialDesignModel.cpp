@@ -1659,7 +1659,8 @@ BoolExpr* buildNextStateExpr(
     const std::unordered_set<size_t>& topClockCarrierVarIDs,
     const std::unordered_map<size_t, ClockEvent>& clockEventByCarrierVarID,
     const std::unordered_map<naja::DNL::DNLID, BoolExpr*>& outputExprByTerm,
-    std::unordered_map<BoolExpr*, BoolExpr*>& clockCarrierStripMemo) {
+    std::unordered_map<BoolExpr*, BoolExpr*>& clockCarrierStripMemo,
+    AsyncStateControl* asyncControl = nullptr) {
   const auto& currentReference =
       pending.stateReferences.at(pending.modelStateIndex);
   if (currentReference.termID >= termDNLID2varID.size() ||
@@ -1714,6 +1715,8 @@ BoolExpr* buildNextStateExpr(
             termDNLID2varID,
             outputExprByTerm)
       : nullptr;
+  // The value while the clear or the preset is active.
+  BoolExpr* whileActive = nullptr;
   if (clear != nullptr && preset != nullptr) {
     BoolExpr* simultaneous = nullptr;
     using Value = naja::NL::SNLDesignModeling::SequentialState::ClearPresetValue;
@@ -1725,14 +1728,27 @@ BoolExpr* buildNextStateExpr(
       case Value::Unknown:
         throw std::runtime_error("Unknown simultaneous clear/preset value");
     }
+    whileActive = makeIteExpr(
+        clear, makeIteExpr(preset, simultaneous, BoolExpr::createFalse()),
+        BoolExpr::createTrue());
     next = makeIteExpr(
         clear,
         makeIteExpr(preset, simultaneous, BoolExpr::createFalse()),
         makeIteExpr(preset, BoolExpr::createTrue(), next));
   } else if (clear != nullptr) {
+    whileActive = BoolExpr::createFalse();
     next = makeIteExpr(clear, BoolExpr::createFalse(), next);
   } else if (preset != nullptr) {
+    whileActive = BoolExpr::createTrue();
     next = makeIteExpr(preset, BoolExpr::createTrue(), next);
+  }
+  if (asyncControl != nullptr && whileActive != nullptr) {
+    asyncControl->active = clear == nullptr    ? preset
+                           : preset == nullptr ? clear
+                                               : BoolExpr::Or(clear, preset);
+    asyncControl->value = pending.stateOutputIsComplemented
+                              ? BoolExpr::Not(whileActive)
+                              : whileActive;
   }
 
   if (pending.stateOutputIsComplemented) {
@@ -4946,10 +4962,12 @@ RebuiltTransitionArtifacts rebuildRequiredStateTransitions(
         continue;
       }
 
+      AsyncStateControl asyncControl;
       BoolExpr* nextStateExpr =
           buildNextStateExpr(pending, termDNLID2varID, pureClockCarrierTermIDs,
                              topClockCarrierVarIDs, clockEventByCarrierVarID,
-                             outputExprByTerm, transitionClockStripMemo);
+                             outputExprByTerm, transitionClockStripMemo,
+                             &asyncControl);
       auto clockEvent = classifyPendingClockEvent(
           pending, termDNLID2varID, outputExprByTerm, clockEventByCarrierVarID);
       model.hasLatches = model.hasLatches || pending.isLatch;
@@ -5040,17 +5058,30 @@ RebuiltTransitionArtifacts rebuildRequiredStateTransitions(
                                       termDNLID2varID, topClockCarrierVarIDs,
                                       pureClockCarrierTermIDs);
       model.nextStateExprByStateKey.emplace(pending.stateKey, nextStateExpr);
+      BoolExpr* clockExpr = nullptr;
       if (clockEvent.has_value()) {
         model.clockEventByStateKey.emplace(pending.stateKey, *clockEvent);
       } else if (!pending.isLatch) {
-        model.unclassifiedClocks.push_back(
-            buildPendingClockExpr(pending, termDNLID2varID, outputExprByTerm));
+        clockExpr =
+            buildPendingClockExpr(pending, termDNLID2varID, outputExprByTerm);
+        model.unclassifiedClocks.push_back(clockExpr);
+        model.clockExprByStateKey.emplace(pending.stateKey, clockExpr);
+      }
+      if (asyncControl.active != nullptr && !pending.isLatch) {
+        model.asyncControlByStateKey.emplace(pending.stateKey, asyncControl);
       }
       for (const auto& complementedKey : pending.complementedStateKeys) {
         model.nextStateExprByStateKey.emplace(complementedKey,
                                               BoolExpr::Not(nextStateExpr));
         if (clockEvent.has_value()) {
           model.clockEventByStateKey.emplace(complementedKey, *clockEvent);
+        } else if (clockExpr != nullptr) {
+          model.clockExprByStateKey.emplace(complementedKey, clockExpr);
+        }
+        if (asyncControl.active != nullptr && !pending.isLatch) {
+          model.asyncControlByStateKey.emplace(
+              complementedKey, AsyncStateControl{asyncControl.active,
+                                                 BoolExpr::Not(asyncControl.value)});
         }
         stateDependencyWorkQueue.push_back(complementedKey);
       }
@@ -5854,7 +5885,10 @@ void logExtractedModelDebugSummary(const ExtractContext& ctx,
 }  // namespace
 
 SequentialDesignModel SequentialDesignModel::extract(
-    naja::NL::SNLDesign* top, const BoundaryPairs& pairs, size_t side) {
+    naja::NL::SNLDesign* top,
+    const BoundaryPairs& pairs,
+    size_t side,
+    bool clockEdgesApart) {
   if (top == nullptr) {
     throw std::invalid_argument("SequentialDesignModel::extract: null top");
   }
@@ -6024,8 +6058,10 @@ SequentialDesignModel SequentialDesignModel::extract(
   filterUnsupportedAndUnmappedBoundary(ctx, model);
   substituteTransparentLatches(rebuiltArtifacts, model);
   substituteMemoryReads(model);
-  composeSameDomainPhaseTransitions(model);
-  markMultiClockDomainConesAsSkipped(model);
+  if (!clockEdgesApart) {
+    composeSameDomainPhaseTransitions(model);
+    markMultiClockDomainConesAsSkipped(model);
+  }
 
   // Phase 5: propagate connectivity skips, then retain only the outputs whose
   // cones were fully modeled.
