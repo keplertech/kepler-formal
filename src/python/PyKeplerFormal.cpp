@@ -758,6 +758,8 @@ PyObject *propertiesToList(
         setDictItem(entry, "detail", optionalString(property.detail)) < 0 ||
         setDictItem(entry, "waveform", optionalString(property.waveform)) < 0 ||
         setDictItem(entry, "testbench", optionalString(property.testbench)) <
+            0 ||
+        setDictItem(entry, "file_name", optionalString(property.fileName)) <
             0) {
       return nullptr;
     }

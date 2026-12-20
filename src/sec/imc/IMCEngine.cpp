@@ -1456,7 +1456,9 @@ IMCResult IMCEngine::run(size_t maxK) const {
 
   // We exhausted the requested depth without finding either a counterexample
   // or an inductive frontier.
-  return {IMCStatus::Inconclusive, maxK};
+  IMCResult result{IMCStatus::Inconclusive, maxK};
+  result.frameLimit = true;
+  return result;
 }
 
 }  // namespace KEPLER_FORMAL::SEC

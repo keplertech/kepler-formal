@@ -61,6 +61,10 @@ struct PropertyResult {
   // With the waveform: a SystemVerilog testbench that replays the same trace
   // on the source design.
   std::string testbench;
+  // Name for the files of the property: the name with `/` made `.` and any
+  // other character but letters, digits, `_`, `-` and `.` made `_`. Unique in
+  // the result, also without regard to case.
+  std::string fileName;
 };
 
 struct PropertyCheckResult {
@@ -149,6 +153,8 @@ class PropertyCheckStrategy {
   PropertyCheckResult run(size_t maxK) const;
 
  private:
+  PropertyCheckResult check(size_t maxK) const;
+
   naja::NL::SNLDesign* top_;
   PropertyTranslator translator_;
   KEPLER_FORMAL::Config::SolverType solverType_;

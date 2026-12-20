@@ -136,7 +136,9 @@ class PropertyResult:
     failed assertion or of a covered cover, and the reason otherwise.
     ``waveform`` (VCD text) and ``testbench`` (a SystemVerilog testbench that
     replays the trace on the sources) are set for a failed assertion and a
-    covered cover.
+    covered cover. ``file_name`` is the name to give the files of the property:
+    the name with ``/`` made ``.``, without characters that a file name cannot
+    hold, and unique in the result. The run folder uses it.
     """
 
     name: str
@@ -148,6 +150,7 @@ class PropertyResult:
     detail: str | None = None
     waveform: str | None = None
     testbench: str | None = None
+    file_name: str | None = None
 
     @classmethod
     def _from_native(cls, value: Mapping[str, Any]) -> "PropertyResult":
@@ -161,6 +164,7 @@ class PropertyResult:
             detail=value.get("detail"),
             waveform=value.get("waveform"),
             testbench=value.get("testbench"),
+            file_name=value.get("file_name"),
         )
 
 
