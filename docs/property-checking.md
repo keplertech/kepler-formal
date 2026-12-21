@@ -58,9 +58,9 @@ open-source projects is described in
 | Clock | `@(posedge c)`, `@(negedge c)` and `@(edge c)` of a signal or of an expression, `@(c)`, lists with `or` or a comma, a condition with `iff`, the name of a clocking block and `$global_clock`; written in the property or taken from `default clocking`, also several in one property. An immediate assertion has the clock of its block. |
 | Disable | `disable iff (expr)` and `default disable iff`. |
 | Expressions | Packed signals of the module, constants and parameters; logical, bitwise and reduction operators; `==`, `!=`, `==?`, `!=?`, `<`, `<=`, `>`, `>=`; `+`, `-`, `*`, `**` with a constant exponent that is not negative, and `/` and `%` by a constant that is not zero; shifts; `?:`; `inside`, also with wildcard bits; concatenation and replication; casts to a size, a sign or a packed type; a `min:typ:max` expression, which takes its middle value; bit selects, part selects with constant bounds or with a variable base, and packed structure fields; `$past(x)`, `$past(x, n)`, `$past(x, n, enable)`, `$rose`, `$fell`, `$stable`, `$changed`, also with their own clocking event, `$onehot`, `$onehot0`, `$countones`, `$isunknown`, `$sampled`, `$signed`, `$unsigned`; the functions of the global clock `$past_gclk`, `$rose_gclk`, `$fell_gclk`, `$stable_gclk`, `$changed_gclk`, `$future_gclk`, `$rising_gclk`, `$falling_gclk`, `$steady_gclk` and `$changing_gclk`; `s.triggered` and `s.matched` for a named sequence `s`. Widths and signs follow the SystemVerilog rules. |
-| Sequences on the left of `\|->` or `\|=>` | Boolean, `##N`, `##[M:N]`, `##[M:$]`, `[*N]`, `[*M:N]`, `[*M:$]`, also on a sequence and with a count of zero, `[->N]`, `[->M:N]`, `[->M:$]`, `[=N]`, `[=M:N]`, `[=M:$]`, `or`, `throughout`. `intersect`, `and`, `within` and `first_match`, when their matches have an upper bound on their length. |
-| Sequences on the right | Boolean, `##N`, `[*N]`, and one final delay window `##[M:N] expr`. Any sequence of the row above whose matches have an upper bound on their length, with windows and repetition ranges in any place. Also inside `strong(...)` or `weak(...)`. Without such a bound, in the weak form: delays, `[*M:$]`, `[->N]`, `[=N]`, `or` and `throughout` in any place, as in `expr[->1] ##1 expr`. |
-| Properties | Boolean, `seq \|-> prop`, `seq \|=> prop`, `not seq`, `and`, `or` with a Boolean on one side, `implies` with a Boolean on the left, `iff` between two Booleans, `if`/`else`, `case`, `nexttime` and `s_nexttime`, also with `[N]`, `always`, `always [M:N]`, `always [M:$]`, `s_always [M:N]`, `eventually [M:N]` and `s_eventually [M:N]` on a Boolean or on a sequence of fixed length, weak `until` and `until_with` with a Boolean on the right, `accept_on`, `reject_on`, `sync_accept_on` and `sync_reject_on`. Named `property` and `sequence` declarations with arguments. |
+| Sequences on the left of `\|->` or `\|=>` | Boolean, `##N`, `##[M:N]`, `##[M:$]`, `[*N]`, `[*M:N]`, `[*M:$]`, also on a sequence and with a count of zero, `[->N]`, `[->M:N]`, `[->M:$]`, `[=N]`, `[=M:N]`, `[=M:$]`, `or`, `throughout`, `intersect`, `and`, `within`, `first_match`. |
+| Sequences on the right | Boolean, `##N`, `[*N]`, and one final delay window `##[M:N] expr`. Any sequence of the row above whose matches have an upper bound on their length, with windows and repetition ranges in any place. Also inside `strong(...)` or `weak(...)`. Without such a bound, in the weak form: delays, `[*M:$]`, `[->N]`, `[=N]`, `or`, `throughout`, `intersect`, `and`, `within` and `first_match` in any place, as in `expr[->1] ##1 expr`. |
+| Properties | Boolean, `seq \|-> prop`, `seq \|=> prop`, `not seq`, also `not strong(seq)`, `not weak(seq)` and `not` of an `or` of them, `and`, `or` with a Boolean on one side or between sequences, `implies` with a Boolean on the left, `iff` between two Booleans, `if`/`else`, `case`, `nexttime` and `s_nexttime`, also with `[N]`, `always`, `always [M:N]`, `always [M:$]`, `s_always [M:N]`, `eventually [M:N]` and `s_eventually [M:N]` on a Boolean or on a sequence of fixed length, weak `until` and `until_with` with a Boolean on the right, `accept_on`, `reject_on`, `sync_accept_on` and `sync_reject_on`. Named `property` and `sequence` declarations with arguments. |
 | Liveness | `s_eventually` and `s_eventually [M:$]` on a Boolean, on a sequence of fixed length or on `always` of a Boolean, `strong(...)` of a sequence that ends in `##[M:$] expr`, `s_until` and `s_until_with` with a Boolean on the right, alone, on the right of an implication or under `accept_on`, in an `assert`. In an `assume`, the forms `s_eventually expr` and `expr \|-> s_eventually expr`. |
 | Covers | Sequences, and an implication with a left side of fixed length and a sequence on the right. |
 
@@ -68,17 +68,18 @@ Not supported yet: the other liveness forms (`s_eventually` on a sequence
 whose matches differ in length, `s_eventually [M:N]` on `always`, a strong
 sequence, a strong `until` form or `s_eventually always` in an `assume`),
 a liveness form on the falling clock edge, local variables, the followed-by
-operators `#-#` and `#=#`, a sequence that is followed by the length of its
-matches (`intersect`, `and`, `within`, `first_match`) when that length has no
-upper bound or can exceed 128 steps,
-or under `reject_on`: so `intersect` of two sequences without a bound and
-`first_match` of one; on the right of an implication, a choice of matches
-that can exceed 128 steps and still has an upper bound, and a sequence
-without an upper bound on the length of its matches in `strong(...)`, under
-`reject_on` or with one of these four operators inside;
-`not` of a sequence with `[->M:$]` or `[=M:$]`, `not` of a
-property that is not a sequence, `or` and `implies` between two properties
-that are not Booleans,
+operators `#-#` and `#=#`, a sequence without an upper bound on the length of
+its matches in `strong(...)`; `or` of a strong and a weak sequence when the
+strong one has no upper bound on the length of its matches or the ticks of
+the clock may stop, or when `first_match` is inside `intersect` or `within`;
+`not` of a sequence with `[->M:$]` or `[=M:$]`, or with `intersect`, `and`,
+`within` or `first_match` without an upper bound, that is not written
+`strong(...)`, `not weak(s)` of a sequence without an upper bound, `not` of a
+sequence with `first_match` inside `intersect` or `within` and a part on
+another clock, `not` of a
+property that is not a sequence, `or` between two properties that are not
+Booleans or sequences, `implies` between two properties that are not
+Booleans,
 `iff` of properties, `until` with a right side that is not a Boolean,
 `reject_on` on a property with a liveness part, a cover of an implication
 whose left side has matches of several lengths, and in expressions: a power
@@ -433,8 +434,21 @@ a_grant: assert property (@(posedge clk) disable iff (rst) req |=> gnt);
    per set, and an attempt fails in the step that leaves no state in its
    set, as in M. Boulé and Z. Zilic, "Efficient Automata-Based
    Assertion-Checker Synthesis of SEREs for Hardware Emulation" (ASP-DAC
-   2007). The automaton is used as built: no state is merged or removed to
-   make it smaller.
+   2007). `intersect`, `and` and `within` read both of their sequences at
+   once, on pairs of states, and `first_match` reads the sets of states of
+   its sequence and stops at the first set that holds its end. Each edge also
+   says whether the step that makes every Boolean 1 can take it, and a weak
+   sequence fails in the step after which no match is left even on such
+   steps, as the standard reads it (IEEE 1800, Annex F). They differ from
+   the steps of the trace only inside `first_match`, which stops at its first
+   end on them. On the left of an implication, where only the end of a match
+   counts, the automaton of `intersect`, `and`, `within` and `first_match`,
+   and of every sequence under `reject_on`, is read as built, with one
+   register per state. Under `reject_on` a register says that an attempt is
+   under way only while a match can still come on steps that make every
+   Boolean 1. The automaton is used as
+   built: no two states are merged and it is not made smaller, apart from
+   the states from which no match can be completed, which are left out.
 
    In the example, the monitor has one register, which remembers that `req`
    was 1 at the previous step. Its output is 1 when this register is 1 and

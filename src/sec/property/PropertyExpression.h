@@ -7,6 +7,7 @@
 #include <functional>
 #include <map>
 #include <optional>
+#include <set>
 #include <string>
 #include <tuple>
 #include <utility>
@@ -74,9 +75,11 @@ struct CompiledProperty {
 // attempt: with exact delays and one final delay window, or, when its matches
 // are of bounded length, with every alternative of the attempt. `intersect`,
 // `within`, `first_match` and `and` of sequences are followed in that second
-// way on both sides. A sequence on the right whose matches have no upper
-// bound on their length is followed through the sets of places that its
-// matches can be at. Liveness comes from `s_eventually`, from the strong
+// way on both sides, up to a length of their matches. A sequence on the
+// right whose matches have no upper bound on their length, or are long, is
+// followed through the sets of places that its matches can be at, and on the
+// left so are those four operators. Under `reject_on` every sequence is
+// followed through places. Liveness comes from `s_eventually`, from the strong
 // `until` forms and from a strong sequence that ends in an open delay window,
 // returned as obligations. Everything else is reported through
 // unsupportedReason, never approximated.
@@ -135,11 +138,25 @@ class PropertyCompiler {
                 const PropertyTerm& sequence,
                 size_t from,
                 const std::vector<const PropertyTerm*>& held,
-                size_t first = 1) const;
+                size_t first = 1);
+  size_t followBoth(Automaton& automaton,
+                    const PropertyTerm& sequence,
+                    size_t from,
+                    const std::vector<const PropertyTerm*>& held);
+  size_t followFirst(Automaton& automaton,
+                     const PropertyTerm& operand,
+                     size_t from,
+                     const std::vector<const PropertyTerm*>& held);
+  const PropertyTerm* leafTerm(size_t index);
   BoolExpr* failUnbounded(const PropertyTerm& sequence,
                           size_t first,
-                          BoolExpr* start);
+                          BoolExpr* start,
+                          BoolExpr** matched = nullptr);
+  BoolExpr* matchUnbounded(const PropertyTerm& sequence, BoolExpr* start);
   BoolExpr* failProperty(const PropertyTerm& property, BoolExpr* start);
+  BoolExpr* failNot(const PropertyTerm& operand, BoolExpr* start);
+  bool matchesOnTop(const PropertyTerm& sequence);
+  bool failsOnBottom(const PropertyTerm& property);
   BoolExpr* failSequence(const PropertyTerm& sequence, BoolExpr* start,
                          bool strong = false);
   BoolExpr* failWindow(BoolExpr* start, size_t low, size_t high,
@@ -184,6 +201,9 @@ class PropertyCompiler {
   CompiledProperty finish(BoolExpr* signal);
 
   std::vector<BoolExpr*> leaves_;
+  // Terms that read one leaf, by the index of the leaf, for automata whose
+  // edges ask for the values of leaves.
+  std::map<size_t, PropertyTerm> leafTerms_;
   VarAllocator allocateVar_;
   std::vector<PropertyMonitorBit> monitor_;
   // The monitor bit that holds the last value of a signal, for `earlier`, by
@@ -200,6 +220,9 @@ class PropertyCompiler {
   BoolExpr* guard_ = BoolExpr::createTrue();
   // Inside `reject_on`: every attempt that is under way must own a monitor bit.
   bool rejecting_ = false;
+  // Monitor bits that hold no attempt under way for `reject_on`: of states
+  // from which no match can be completed on what is still to come.
+  std::set<size_t> notUnderWay_;
   // Asynchronous aborts under a clock that does not tick in every step: the
   // monitor bits and obligations of their operand, from `first` up to `end`,
   // and the condition that ends those attempts in any step.

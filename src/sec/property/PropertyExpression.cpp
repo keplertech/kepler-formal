@@ -170,6 +170,26 @@ bool hasOpenCount(const PropertyTerm& term) {
   return std::any_of(term.items.begin(), term.items.end(), hasOpenCount);
 }
 
+// Whether `first_match` is inside an operand of `intersect` or `within`. On
+// the letter that satisfies every Boolean a match of `first_match` ends in
+// its first step (IEEE 1800-2017, Annex F), and there that can leave no
+// match of the operator although a trace could still give one: a weak
+// sequence then fails, and its strong form need not.
+bool hasFirstMatchInProduct(const PropertyTerm& term, bool inProduct = false) {
+  if (term.isAtom) {
+    return false;
+  }
+  const auto& op = term.op();
+  if (inProduct && op == "first_match") {
+    return true;
+  }
+  const bool product = inProduct || op == "intersect" || op == "within";
+  return std::any_of(term.items.begin(), term.items.end(),
+                     [&](const PropertyTerm& item) {
+                       return hasFirstMatchInProduct(item, product);
+                     });
+}
+
 // (clock ticks part) or (clock_gated ticks part): a part of a property on
 // another clock than the part around it.
 bool isClockNode(const PropertyTerm& term) {
@@ -917,6 +937,21 @@ struct PropertyCompiler::Automaton {
     size_t from = 0;
     size_t to = 0;
     std::vector<Ask> asks;
+    // Whether a step of the trace takes the edge, and whether the letter that
+    // satisfies every Boolean does (IEEE 1800-2017, Annex F). Both do, but at
+    // `first_match`: on that letter a match ends in the first step that can
+    // end one, so the letter has an edge of its own there.
+    bool real = true;
+    bool top = true;
+  };
+  // Whether a match that ends in a goal can still be completed from a state.
+  // live: on the letter that satisfies every Boolean in every step from here
+  // on, which is how a weak sequence, and the left side of an implication
+  // under `reject_on`, read what is still to come (IEEE 1800-2017, Annex F).
+  // useful: the same after some steps of the trace first.
+  struct Completion {
+    std::vector<bool> live;
+    std::vector<bool> useful;
   };
   std::vector<Step> steps;
   // By state: the steps that leave it and those that enter it, and the
@@ -927,7 +962,8 @@ struct PropertyCompiler::Automaton {
   std::vector<std::vector<size_t>> skipsInto;
 
   [[noreturn]] static void tooLong() {
-    throw Unsupported{kOpenConsequent + std::string("is supported up to ") +
+    throw Unsupported{"a sequence whose matches have no upper bound on their "
+                      "length is supported up to " +
                       std::to_string(kMaxPlaces) + " states and " +
                       std::to_string(4 * kMaxPlaces) +
                       " edges of the automaton that reads it"};
@@ -945,13 +981,14 @@ struct PropertyCompiler::Automaton {
     skipsFrom[from].push_back(to);
     skipsInto[to].push_back(from);
   }
-  size_t step(size_t from, size_t to, std::vector<Ask> asks) {
+  size_t step(size_t from, size_t to, std::vector<Ask> asks, bool real = true,
+              bool top = true) {
     if (steps.size() == 4 * kMaxPlaces) {
       tooLong();
     }
     stepsFrom[from].push_back(steps.size());
     stepsInto[to].push_back(steps.size());
-    steps.push_back({from, to, std::move(asks)});
+    steps.push_back({from, to, std::move(asks), real, top});
     return to;
   }
   // The states, with every state that they reach without a step, or with
@@ -970,6 +1007,41 @@ struct PropertyCompiler::Automaton {
     }
     return {seen.begin(), seen.end()};
   }
+  // By state: whether a path of edges, whatever they ask, leads from it to a
+  // state that `result` marks: edges that a step of the trace takes, or with
+  // `onTop` edges that the letter which satisfies every Boolean takes.
+  std::vector<bool> reaching(std::vector<bool> result, bool onTop) const {
+    std::vector<size_t> pending;
+    for (size_t state = 0; state < result.size(); ++state) {
+      if (result[state]) {
+        pending.push_back(state);
+      }
+    }
+    while (!pending.empty()) {
+      const size_t state = pending.back();
+      pending.pop_back();
+      std::vector<size_t> before = skipsInto[state];
+      for (const size_t index : stepsInto[state]) {
+        if (onTop ? steps[index].top : steps[index].real) {
+          before.push_back(steps[index].from);
+        }
+      }
+      for (const size_t other : before) {
+        if (!result[other]) {
+          result[other] = true;
+          pending.push_back(other);
+        }
+      }
+    }
+    return result;
+  }
+  Completion completing(size_t goal) const {
+    std::vector<bool> marks(stepsFrom.size(), false);
+    marks[goal] = true;
+    std::vector<bool> live = reaching(std::move(marks), true);
+    std::vector<bool> useful = reaching(live, false);
+    return {std::move(live), std::move(useful)};
+  }
 };
 
 // Adds the matches of the sequence to the automaton, from the state `from`
@@ -982,7 +1054,7 @@ size_t PropertyCompiler::follow(Automaton& automaton,
                                 const PropertyTerm& sequence,
                                 size_t from,
                                 const std::vector<const PropertyTerm*>& held,
-                                size_t first) const {
+                                size_t first) {
   // One step from `at`, to a new state: with the value of `asked`, or with
   // the other one when `negated`, or any step when nothing is asked.
   const auto step = [&](size_t at, const PropertyTerm* asked, bool negated) {
@@ -1071,13 +1143,18 @@ size_t PropertyCompiler::follow(Automaton& automaton,
                 both.asks.insert(both.asks.end(),
                                  automaton.steps[after].asks.begin(),
                                  automaton.steps[after].asks.end());
-                joined.push_back(std::move(both));
+                both.real = both.real && automaton.steps[after].real;
+                both.top = both.top && automaton.steps[after].top;
+                if (both.real || both.top) {
+                  joined.push_back(std::move(both));
+                }
               }
             }
           }
         }
         for (auto& both : joined) {
-          automaton.step(both.from, both.to, std::move(both.asks));
+          automaton.step(both.from, both.to, std::move(both.asks), both.real,
+                         both.top);
         }
       }
       end = ended;
@@ -1128,6 +1205,13 @@ size_t PropertyCompiler::follow(Automaton& automaton,
     inner.push_back(&items[1]);
     return follow(automaton, items[2], from, inner);
   }
+  if ((op == "intersect" || op == "and" || op == "within") &&
+      items.size() == 3) {
+    return followBoth(automaton, sequence, from, held);
+  }
+  if (op == "first_match" && items.size() == 2) {
+    return followFirst(automaton, items[1], from, held);
+  }
   if (isSequence(sequence)) {
     throw Unsupported{"`" + op + "` in " + kOpenConsequent + "is not supported"};
   }
@@ -1135,54 +1219,381 @@ size_t PropertyCompiler::follow(Automaton& automaton,
                     "` is not supported in a consequent yet"};
 }
 
+// `intersect`, `and` and `within`: two sequences that read the same steps.
+// Each one gets an automaton of its own, and a state of their product is a
+// pair of states, one of each: a step of the product is a step of both, with
+// what both ask (the product construction of Rabin and Scott, 1959, which
+// Boule and Zilic, ASP-DAC 2007, use for `intersect`). The pair ends a match
+// when both sides end one in the same step. For `and` a side that has ended
+// takes any steps until the other one ends, `(s1 ##1 1[*0:$]) intersect s2`
+// or the same with the sides exchanged; for `within` the first sequence takes
+// any steps in front of it and after it, `(1[*0:$] ##1 s1 ##1 1[*0:$])
+// intersect s2` (IEEE 1800-2017, 16.9.5, 16.9.6 and 16.9.10). The pairs are
+// made as they are reached from the pair of the two starts, and none from
+// which a side cannot end a match.
+size_t PropertyCompiler::followBoth(Automaton& automaton,
+                                    const PropertyTerm& sequence,
+                                    size_t from,
+                                    const std::vector<const PropertyTerm*>& held) {
+  const auto& op = sequence.op();
+  // Any number of steps from `at`, each one any step that the left sides of
+  // the enclosing `throughout` allow. Returns the state where they end.
+  const auto anySteps = [&](Automaton& side, size_t at) {
+    std::vector<Automaton::Ask> asks;
+    for (const auto* condition : held) {
+      asks.emplace_back(condition, false);
+    }
+    const size_t waiting = side.add();
+    side.skip(at, waiting);
+    side.skip(side.step(waiting, side.add(), std::move(asks)), waiting);
+    return waiting;
+  };
+  // ends[i]: where a match of side i ends. done[i]: where side i is once it
+  // has ended, which for `and` is also any step later.
+  Automaton sides[2];
+  size_t ends[2] = {0, 0};
+  size_t done[2] = {0, 0};
+  for (size_t i = 0; i < 2; ++i) {
+    auto& side = sides[i];
+    const size_t in = side.add();
+    const auto& operand = sequence.items[i + 1];
+    ends[i] = op == "within" && i == 0
+                  ? anySteps(side, follow(side, operand, anySteps(side, in), held))
+                  : follow(side, operand, in, held);
+    done[i] = op == "and" ? anySteps(side, ends[i]) : ends[i];
+  }
+  const std::vector<bool> useful[2] = {sides[0].completing(done[0]).useful,
+                                       sides[1].completing(done[1]).useful};
+  const size_t end = automaton.add();
+  std::map<std::pair<size_t, size_t>, size_t> pairs;
+  std::vector<std::pair<size_t, size_t>> pending;
+  const auto place = [&](size_t left, size_t right) {
+    const auto [entry, added] = pairs.try_emplace({left, right}, 0);
+    if (added) {
+      entry->second = automaton.add();
+      pending.emplace_back(left, right);
+    }
+    return entry->second;
+  };
+  automaton.skip(from, place(0, 0));
+  while (!pending.empty()) {
+    const auto [left, right] = pending.back();
+    pending.pop_back();
+    const size_t at = pairs.at({left, right});
+    const std::vector<size_t> reached[2] = {sides[0].closure({left}),
+                                            sides[1].closure({right})};
+    const auto has = [&](size_t i, size_t state) {
+      return std::binary_search(reached[i].begin(), reached[i].end(), state);
+    };
+    // One side ends a match in this step and the other one has by then.
+    if ((has(0, ends[0]) && has(1, done[1])) ||
+        (has(0, done[0]) && has(1, ends[1]))) {
+      automaton.skip(at, end);
+    }
+    for (const size_t leftState : reached[0]) {
+      for (const size_t leftStep : sides[0].stepsFrom[leftState]) {
+        const auto& first = sides[0].steps[leftStep];
+        if (!useful[0][first.to]) {
+          continue;
+        }
+        for (const size_t rightState : reached[1]) {
+          for (const size_t rightStep : sides[1].stepsFrom[rightState]) {
+            const auto& second = sides[1].steps[rightStep];
+            if (!useful[1][second.to]) {
+              continue;
+            }
+            const bool real = first.real && second.real;
+            const bool top = first.top && second.top;
+            if (!real && !top) {
+              continue;
+            }
+            std::vector<Automaton::Ask> asks = first.asks;
+            asks.insert(asks.end(), second.asks.begin(), second.asks.end());
+            automaton.step(at, place(first.to, second.to), std::move(asks), real,
+                           top);
+          }
+        }
+      }
+    }
+  }
+  return end;
+}
+
+const PropertyTerm* PropertyCompiler::leafTerm(size_t index) {
+  const auto [entry, added] = leafTerms_.try_emplace(index);
+  if (added) {
+    entry->second.items = {atom("leaf"), atom(std::to_string(index))};
+  }
+  return &entry->second;
+}
+
+// `first_match`: an entry follows the sets of places that the matches of its
+// operand can be at, the subset construction of Rabin and Scott (1959) as in
+// failUnbounded, and ends in the first step that ends a match, where its
+// other places are dropped (IEEE 1800-2017, 16.9.8). A set is one state of
+// the automaton. It has one step for each value of the leaves that decide
+// where it leads, and one more for the letter that satisfies every Boolean
+// (IEEE 1800-2017, Annex F): on it every step out of the set is taken, so a
+// match ends there when one can, and that letter takes no other step.
+// Entries in different steps are different paths of the automaton.
+size_t PropertyCompiler::followFirst(Automaton& automaton,
+                                     const PropertyTerm& operand,
+                                     size_t from,
+                                     const std::vector<const PropertyTerm*>& held) {
+  Automaton inner;
+  const size_t in = inner.add();
+  const size_t out = follow(inner, operand, in, held);
+  const auto done = inner.completing(out);
+  // The states with what they reach without a step, those that `keep` marks.
+  const auto reach = [&](std::vector<size_t> states,
+                         const std::vector<bool>& keep) {
+    states = inner.closure(std::move(states));
+    states.erase(std::remove_if(states.begin(), states.end(),
+                                [&](size_t state) { return !keep[state]; }),
+                 states.end());
+    return states;
+  };
+  // The leaves a Boolean reads.
+  const auto addLeaves = [&](const auto& self, const PropertyTerm& term,
+                             std::set<size_t>& into) -> void {
+    if (term.op() == "leaf") {
+      leaf(term);
+      into.insert(*parseCount(term.items[1]));
+      return;
+    }
+    for (const auto& item : term.items) {
+      self(self, item, into);
+    }
+  };
+  const size_t end = automaton.add();
+  const std::vector<size_t> start = reach({in}, done.useful);
+  if (std::binary_search(start.begin(), start.end(), out)) {
+    // The empty match comes before every other one.
+    automaton.skip(from, end);
+    return end;
+  }
+  if (start.empty()) {
+    return end;
+  }
+  std::map<std::vector<size_t>, size_t> setState;
+  std::vector<std::vector<size_t>> sets;
+  // The state of a set, or the end for a set that holds the end of a match.
+  const auto place = [&](std::vector<size_t> set) {
+    if (std::binary_search(set.begin(), set.end(), out)) {
+      return end;
+    }
+    const auto [entry, added] = setState.try_emplace(set, 0);
+    if (added) {
+      if (sets.size() == kMaxSets) {
+        throw Unsupported{"`first_match` followed through places is supported "
+                          "up to " +
+                          std::to_string(kMaxSets) + " sets of places"};
+      }
+      entry->second = automaton.add();
+      sets.push_back(std::move(set));
+    }
+    return entry->second;
+  };
+  automaton.skip(from, place(start));
+  for (size_t index = 0; index < sets.size(); ++index) {
+    const std::vector<size_t> set = sets[index];
+    const size_t at = setState.at(set);
+    // The edges out of the set that a step of the trace takes, and those that
+    // the letter which satisfies every Boolean takes.
+    std::vector<size_t> leaving;
+    std::vector<size_t> onTop;
+    std::set<size_t> deciding;
+    for (const size_t state : set) {
+      for (const size_t taken : inner.stepsFrom[state]) {
+        const auto& step = inner.steps[taken];
+        if (step.top && done.live[step.to]) {
+          onTop.push_back(taken);
+        }
+        if (!step.real || !done.useful[step.to]) {
+          continue;
+        }
+        leaving.push_back(taken);
+        for (const auto& ask : step.asks) {
+          addLeaves(addLeaves, *ask.first, deciding);
+        }
+      }
+    }
+    if (deciding.size() > kMaxDeciding) {
+      throw Unsupported{"`first_match` followed through places is supported "
+                        "when at most " +
+                        std::to_string(kMaxDeciding) +
+                        " conditions decide one of its steps"};
+    }
+    // Where the steps `taken` lead, the states that `keep` marks.
+    const auto into = [&](const std::vector<size_t>& taken,
+                          const std::vector<bool>& keep) {
+      std::vector<size_t> next;
+      for (const size_t step : taken) {
+        next.push_back(inner.steps[step].to);
+      }
+      return reach(std::move(next), keep);
+    };
+    // The edge of the letter that satisfies every Boolean: no step of the
+    // trace takes it, and that letter takes no other one.
+    if (const auto next = into(onTop, done.live); !next.empty()) {
+      automaton.step(at, place(next), {}, false, true);
+    }
+    const std::vector<size_t> leafIndex(deciding.begin(), deciding.end());
+    for (size_t letter = 0; letter < (size_t{1} << leafIndex.size()); ++letter) {
+      // The step where the deciding leaves have the values of `letter`.
+      BoolExpr* inStep = constTrue();
+      std::vector<BoolExpr*> values(leaves_.size(), constFalse());
+      std::vector<Automaton::Ask> asks;
+      for (size_t i = 0; i < leafIndex.size(); ++i) {
+        const bool value = (letter >> i) & 1;
+        BoolExpr* signal = leaves_[leafIndex[i]];
+        inStep = andExpr(inStep, value ? signal : notExpr(signal));
+        values[leafIndex[i]] = value ? constTrue() : constFalse();
+        asks.emplace_back(leafTerm(leafIndex[i]), !value);
+      }
+      if (inStep == constFalse()) {
+        continue;
+      }
+      // With constants for leaves, a Boolean folds to its value in the step.
+      std::vector<size_t> taken;
+      leaves_.swap(values);
+      for (const size_t step : leaving) {
+        const auto& stepAsks = inner.steps[step].asks;
+        if (std::all_of(stepAsks.begin(), stepAsks.end(), [&](const auto& ask) {
+              return (boolean(*ask.first) == constTrue()) != ask.second;
+            })) {
+          taken.push_back(step);
+        }
+      }
+      leaves_.swap(values);
+      if (const auto next = into(taken, done.useful); !next.empty()) {
+        automaton.step(at, place(next), std::move(asks), true, false);
+      }
+    }
+  }
+  return end;
+}
+
+// 1 in a step where an attempt of the sequence, begun in a step where `start`
+// was 1, matches, for a sequence that is followed through places. The
+// automaton of the sequence is read as it is (McNaughton and Yamada, 1960;
+// Thompson, 1968): one monitor bit for each state that a step enters, set
+// when some attempt is there and shared by every attempt there. Only whether
+// some match ends counts here, so attempts need not be told apart. Under
+// `reject_on` an attempt is under way when the letter that satisfies every
+// Boolean, in every step from here on, completes a match (IEEE 1800-2017,
+// Annex F): the bits of the other states are not counted there.
+BoolExpr* PropertyCompiler::matchUnbounded(const PropertyTerm& sequence,
+                                           BoolExpr* start) {
+  Automaton automaton;
+  const size_t in = automaton.add();
+  const size_t out = follow(automaton, sequence, in, {});
+  const auto& steps = automaton.steps;
+  const auto done = automaton.completing(out);
+  const size_t count = automaton.stepsFrom.size();
+  // going[i]: a step of the trace leads from state i to one that a match can
+  // be completed from. ahead[i]: the letter that satisfies every Boolean
+  // does, and completes a match from there.
+  std::vector<bool> going(count, false);
+  std::vector<bool> ahead(count, false);
+  for (const auto& step : steps) {
+    going[step.from] = going[step.from] || (step.real && done.useful[step.to]);
+    ahead[step.from] = ahead[step.from] || (step.top && done.live[step.to]);
+  }
+  // at[i]: an attempt is at state i in this step, before the step is read.
+  std::vector<BoolExpr*> at(count, constFalse());
+  for (const size_t place : automaton.closure({in})) {
+    at[place] = orExpr(at[place], start);
+  }
+  // By state that a step enters: whether the step ends a match, and the bit
+  // of the attempts there.
+  std::vector<bool> ends(count, false);
+  std::vector<bool> entered(count, false);
+  std::vector<size_t> vars(count, kNoBound);
+  for (const auto& step : steps) {
+    const size_t target = step.to;
+    if (!step.real || !done.useful[target] || entered[target]) {
+      continue;
+    }
+    entered[target] = true;
+    const std::vector<size_t> reached = automaton.closure({target});
+    bool later = false;
+    bool underWay = false;
+    for (const size_t place : reached) {
+      ends[target] = ends[target] || place == out;
+      later = later || going[place];
+      underWay = underWay || ahead[place];
+    }
+    if (!later && !(rejecting_ && underWay)) {
+      continue;
+    }
+    vars[target] = allocateVar_();
+    if (rejecting_ && !underWay) {
+      notUnderWay_.insert(vars[target]);
+    }
+    BoolExpr* there = state(vars[target]);
+    for (const size_t place : reached) {
+      at[place] = orExpr(at[place], there);
+    }
+  }
+  std::vector<BoolExpr*> next(count, constFalse());
+  BoolExpr* match = constFalse();
+  for (const auto& step : steps) {
+    if (!step.real || !done.useful[step.to] || at[step.from] == constFalse()) {
+      continue;
+    }
+    BoolExpr* taken = at[step.from];
+    for (const auto& [asked, negated] : step.asks) {
+      BoolExpr* value = boolean(*asked);
+      taken = andExpr(taken, negated ? notExpr(value) : value);
+    }
+    next[step.to] = orExpr(next[step.to], taken);
+    if (ends[step.to]) {
+      match = orExpr(match, taken);
+    }
+  }
+  for (size_t target = 0; target < count; ++target) {
+    if (vars[target] != kNoBound) {
+      monitor_.push_back({vars[target], next[target]});
+    }
+  }
+  return match;
+}
+
 // 1 in the first step that leaves no match to an attempt of the sequence,
 // begun in a step where `start` was 1. Null when the sequence has no match at
-// all. For a sequence whose matches have no upper bound on their length;
-// `first` is as for unrollConcat.
+// all. For a sequence that is followed through places; `first` is as for
+// unrollConcat. `matched`, when given, gets the steps where a match settles
+// an attempt.
 //
 // A sequence is a regular expression over the Booleans of its steps, so an
 // automaton reads it, one step of the trace per edge (McNaughton and Yamada,
 // 1960; Thompson, 1968). The subset construction of Rabin and Scott (1959)
 // makes it deterministic: an attempt is then at one place, the set of states
-// that its matches can be in. It fails in the first step that leaves that set
-// empty, and the first step that ends a match settles it: the failure
-// automaton of Boule and Zilic, "Efficient Automata-Based Assertion-Checker
-// Synthesis of SEREs for Hardware Emulation" (ASP-DAC 2007). A state that no
-// match can be completed from is left out, whatever the values to come: a
-// weak sequence is not violated by what has not come yet. Each set is one
+// that its matches can be in, and the first step that ends a match settles
+// it: the failure automaton of Boule and Zilic, "Efficient Automata-Based
+// Assertion-Checker Synthesis of SEREs for Hardware Emulation" (ASP-DAC
+// 2007). A weak sequence is violated in the first step after which the
+// letter that satisfies every Boolean, in every step from there on, completes
+// no match (IEEE 1800-2017, Annex F): the attempt fails in the first step
+// that leaves no such state in its set. A state that no match can be
+// completed from, whatever the values to come, is left out. Each set is one
 // monitor bit, shared by the attempts that are at it, which have the same
 // future. The sets are made as they are reached; none is merged or reduced.
 BoolExpr* PropertyCompiler::failUnbounded(const PropertyTerm& sequence,
                                           size_t first,
-                                          BoolExpr* start) {
+                                          BoolExpr* start,
+                                          BoolExpr** matched) {
   Automaton automaton;
   const size_t in = automaton.add();
   const size_t out = follow(automaton, sequence, in, {}, first);
   const auto& steps = automaton.steps;
-
-  // useful: a match can be completed from the state.
-  std::vector<bool> useful(automaton.stepsFrom.size(), false);
-  std::vector<size_t> pending{out};
-  useful[out] = true;
-  while (!pending.empty()) {
-    const size_t state = pending.back();
-    pending.pop_back();
-    std::vector<size_t> before = automaton.skipsInto[state];
-    for (const size_t index : automaton.stepsInto[state]) {
-      before.push_back(steps[index].from);
-    }
-    for (const size_t other : before) {
-      if (!useful[other]) {
-        useful[other] = true;
-        pending.push_back(other);
-      }
-    }
-  }
+  const auto done = automaton.completing(out);
   // The states with what they reach without a step, the useful ones only.
   const auto reach = [&](std::vector<size_t> states) {
     states = automaton.closure(std::move(states));
     states.erase(std::remove_if(states.begin(), states.end(),
-                                [&](size_t state) { return !useful[state]; }),
+                                [&](size_t state) { return !done.useful[state]; }),
                  states.end());
     return states;
   };
@@ -1214,7 +1625,7 @@ BoolExpr* PropertyCompiler::failUnbounded(const PropertyTerm& sequence,
     std::set<size_t> deciding;
     for (const size_t state : sets[index]) {
       for (const size_t taken : automaton.stepsFrom[state]) {
-        if (!useful[steps[taken].to]) {
+        if (!steps[taken].real || !done.useful[steps[taken].to]) {
           continue;
         }
         leaving.push_back(taken);
@@ -1260,7 +1671,9 @@ BoolExpr* PropertyCompiler::failUnbounded(const PropertyTerm& sequence,
       size_t target = kFailed;
       if (std::binary_search(next.begin(), next.end(), out)) {
         target = kMatched;
-      } else if (!next.empty()) {
+      } else if (std::any_of(next.begin(), next.end(), [&](size_t state) {
+                   return done.live[state];
+                 })) {
         const auto [entry, added] = setIndex.try_emplace(next, sets.size());
         if (added) {
           if (sets.size() == kMaxSets) {
@@ -1297,6 +1710,10 @@ BoolExpr* PropertyCompiler::failUnbounded(const PropertyTerm& sequence,
     if (entered[index]) {
       vars[index] = allocateVar_();
       at[index] = state(vars[index]);
+      if (waiting_ != nullptr) {
+        // An attempt here waits for ticks, as with carryOne.
+        waiting_->push_back(BoolExpr::Var(vars[index]));
+      }
     }
   }
   at[0] = orExpr(start, at[0]);
@@ -1309,6 +1726,8 @@ BoolExpr* PropertyCompiler::failUnbounded(const PropertyTerm& sequence,
         fail = orExpr(fail, taken);
       } else if (target != kMatched) {
         next[target] = orExpr(next[target], taken);
+      } else if (matched != nullptr) {
+        *matched = orExpr(*matched, taken);
       }
     }
   }
@@ -1338,6 +1757,11 @@ BoolExpr* PropertyCompiler::matchSequence(const PropertyTerm& sequence,
       malformed(op);
     }
     return matchSequence(sequence.items[1], start);
+  }
+  // Under `reject_on` an attempt holds a bit while it is under way, and it is
+  // under way only while a match can still come: the places say when.
+  if (rejecting_) {
+    return matchUnbounded(sequence, start);
   }
   if (op == "concat") {
     // ended: the elements so far matched, and this is their last step.
@@ -1500,6 +1924,16 @@ BoolExpr* PropertyCompiler::matchSequence(const PropertyTerm& sequence,
   }
   if (op == "intersect" || op == "within" || op == "first_match" ||
       op == "and") {
+    if (sequence.items.size() != (op == "first_match" ? 2u : 3u)) {
+      malformed(op);
+    }
+    // Through places when the length tables cannot follow it: without an
+    // upper bound on the length of its matches or above the limit of the
+    // tables.
+    const auto longest = longestMatch(sequence);
+    if (!longest || *longest > kMaxUnrolled) {
+      return matchUnbounded(sequence, start);
+    }
     return matchBounded(sequence, start);
   }
   throw Unsupported{"`" + (op.empty() ? std::string("?") : op) +
@@ -1627,8 +2061,16 @@ BoolExpr* PropertyCompiler::failSequence(const PropertyTerm& sequence,
   // `first` on. By the length of the matches, or through an automaton when
   // that length has no upper bound. Null when there is no match at all.
   const auto choices = [&](size_t first, BoolExpr* token) -> BoolExpr* {
-    if (!strong && !rejecting_ && !longestMatch(sequence, first)) {
-      return failUnbounded(sequence, first, token);
+    // A weak sequence goes through places when the length tables cannot
+    // follow it, under `reject_on`, where an attempt under way owns a bit,
+    // and when the letter that satisfies every Boolean ends a `first_match`
+    // inside it early, which only places read as the standard does.
+    if (!strong) {
+      const auto longest = longestMatch(sequence, first);
+      if (!longest || *longest > kMaxUnrolled || rejecting_ ||
+          hasFirstMatchInProduct(sequence)) {
+        return failUnbounded(sequence, first, token);
+      }
     }
     const size_t limit = unrolledLength(
         sequence, first, "a consequent with a choice of matches");
@@ -1680,8 +2122,9 @@ BoolExpr* PropertyCompiler::failSequence(const PropertyTerm& sequence,
       if (strong) {
         obligations_.push_back({carryExact(current, range->low), value});
       } else if (rejecting_) {
-        throw Unsupported{"a delay without an upper bound under `reject_on` is "
-                          "not supported yet"};
+        // Under `reject_on` an attempt that waits owns a bit.
+        BoolExpr* rest = choices(i, current);
+        return rest != nullptr ? orExpr(fail, rest) : start;
       }
       return fail;
     }
@@ -2033,6 +2476,156 @@ BoolExpr* PropertyCompiler::failClocked(const PropertyTerm& sequence,
   return fail;
 }
 
+// The failure of `not` of the operand: a sequence read as a property, or
+// `or` of such.
+BoolExpr* PropertyCompiler::failNot(const PropertyTerm& operand,
+                                    BoolExpr* start) {
+  const auto& op = operand.op();
+  // Whether a strength is written in the term, through `or`.
+  const auto written = [](const auto& self, const PropertyTerm& term) -> bool {
+    if (isOp(term, "or", 3)) {
+      return self(self, term.items[1]) || self(self, term.items[2]);
+    }
+    return term.op() == "strong" || term.op() == "weak";
+  };
+  if (isOp(operand, "or", 3) && isSequence(operand) &&
+      written(written, operand)) {
+    // `not (p1 or p2)` is `not p1 and not p2`: each one fails on its own.
+    // Two sequences without a strength written are one sequence.
+    return orExpr(failNot(operand.items[1], start),
+                  failNot(operand.items[2], start));
+  }
+  if (isBoolean(operand)) {
+    return andExpr(here(start), boolean(operand));
+  }
+  // `not strong(s)`: no match of s ends. A strong sequence also fails when
+  // the ticks stop while it waits, and its negation then holds, so nothing
+  // more is asked.
+  if (op == "strong" && isSequence(operand)) {
+    return matchSequence(operand.items[1], start);
+  }
+  if (!isSequence(operand)) {
+    throw Unsupported{"negation of a property that is not a sequence is not "
+                      "supported"};
+  }
+  // `not s`, where a bare s is weak as in an assertion, and `not weak(s)`:
+  // s never matches.
+  const PropertyTerm& sequence = op == "weak" ? operand.items[1] : operand;
+  if (hasOpenCount(sequence)) {
+    throw Unsupported{"`not` of a goto or nonconsecutive repetition without "
+                      "an upper bound is not supported yet"};
+  }
+  const bool bounded = longestMatch(sequence).has_value();
+  if (!bounded) {
+    // A match can then stay possible for ever: the weak sequence holds and
+    // its negation fails. Bare open delays and repetitions are checked
+    // through their matches only, as documented; the forms below are not.
+    if (op == "weak") {
+      throw Unsupported{"`not weak(s)` of a sequence whose matches have no "
+                        "upper bound on their length is not supported yet"};
+    }
+    const auto open = [&](const auto& self, const PropertyTerm& term) -> bool {
+      const auto& part = term.op();
+      if ((part == "intersect" || part == "and" || part == "within" ||
+           part == "first_match") &&
+          !longestMatch(term)) {
+        return true;
+      }
+      return std::any_of(term.items.begin(), term.items.end(),
+                         [&](const PropertyTerm& item) {
+                           return !item.isAtom && self(self, item);
+                         });
+    };
+    if (open(open, sequence)) {
+      throw Unsupported{"`not` of `intersect`, `and`, `within` or "
+                        "`first_match` whose matches have no upper bound on "
+                        "their length is supported as `not strong(...)`"};
+    }
+  }
+  // A sequence that is under way when its clock stops holds weakly, and its
+  // negation fails: while the bits of its weak monitor carry an attempt
+  // without a match, a tick must come.
+  const bool stops = bounded && mayStop() && waiting_ == nullptr;
+  std::vector<BoolExpr*> carried;
+  if (hasFirstMatchInProduct(sequence)) {
+    if (containsClock(sequence)) {
+      throw Unsupported{"`not` of a sequence with `first_match` inside "
+                        "`intersect` or `within` and a part on another clock "
+                        "is not supported yet"};
+    }
+    // A match can then come after the attempt could no longer be completed
+    // on the letter that satisfies every Boolean, which ends the weak
+    // sequence (IEEE 1800-2017, Annex F): only a match of its weak monitor
+    // is a failure.
+    auto* outer = stops ? beginWait(carried) : waiting_;
+    BoolExpr* matched = constFalse();
+    failUnbounded(sequence, 1, here(start), &matched);
+    if (stops) {
+      endWait(carried, outer);
+    }
+    return matched;
+  }
+  if (stops) {
+    auto* outer = beginWait(carried);
+    failSequence(sequence, start, false);
+    endWait(carried, outer);
+  }
+  return matchSequence(sequence, start);
+}
+
+// Whether a match of the sequence with a step comes on the letter that
+// satisfies every Boolean, in every step from its start on. A sequence that
+// its automaton cannot read is taken to match.
+bool PropertyCompiler::matchesOnTop(const PropertyTerm& sequence) {
+  if (containsClock(sequence)) {
+    return true;
+  }
+  try {
+    Automaton automaton;
+    const size_t in = automaton.add();
+    const size_t out = follow(automaton, sequence, in, {});
+    const auto done = automaton.completing(out);
+    for (const size_t place : automaton.closure({in})) {
+      for (const size_t index : automaton.stepsFrom[place]) {
+        const auto& step = automaton.steps[index];
+        if (step.top && done.live[step.to]) {
+          return true;
+        }
+      }
+    }
+    return false;
+  } catch (const Unsupported&) {
+    return true;
+  }
+}
+
+// Whether an attempt of the property fails when a `reject_on` condition holds
+// in its first step. It is then read on the letter that satisfies no Boolean
+// from that step on, and the left side of an implication, and the sequence
+// of a negation, on the letter that satisfies every Boolean (IEEE 1800-2017,
+// Annex F). Forms not read here are taken to fail.
+bool PropertyCompiler::failsOnBottom(const PropertyTerm& property) {
+  const auto& op = property.op();
+  const auto& items = property.items;
+  if ((op == "implies" || op == "implies_next") && items.size() == 3) {
+    // After an empty match of the left side of `|=>` the right side begins
+    // in the same step.
+    const bool matches = matchesOnTop(items[1]) ||
+                         (op == "implies_next" && admitsEmpty(items[1]));
+    return matches && failsOnBottom(items[2]);
+  }
+  if (op == "not" && items.size() == 2 && isSequence(items[1])) {
+    const auto& operand = items[1];
+    const bool written = (operand.op() == "strong" || operand.op() == "weak") &&
+                         operand.items.size() == 2;
+    return matchesOnTop(written ? operand.items[1] : operand);
+  }
+  if (op == "and" && items.size() == 3) {
+    return failsOnBottom(items[1]) || failsOnBottom(items[2]);
+  }
+  return true;
+}
+
 // 1 in a step where an attempt of `property`, begun in a step where `start`
 // was 1, is found violated.
 BoolExpr* PropertyCompiler::failProperty(const PropertyTerm& property,
@@ -2102,27 +2695,7 @@ BoolExpr* PropertyCompiler::failProperty(const PropertyTerm& property,
   }
   if (op == "not") {
     requireOperands(1);
-    // `not` of a sequence: the sequence must never match.
-    const auto& operandOp = property.items[1].op();
-    if (operandOp != "weak" && operandOp != "strong" &&
-        isSequence(property.items[1])) {
-      if (hasOpenCount(property.items[1])) {
-        throw Unsupported{"`not` of a goto or nonconsecutive repetition without "
-                          "an upper bound is not supported yet"};
-      }
-      if (mayStop() && waiting_ == nullptr) {
-        // A sequence that is under way when its clock stops holds weakly,
-        // and its negation fails: while the bits of its weak monitor carry
-        // an attempt without a match, a tick must come.
-        std::vector<BoolExpr*> carried;
-        auto* outer = beginWait(carried);
-        failSequence(property.items[1], start, false);
-        endWait(carried, outer);
-      }
-      return matchSequence(property.items[1], start);
-    }
-    throw Unsupported{"negation of a property that is not a sequence is not "
-                      "supported"};
+    return failNot(property.items[1], start);
   }
   if (op == "if") {
     if (property.items.size() != 3 && property.items.size() != 4) {
@@ -2237,9 +2810,54 @@ BoolExpr* PropertyCompiler::failProperty(const PropertyTerm& property,
             andExpr(start, notExpr(boolean(property.items[side]))));
       }
     }
-    // `or` of two sequences is a sequence: a match of either one.
+    // `or` of sequences of one strength is that strength of a sequence, a
+    // match of any one: strong(s1) or strong(s2) holds when one of them
+    // matches, and weak(s1) or weak(s2) when one of them can always still be
+    // completed, since a side that cannot be completed stays so. A sequence
+    // written bare is weak in an assertion (IEEE 1800-2017, 16.12.2), and a
+    // Boolean waits for nothing: it has either strength.
     if (isSequence(property.items[1]) && isSequence(property.items[2])) {
-      return failSequence(property, start);
+      std::vector<const PropertyTerm*> strongParts;
+      bool weakPart = false;
+      bool writtenWeak = false;
+      const auto sort = [&](const auto& self, const PropertyTerm& term) -> void {
+        if (isOp(term, "or", 3)) {
+          self(self, term.items[1]);
+          self(self, term.items[2]);
+        } else if (term.op() == "strong") {
+          strongParts.push_back(&term);
+        } else if (!isBoolean(term)) {
+          weakPart = true;
+          writtenWeak = writtenWeak || term.op() == "weak";
+        }
+      };
+      sort(sort, property);
+      // With such a `first_match` a side that cannot be completed can be
+      // again later, and a weak sequence can fail where its strong form holds.
+      const bool firstMatch = hasFirstMatchInProduct(property);
+      if (strongParts.empty() && !(writtenWeak && firstMatch)) {
+        return failSequence(property, start);
+      }
+      if (!weakPart) {
+        return failSequence(property, start, true);
+      }
+      if (firstMatch) {
+        throw Unsupported{"`or` of sequences written `weak(...)` or `strong(...)` "
+                          "with `first_match` inside `intersect` or `within` is "
+                          "supported when all are strong"};
+      }
+      // Strength makes a difference only for a match that may wait for ever,
+      // or for ticks that may stop.
+      if (!mayStop() &&
+          std::all_of(strongParts.begin(), strongParts.end(),
+                      [&](const PropertyTerm* part) {
+                        return longestMatch(*part).has_value();
+                      })) {
+        return failSequence(property, start);
+      }
+      throw Unsupported{"`or` of a strong and a weak sequence is supported when "
+                        "the matches of the strong one have an upper bound on "
+                        "their length, on a clock that does not stop"};
     }
     throw Unsupported{"a disjunction of properties is supported with a Boolean "
                       "operand only"};
@@ -2387,9 +3005,13 @@ BoolExpr* PropertyCompiler::failProperty(const PropertyTerm& property,
     }
     // A rejected attempt fails when it is under way: begun in this step, or
     // with a monitor bit still set.
-    BoolExpr* underWay = start;
+    BoolExpr* underWay =
+        failsOnBottom(property.items[2]) ? start : constFalse();
     BoolExpr* held = constFalse();
     for (size_t i = firstBit; i < monitor_.size(); ++i) {
+      if (notUnderWay_.count(monitor_[i].var) != 0) {
+        continue;
+      }
       underWay = orExpr(underWay, BoolExpr::Var(monitor_[i].var));
       held = orExpr(held, BoolExpr::Var(monitor_[i].var));
     }
@@ -2418,6 +3040,7 @@ const PropertyTerm& PropertyCompiler::begin(const PropertyTerm& property) {
   history_.clear();
   obligations_.clear();
   rejecting_ = false;
+  notUnderWay_.clear();
   aborts_.clear();
   betweenTicks_ = constFalse();
   notAborted_ = constTrue();

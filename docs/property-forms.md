@@ -336,10 +336,10 @@ A sequence is used in two ways, and each has its monitor:
 | A count of zero: `s[*0]`, `s[*0:N]`, `s[*0:$]` | The repetition also has the *empty match*, which takes no step. What that means next to other elements is said [below](#the-empty-match). | No logic of its own. The element after the repetition is started a second time, as if the repetition were not there. |
 | `b throughout s` | `s` matches, and `b` is 1 in every step of that match. | The detector of `s`, with no register added. Its `start` and every read of its registers go through an AND with `b`: an attempt is dropped in the first step where `b` is 0. |
 | `s1 or s2` | `s1` matches or `s2` matches. | Both detectors, with the same `start`. The match is the OR of the two. |
-| `s1 intersect s2` | `s1` and `s2` both match from the `start` step, and both end in the same step. | By the length of the match, as described [below](#matches-by-length). |
-| `s1 and s2` | `s1` and `s2` both match from the `start` step. The match ends where the later of the two ends. | By length. |
-| `s1 within s2` | `s2` matches from the `start` step, and `s1` matches inside it: it begins no earlier than `s2` and ends no later. | By length. |
-| `first_match(s)` | `s` matches, and no match of `s` from the same `start` step ends earlier. | By length. |
+| `s1 intersect s2` | `s1` and `s2` both match from the `start` step, and both end in the same step. | By the length of the match, as described [below](#matches-by-length). Without an upper bound on that length, by [places](#matches-without-an-upper-bound). |
+| `s1 and s2` | `s1` and `s2` both match from the `start` step. The match ends where the later of the two ends. | By length, or by places. |
+| `s1 within s2` | `s2` matches from the `start` step, and `s1` matches inside it: it begins no earlier than `s2` and ends no later. | By length, or by places. |
+| `first_match(s)` | `s` matches, and no match of `s` from the same `start` step ends earlier. | By length, or by places. |
 
 The examples put the sequence on the left of an implication: the form of
 class 2 or 3, with the match of the sequence in the place of the Boolean.
@@ -417,9 +417,11 @@ side of `|->` that has no other match than the empty one.
 For `intersect`, `and`, `within` and `first_match`, the step where a match
 ends is not enough. Two matches that end in the same step may have begun in
 different steps, and `first_match` must know which matches belong to one
-attempt. These forms are followed by the *length* of a match. So is a sequence
-with a choice of matches on the right of an implication, when its matches have
-an upper bound on their length ([below](#a-sequence-as-a-property)).
+attempt. These forms are followed by the *length* of a match when their
+matches are at most 128 steps long. So is a sequence with a choice of matches
+on the right of an implication ([below](#a-sequence-as-a-property)). Longer
+ones, and all of them under `reject_on`, are followed through places
+([below](#matches-without-an-upper-bound)).
 
 For a sequence whose matches are at most `L` steps long, the monitor builds a
 *length table*. For each length `n` that a match can have, the table has `n`
@@ -452,12 +454,13 @@ As a detector, the table is read with one chain of registers that carries
 A table has `n` signals for each length `n`, so it grows with the square of
 `L`, and an operator inside another multiplies the registers that carry the
 signals from step to step: `(a ##[1:100] b) and (c ##[1:100] d)` takes about
-10,000 of them. These forms therefore need an upper bound on the length of
-their matches, of 128 steps at most, and one property may use 16384 such
-registers ([Limits](#limits)). `intersect` needs the bound on one side only,
-since a match of both sides is no longer than a match of either. `and` needs
-it on both sides, `within` on `s2`, and `first_match` on its operand. Without
-it the property is `unsupported`.
+10,000 of them. These forms are therefore followed by length when their
+matches have an upper bound on their length, of 128 steps at most, and one
+property may use 16384 such registers ([Limits](#limits)). `intersect` has
+the bound when one side has it, since a match of both sides is no longer than
+a match of either. `and` has it when both sides have it, `within` when `s2`
+has it, and `first_match` when its operand has it. Without a bound, the form
+is followed through its places ([below](#matches-without-an-upper-bound)).
 
 | Assertion | Result | Registers |
 | --- | --- | --- |
@@ -530,8 +533,12 @@ more. A sequence that has no match in any trace, as
 ### Matches without an upper bound
 
 An open repetition, a goto repetition or an open delay in front of another
-element gives matches of any length, and no length table holds them. On the
-right of an implication, such a sequence is followed through its *places*.
+element gives matches of any length, and no length table holds them. Such a
+sequence is followed through its *places*: on the right of an implication,
+and on the left for `intersect`, `and`, `within` and `first_match`. The other
+forms keep their detectors on the left. These four forms and a choice of
+matches on the right are followed the same way when their matches can be
+longer than 128 steps, and so is every sequence under `reject_on`.
 
 The sequence is laid out as a graph. A place is a point between two steps of a
 match: it stands for what the steps so far have matched and for what may come
@@ -547,6 +554,10 @@ some Booleans in that step.
 | `b[=N]` | The edges of `b[->N]`, then a loop that asks that `b` is 0. |
 | `s1 or s2` | The edges of both, side by side. |
 | `b throughout s` | The edges of `s`. Each one also asks that `b` is 1. |
+| `s1 intersect s2` | A place is a pair of places, one of `s1` and one of `s2`. An edge reads one step on both sides and asks what both of their edges ask. The pair is at the end when both sides are (M. Rabin and D. Scott, 1959). |
+| `s1 and s2` | As `intersect`, where a side that has reached its end goes on with edges that ask nothing, until the other side reaches its end too. |
+| `s1 within s2` | As `intersect` of `s2` with `s1`, where `s1` has edges that ask nothing in front of it and behind it. |
+| `first_match(s)` | A place is a set of places of `s`, as below. A set has one edge for each combination of the values that its edges ask for, and one edge that asks all of it at once. The first set that holds the end of `s` is the end: the other places of `s` in it are dropped. |
 
 After some steps an attempt can be at several places at once, one for each way
 to read the steps so far. The monitor follows the *set* of these places. Before
@@ -585,6 +596,24 @@ steps, and cycle 4 is a fourth one. After three run steps, the eighth row can
 go on with an idle step or with three more run steps: cycle 4 is a run step
 and cycle 5 is not.
 
+The operators of two sequences and `first_match` take their places from the
+sequences inside them:
+
+| Assertion | Result | Registers |
+| --- | --- | --- |
+| `launch \|=> ((t == 3'd4)[->1] intersect run[*1:$]) ##1 !run` | proved | 5 |
+| `launch \|=> ((t == 3'd3)[->1] intersect run[*1:$]) ##1 !run` | failed at cycle 4 | 5 |
+| `launch \|=> (t == 3'd2) within (run[*1:$] ##1 !run)` | proved | 7 |
+| `launch \|=> (t == 3'd5) within (run[*1:$] ##1 !run)` | failed at cycle 5 | 7 |
+| `launch \|-> first_match(##[1:$] !run) ##0 $past(t) == 3'd4` | proved | 2 |
+| `launch \|-> first_match(##[1:$] !run) ##1 run` | failed at cycle 6 | 3 |
+
+In the second row the goto ends in cycle 3, and the step after it is the
+fourth run step. In the fourth row the run ends in cycle 4 without a step
+where `t` is 5. `first_match(##[1:$] !run)` ends in the first idle step after
+the launch, cycle 5, and drops the later idle steps: the last row asks a new
+run in cycle 6.
+
 A wait without an upper bound is never a failure by itself. The last row is
 proved although no run of the timer has such a match: after 3, `t` is 4. But
 after every step a later step where `t` is 3 is still possible as far as the
@@ -593,9 +622,35 @@ Only what the sequence rules out is a failure, as in the fourth row.
 
 Such a sequence is taken in its weak form. It is `unsupported` in
 `strong(...)`, unless its only open part is a final window `##[M:$] b`
-([class 5](#class-5-strong-forms)). It is `unsupported` under `reject_on`, and
-when it holds `intersect`, `and`, `within` or `first_match`, which are
-followed by length. Its sizes are limited ([Limits](#limits)).
+([class 5](#class-5-strong-forms)). Its sizes are limited ([Limits](#limits)).
+
+The weak form is read as the standard reads it: an attempt fails in the first
+step after which no match is left, even if every later step made every
+Boolean 1. Each edge says whether such a step can take it. With `first_match`
+inside `intersect` or `within`, this reading can fail an attempt that a later
+step would still match, as on such steps `first_match` ends at its first
+possible end. Such a sequence on the right is always followed through places.
+For example, `a |-> first_match(##[1:6] c) intersect ##3 1'b1` fails in every
+step where `a` is 1: on such steps `first_match` ends one step after `a`, too
+early for `##3`. Its strong form fails only when no match comes.
+
+On the left of an implication, in a cover and in `not strong(s)`, only
+whether some match ends counts, as for the detectors of this class. There the
+places of `intersect`, `and`, `within` and `first_match` are followed one by
+one, with no sets: one register for each place
+that an edge leads to, shared by the attempts at that place. A register is
+kept only for a place from which a later step can still end a match. The
+step that reaches the end is a match.
+
+| Assertion | Result | Registers |
+| --- | --- | --- |
+| `(launch ##[1:$] run) and (launch ##1 run) \|-> run` | proved | 3 |
+| `(launch ##[1:$] run) intersect (1'b1[*3:$]) \|-> t == 3'd2` | failed at cycle 3 | 4 |
+| `first_match(launch ##[1:$] !run) \|-> $past(t) == 3'd4` | proved | 2 |
+| `first_match(launch ##[1:$] run) \|=> t == 3'd2` | proved | 3 |
+
+The second row matches in every run step from the second step after the
+launch on: in cycle 2, where `t` is 2, and in cycle 3, where it is 3.
 
 ### Forms that take a sequence
 
@@ -603,6 +658,9 @@ followed by length. Its sizes are limited ([Limits](#limits)).
 | --- | --- | --- |
 | `s \|-> p`, `s \|=> p` | For every match of `s` that begins in the `start` step, `p` holds from the last step of that match with `\|->`, and from the step after it with `\|=>`. `s \|=> p` is the same as `s ##1 1'b1 \|-> p`. | The forms of classes 2 and 3, unchanged: the match of the detector of `s` is the `start` of `p`. |
 | `not s` | `s` does not hold as a property from the `start` step. For a sequence that cannot wait without a bound, that is: no match of `s` begins in the `start` step. | The match detector of `s`. A match is the failure. |
+| `not strong(s)` | No match of `s` begins in the `start` step, however long it waits. | The match detector of `s`. A match is the failure. |
+| `not weak(s)` | Same as `not s`. | The same. |
+| `not (p1 or p2)`, for sequences `p1` and `p2` with a strength written | Same as `not p1 and not p2`. | The monitors of both. Either one fails it. |
 | `eventually [M:N] b` | Same as the sequence `##[M:N] b` as a property: `b` is 1 in one of the steps `M` to `N` after the `start` step. | The monitor of that window. It fails at the deadline, when `b` was 0 in every step of the window. |
 | `eventually [M:N] s`, for a sequence `s` whose matches all have one length | A match of `s` begins in one of the steps `M` to `N` after the `start` step. | One chain of registers follows the matches of `s` that are under way, whichever step they began in. A second chain follows the attempt for as long as a match begun in its range is possible. It fails in the first step, from the end of the range on, where none is left. |
 | `s.triggered`, for a named sequence `s` | A Boolean: 1 in a step where a match of `s` ends, whichever step it began in. | The match detector of `s`, started in every step. A clocking event written in `s` must be the one of the property. |
@@ -613,13 +671,21 @@ repetition, or an open repetition `[*M:$]` before another element. A match
 can then stay possible for ever and never come. By the standard, `s` holds as
 a weak property in that case and `not s` fails. The tool does not report that
 failure: for such a sequence it reports `not s` as failed only when a match
-comes.
+comes. `not strong(s)` is that form: it fails only when a match comes. For
+`intersect`, `and`, `within` and `first_match` without an upper bound, plain
+`not` is `unsupported`: write `not strong(...)`. `not weak(s)` is
+`unsupported` for a sequence without an upper bound, and so is `not s` with
+`first_match` inside `intersect` or `within` and a part on another clock.
+With `first_match` inside `intersect` or `within`, a match that comes after
+the weak form has failed is not a failure of `not s`.
 
 | Assertion | Result | Registers |
 | --- | --- | --- |
 | `not (launch ##5 run)` | proved | 5 |
 | `not (launch ##2 run)` | failed at cycle 2 | 2 |
 | `not ((launch ##[1:$] !run) intersect (1'b1[*5]))` | proved | 8 |
+| `not strong(launch ##[1:$] (t == 3'd5))` | proved | 2 |
+| `not strong(launch ##[1:$] (t == 3'd4))` | failed at cycle 4 | 2 |
 | `launch \|-> eventually [1:5] !run` | proved | 5 |
 | `launch \|-> eventually [1:3] (run ##1 !run)` | failed at cycle 4 | 5 |
 | `whole.triggered \|-> t == 3'd4` | proved | 0 |
@@ -660,6 +726,7 @@ on a sequence and on `always`.
 | `s_always [M:N] p` | Same as `always [M:N] p`. The strong form adds that every step of the range exists. | The registers of `always [M:N]`. |
 | `s_eventually [M:N] b`, `s_eventually [M:N] s` | Same as `eventually [M:N]` on `b` or on `s`. The two forms differ only on a trace that ends inside the range. | The monitor of `eventually [M:N]`. |
 | `weak(s)`, `strong(s)` | `weak(s)` is `s` as a property. `strong(s)` adds that the match comes. That is the same as `s`, unless `s` ends in an open window `##[M:$] b`: then `b` must come. | The monitor of `s` as a property. For the open window, an obligation: its trigger is the attempt, delayed to the first step of the window, and its target is `b`. |
+| `strong(s1) or strong(s2)`, `weak(s1) or weak(s2)` | Same as `strong(s1 or s2)` and `weak(s1 or s2)`, also through more than one `or`. A Boolean side has either strength. A strong side with a weak one is supported where strength makes no difference: the strong side has an upper bound on the length of its matches, and the ticks of the clock cannot stop. With `first_match` inside `intersect` or `within`, all sides with a strength written must be strong. | The monitor of `s1 or s2`, in that strength. |
 | `b1 s_until b2` | Same as `(b1 until b2) and s_eventually b2`. | The monitor of `until` checks `b1`. The obligation adds that `b2` comes: its trigger is `start` and its target is `b2`. |
 | `b1 s_until_with b2` | Same as `(b1 until_with b2) and s_eventually b2`. | The monitor of `until_with`, and the same obligation. |
 | `p s_until b`, `p s_until_with b`, where `p` is not a Boolean | The weak form of class 3, and `b` comes. | The monitor of the weak form, and the same obligation. |
@@ -764,7 +831,8 @@ their target, which must come at a tick. The other strong forms, and `not` of
 a sequence, which fails when a match stays possible for ever, get an
 obligation of class 2: while one of their registers carries an attempt that
 waits, a tick must come. A trace where the ticks stop then fails them with a
-loop. `s_eventually always b` also fails when the ticks stop and `b` was 0 at
+loop. `not strong(s)` asks nothing more: where the ticks stop, no match
+comes. `s_eventually always b` also fails when the ticks stop and `b` was 0 at
 the last one. `accept_on` and `reject_on` see their condition also between two
 ticks; `sync_accept_on` and `sync_reject_on` at the ticks only. A past value
 cannot be read in the `iff` condition itself, nor in a `disable iff` condition
@@ -841,7 +909,7 @@ phase, which the model of several clocks does not give yet.
 | Form | Meaning | Monitor |
 | --- | --- | --- |
 | `accept_on (c) p`, `sync_accept_on (c) p` | `p` holds, or `c` is 1 in a step where `p` is not decided yet. The attempt is then a success, also when that is the step where it would fail. | The monitor of `p`, with no register added. Its `start`, every read of its registers and its output go through an AND with `!c`: a step where `c` is 1 drops the attempts under way and fails nothing. Each obligation of `p` is also met by a step where `c` is 1. |
-| `reject_on (c) p`, `sync_reject_on (c) p` | `p` holds, and `c` is 0 in every step where `p` is not decided yet. A `c` there is a failure, also in the step where the attempt begins and in the step where it would succeed. | The same AND. It also fails in a step where `c` is 1 and an attempt is under way: `start` is 1, or one of the registers of `p` is 1. |
+| `reject_on (c) p`, `sync_reject_on (c) p` | `p` holds, and `c` is 0 in every step where `p` is not decided yet. A `c` there is a failure, also in the step where the attempt begins and in the step where it would succeed. By the standard, an attempt that begins in a step with `c` still holds when the left side of its implication, or the sequence of its `not`, has no match even if every later step made every Boolean 1. | The same AND. It also fails in a step where `c` is 1 and an attempt is under way: `start` is 1, unless such a match is ruled out, or one of the registers of `p` is 1. A register of a sequence under `reject_on` counts only while a match can still come on steps that make every Boolean 1. |
 
 | Assertion | Result | Registers |
 | --- | --- | --- |
@@ -861,11 +929,11 @@ of its run.
 The `sync_` forms see `c` at the ticks of the clock only. They differ from the
 other two under a clock with `iff`, where only they are supported. When one
 abort operator is inside another and both conditions are 1 in one step, the
-outer one decides. Under `reject_on`, four forms of `p` are `unsupported`: a
-liveness part, a sequence that ends in an open window `##[M:$] b`,
-`eventually` on a sequence, and a sequence that is followed by length. What is
-under way is read from the registers of `p`, and these forms keep none for it,
-or keep some that say something else.
+outer one decides. Under `reject_on`, two forms of `p` are `unsupported`: a
+liveness part and `eventually` on a sequence. What is under way is read from
+the registers of `p`, and these forms keep none for it, or keep some that say
+something else. Every sequence under `reject_on` is followed through places
+([class 4](#matches-without-an-upper-bound)).
 
 ### Named properties and sequences
 
@@ -1056,8 +1124,8 @@ for one operator: `a |-> ##4096 b ##4096 c` is accepted.
 | A window `##[M:N]` on the left of an implication, a range `[M:N]` of `always` or `s_always` | `M` is at most 4096, and so is `N - M`. |
 | A window `##[M:N]` on the right of an implication, a range `[M:N]` of `eventually` or `s_eventually` | `N` is at most 4096. On a sequence, so is `N` plus the length of the sequence. |
 | An open window or range, `[M:$]` | `M` is at most 4096. For `s_eventually [M:$]` on a sequence, so is `M` plus the length of the sequence. |
-| A match of a sequence that is followed by length: `intersect`, `and`, `within`, `first_match`, and a choice of matches on the right of an implication when its matches have an upper bound on their length | 128 steps from the first step of a match to its last, both counted: `first_match(a ##[1:127] b)` is accepted. On the right of an implication, the steps in front of the first choice are not counted. The registers that carry the signals of these matches from step to step: 16384 for one property. |
-| A sequence on the right of an implication whose matches have no upper bound on their length | 4096 places and 16384 edges. 10 Booleans in the edges that leave one set of places. 1024 sets of places, each with one register. |
+| A match of a sequence that is followed by length: `intersect`, `and`, `within`, `first_match`, and a choice of matches on the right of an implication, when their matches have an upper bound on their length | 128 steps from the first step of a match to its last, both counted: `first_match(a ##[1:127] b)` is followed by length. On the right of an implication, the steps in front of the first choice are not counted. Longer matches are followed through places. The registers that carry the signals of these matches from step to step: 16384 for one property. |
+| A sequence that is followed through places | 4096 places and 16384 edges. 10 Booleans in the edges that leave one set of places. On the right of an implication, 1024 sets of places, each with one register. In `first_match`, 1024 sets of places. |
 | A value | 4096 bits. The operands of `*`, `**`, `/` and `%`: 64 bits. |
 
 The length of a sequence is the number of steps from its first step to its
