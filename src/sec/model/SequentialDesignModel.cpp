@@ -129,6 +129,9 @@ struct PendingMemoryInstance {
   std::vector<PendingMemoryReadOutput> readOutputs;
   // A DB0 memory reads asynchronously; a memory macro's read output is clocked.
   bool asynchronousRead = false;
+  // A read port with a clock, an enable or a reset, which the model does not
+  // show: such a memory is in no clock domain.
+  bool registeredRead = false;
   // The clock pin the write ports share, when a gate on that clock is modeled:
   // see gateStructuredMemoryWritesByClock.
   std::optional<naja::DNL::DNLID> writeClockTermID;
@@ -1659,7 +1662,8 @@ BoolExpr* buildNextStateExpr(
     const std::unordered_set<size_t>& topClockCarrierVarIDs,
     const std::unordered_map<size_t, ClockEvent>& clockEventByCarrierVarID,
     const std::unordered_map<naja::DNL::DNLID, BoolExpr*>& outputExprByTerm,
-    std::unordered_map<BoolExpr*, BoolExpr*>& clockCarrierStripMemo) {
+    std::unordered_map<BoolExpr*, BoolExpr*>& clockCarrierStripMemo,
+    BoolExpr** holdWithoutEdge = nullptr) {
   const auto& currentReference =
       pending.stateReferences.at(pending.modelStateIndex);
   if (currentReference.termID >= termDNLID2varID.size() ||
@@ -1714,31 +1718,66 @@ BoolExpr* buildNextStateExpr(
             termDNLID2varID,
             outputExprByTerm)
       : nullptr;
-  if (clear != nullptr && preset != nullptr) {
-    BoolExpr* simultaneous = nullptr;
-    using Value = naja::NL::SNLDesignModeling::SequentialState::ClearPresetValue;
-    switch (pending.sequentialState->clearPresetValue) {
-      case Value::Zero: simultaneous = BoolExpr::createFalse(); break;
-      case Value::One: simultaneous = BoolExpr::createTrue(); break;
-      case Value::Hold: simultaneous = current; break;
-      case Value::Toggle: simultaneous = BoolExpr::Not(current); break;
-      case Value::Unknown:
-        throw std::runtime_error("Unknown simultaneous clear/preset value");
+  // An asynchronous clear or preset acts whether or not the clock has an
+  // edge; a synchronous one, which naja keeps in the same field, only at an
+  // edge.
+  const auto isSynchronous =
+      [](const naja::NL::SNLDesignModeling::BooleanExpression& expression) {
+        for (const auto& node : expression.nodes) {
+          if (node.term != nullptr &&
+              (naja::NL::SNLDesignModeling::isSyncReset(node.term) ||
+               naja::NL::SNLDesignModeling::isSyncSet(node.term))) {
+            return true;
+          }
+        }
+        return false;
+      };
+  const auto applyClearPreset = [&](BoolExpr* value,
+                                    BoolExpr* clear,
+                                    BoolExpr* preset) {
+    if (clear != nullptr && preset != nullptr) {
+      BoolExpr* simultaneous = nullptr;
+      using Value = naja::NL::SNLDesignModeling::SequentialState::ClearPresetValue;
+      switch (pending.sequentialState->clearPresetValue) {
+        case Value::Zero: simultaneous = BoolExpr::createFalse(); break;
+        case Value::One: simultaneous = BoolExpr::createTrue(); break;
+        case Value::Hold: simultaneous = current; break;
+        case Value::Toggle: simultaneous = BoolExpr::Not(current); break;
+        case Value::Unknown:
+          throw std::runtime_error("Unknown simultaneous clear/preset value");
+      }
+      return makeIteExpr(
+          clear,
+          makeIteExpr(preset, simultaneous, BoolExpr::createFalse()),
+          makeIteExpr(preset, BoolExpr::createTrue(), value));
     }
-    next = makeIteExpr(
-        clear,
-        makeIteExpr(preset, simultaneous, BoolExpr::createFalse()),
-        makeIteExpr(preset, BoolExpr::createTrue(), next));
-  } else if (clear != nullptr) {
-    next = makeIteExpr(clear, BoolExpr::createFalse(), next);
-  } else if (preset != nullptr) {
-    next = makeIteExpr(preset, BoolExpr::createTrue(), next);
-  }
+    if (clear != nullptr) {
+      return makeIteExpr(clear, BoolExpr::createFalse(), value);
+    }
+    if (preset != nullptr) {
+      return makeIteExpr(preset, BoolExpr::createTrue(), value);
+    }
+    return value;
+  };
+  next = applyClearPreset(next, clear, preset);
+  BoolExpr* hold = applyClearPreset(
+      current,
+      clear != nullptr && isSynchronous(*pending.sequentialState->clear)
+          ? nullptr
+          : clear,
+      preset != nullptr && isSynchronous(*pending.sequentialState->preset)
+          ? nullptr
+          : preset);
 
   if (pending.stateOutputIsComplemented) {
     next = BoolExpr::Not(next);
+    hold = BoolExpr::Not(hold);
   }
 
+  if (holdWithoutEdge != nullptr) {
+    *holdWithoutEdge = stripClockCarriersFromSequentialUpdate(
+        hold, topClockCarrierVarIDs, clockCarrierStripMemo);
+  }
   return stripClockCarriersFromSequentialUpdate(
       next, topClockCarrierVarIDs, clockCarrierStripMemo);
 // LCOV_EXCL_START
@@ -3110,6 +3149,12 @@ void appendPendingMemoryInstance(
   pending.abits = interface.abits;
   pending.resetMode = interface.resetMode;
   pending.asynchronousRead = NLDB0::isMemory(instance.getSNLInstance()->getModel());
+  for (const auto& readPort : interface.readPorts) {
+    pending.registeredRead = pending.registeredRead || readPort.clocked ||
+                             readPort.clock != nullptr ||
+                             !readPort.enables.empty() ||
+                             readPort.reset != nullptr;
+  }
   const std::string instancePath = instance.getFullPath();
 
   for (size_t cellIndex = 0; cellIndex < interface.depth; ++cellIndex) {
@@ -4218,24 +4263,27 @@ void gateStructuredMemoryWritesByClock(
     const std::unordered_set<size_t>& topClockCarrierVarIDs,
     const std::unordered_map<size_t, ClockEvent>& clockEventByCarrierVarID,
     std::unordered_map<BoolExpr*, BoolExpr*>& clockCarrierStripMemo,
-    SequentialDesignModel& model) {
+    SequentialDesignModel& model,
+    std::unordered_map<SignalKey, ClockEvent, SignalKeyHash>& clockEventByCellKey) {
   for (const auto& pendingMemory : ctx.pendingMemoryInstances) {
     if (!pendingMemory.writeClockTermID.has_value() ||
         pendingMemory.ungatedCellNextExprs.size() != pendingMemory.cellStates.size()) {
       continue;
     }
+    const auto event = classifyClockEventExpression(
+        outputExprByTerm.at(*pendingMemory.writeClockTermID),
+        clockEventByCarrierVarID);
     BoolExpr* enable = nullptr;
-    if (!pureClockCarrierTermIDs.contains(*pendingMemory.writeClockTermID)) {
-      const auto event = classifyClockEventExpression(
-          outputExprByTerm.at(*pendingMemory.writeClockTermID),
-          clockEventByCarrierVarID);
-      if (event.has_value() && !clockEventIsUngated(*event)) {
-        enable = stripClockCarriersFromSequentialUpdate(
-            event->enable, topClockCarrierVarIDs, clockCarrierStripMemo);
-      }
+    if (!pureClockCarrierTermIDs.contains(*pendingMemory.writeClockTermID) &&
+        event.has_value() && !clockEventIsUngated(*event)) {
+      enable = stripClockCarriersFromSequentialUpdate(
+          event->enable, topClockCarrierVarIDs, clockCarrierStripMemo);
     }
     for (size_t i = 0; i < pendingMemory.cellStates.size(); ++i) {
       const auto& key = pendingMemory.cellStates[i].key;
+      if (event.has_value() && !pendingMemory.registeredRead) {
+        clockEventByCellKey.emplace(key, *event);
+      }
       const auto nextIt = model.nextStateExprByStateKey.find(key);
       if (nextIt == model.nextStateExprByStateKey.end()) {
         continue;  // LCOV_EXCL_LINE
@@ -4303,6 +4351,15 @@ struct RebuiltTransitionArtifacts {
   // `!clk & g`: they hold through the high phase, so negative-phase readers
   // see their next value, supplied by the phase composition, instead.
   std::unordered_set<SignalKey, SignalKeyHash> lowPhaseLatchKeys;
+  // Value of each flip-flop in a step where its clock has no edge: its
+  // asynchronous clear or preset value when one is active, otherwise its
+  // current value.
+  std::unordered_map<SignalKey, BoolExpr*, SignalKeyHash> holdExprByKey;
+  // Write clock of the memory cells whose writes share one recognized clock.
+  std::unordered_map<SignalKey, ClockEvent, SignalKeyHash> memoryClockEventByKey;
+  // Cells of the memories with a read port that has a clock, an enable or a
+  // reset, which the model reads without them.
+  std::unordered_set<SignalKey, SignalKeyHash> registeredReadMemoryCellKeys;
 };
 
 // A clear or preset whose cone folds to constant false, for example a pin
@@ -4400,7 +4457,9 @@ void substituteTransparentLatches(
 // from the state. A memory can be addressed by another memory's read data, so
 // the formulas are resolved in dependency order. A combinational loop through
 // read ports has no order and is reported as unsupported.
-void substituteMemoryReads(SequentialDesignModel& model) {
+void substituteMemoryReads(
+    SequentialDesignModel& model,
+    std::unordered_map<SignalKey, BoolExpr*, SignalKeyHash>& holds) {
   // Read data outside the observed cones has no variable left after filtering.
   std::unordered_map<size_t, BoolExpr*> formulas;
   for (const auto& [key, expr] : model.memoryReadExprByKey) {
@@ -4449,6 +4508,9 @@ void substituteMemoryReads(SequentialDesignModel& model) {
     }
   }
   for (auto& [key, expr] : model.observedOutputExprByKey) {
+    expr = substituteBoolExprVariableExpressions(expr, formulas, memo);
+  }
+  for (auto& [key, expr] : holds) {
     expr = substituteBoolExprVariableExpressions(expr, formulas, memo);
   }
   for (const auto& [key, _] : model.memoryReadExprByKey) {
@@ -4946,10 +5008,12 @@ RebuiltTransitionArtifacts rebuildRequiredStateTransitions(
         continue;
       }
 
+      BoolExpr* holdExpr = nullptr;
       BoolExpr* nextStateExpr =
           buildNextStateExpr(pending, termDNLID2varID, pureClockCarrierTermIDs,
                              topClockCarrierVarIDs, clockEventByCarrierVarID,
-                             outputExprByTerm, transitionClockStripMemo);
+                             outputExprByTerm, transitionClockStripMemo,
+                             pending.isLatch ? nullptr : &holdExpr);
       auto clockEvent = classifyPendingClockEvent(
           pending, termDNLID2varID, outputExprByTerm, clockEventByCarrierVarID);
       model.hasLatches = model.hasLatches || pending.isLatch;
@@ -5046,11 +5110,18 @@ RebuiltTransitionArtifacts rebuildRequiredStateTransitions(
         model.unclassifiedClocks.push_back(
             buildPendingClockExpr(pending, termDNLID2varID, outputExprByTerm));
       }
+      if (holdExpr != nullptr) {
+        artifacts.holdExprByKey.emplace(pending.stateKey, holdExpr);
+      }
       for (const auto& complementedKey : pending.complementedStateKeys) {
         model.nextStateExprByStateKey.emplace(complementedKey,
                                               BoolExpr::Not(nextStateExpr));
         if (clockEvent.has_value()) {
           model.clockEventByStateKey.emplace(complementedKey, *clockEvent);
+        }
+        if (holdExpr != nullptr) {
+          artifacts.holdExprByKey.emplace(complementedKey,
+                                          BoolExpr::Not(holdExpr));
         }
         stateDependencyWorkQueue.push_back(complementedKey);
       }
@@ -5135,7 +5206,15 @@ RebuiltTransitionArtifacts rebuildRequiredStateTransitions(
 
   gateStructuredMemoryWritesByClock(
       ctx, outputExprByTerm, pureClockCarrierTermIDs, topClockCarrierVarIDs,
-      clockEventByCarrierVarID, transitionClockStripMemo, model);
+      clockEventByCarrierVarID, transitionClockStripMemo, model,
+      artifacts.memoryClockEventByKey);
+  for (const auto& pendingMemory : ctx.pendingMemoryInstances) {
+    if (pendingMemory.registeredRead) {
+      for (const auto& cell : pendingMemory.cellStates) {
+        artifacts.registeredReadMemoryCellKeys.insert(cell.key);
+      }
+    }
+  }
 
   if (!highPhaseLatchPendingByKey.empty()) {
     // Reader-edge rule. What a reader sees of a latch depends on the clock
@@ -5240,7 +5319,9 @@ struct ClockDomainIndex {
   std::vector<uint8_t> isClockedStateVar;
 };
 
-ClockDomainIndex buildClockDomainIndex(const SequentialDesignModel& model) {
+// A memory cell is in the domain of its write clock.
+ClockDomainIndex buildClockDomainIndex(const SequentialDesignModel& model,
+                                       const RebuiltTransitionArtifacts& artifacts) {
   // LCOV_EXCL_START
   ClockDomainIndex index;
   // LCOV_EXCL_STOP
@@ -5248,11 +5329,15 @@ ClockDomainIndex buildClockDomainIndex(const SequentialDesignModel& model) {
   for (const auto& key : model.stateBits) {
     const auto varIt = model.inputVarByKey.find(key);
     const auto eventIt = model.clockEventByStateKey.find(key);
-    if (varIt == model.inputVarByKey.end() ||
-        eventIt == model.clockEventByStateKey.end()) {
+    const auto cellIt = artifacts.memoryClockEventByKey.find(key);
+    const ClockEvent* event = eventIt != model.clockEventByStateKey.end()
+        ? &eventIt->second
+        : cellIt != artifacts.memoryClockEventByKey.end() ? &cellIt->second
+                                                          : nullptr;
+    if (varIt == model.inputVarByKey.end() || event == nullptr) {
       continue;
     }
-    index.domainByStateVarID.emplace(varIt->second, eventIt->second.domain);
+    index.domainByStateVarID.emplace(varIt->second, event->domain);
     maxStateVarID = std::max(maxStateVarID, varIt->second);
   }
 
@@ -5381,8 +5466,10 @@ void composeSameDomainPhaseTransitions(SequentialDesignModel& model) {
 // LCOV_EXCL_START
 }
 
-void markMultiClockDomainConesAsSkipped(SequentialDesignModel& model) {
-  const ClockDomainIndex index = buildClockDomainIndex(model);
+void markMultiClockDomainConesAsSkipped(
+    const RebuiltTransitionArtifacts& artifacts,
+    SequentialDesignModel& model) {
+  const ClockDomainIndex index = buildClockDomainIndex(model, artifacts);
   if (index.domainByStateVarID.empty()) {
   // LCOV_EXCL_STOP
     return;
@@ -5396,17 +5483,18 @@ void markMultiClockDomainConesAsSkipped(SequentialDesignModel& model) {
         model.connectivitySkipInfoByKey.end()) {
       continue;  // LCOV_EXCL_LINE
     }
-    // LCOV_EXCL_START
-    const auto eventIt = model.clockEventByStateKey.find(key);
-    // LCOV_EXCL_STOP
+    const auto varIt = model.inputVarByKey.find(key);
+    const auto domainIt = varIt == model.inputVarByKey.end()
+        ? index.domainByStateVarID.end()
+        : index.domainByStateVarID.find(varIt->second);
     const auto nextIt = model.nextStateExprByStateKey.find(key);
-    if (eventIt == model.clockEventByStateKey.end() ||
+    if (domainIt == index.domainByStateVarID.end() ||
         nextIt == model.nextStateExprByStateKey.end()) {
       continue;
     }
     const auto domains =
         collectClockDomainsFromExpr(nextIt->second, index, scratch);
-    if (!containsClockDomainOtherThan(domains, eventIt->second.domain)) {
+    if (!containsClockDomainOtherThan(domains, domainIt->second)) {
       continue;
     }
     model.connectivitySkipInfoByKey.emplace(  // LCOV_EXCL_LINE
@@ -5436,6 +5524,140 @@ void markMultiClockDomainConesAsSkipped(SequentialDesignModel& model) {
             "Observed output cone spans clock domains: " +
             formatClockDomains(model, domains)));
   }
+}
+
+// Several independent clocks (Clarke, Kroening and Yorav, "Specifying and
+// Verifying Systems with Multiple Clocks", ICCD 2003, section 2.2): in every
+// step each clock may tick or not, as a free clock enable variable says, so
+// every order of the edges, simultaneous ones and steps with none included,
+// is a run of the model. The clock input carries that variable, so both
+// designs see the same edges. A flip-flop is a multiplexer that takes its
+// next value when its clock's variable is 1 and otherwise keeps its value
+// (Ganai and Gupta, ASP-DAC 2007, section III.A). An asynchronous clear or
+// preset acts in every step and a synchronous one only with an edge, as the
+// cell defines them. A memory cell is written the same way at an edge of its
+// write clock. Used only when a cone reads two clock domains and every
+// flip-flop and memory cell samples the rising edge of a top clock input with
+// no gate on it; otherwise those cones stay skipped. `withoutEdges` receives
+// the model as it was before.
+bool applyClockEdgesAsInputs(const RebuiltTransitionArtifacts& artifacts,
+                             SequentialDesignModel& model,
+                             std::optional<SequentialDesignModel>& withoutEdges) {
+  if (model.hasLatches || !model.unclassifiedClocks.empty()) {
+    return false;
+  }
+  std::map<SignalKey, size_t, SignalKeyLess> clockVarByDomain;
+  std::unordered_map<SignalKey, const ClockEvent*, SignalKeyHash> eventByKey;
+  std::unordered_map<SignalKey, BoolExpr*, SignalKeyHash> holdByKey;
+  for (const auto& key : model.stateBits) {
+    if (model.connectivitySkipInfoByKey.contains(key)) {
+      continue;
+    }
+    const auto stateVarIt = model.inputVarByKey.find(key);
+    const auto nextIt = model.nextStateExprByStateKey.find(key);
+    if (stateVarIt == model.inputVarByKey.end() ||
+        nextIt == model.nextStateExprByStateKey.end() ||
+        artifacts.registeredReadMemoryCellKeys.contains(key)) {
+      return false;
+    }
+    // A state that keeps its value in every step needs no clock.
+    if (nextIt->second == BoolExpr::Var(stateVarIt->second)) {
+      continue;
+    }
+    const auto eventIt = model.clockEventByStateKey.find(key);
+    const auto cellIt = artifacts.memoryClockEventByKey.find(key);
+    const auto holdIt = artifacts.holdExprByKey.find(key);
+    const ClockEvent* event = nullptr;
+    BoolExpr* hold = nullptr;
+    if (eventIt != model.clockEventByStateKey.end() &&
+        holdIt != artifacts.holdExprByKey.end()) {
+      event = &eventIt->second;
+      hold = holdIt->second;
+    } else if (cellIt != artifacts.memoryClockEventByKey.end()) {
+      event = &cellIt->second;
+      hold = BoolExpr::Var(stateVarIt->second);
+    }
+    // A gate on a clock can open between the clock's own edges, which no
+    // step of this model shows.
+    if (event == nullptr || event->phase != ClockPhase::Pos ||
+        !clockEventIsUngated(*event)) {
+      return false;
+    }
+    if (!clockVarByDomain.contains(event->domain)) {
+      const auto varIt = model.inputVarByKey.find(event->domain);
+      if (varIt == model.inputVarByKey.end() ||
+          std::find(model.environmentInputs.begin(),
+                    model.environmentInputs.end(),
+                    event->domain) == model.environmentInputs.end()) {
+        return false;
+      }
+      clockVarByDomain.emplace(event->domain, varIt->second);
+    }
+    eventByKey.emplace(key, event);
+    holdByKey.emplace(key, hold);
+  }
+  if (clockVarByDomain.size() < 2) {
+    return false;
+  }
+  // A value without an edge can read a signal that the next value does not,
+  // such as a clear from a register the extraction dropped: such a model
+  // stays as it is.
+  std::unordered_set<size_t> publishedVars;
+  publishedVars.reserve(model.inputVarByKey.size());
+  for (const auto& [_, var] : model.inputVarByKey) {
+    publishedVars.insert(var);
+  }
+  for (const auto& [key, hold] : holdByKey) {
+    for (const auto var : hold->getSupportVars()) {
+      if (var >= 2 && !publishedVars.contains(var)) {
+        return false;
+      }
+    }
+  }
+  // A clock input also read as data would read as its edge: such a model
+  // stays as it is, and so does one in which no cone reads two domains.
+  std::vector<uint8_t> isClockVar;
+  for (const auto& [domain, var] : clockVarByDomain) {
+    isClockVar.resize(std::max(isClockVar.size(), var + 1), 0);
+    isClockVar[var] = 1;
+  }
+  const ClockDomainIndex index = buildClockDomainIndex(model, artifacts);
+  CandidateDependencyScratch scratch;
+  bool crossing = false;
+  for (const auto& [key, event] : eventByKey) {
+    BoolExpr* next = model.nextStateExprByStateKey.at(key);
+    if (!collectCandidateStateDependenciesFromExpr(next, isClockVar, scratch)
+             .empty() ||
+        !collectCandidateStateDependenciesFromExpr(holdByKey.at(key),
+                                                   isClockVar, scratch)
+             .empty()) {
+      return false;
+    }
+    crossing = crossing || containsClockDomainOtherThan(
+        collectClockDomainsFromExpr(next, index, scratch), event->domain);
+  }
+  for (const auto& [key, expr] : model.observedOutputExprByKey) {
+    if (!collectCandidateStateDependenciesFromExpr(expr, isClockVar, scratch)
+             .empty()) {
+      return false;
+    }
+    crossing = crossing ||
+        collectClockDomainsFromExpr(expr, index, scratch).size() > 1;
+  }
+  if (!crossing) {
+    return false;
+  }
+  withoutEdges.emplace(model);
+  for (const auto& [key, event] : eventByKey) {
+    BoolExpr*& next = model.nextStateExprByStateKey.at(key);
+    BoolExpr* edge = BoolExpr::Var(clockVarByDomain.at(event->domain));
+    next = BoolExpr::Or(BoolExpr::And(edge, next),
+                        BoolExpr::And(BoolExpr::Not(edge), holdByKey.at(key)));
+  }
+  for (const auto& [domain, _] : clockVarByDomain) {
+    model.clockEdgeInputs.push_back(domain);
+  }
+  return true;
 }
 
 void applyRebuiltTransitionArtifacts(
@@ -5854,7 +6076,8 @@ void logExtractedModelDebugSummary(const ExtractContext& ctx,
 }  // namespace
 
 SequentialDesignModel SequentialDesignModel::extract(
-    naja::NL::SNLDesign* top, const BoundaryPairs& pairs, size_t side) {
+    naja::NL::SNLDesign* top, const BoundaryPairs& pairs, size_t side,
+    bool clockEdgesAsInputs) {
   if (top == nullptr) {
     throw std::invalid_argument("SequentialDesignModel::extract: null top");
   }
@@ -6008,7 +6231,7 @@ SequentialDesignModel SequentialDesignModel::extract(
 
   // Phase 4: rebuild the next-state relations for state that can influence a
   // requested top output.
-  const auto rebuiltArtifacts = rebuildRequiredStateTransitions(
+  auto rebuiltArtifacts = rebuildRequiredStateTransitions(
       ctx,
       model,
       // LCOV_EXCL_START
@@ -6023,14 +6246,26 @@ SequentialDesignModel SequentialDesignModel::extract(
   pruneUnusedXConstantStates(model);
   filterUnsupportedAndUnmappedBoundary(ctx, model);
   substituteTransparentLatches(rebuiltArtifacts, model);
-  substituteMemoryReads(model);
+  substituteMemoryReads(model, rebuiltArtifacts.holdExprByKey);
   composeSameDomainPhaseTransitions(model);
-  markMultiClockDomainConesAsSkipped(model);
+  std::optional<SequentialDesignModel> withoutClockEdges;
+  if (!clockEdgesAsInputs ||
+      !applyClockEdgesAsInputs(rebuiltArtifacts, model, withoutClockEdges)) {
+    markMultiClockDomainConesAsSkipped(rebuiltArtifacts, model);
+  }
 
   // Phase 5: propagate connectivity skips, then retain only the outputs whose
   // cones were fully modeled.
   propagateConnectivitySkipsThroughDependencies(model);
   partitionCoveredSignals(model);
+  if (withoutClockEdges.has_value()) {
+    markMultiClockDomainConesAsSkipped(rebuiltArtifacts, *withoutClockEdges);
+    propagateConnectivitySkipsThroughDependencies(*withoutClockEdges);
+    partitionCoveredSignals(*withoutClockEdges);
+    validateExtractedModel(*withoutClockEdges);
+    model.withoutClockEdges = std::make_shared<const SequentialDesignModel>(
+        std::move(*withoutClockEdges));
+  }
 
   logExtractedModelDebugSummary(ctx, model);
 

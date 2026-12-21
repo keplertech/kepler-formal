@@ -57,6 +57,7 @@
 #include "model/SecNetlistChecks.h"
 #include "model/SequentialDesignModel.h"
 #include "model/StatefulCellDecomposition.h"
+#include "property/PropertyWaveform.h"
 #include "proof/TransitionExprResolver.h"
 #include "BuildPrimaryOutputClauses.h"
 #include "Tree2BoolExpr.h"
@@ -5250,6 +5251,161 @@ SNLDesign* createMultiClockDomainOutputTop(
   andInst->getInstTerm(andModel->getScalarTerm(NLName("Y")))->setNet(netOut);
 
   return top;
+}
+
+// Builds a top with clock inputs a_clk and b_clk for the clock-edge tests.
+class ClockDomainTop {
+ public:
+  ClockDomainTop(NLLibrary* library, const std::string& name)
+      : top_(SNLDesign::create(library, SNLDesign::Type::Standard,
+                               NLName(name))) {
+    clockA_ = input("a_clk");
+    clockB_ = input("b_clk");
+  }
+
+  SNLDesign* top() const { return top_; }
+  SNLScalarNet* clockA() const { return clockA_; }
+  SNLScalarNet* clockB() const { return clockB_; }
+
+  SNLScalarNet* input(const std::string& name) {
+    auto* term = SNLScalarTerm::create(top_, SNLTerm::Direction::Input,
+                                       NLName(name));
+    auto* net = SNLScalarNet::create(top_, NLName("net_" + name));
+    term->setNet(net);
+    return net;
+  }
+
+  void output(const std::string& name, SNLScalarNet* net) {
+    SNLScalarTerm::create(top_, SNLTerm::Direction::Output, NLName(name))
+        ->setNet(net);
+  }
+
+  SNLScalarNet* flop(const std::string& name, SNLScalarNet* data,
+                     SNLScalarNet* clock, bool falling = false) {
+    auto* instance = SNLInstance::create(
+        top_, falling ? NLDB0::getDFFN() : NLDB0::getDFF(), NLName(name));
+    auto* q = SNLScalarNet::create(top_, NLName(name + "_q"));
+    instance->getInstTerm(falling ? NLDB0::getDFFNData() : NLDB0::getDFFData())
+        ->setNet(data);
+    instance->getInstTerm(falling ? NLDB0::getDFFNClock()
+                                  : NLDB0::getDFFClock())
+        ->setNet(clock);
+    instance->getInstTerm(falling ? NLDB0::getDFFNOutput()
+                                  : NLDB0::getDFFOutput())
+        ->setNet(q);
+    return q;
+  }
+
+  SNLScalarNet* gate(SNLDesign* model, const std::string& name,
+                     SNLScalarNet* input) {
+    auto* instance = SNLInstance::create(top_, model, NLName(name));
+    auto* output = SNLScalarNet::create(top_, NLName(name + "_y"));
+    instance->getInstTerm(model->getScalarTerm(NLName("A")))->setNet(input);
+    instance->getInstTerm(model->getScalarTerm(NLName("Y")))->setNet(output);
+    return output;
+  }
+
+  // An instance of `model` with its input pins connected by name. Returns
+  // the net on the pin `output`, `outputNet` when one is given.
+  SNLScalarNet* instance(
+      SNLDesign* model, const std::string& name,
+      const std::vector<std::pair<std::string, SNLScalarNet*>>& inputs,
+      const std::string& output, SNLScalarNet* outputNet = nullptr) {
+    auto* instance = SNLInstance::create(top_, model, NLName(name));
+    for (const auto& [pin, net] : inputs) {
+      instance->getInstTerm(model->getScalarTerm(NLName(pin)))->setNet(net);
+    }
+    if (outputNet == nullptr) {
+      outputNet = SNLScalarNet::create(top_, NLName(name + "_" + output));
+    }
+    instance->getInstTerm(model->getScalarTerm(NLName(output)))
+        ->setNet(outputNet);
+    return outputNet;
+  }
+
+ private:
+  SNLDesign* top_ = nullptr;
+  SNLScalarNet* clockA_ = nullptr;
+  SNLScalarNet* clockB_ = nullptr;
+};
+
+// `out` reads a register on b_clk that samples a register on a_clk; `out2`
+// is a second such crossing.
+enum class CrossingVariant {
+  Plain,
+  // The crossing goes through two inverters.
+  DoubleInverted,
+  // The b_clk register samples a copy of `in` taken on b_clk: equal to Plain
+  // only when the two clocks always have their edges together.
+  ResampledOnB,
+};
+
+SNLDesign* createClockCrossingTop(NLLibrary* library, const std::string& name,
+                                  SNLDesign* invModel,
+                                  CrossingVariant variant) {
+  ClockDomainTop top(library, name);
+  auto* in = top.input("in");
+  auto* in2 = top.input("in2");
+  SNLScalarNet* crossing = nullptr;
+  if (variant == CrossingVariant::ResampledOnB) {
+    crossing = top.flop("ff_c", in, top.clockB());
+  } else {
+    crossing = top.flop("ff_a", in, top.clockA());
+    if (variant == CrossingVariant::DoubleInverted) {
+      crossing = top.gate(invModel, "inv1",
+                          top.gate(invModel, "inv0", crossing));
+    }
+  }
+  top.output("out", top.flop("ff_b", crossing, top.clockB()));
+  top.output("out2", top.flop("ff_y", top.flop("ff_x", in2, top.clockA()),
+                              top.clockB()));
+  return top.top();
+}
+
+// `out` reads, through a register on b_clk, a two-word memory written on
+// a_clk; `out2` is a crossing between two registers.
+enum class MemoryCrossingVariant {
+  Plain,
+  // The read data goes through two inverters.
+  DoubleInverted,
+  // The memory is written on b_clk.
+  WrittenOnB,
+  // Plain, and `out3` shows a register on the falling edge of a_clk.
+  WithFallingEdgeRegister,
+};
+
+SNLDesign* createMemoryCrossingTop(NLLibrary* library, const std::string& name,
+                                   SNLDesign* invModel,
+                                   MemoryCrossingVariant variant) {
+  ClockDomainTop top(library, name);
+  auto* memoryModel = NLDB0::getOrCreateMemory({1, 2, 1, 1, 1});
+  auto* memory = SNLInstance::create(top.top(), memoryModel, NLName("mem0"));
+  const auto connect = [&](SNLBusTerm* term, SNLScalarNet* net) {
+    for (int bit = std::min(term->getLSB(), term->getMSB());
+         bit <= std::max(term->getLSB(), term->getMSB()); ++bit) {
+      memory->getInstTerm(term->getBit(bit))->setNet(net);
+    }
+  };
+  connect(NLDB0::getMemoryWriteAddress(memoryModel), top.input("wa"));
+  connect(NLDB0::getMemoryWriteData(memoryModel), top.input("wd"));
+  connect(NLDB0::getMemoryWriteEnable(memoryModel), top.input("we"));
+  connect(NLDB0::getMemoryReadAddress(memoryModel), top.input("ra"));
+  auto* data = SNLScalarNet::create(top.top(), NLName("net_rd"));
+  connect(NLDB0::getMemoryReadData(memoryModel), data);
+  memory->getInstTerm(NLDB0::getMemoryClock(memoryModel))
+      ->setNet(variant == MemoryCrossingVariant::WrittenOnB ? top.clockB()
+                                                            : top.clockA());
+  if (variant == MemoryCrossingVariant::DoubleInverted) {
+    data = top.gate(invModel, "inv1", top.gate(invModel, "inv0", data));
+  }
+  top.output("out", top.flop("ff_b", data, top.clockB()));
+  top.output("out2", top.flop("ff_y", top.flop("ff_x", top.input("in2"),
+                                               top.clockA()),
+                              top.clockB()));
+  if (variant == MemoryCrossingVariant::WithFallingEdgeRegister) {
+    top.output("out3", top.flop("ff_n", top.input("in3"), top.clockA(), true));
+  }
+  return top.top();
 }
 
 SNLDesign* createConstantDrivenDffTop(
@@ -18848,6 +19004,548 @@ TEST_F(SequentialEquivalenceStrategyTests,
 }
 
 TEST_F(SequentialEquivalenceStrategyTests,
+       SequentialDesignModelExtractReadsClockEdgesAcrossDomains) {
+  NLUniverse::create();
+  auto* db = NLDB::create(NLUniverse::get());
+  auto* primitives =
+      NLLibrary::create(db, NLLibrary::Type::Primitives, NLName("prims"));
+  auto* library =
+      NLLibrary::create(db, NLLibrary::Type::Standard, NLName("designs"));
+  auto* andModel = createAnd2Model(primitives);
+  auto* top = createMultiClockDomainOutputTop(library, "top", andModel);
+
+  const auto extracted = SequentialDesignModel::extract(top, {}, 0, true);
+
+  EXPECT_FALSE(extracted.hasUnsupportedFeatures());
+  EXPECT_EQ(extracted.totalObservedOutputCount(), 1u);
+  EXPECT_EQ(extracted.coveredObservedOutputCount(), 1u);
+  EXPECT_TRUE(extracted.skippedObservedOutputs.empty());
+  EXPECT_EQ(extracted.clockEdgeInputs.size(), 2u);
+  // The model where every step is an edge of all clocks skips the output.
+  ASSERT_NE(extracted.withoutClockEdges, nullptr);
+  EXPECT_TRUE(extracted.withoutClockEdges->clockEdgeInputs.empty());
+  EXPECT_EQ(extracted.withoutClockEdges->coveredObservedOutputCount(), 0u);
+}
+
+TEST_F(SequentialEquivalenceStrategyTests,
+       SequentialDesignModelExtractSkipsFallingEdgeConeSpanningClockDomains) {
+  NLUniverse::create();
+  auto* db = NLDB::create(NLUniverse::get());
+  auto* primitives =
+      NLLibrary::create(db, NLLibrary::Type::Primitives, NLName("prims"));
+  auto* library =
+      NLLibrary::create(db, NLLibrary::Type::Standard, NLName("designs"));
+  auto* andModel = createAnd2Model(primitives);
+  ClockDomainTop builder(library, "top");
+  auto* rising = builder.flop("ff_a", builder.input("in_a"), builder.clockA());
+  auto* falling =
+      builder.flop("ff_b", builder.input("in_b"), builder.clockB(), true);
+  auto* netOut = SNLScalarNet::create(builder.top(), NLName("net_out"));
+  auto* andInst =
+      SNLInstance::create(builder.top(), andModel, NLName("and_domains"));
+  andInst->getInstTerm(andModel->getScalarTerm(NLName("A")))->setNet(rising);
+  andInst->getInstTerm(andModel->getScalarTerm(NLName("B")))->setNet(falling);
+  andInst->getInstTerm(andModel->getScalarTerm(NLName("Y")))->setNet(netOut);
+  builder.output("out", netOut);
+
+  const auto extracted =
+      SequentialDesignModel::extract(builder.top(), {}, 0, true);
+
+  EXPECT_TRUE(extracted.clockEdgeInputs.empty());
+  EXPECT_EQ(extracted.coveredObservedOutputCount(), 0u);
+  const auto outputKey = findKeyByDisplayName(extracted, "out[0]");
+  const auto skipIt = extracted.connectivitySkipInfoByKey.find(outputKey);
+  ASSERT_NE(skipIt, extracted.connectivitySkipInfoByKey.end());
+  EXPECT_EQ(skipIt->second.origin, ConnectivitySkipOrigin::MultiClockDomain);
+
+  auto strategy = makeBinaryExtractedSecStrategy();
+  const auto result = strategy.runExtractedModels(extracted, extracted, 1);
+  EXPECT_EQ(result.coveredOutputs, 0u);
+  EXPECT_EQ(result.totalOutputs, 1u);
+  ASSERT_EQ(result.multiClockDomainSkippedOutputs.size(), 1u);
+  EXPECT_NE(
+      result.multiClockDomainSkippedOutputs.front().find("multi-clock-domain"),
+      std::string::npos);
+}
+
+TEST_F(SequentialEquivalenceStrategyTests,
+       ClockCrossingIsProvedForEveryOrderOfEdges) {
+  NLUniverse::create();
+  auto* db = NLDB::create(NLUniverse::get());
+  auto* primitives =
+      NLLibrary::create(db, NLLibrary::Type::Primitives, NLName("prims"));
+  auto* library =
+      NLLibrary::create(db, NLLibrary::Type::Standard, NLName("designs"));
+  auto* invModel = createInvModel(primitives);
+  auto* top0 = createClockCrossingTop(library, "top0", invModel,
+                                      CrossingVariant::Plain);
+  auto* top1 = createClockCrossingTop(library, "top1", invModel,
+                                      CrossingVariant::DoubleInverted);
+
+  SequentialEquivalenceStrategy strategy(
+      top0, top1, KEPLER_FORMAL::Config::SolverType::KISSAT, SecEngine::Pdr,
+      SecEncoding::DualRailSteady);
+  const auto result = strategy.run(8);
+  EXPECT_EQ(result.status, SequentialEquivalenceStatus::Equivalent);
+  EXPECT_EQ(result.coveredOutputs, 2u);
+  EXPECT_EQ(result.totalOutputs, 2u);
+}
+
+TEST_F(SequentialEquivalenceStrategyTests,
+       ClockCrossingFindsDifferenceInOrderOfEdges) {
+  NLUniverse::create();
+  auto* db = NLDB::create(NLUniverse::get());
+  auto* primitives =
+      NLLibrary::create(db, NLLibrary::Type::Primitives, NLName("prims"));
+  auto* library =
+      NLLibrary::create(db, NLLibrary::Type::Standard, NLName("designs"));
+  auto* invModel = createInvModel(primitives);
+  auto* top0 = createClockCrossingTop(library, "top0", invModel,
+                                      CrossingVariant::Plain);
+  auto* top1 = createClockCrossingTop(library, "top1", invModel,
+                                      CrossingVariant::ResampledOnB);
+
+  // Equal when both clocks always have their edges together; an edge of
+  // a_clk alone tells them apart.
+  SequentialEquivalenceStrategy strategy(
+      top0, top1, KEPLER_FORMAL::Config::SolverType::KISSAT, SecEngine::Pdr,
+      SecEncoding::DualRailSteady);
+  strategy.setWaveform(true);
+  const auto result = strategy.run(8);
+  EXPECT_EQ(result.status, SequentialEquivalenceStatus::Different);
+  // The trace chooses the edges: the clocks rise where it says, in the
+  // waveform and in the replay.
+  EXPECT_NE(result.waveform.find("a clock rises only in the steps that have "
+                                 "its edge"),
+            std::string::npos)
+      << result.waveform;
+  EXPECT_NE(result.testbench.find("  logic a_clk = 1'b0;\n"), std::string::npos)
+      << result.testbench;
+  EXPECT_NE(result.testbench.find("    a_clk = 1'b1;\n"), std::string::npos)
+      << result.testbench;
+  EXPECT_EQ(result.testbench.find("always"), std::string::npos)
+      << result.testbench;
+  // The replay raises a_clk at the time that samples a step exactly in the
+  // steps where the trace gives it an edge.
+  ASSERT_TRUE(result.witness.has_value());
+  std::set<size_t> edgeTimes;
+  for (const auto& frame : result.witness->inputTrace) {
+    for (const auto& assignment : frame.assignments) {
+      if (assignment.signal == "a_clk[0]" && assignment.value) {
+        edgeTimes.insert(waveformSampleTime(frame.frame));
+      }
+    }
+  }
+  std::set<size_t> riseTimes;
+  size_t now = 0;
+  std::istringstream lines(result.testbench);
+  for (std::string line; std::getline(lines, line);) {
+    if (line.rfind("    #", 0) == 0) {
+      now += std::stoul(line.substr(5));
+    } else if (line == "    a_clk = 1'b1;") {
+      riseTimes.insert(now);
+    }
+  }
+  EXPECT_FALSE(edgeTimes.empty());
+  EXPECT_EQ(riseTimes, edgeTimes) << result.testbench;
+
+  SequentialEquivalenceStrategy imc(
+      top0, top1, KEPLER_FORMAL::Config::SolverType::KISSAT, SecEngine::Imc,
+      SecEncoding::DualRailSteady);
+  EXPECT_EQ(imc.run(8).status, SequentialEquivalenceStatus::Different);
+}
+
+TEST_F(SequentialEquivalenceStrategyTests,
+       ClockEdgeModelsThatDifferTakeEveryStepAsAnEdgeOfAllClocks) {
+  NLUniverse::create();
+  auto* db = NLDB::create(NLUniverse::get());
+  auto* primitives =
+      NLLibrary::create(db, NLLibrary::Type::Primitives, NLName("prims"));
+  auto* library =
+      NLLibrary::create(db, NLLibrary::Type::Standard, NLName("designs"));
+  auto* invModel = createInvModel(primitives);
+  // Both designs have `out3`, a register on a_clk. Only design0 has a cone
+  // that reads two domains, so only design0 reads clock edges.
+  const auto build = [&](const std::string& name, bool crossing) {
+    ClockDomainTop top(library, name);
+    auto* in = top.input("in");
+    top.output("out3", top.flop("ff_z", top.input("in3"), top.clockA()));
+    top.output("out", top.flop("ff_b",
+                               top.flop("ff_a", in, crossing ? top.clockA()
+                                                             : top.clockB()),
+                               top.clockB()));
+    top.output("out4", top.gate(invModel, "inv", in));
+    return top.top();
+  };
+  auto* top0 = build("top0", true);
+  auto* top1 = build("top1", false);
+
+  SequentialEquivalenceStrategy strategy(
+      top0, top1, KEPLER_FORMAL::Config::SolverType::KISSAT, SecEngine::Pdr,
+      SecEncoding::DualRailSteady);
+  const auto result = strategy.run(8);
+  // `out` crosses domains in design0 and is skipped, as without clock edges.
+  EXPECT_EQ(result.status, SequentialEquivalenceStatus::PartiallyProved);
+  EXPECT_EQ(result.totalOutputs, 3u);
+  EXPECT_EQ(result.coveredOutputs, 2u);
+  EXPECT_EQ(result.multiClockDomainSkippedOutputs.size(), 1u);
+}
+
+TEST_F(SequentialEquivalenceStrategyTests,
+       MemoryWrittenOnOneClockAndReadOnAnotherIsProved) {
+  NLUniverse::create();
+  auto* db = NLDB::create(NLUniverse::get());
+  auto* primitives =
+      NLLibrary::create(db, NLLibrary::Type::Primitives, NLName("prims"));
+  auto* library =
+      NLLibrary::create(db, NLLibrary::Type::Standard, NLName("designs"));
+  auto* invModel = createInvModel(primitives);
+  auto* top0 = createMemoryCrossingTop(library, "top0", invModel,
+                                       MemoryCrossingVariant::Plain);
+  auto* top1 = createMemoryCrossingTop(library, "top1", invModel,
+                                       MemoryCrossingVariant::DoubleInverted);
+
+  const auto extracted = SequentialDesignModel::extract(top0, {}, 0, true);
+  EXPECT_FALSE(extracted.hasUnsupportedFeatures());
+  EXPECT_EQ(extracted.clockEdgeInputs.size(), 2u);
+  EXPECT_EQ(extracted.coveredObservedOutputCount(), 2u);
+
+  SequentialEquivalenceStrategy strategy(
+      top0, top1, KEPLER_FORMAL::Config::SolverType::KISSAT, SecEngine::Pdr,
+      SecEncoding::DualRailSteady);
+  const auto result = strategy.run(8);
+  EXPECT_EQ(result.status, SequentialEquivalenceStatus::Equivalent);
+  EXPECT_EQ(result.coveredOutputs, 2u);
+  EXPECT_EQ(result.totalOutputs, 2u);
+}
+
+TEST_F(SequentialEquivalenceStrategyTests,
+       MemoryWrittenOnTheOtherClockIsFoundDifferent) {
+  NLUniverse::create();
+  auto* db = NLDB::create(NLUniverse::get());
+  auto* primitives =
+      NLLibrary::create(db, NLLibrary::Type::Primitives, NLName("prims"));
+  auto* library =
+      NLLibrary::create(db, NLLibrary::Type::Standard, NLName("designs"));
+  auto* invModel = createInvModel(primitives);
+  auto* top0 = createMemoryCrossingTop(library, "top0", invModel,
+                                       MemoryCrossingVariant::Plain);
+  auto* top1 = createMemoryCrossingTop(library, "top1", invModel,
+                                       MemoryCrossingVariant::WrittenOnB);
+
+  // A write on an edge of a_clk alone tells them apart.
+  SequentialEquivalenceStrategy strategy(
+      top0, top1, KEPLER_FORMAL::Config::SolverType::KISSAT, SecEngine::Pdr,
+      SecEncoding::DualRailSteady);
+  const auto result = strategy.run(8);
+  EXPECT_EQ(result.status, SequentialEquivalenceStatus::Different);
+}
+
+TEST_F(SequentialEquivalenceStrategyTests,
+       SequentialDesignModelExtractReadsNoClockEdgesThroughAClockGate) {
+  NLUniverse::create();
+  auto* db = NLDB::create(NLUniverse::get());
+  auto* primitives =
+      NLLibrary::create(db, NLLibrary::Type::Primitives, NLName("prims"));
+  auto* library =
+      NLLibrary::create(db, NLLibrary::Type::Standard, NLName("designs"));
+  auto* andModel = createAnd2Model(primitives);
+  // `a_clk & en`: `en` can rise while a_clk is high and make an edge between
+  // the edges of a_clk, whether it is an input or a register on a_clk, so no
+  // step of the model is that edge. `out2` reads a register on a_clk.
+  const auto build = [&](const std::string& name, bool enableFromInput) {
+    ClockDomainTop builder(library, name);
+    builder.output("out2",
+                   builder.flop("ff_c", builder.input("in2"), builder.clockA()));
+    auto* enable = builder.input("en");
+    if (!enableFromInput) {
+      enable = builder.flop("ff_en", enable, builder.clockA());
+    }
+    auto* gated = SNLScalarNet::create(builder.top(), NLName("net_gclk"));
+    auto* gate =
+        SNLInstance::create(builder.top(), andModel, NLName("clock_gate"));
+    gate->getInstTerm(andModel->getScalarTerm(NLName("A")))
+        ->setNet(builder.clockA());
+    gate->getInstTerm(andModel->getScalarTerm(NLName("B")))->setNet(enable);
+    gate->getInstTerm(andModel->getScalarTerm(NLName("Y")))->setNet(gated);
+    builder.output("out",
+                   builder.flop("ff_b",
+                                builder.flop("ff_a", builder.input("in"), gated),
+                                builder.clockB()));
+    return builder.top();
+  };
+
+  const auto fromInput =
+      SequentialDesignModel::extract(build("top0", true), {}, 0, true);
+  EXPECT_TRUE(fromInput.clockEdgeInputs.empty());
+
+  // The gate of a register on a_clk keeps `ff_a` in the domain of a_clk, so
+  // `out` reads two domains.
+  const auto fromState =
+      SequentialDesignModel::extract(build("top1", false), {}, 0, true);
+  EXPECT_TRUE(fromState.clockEdgeInputs.empty());
+  EXPECT_EQ(fromState.coveredObservedOutputCount(), 1u);
+  const auto skipIt = fromState.connectivitySkipInfoByKey.find(
+      findKeyByDisplayName(fromState, "out[0]"));
+  ASSERT_NE(skipIt, fromState.connectivitySkipInfoByKey.end());
+  EXPECT_EQ(skipIt->second.origin, ConnectivitySkipOrigin::MultiClockDomain);
+}
+
+TEST_F(SequentialEquivalenceStrategyTests,
+       MemoryWriteClockIsADomainWithoutClockEdges) {
+  NLUniverse::create();
+  auto* db = NLDB::create(NLUniverse::get());
+  auto* primitives =
+      NLLibrary::create(db, NLLibrary::Type::Primitives, NLName("prims"));
+  auto* library =
+      NLLibrary::create(db, NLLibrary::Type::Standard, NLName("designs"));
+  auto* invModel = createInvModel(primitives);
+  // The falling-edge register keeps the clock edges out of the model: `out`
+  // reads, on b_clk, a memory written on a_clk, a cone of two domains.
+  const auto extracted = SequentialDesignModel::extract(
+      createMemoryCrossingTop(library, "top", invModel,
+                              MemoryCrossingVariant::WithFallingEdgeRegister),
+      {}, 0, true);
+  EXPECT_FALSE(extracted.hasUnsupportedFeatures());
+  EXPECT_TRUE(extracted.clockEdgeInputs.empty());
+  EXPECT_EQ(extracted.coveredObservedOutputCount(), 1u);
+  const auto skipIt = extracted.connectivitySkipInfoByKey.find(
+      findKeyByDisplayName(extracted, "out[0]"));
+  ASSERT_NE(skipIt, extracted.connectivitySkipInfoByKey.end());
+  EXPECT_EQ(skipIt->second.origin, ConnectivitySkipOrigin::MultiClockDomain);
+}
+
+TEST_F(SequentialEquivalenceStrategyTests,
+       MemoryWithARegisteredReadKeepsClockEdgesOut) {
+  NLUniverse::create();
+  auto* db = NLDB::create(NLUniverse::get());
+  auto* library =
+      NLLibrary::create(db, NLLibrary::Type::Standard, NLName("designs"));
+  // The frontend folds the read register on b_clk into the memory written on
+  // a_clk; the model reads the words directly, so neither clock is known
+  // for them.
+  auto* top = loadSystemVerilogTopFromSource(library, "registered_read", R"(
+module registered_read(input logic a_clk, input logic b_clk, input logic we,
+                       input logic wa, input logic wd, input logic ra,
+                       input logic in2, output logic out, output logic out2);
+  logic mem [0:1];
+  logic x;
+  always_ff @(posedge a_clk) if (we) mem[wa] <= wd;
+  always_ff @(posedge b_clk) out <= mem[ra];
+  always_ff @(posedge a_clk) x <= in2;
+  always_ff @(posedge b_clk) out2 <= x;
+endmodule
+)");
+
+  const auto extracted = SequentialDesignModel::extract(top, {}, 0, true);
+  EXPECT_TRUE(extracted.clockEdgeInputs.empty());
+  const auto skipIt = extracted.connectivitySkipInfoByKey.find(
+      findKeyByDisplayName(extracted, "out2[0]"));
+  ASSERT_NE(skipIt, extracted.connectivitySkipInfoByKey.end());
+  EXPECT_EQ(skipIt->second.origin, ConnectivitySkipOrigin::MultiClockDomain);
+}
+
+enum class ClearKind { Asynchronous, Synchronous, GatedData };
+
+// `ff_a` on a_clk is cleared by `rst` at once with an asynchronous clear, and
+// at its next edge with a synchronous clear or an AND before D; `ff_b` on
+// b_clk reads it.
+SNLDesign* createClearedCrossingTop(NLLibrary* library,
+                                    const std::string& name,
+                                    ClearKind kind,
+                                    SNLDesign* invModel,
+                                    SNLDesign* andModel) {
+  ClockDomainTop top(library, name);
+  auto* in = top.input("in");
+  auto* rst = top.input("rst");
+  auto* a =
+      kind == ClearKind::GatedData
+          ? top.flop("ff_a",
+                     top.instance(andModel, "and_rst",
+                                  {{"A", in},
+                                   {"B", top.gate(invModel, "inv_rst", rst)}},
+                                  "Y"),
+                     top.clockA())
+          : top.instance(kind == ClearKind::Asynchronous ? NLDB0::getDFFR()
+                                                         : NLDB0::getDFFSR(),
+                         "ff_a", {{"C", top.clockA()}, {"D", in}, {"R", rst}},
+                         "Q");
+  top.output("out", top.flop("ff_b", a, top.clockB()));
+  return top.top();
+}
+
+TEST_F(SequentialEquivalenceStrategyTests,
+       OnlyAnAsynchronousClearActsBetweenEdgesOfItsClock) {
+  NLUniverse::create();
+  auto* db = NLDB::create(NLUniverse::get());
+  auto* primitives =
+      NLLibrary::create(db, NLLibrary::Type::Primitives, NLName("prims"));
+  auto* library =
+      NLLibrary::create(db, NLLibrary::Type::Standard, NLName("designs"));
+  auto* invModel = createInvModel(primitives);
+  auto* andModel = createAnd2Model(primitives);
+  // The three are the same with every step an edge of a_clk; `ff_b` tells
+  // the asynchronous clear apart when b_clk has an edge in between.
+  const auto compare = [&](ClearKind kind0, ClearKind kind1,
+                           const std::string& name) {
+    SequentialEquivalenceStrategy strategy(
+        createClearedCrossingTop(library, name + "0", kind0, invModel,
+                                 andModel),
+        createClearedCrossingTop(library, name + "1", kind1, invModel,
+                                 andModel),
+        KEPLER_FORMAL::Config::SolverType::KISSAT, SecEngine::Pdr,
+        SecEncoding::DualRailSteady);
+    return strategy.run(8);
+  };
+  EXPECT_EQ(compare(ClearKind::Asynchronous, ClearKind::GatedData, "async")
+                .status,
+            SequentialEquivalenceStatus::Different);
+  EXPECT_EQ(compare(ClearKind::Synchronous, ClearKind::Asynchronous, "mixed")
+                .status,
+            SequentialEquivalenceStatus::Different);
+  const auto synchronous =
+      compare(ClearKind::Synchronous, ClearKind::GatedData, "sync");
+  EXPECT_EQ(synchronous.status, SequentialEquivalenceStatus::Equivalent)
+      << synchronous.reason;
+  EXPECT_EQ(synchronous.coveredOutputs, 1u);
+}
+
+TEST_F(SequentialEquivalenceStrategyTests,
+       DeclaredResetTakesEveryStepAsAnEdgeOfAllClocks) {
+  NLUniverse::create();
+  auto* db = NLDB::create(NLUniverse::get());
+  auto* primitives =
+      NLLibrary::create(db, NLLibrary::Type::Primitives, NLName("prims"));
+  auto* library =
+      NLLibrary::create(db, NLLibrary::Type::Standard, NLName("designs"));
+  auto* invModel = createInvModel(primitives);
+  auto* andModel = createAnd2Model(primitives);
+  // Both designs have edges of their own; the reset cycles load a register
+  // only at an edge of its clock, so a declared reset keeps the previous
+  // rule, and the crossing output is skipped.
+  auto* top0 = createClearedCrossingTop(library, "top0", ClearKind::Synchronous,
+                                        invModel, andModel);
+  auto* top1 = createClearedCrossingTop(library, "top1", ClearKind::GatedData,
+                                        invModel, andModel);
+  EXPECT_FALSE(SequentialDesignModel::extract(top0, {}, 0, true)
+                   .clockEdgeInputs.empty());
+  SequentialEquivalenceStrategy strategy(
+      top0, top1, KEPLER_FORMAL::Config::SolverType::KISSAT, SecEngine::Pdr,
+      SecEncoding::DualRailSteady, SecResetSpec{2, {{"rst", true}}});
+  const auto result = strategy.run(8);
+  EXPECT_EQ(result.coveredOutputs, 0u) << result.reason;
+  EXPECT_EQ(result.multiClockDomainSkippedOutputs.size(), 1u);
+}
+
+TEST_F(SequentialEquivalenceStrategyTests,
+       ComplementedRegisterKeepsItsValueBetweenEdges) {
+  NLUniverse::create();
+  auto* db = NLDB::create(NLUniverse::get());
+  auto* primitives =
+      NLLibrary::create(db, NLLibrary::Type::Primitives, NLName("prims"));
+  auto* library =
+      NLLibrary::create(db, NLLibrary::Type::Standard, NLName("designs"));
+  auto* invModel = createInvModel(primitives);
+  // A register with a clear whose only output is the complement QN.
+  auto* qnModel = SNLDesign::create(primitives, SNLDesign::Type::Primitive,
+                                    NLName("DFFR_QN"));
+  auto* d = SNLScalarTerm::create(qnModel, SNLTerm::Direction::Input,
+                                  NLName("D"));
+  auto* r = SNLScalarTerm::create(qnModel, SNLTerm::Direction::Input,
+                                  NLName("R"));
+  auto* ck = SNLScalarTerm::create(qnModel, SNLTerm::Direction::Input,
+                                   NLName("CK"));
+  auto* qn = SNLScalarTerm::create(qnModel, SNLTerm::Direction::Output,
+                                   NLName("QN"));
+  SNLDesignModeling::addInputsToClockArcs({d, r}, ck);
+  SNLDesignModeling::addClockToOutputsArcs(ck, {qn});
+  setSingleStateSequentialModel(qnModel, ck, d, {{qn, true}}, r);
+  const auto build = [&](const std::string& name, bool complemented) {
+    ClockDomainTop top(library, name);
+    const std::vector<std::pair<std::string, SNLScalarNet*>> pins = {
+        {complemented ? "CK" : "C", top.clockA()},
+        {"D", top.input("in")},
+        {"R", top.input("rst")}};
+    auto* a = complemented
+                  ? top.gate(invModel, "inv_qn",
+                             top.instance(qnModel, "ff_a", pins, "QN"))
+                  : top.instance(NLDB0::getDFFR(), "ff_a", pins, "Q");
+    top.output("out", top.flop("ff_b", a, top.clockB()));
+    return top.top();
+  };
+
+  SequentialEquivalenceStrategy strategy(
+      build("top0", false), build("top1", true),
+      KEPLER_FORMAL::Config::SolverType::KISSAT, SecEngine::Pdr,
+      SecEncoding::DualRailSteady);
+  const auto result = strategy.run(8);
+  EXPECT_EQ(result.status, SequentialEquivalenceStatus::Equivalent)
+      << result.reason;
+  EXPECT_EQ(result.coveredOutputs, 1u);
+}
+
+TEST_F(SequentialEquivalenceStrategyTests,
+       ClockEdgesTogetherAreAStepOfTheModel) {
+  NLUniverse::create();
+  auto* db = NLDB::create(NLUniverse::get());
+  auto* primitives =
+      NLLibrary::create(db, NLLibrary::Type::Primitives, NLName("prims"));
+  auto* library =
+      NLLibrary::create(db, NLLibrary::Type::Standard, NLName("designs"));
+  auto* invModel = createInvModel(primitives);
+  auto* andModel = createAnd2Model(primitives);
+  // While `ld` is 1, `a` loads `x` on a_clk and `b` loads `y` on b_clk;
+  // otherwise each takes the other. `s` and `t` keep `ld` on each clock.
+  // With `ld` 0 an edge of one clock leaves `a` and `b` equal, and edges of
+  // both together swap them. design1 shows `b` instead of `a` once both
+  // clocks have seen `ld` at 0: different only with edges together.
+  const auto build = [&](const std::string& name, bool showsB) {
+    ClockDomainTop top(library, name);
+    // Both inputs 0, as an AND of inverters.
+    const auto neither = [&](const std::string& prefix, SNLScalarNet* a,
+                             SNLScalarNet* b) {
+      return top.instance(andModel, prefix + "_and",
+                          {{"A", top.gate(invModel, prefix + "_inv_a", a)},
+                           {"B", top.gate(invModel, prefix + "_inv_b", b)}},
+                          "Y");
+    };
+    const auto mux = [&](const std::string& prefix, SNLScalarNet* select,
+                         SNLScalarNet* whenOne, SNLScalarNet* whenZero,
+                         SNLScalarNet* output = nullptr) {
+      auto* one = top.instance(andModel, prefix + "_and1",
+                               {{"A", select}, {"B", whenOne}}, "Y");
+      auto* zero = top.instance(
+          andModel, prefix + "_and0",
+          {{"A", top.gate(invModel, prefix + "_inv", select)},
+           {"B", whenZero}},
+          "Y");
+      return top.instance(invModel, prefix + "_or",
+                          {{"A", neither(prefix, one, zero)}}, "Y", output);
+    };
+    auto* ld = top.input("ld");
+    auto* nextA = SNLScalarNet::create(top.top(), NLName("net_next_a"));
+    auto* nextB = SNLScalarNet::create(top.top(), NLName("net_next_b"));
+    auto* a = top.flop("ff_a", nextA, top.clockA());
+    auto* b = top.flop("ff_b", nextB, top.clockB());
+    mux("mux_a", ld, top.input("x"), b, nextA);
+    mux("mux_b", ld, top.input("y"), a, nextB);
+    auto* bothZero = neither("seen", top.flop("ff_s", ld, top.clockA()),
+                             top.flop("ff_t", ld, top.clockB()));
+    top.output("out", showsB ? mux("mux_out", bothZero, b, a) : a);
+    return top.top();
+  };
+
+  SequentialEquivalenceStrategy strategy(
+      build("top0", false), build("top1", true),
+      KEPLER_FORMAL::Config::SolverType::KISSAT, SecEngine::Pdr,
+      SecEncoding::DualRailSteady);
+  const auto result = strategy.run(8);
+  EXPECT_EQ(result.status, SequentialEquivalenceStatus::Different)
+      << result.coveredOutputs << "/" << result.totalOutputs << " "
+      << result.reason;
+}
+
+TEST_F(SequentialEquivalenceStrategyTests,
        SequentialDesignModelExtractModelsStructuredMemory) {
   NLUniverse::create();
   auto* db = NLDB::create(NLUniverse::get());
@@ -22038,9 +22736,10 @@ TEST_F(SequentialEquivalenceStrategyTests,
       library, "stack_pc_reshaped_stale",
       shadowStackSource("stack_pc_reshaped_stale", true, true, /*reshaped=*/true));
 
-  const auto run = [&](SNLDesign* other, bool binaryRelationRound, size_t maxK) {
+  const auto run = [&](SNLDesign* other, bool binaryRelationRound, size_t maxK,
+                       SecEngine engine = SecEngine::Pdr) {
     SequentialEquivalenceStrategy strategy(
-        reference, other, KEPLER_FORMAL::Config::SolverType::KISSAT, SecEngine::Pdr,
+        reference, other, KEPLER_FORMAL::Config::SolverType::KISSAT, engine,
         SecEncoding::DualRailSteady, SecResetSpec{3, {{"rst", true}}});
     InternalRelationOptions options;
     options.binaryRelationRound = binaryRelationRound;
@@ -22059,6 +22758,17 @@ TEST_F(SequentialEquivalenceStrategyTests,
 
   const auto railsOnly = run(reshaped, /*binaryRelationRound=*/false, 1);
   EXPECT_NE(railsOnly.status, SequentialEquivalenceStatus::Equivalent) << railsOnly.reason;
+
+  // IMC runs the same passes.
+  const auto provedByImc =
+      run(reshaped, /*binaryRelationRound=*/true, 1, SecEngine::Imc);
+  EXPECT_EQ(provedByImc.status, SequentialEquivalenceStatus::Equivalent)
+      << provedByImc.reason;
+  EXPECT_EQ(provedByImc.coveredOutputs, 4u);
+  const auto railsOnlyImc =
+      run(reshaped, /*binaryRelationRound=*/false, 1, SecEngine::Imc);
+  EXPECT_NE(railsOnlyImc.status, SequentialEquivalenceStatus::Equivalent)
+      << railsOnlyImc.reason;
 
   // A copy that goes stale is still reported.
   const auto different = run(stale, /*binaryRelationRound=*/true, 4);
@@ -22127,11 +22837,11 @@ TEST_F(SequentialEquivalenceStrategyTests,
     EXPECT_FALSE(unknown.examples.front().empty());
   }
 
-  // The switch of the binary passes and an engine without them are reported.
+  // The switch of the binary passes is reported, for every engine.
   EXPECT_FALSE(run(kept0, kept1, SecEncoding::DualRailSteady, twoCycles,
                    /*binaryRelationRound=*/false).binaryPasses);
-  EXPECT_FALSE(run(kept0, kept1, SecEncoding::DualRailSteady, twoCycles,
-                   /*binaryRelationRound=*/true, SecEngine::Imc).binaryPasses);
+  EXPECT_TRUE(run(kept0, kept1, SecEncoding::DualRailSteady, twoCycles,
+                  /*binaryRelationRound=*/true, SecEngine::Imc).binaryPasses);
 
   // `b` takes the reset value of `a` one cycle later: one cycle leaves it X,
   // two cycles reach it.

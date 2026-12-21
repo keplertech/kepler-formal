@@ -3549,7 +3549,7 @@ static int KeplerFormalMainImpl(
                     top, boundaryPairs, static_cast<size_t>(designIndex)).getPorts();
               }
               auto model = KEPLER_FORMAL::SEC::SequentialDesignModel::extract(
-                  top, boundaryPairs, static_cast<size_t>(designIndex));
+                  top, boundaryPairs, static_cast<size_t>(designIndex), true);
               releaseCompactDb(db);
               return model;
             } catch (...) {

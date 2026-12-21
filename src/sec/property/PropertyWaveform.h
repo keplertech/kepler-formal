@@ -39,6 +39,9 @@ struct WaveformSignal {
   // Range the source declares for the vector of the bit: {7, 0} for
   // "[7:0]".
   std::optional<std::pair<int, int>> range;
+  // A clock whose edges the trace chooses: it rises only in the steps where
+  // its formula is 1.
+  bool edge = false;
 };
 
 // A port of the top design as a signal. A scalar port is reported as its bit

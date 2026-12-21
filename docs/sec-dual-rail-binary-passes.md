@@ -10,8 +10,9 @@ published article each step comes from. The code is in
 
 Both passes are on by default and switched together by
 `binary_relation_round` (`--binary-relation-round <bool>`). They need
-internal relation learning, the dual-rail encoding and an engine that keeps
-the lazy transition store (k-induction or PDR).
+internal relation learning and the dual-rail encoding, and run with every
+engine: IMC reads every transition itself, so its transitions are built in
+full once the passes are done.
 
 References are listed in full at the end and cited by a short name.
 
