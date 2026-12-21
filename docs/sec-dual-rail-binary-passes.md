@@ -95,7 +95,10 @@ fails, or that the solver budget cannot decide, is dropped, and the rest
 counts only once a round drops nothing. A pair with no rule left gets
 nothing. [BS98] (sections 3 and 8) keeps the covering relation between the
 latches of two designs the same way: it starts from all pairs and drops the
-failing ones until none fails.
+failing ones until none fails. Each rule is a pair of two-rail clauses.
+[LC06] proves clause candidates over the signals of two joined designs in
+one such induction, with the failing ones removed until none fails; [BC00]
+and [CMB06] do the same for implications between two signals of one model.
 
 A proved rule is a constraint ([HCC01], section 5): its two clauses are
 added to every frame of the k-induction and PDR queries and of the
@@ -173,7 +176,13 @@ outputs read:
   flip-flops of two designs with different state encodings of [GHRZ10],
   proved together to a fixed point as there; [vEJ96] finds relations between
   the state variables of two differently encoded machines automatically and
-  drops those whose next-state check fails. Their number grows with the cube
+  drops those whose next-state check fails. [JB04] computes which state
+  variables are functions of others, to a fixed point, and [WSK04] uses
+  implications between the state registers of two coupled machines to make
+  an induction go through. Clauses of three signals that cross the two
+  designs are mined in [WH06] for a bounded check, and clauses of several
+  signals near the registers are proved by induction in [CMB08]. The number
+  of clauses tried here grows with the cube
   of the bits, so they are tried only when the pairs leave outputs open,
   smallest registers first, and no more than 2000 in all: about 11 bits of
   one register in both designs together.
@@ -222,15 +231,24 @@ that held at boot and those proved, and the outputs it closed.
   traversal", FMCAD 2000.
 - [BS98] J. R. Burch, V. Singhal, "Robust latch mapping for combinational
   equivalence checking", ICCAD 1998.
+- [CMB06] M. L. Case, A. Mishchenko, R. K. Brayton, "Inductively finding a
+  reachable state space over-approximation", IWLS 2006.
+- [CMB08] M. Case, A. Mishchenko, R. Brayton, "Cut-based inductive invariant
+  computation", IWLS 2008.
 - [GHRZ10] N. Goel, M. S. Hsiao, N. Ramakrishnan, M. J. Zaki, "Mining
   complex Boolean expressions for sequential equivalence checking", Asian
   Test Symposium 2010.
 - [HCC01] S.-Y. Huang, K.-T. Cheng, K.-C. Chen, "Verifying sequential
   equivalence using ATPG techniques", ACM Transactions on Design Automation
   of Electronic Systems 6(2), 2001.
+- [JB04] J.-H. R. Jiang, R. K. Brayton, "Functional dependency for
+  verification reduction", CAV 2004.
 - [KH03] Z. Khasidashvili, Z. Hanna, "SAT-based methods for sequential
   hardware equivalence verification without synchronization", Electronic
   Notes in Theoretical Computer Science 89, 2003.
+- [LC06] F. Lu, K.-T. Cheng, "IChecker: an efficient checker for inductive
+  invariants", IEEE International High-Level Design Validation and Test
+  Workshop 2006.
 - [SBMB10] H. Savoj, D. Berthelot, A. Mishchenko, R. Brayton, "Combinational
   techniques for sequential equivalence checking", FMCAD 2010.
 - [SSS00] M. Sheeran, S. Singh, G. Stålmarck, "Checking safety properties
@@ -241,6 +259,10 @@ that held at boot and those proved, and the outputs it closed.
 - [vEJ96] C. A. J. van Eijk, J. A. G. Jess, "Exploiting functional
   dependencies in finite state machine verification", European Design and
   Test Conference 1996.
+- [WH06] W. Wu, M. S. Hsiao, "Mining global constraints for improving
+  bounded sequential equivalence checking", DAC 2006.
 - [WLC21] Y.-N. Wang, Y.-R. Luo, P.-C. Chien, P.-L. Wang, H.-R. Wang, W.-H.
   Lin, J.-H. R. Jiang, C.-Y. R. Huang, "Compatible equivalence checking of
   X-valued circuits", ICCAD 2021.
+- [WSK04] M. Wedler, D. Stoffel, W. Kunz, "Exploiting state encoding for
+  invariant generation in induction-based property checking", ASP-DAC 2004.

@@ -638,11 +638,15 @@ struct RailRule {
 // Definition 8, and of Khasidashvili and Hanna, ENTCS 2003, section 6.1, on
 // the pair). `stateFacts` are clauses over the registers of a state machine
 // the two designs encode differently (relations between such state variables:
-// van Eijk and Jess, ED&TC 1996; as clauses: Goel, Hsiao, Ramakrishnan and
-// Zaki, ATS 2010). All are proved together by
-// induction from the boot state, with the certified equalities as hypotheses
-// (van Eijk, TCAD 2000). Outputs that are equal wherever the proved rules hold
-// are discharged. A proof that does not finish changes nothing.
+// van Eijk and Jess, ED&TC 1996; Jiang and Brayton, CAV 2004; Wedler, Stoffel
+// and Kunz, ASP-DAC 2004; clauses that cross two designs: Wu and Hsiao, DAC
+// 2006; Goel, Hsiao, Ramakrishnan and Zaki, ATS 2010). All are proved
+// together by induction from the boot state, with the certified equalities as
+// hypotheses (van Eijk, TCAD 2000), and a rule that fails is dropped until
+// none fails (for implications and clauses: Bjesse and Claessen, FMCAD 2000;
+// Lu and Cheng, HLDVT 2006; Case, Mishchenko and Brayton, IWLS 2006 and
+// 2008). Outputs that are equal wherever the proved rules hold are
+// discharged. A proof that does not finish changes nothing.
 void proveRailRules(
     const std::vector<std::pair<DualRailSymbolPair, DualRailSymbolPair>>& pairs,
     const std::vector<std::vector<size_t>>& stateFacts,
