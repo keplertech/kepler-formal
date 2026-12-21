@@ -714,7 +714,9 @@ KInductionResult runMonolithicKInduction(const KInductionProblem& problem,
     }
   }
 
-  return {KInductionStatus::Inconclusive, maxK};
+  KInductionResult result{KInductionStatus::Inconclusive, maxK};
+  result.frameLimit = shouldCheckLocalBaseCase(problem);
+  return result;
 }
 
 // LCOV_DISABLED_START

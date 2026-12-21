@@ -27,6 +27,9 @@ struct IMCResult {
   // Large dual-rail Craig IMC records each proved output independently so an
   // inconclusive output does not hide later successful proofs.
   std::vector<bool> coveredOutputs;
+  // Inconclusive after every frame up to the cap was searched for a
+  // counterexample: no bad state is reachable within `bound` steps.
+  bool frameLimit = false;
 };
 
 // IMC-specific batching for large dual-rail Craig proofs. Unlike the shared

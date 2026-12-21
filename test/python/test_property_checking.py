@@ -140,6 +140,7 @@ class PropertyCheckingTest(unittest.TestCase):
         )
         for item in result.properties:
             self.assertRegex(item.source, r"top\.sv:\d+$")
+            self.assertEqual(item.name, item.file_name)
 
         # Only the failed assertion and the covered cover carry a waveform and
         # a replay testbench.
@@ -227,7 +228,8 @@ class PropertyCheckingTest(unittest.TestCase):
             {item["name"]: item["status"] for item in report["properties"]},
         )
         failed = result.with_status(PropertyStatus.FAILED)[0]
-        folder = output / "a_low_bad"
+        self.assertEqual("a_low_bad", failed.file_name)
+        folder = output / failed.file_name
         self.assertEqual(failed.waveform,
                          (folder / "trace.vcd").read_text(encoding="utf-8"))
         self.assertEqual(failed.testbench,
@@ -247,7 +249,8 @@ class PropertyCheckingTest(unittest.TestCase):
             output_dir=output, **RESET
         ))
         failed = result.with_status(PropertyStatus.FAILED)[0]
-        folder = output / "a_low_bad"
+        self.assertEqual("a_low_bad", failed.file_name)
+        folder = output / failed.file_name
         self.assertTrue((folder / "trace.vcd").is_file())
         self.assertTrue((folder / "debug.sh").is_file())
         # Nothing to replay the trace on: the testbench stays in the result.

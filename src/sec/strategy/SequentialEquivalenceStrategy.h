@@ -107,6 +107,9 @@ struct SequentialEquivalenceResult {  // LCOV_EXCL_LINE
   // Inconclusive because the engine reached max_k: no difference within
   // `bound` steps.
   bool reachedMaxK = false;
+  // Inconclusive, and no difference within this many steps, when the engine
+  // tells.
+  std::optional<size_t> searchedSteps;
   size_t coveredOutputs = 0;
   size_t totalOutputs = 0;
   std::optional<SequentialEquivalenceProofProgress> proofProgress;

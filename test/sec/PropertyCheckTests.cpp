@@ -4629,23 +4629,86 @@ module top(input logic clk, input logic rst, output logic [3:0] cnt);
 endmodule
 )sv";
   const auto reset = resetBy("rst", true, 1);
-  // Three steps from power-up: the reset cycle, then cycles 0 to 2.
-  auto outcomes = check(text, reset, SecEngine::Pdr, nullptr, 3);
-  expectStatuses(outcomes, {{"a_low", PropertyStatus::Inconclusive},
-                            {"c_top", PropertyStatus::Inconclusive}});
-  EXPECT_EQ("No failure found up to cycle 2. Raise max_k to finish the proof.",
-            outcomes.at("a_low").detail);
-  EXPECT_EQ("Not covered up to cycle 2. Raise max_k to finish the search.",
-            outcomes.at("c_top").detail);
+  for (const SecEngine engine :
+       {SecEngine::Pdr, SecEngine::KInduction, SecEngine::Imc}) {
+    SCOPED_TRACE(static_cast<int>(engine));
+    // Three steps from power-up: the reset cycle, then cycles 0 to 2.
+    auto outcomes = check(text, reset, engine, nullptr, 3);
+    expectStatuses(outcomes, {{"a_low", PropertyStatus::Inconclusive},
+                              {"c_top", PropertyStatus::Inconclusive}});
+    EXPECT_EQ("No failure found up to cycle 2. Raise max_k to finish the "
+              "proof.",
+              outcomes.at("a_low").detail);
+    EXPECT_EQ("Not covered up to cycle 2. Raise max_k to finish the search.",
+              outcomes.at("c_top").detail);
+    // One step short of the hit.
+    outcomes = check(text, reset, engine, nullptr, 7);
+    EXPECT_EQ("Not covered up to cycle 6. Raise max_k to finish the search.",
+              outcomes.at("c_top").detail);
+    // Deep enough.
+    outcomes = check(text, reset, engine, nullptr, 8);
+    expectStatuses(outcomes, {{"a_low", kProved}, {"c_top", kCovered}});
+    EXPECT_EQ(7u, outcomes.at("c_top").bound);
+  }
   // No step after the reset.
-  outcomes = check(text, reset, SecEngine::Pdr, nullptr, 0);
+  const auto outcomes = check(text, reset, SecEngine::Pdr, nullptr, 0);
   EXPECT_EQ("No cycle after the reset was checked. Raise max_k to finish the "
             "proof.",
             outcomes.at("a_low").detail);
-  // Deep enough.
-  outcomes = check(text, reset, SecEngine::Pdr, nullptr, 8);
-  expectStatuses(outcomes, {{"a_low", kProved}, {"c_top", kCovered}});
-  EXPECT_EQ(7u, outcomes.at("c_top").bound);
+}
+
+TEST_F(PropertyCheckTests, CoverThatIsAlwaysDisabledSaysSo) {
+  const char* text = R"sv(
+module top(input logic clk, input logic rst_n, output logic [1:0] cnt);
+  always_ff @(posedge clk) begin
+    if (!rst_n) cnt <= 2'd0;
+    else cnt <= cnt + 2'd1;
+  end
+  c_two: cover property (@(posedge clk) disable iff (!rst_n) cnt == 2'd2);
+  c_never: cover property (@(posedge clk) disable iff (!rst_n)
+                           cnt == 2'd2 && cnt == 2'd3);
+endmodule
+)sv";
+  // The wrong active value: the reset port stays at 0 after the reset cycle.
+  auto outcomes = check(text, resetBy("rst_n", true, 1));
+  for (const char* name : {"c_two", "c_never"}) {
+    EXPECT_EQ(kUnreachable, outcomes.at(name).status) << name;
+    EXPECT_EQ("the cover is always disabled, so nothing was searched",
+              outcomes.at(name).detail)
+        << name;
+  }
+  // The right one.
+  outcomes = check(text, resetBy("rst_n", false, 1));
+  expectStatuses(outcomes, {{"c_two", kCovered}, {"c_never", kUnreachable}});
+  EXPECT_EQ("", outcomes.at("c_never").detail);
+}
+
+TEST_F(PropertyCheckTests, FileNamesAreSafeAndUnique) {
+  const char* text = R"sv(
+module leaf(input logic clk, input logic a);
+  p: assert property (@(posedge clk) a || !a);
+endmodule
+module top(input logic clk, input logic a);
+  leaf u_a(.clk(clk), .a(a));
+  leaf U_a(.clk(clk), .a(a));
+  q: assert property (@(posedge clk) a || !a);
+endmodule
+)sv";
+  PropertyCheckStrategy strategy(load(text), makeSvaPropertyTranslator(),
+                                 Config::SolverType::KISSAT, SecEngine::Pdr,
+                                 SecResetSpec{});
+  std::map<std::string, std::string> names;
+  for (const auto& property : strategy.run(4).properties) {
+    names[property.name] = property.fileName;
+  }
+  ASSERT_EQ(3u, names.size());
+  EXPECT_EQ("q", names.at("q"));
+  // A level of the hierarchy becomes `.`; the two names that differ only by
+  // case get one file each.
+  const std::set<std::string> leaves = {names.at("u_a/p"), names.at("U_a/p")};
+  EXPECT_TRUE((leaves == std::set<std::string>{"u_a.p", "U_a.p_"}) ||
+              (leaves == std::set<std::string>{"u_a.p_", "U_a.p"}))
+      << names.at("u_a/p") << " " << names.at("U_a/p");
 }
 
 TEST_F(PropertyCheckTests, WithoutResetEveryRegisterStartsFree) {

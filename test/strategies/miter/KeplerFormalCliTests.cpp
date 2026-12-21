@@ -8753,6 +8753,30 @@ TEST_F(KeplerFormalCliTests, PropertyCheckTellsAVacuousProof) {
   std::filesystem::remove_all(folder);
 }
 
+TEST_F(KeplerFormalCliTests, PropertyCheckWarnsWhenEveryCoverIsUnreachable) {
+  const std::string design =
+      propertyCounter("  c_two: cover property (n == 2'd2);\n");
+  // The wrong active value holds the counter in reset after the reset cycle.
+  testing::internal::CaptureStdout();
+  runPropertyCheck(design, {"--sec-reset-cycles", "1", "--sec-reset-port",
+                            "rst=0"});
+  std::string output = testing::internal::GetCapturedStdout();
+  const std::string line = logLineContaining(output, "Property c_two ");
+  EXPECT_NE(line.find("[warning]"), std::string::npos) << output;
+  EXPECT_NE(line.find(": the cover is always disabled, so nothing was "
+                      "searched"),
+            std::string::npos)
+      << output;
+  EXPECT_NE(output.find("Every cover is unreachable."), std::string::npos)
+      << output;
+
+  testing::internal::CaptureStdout();
+  runPropertyCheck(design, kCounterReset);
+  output = testing::internal::GetCapturedStdout();
+  EXPECT_EQ(output.find("Every cover is unreachable."), std::string::npos)
+      << output;
+}
+
 TEST_F(KeplerFormalCliTests, PropertyCheckReadsFileListsAndTheNamedTop) {
   const std::vector<std::pair<std::string, std::string>> files = {
       {"first.sv",

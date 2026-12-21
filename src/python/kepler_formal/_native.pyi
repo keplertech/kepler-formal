@@ -36,6 +36,7 @@ class NativeProperty(TypedDict):
     detail: str | None
     waveform: str | None
     testbench: str | None
+    file_name: str | None
 
 
 class NativePropertyCheck(NativeResult):

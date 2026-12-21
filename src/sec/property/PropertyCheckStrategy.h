@@ -61,6 +61,10 @@ struct PropertyResult {
   // With the waveform: a SystemVerilog testbench that replays the same trace
   // on the source design.
   std::string testbench;
+  // Name for the files of the property: the name with `/` made `.` and any
+  // other character but letters, digits, `_`, `-` and `.` made `_`. Unique in
+  // the result, also without regard to case.
+  std::string fileName;
 };
 
 struct PropertyCheckResult {
@@ -168,6 +172,7 @@ class PropertyCheckStrategy {
   PropertyCheckResult run(size_t maxK) const;
 
  private:
+  PropertyCheckResult check(size_t maxK) const;
   // With `severalClocksWanted` one step of the model is an instant at which
   // any clock may change, even in a design on one clock. With `only`, checks
   // the properties it marks and uses every assumption. With `wanted`, marks
@@ -176,13 +181,14 @@ class PropertyCheckStrategy {
   // `clockInputs` names the top-level inputs that clock no register but a
   // property: with several clocks they are clocks of the model too. With
   // `delayEvery` every property reads its values one step late.
-  PropertyCheckResult run(size_t maxK,
-                          bool severalClocksWanted,
-                          const std::vector<bool>* only,
-                          std::vector<bool>* wanted,
-                          bool* everyProperty,
-                          std::vector<std::string> clockInputs = {},
-                          bool delayEvery = false) const;
+  PropertyCheckResult check(size_t maxK,
+                            bool severalClocksWanted,
+                            const std::vector<bool>* only,
+                            std::vector<bool>* wanted,
+                            bool* everyProperty,
+                            std::vector<std::string> clockInputs = {},
+                            bool delayEvery = false) const;
+
   naja::NL::SNLDesign* top_;
   PropertyTranslator translator_;
   KEPLER_FORMAL::Config::SolverType solverType_;

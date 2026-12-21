@@ -4,6 +4,7 @@
 #include "property/PropertyCheckStrategy.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -346,7 +347,8 @@ struct PreparedProperty {
   BoolExpr* trigger = nullptr;
   std::vector<MonitorState> triggerMonitor;
   const char* vacuity = "";
-  // An assertion with a disable condition: 1 in a step where it is checked.
+  // An assertion or a cover with a disable condition: 1 in a step where it
+  // is checked.
   BoolExpr* enabled = nullptr;
   // Past values the property reads: these registers always run.
   std::vector<MonitorState> history;
@@ -848,20 +850,48 @@ PropertyCheckStrategy::PropertyCheckStrategy(
       resetSpec_(std::move(resetSpec)) {}
 
 PropertyCheckResult PropertyCheckStrategy::run(size_t maxK) const {
+  PropertyCheckResult result = check(maxK);
+  // Names that differ only by a replaced character or by case still get a
+  // file name each, and none takes the name of a file of the run folder.
+  std::unordered_set<std::string> taken = {"run.log", "results.json"};
+  for (auto& property : result.properties) {
+    std::string& fileName = property.fileName;
+    for (const char character : property.name) {
+      const bool plain =
+          std::isalnum(static_cast<unsigned char>(character)) != 0 ||
+          character == '_' || character == '-' || character == '.';
+      fileName += plain ? character : character == '/' ? '.' : '_';
+    }
+    const auto folded = [](std::string text) {
+      std::transform(text.begin(), text.end(), text.begin(),
+                     [](unsigned char character) {
+                       return static_cast<char>(std::tolower(character));
+                     });
+      return text;
+    };
+    while (!taken.insert(folded(fileName)).second) {
+      fileName += "_";
+    }
+  }
+  return result;
+}
+
+PropertyCheckResult PropertyCheckStrategy::check(size_t maxK) const {
   // A design on one clock is checked over the model of that clock. A
   // property that reads another clock is checked again over the model of
   // several clocks, with every assumption; when an assumption reads another
   // clock, every property is.
   std::vector<bool> wanted;
   bool everyProperty = false;
-  PropertyCheckResult result = run(maxK, false, nullptr, &wanted, &everyProperty);
+  PropertyCheckResult result =
+      check(maxK, false, nullptr, &wanted, &everyProperty);
   if (everyProperty) {
-    return run(maxK, true, nullptr, nullptr, nullptr);
+    return check(maxK, true, nullptr, nullptr, nullptr);
   }
   if (std::find(wanted.begin(), wanted.end(), true) == wanted.end()) {
     return result;
   }
-  PropertyCheckResult again = run(maxK, true, &wanted, nullptr, nullptr);
+  PropertyCheckResult again = check(maxK, true, &wanted, nullptr, nullptr);
   if (!again.error.empty() ||
       again.properties.size() != result.properties.size()) {
     return again;  // LCOV_EXCL_LINE
@@ -881,13 +911,14 @@ PropertyCheckResult PropertyCheckStrategy::run(size_t maxK) const {
   return result;
 }
 
-PropertyCheckResult PropertyCheckStrategy::run(size_t maxK,
-                                               bool severalClocksWanted,
-                                               const std::vector<bool>* only,
-                                               std::vector<bool>* wanted,
-                                               bool* everyProperty,
-                                               std::vector<std::string> clockInputs,
-                                               bool delayEvery) const {
+PropertyCheckResult PropertyCheckStrategy::check(
+    size_t maxK,
+    bool severalClocksWanted,
+    const std::vector<bool>* only,
+    std::vector<bool>* wanted,
+    bool* everyProperty,
+    std::vector<std::string> clockInputs,
+    bool delayEvery) const {
   PropertyCheckResult result;
   if (top_ == nullptr) {
     result.error = "no top design";
@@ -1773,7 +1804,7 @@ PropertyCheckResult PropertyCheckStrategy::run(size_t maxK,
     BoolExpr* active =
         andExpr(notExpr(propertyInReset), notExpr(translated.disable));
     property.signal = BoolExpr::simplify(andExpr(compiled.signal, active));
-    if (property.result.kind == PropertyKind::Assert &&
+    if (property.result.kind != PropertyKind::Assume &&
         translated.disable != constFalse()) {
       property.enabled = BoolExpr::simplify(active);
     }
@@ -1827,8 +1858,8 @@ PropertyCheckResult PropertyCheckStrategy::run(size_t maxK,
   if (!moreClockInputs.empty()) {
     clockInputs.insert(clockInputs.end(), moreClockInputs.begin(),
                        moreClockInputs.end());
-    return run(maxK, true, only, wanted, everyProperty, std::move(clockInputs),
-               delayEvery);
+    return check(maxK, true, only, wanted, everyProperty,
+                 std::move(clockInputs), delayEvery);
   }
   // An assumption read one step late rules out a trace one step late: every
   // property is then read one step late, so that no check ends a step early.
@@ -1838,8 +1869,8 @@ PropertyCheckResult PropertyCheckStrategy::run(size_t maxK,
                     return property.usable && property.delayed &&
                            property.result.kind == PropertyKind::Assume;
                   })) {
-    return run(maxK, severalClocks, only, wanted, everyProperty,
-               std::move(clockInputs), true);
+    return check(maxK, severalClocks, only, wanted, everyProperty,
+                 std::move(clockInputs), true);
   }
 
   // Shared part of every check: the design with its reset sequence, without
@@ -2368,6 +2399,27 @@ PropertyCheckResult PropertyCheckStrategy::run(size_t maxK,
   // Disable conditions that a legal trace leaves: asked once for all the
   // assertions that share one.
   std::unordered_set<BoolExpr*> enabledOnce;
+  // Reason of an inconclusive verdict: how far the search went, in cycles
+  // after the reset, when the engine tells.
+  const auto searchedDetail = [&](const SequentialEquivalenceResult& sec,
+                                  bool isCover) {
+    if (!sec.searchedSteps.has_value()) {
+      return sec.reason;
+    }
+    std::string detail =
+        *sec.searchedSteps < resetSteps
+            ? "No cycle after the reset was checked."
+            : (isCover ? "Not covered" : "No failure found") +
+                  std::string(" up to cycle ") +
+                  std::to_string(*sec.searchedSteps - resetSteps) + ".";
+    if (sec.reachedMaxK) {
+      detail += " Raise max_k to finish the " +
+                std::string(isCover ? "search." : "proof.");
+    } else {
+      detail += " The search stopped at its work limit, before max_k.";
+    }
+    return detail;
+  };
   for (size_t index = 0; index < prepared.size(); ++index) {
     auto& property = prepared[index];
     if (!property.usable || property.result.kind == PropertyKind::Assume) {
@@ -2429,18 +2481,7 @@ PropertyCheckResult PropertyCheckStrategy::run(size_t maxK,
         break;
       default:
         property.result.status = PropertyStatus::Inconclusive;
-        property.result.detail = sec.reason;
-        if (sec.reachedMaxK) {
-          // The engine saw no hit within max_k steps, reset cycles included.
-          property.result.detail =
-              sec.bound < resetSteps
-                  ? "No cycle after the reset was checked."
-                  : (isCover ? "Not covered" : "No failure found") +
-                        std::string(" up to cycle ") +
-                        std::to_string(sec.bound - resetSteps) + ".";
-          property.result.detail += " Raise max_k to finish the " +
-                                    std::string(isCover ? "search." : "proof.");
-        }
+        property.result.detail = searchedDetail(sec, isCover);
         break;
     }
     // Vacuity of a proved implication: the vacuous pass of Beer, Ben-David,
@@ -2451,9 +2492,12 @@ PropertyCheckResult PropertyCheckStrategy::run(size_t maxK,
     // legal trace ever matches its left side. That is one more check of the
     // same kind: the match is never reached. An assertion that is disabled in
     // every step of every legal trace holds for no better reason, so the same
-    // is asked of the steps where it is enabled.
+    // is asked of the steps where it is enabled. A cover that is never reached
+    // may be disabled in every step too.
     const auto checkVacuity = [&]() {
-      if (property.result.status != PropertyStatus::Proved) {
+      const bool unreachable =
+          property.result.status == PropertyStatus::Unreachable;
+      if (property.result.status != PropertyStatus::Proved && !unreachable) {
         return;
       }
       // Whether a legal trace has a step where `signal` is 1.
@@ -2475,7 +2519,7 @@ PropertyCheckResult PropertyCheckStrategy::run(size_t maxK,
             "vacuity not decided: " + (open ? *open : engineReasons(never));
         return std::nullopt;
       };
-      if (property.trigger != nullptr) {
+      if (property.trigger != nullptr && !unreachable) {
         const auto matched = isReached(property.trigger);
         if (matched.has_value()) {
           property.result.vacuous = !*matched;
@@ -2488,6 +2532,11 @@ PropertyCheckResult PropertyCheckStrategy::run(size_t maxK,
           enabledOnce.find(property.enabled) == enabledOnce.end()) {
         const auto enabled = isReached(property.enabled);
         if (enabled == std::optional<bool>(false)) {
+          if (unreachable) {
+            property.result.detail =
+                "the cover is always disabled, so nothing was searched";
+            return;
+          }
           property.result.vacuous = true;
           property.result.detail =
               "the property is always disabled, so nothing was checked";
@@ -2497,7 +2546,7 @@ PropertyCheckResult PropertyCheckStrategy::run(size_t maxK,
           enabledOnce.insert(property.enabled);
         }
       }
-      if (property.trigger != nullptr) {
+      if (property.trigger != nullptr && !unreachable) {
         property.result.detail = property.vacuity;
       }
     };
@@ -2553,7 +2602,7 @@ PropertyCheckResult PropertyCheckStrategy::run(size_t maxK,
         break;
       default:
         property.result.status = PropertyStatus::Inconclusive;
-        property.result.detail = live.reason;
+        property.result.detail = searchedDetail(live, false);
         break;
     }
     checkVacuity();
