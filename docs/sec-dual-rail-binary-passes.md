@@ -12,7 +12,9 @@ Both passes are on by default and switched together by
 `binary_relation_round` (`--binary-relation-round <bool>`). They need
 internal relation learning and the dual-rail encoding, and run with every
 engine: IMC reads every transition itself, so its transitions are built in
-full once the passes are done.
+full once the passes are done. When the passes prove every output, nothing
+is left for IMC and the transitions are not built: equal signals then prove
+the designs equal without a search of the state space [vE00].
 
 References are listed in full at the end and cited by a short name.
 

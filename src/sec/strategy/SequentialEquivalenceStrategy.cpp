@@ -4413,7 +4413,17 @@ SequentialEquivalenceResult SequentialEquivalenceStrategy::runExtractedModels(
   copyResetBootstrapSpec(symbolSpace.problem, proofProblem);
   learnInternalStateRelations(model0, model1, proofProblem,
       internalRelationOptions_, solverType_, secDiagEnabled || secSummaryStatsEnabled());
-  if (secEngine_ == SecEngine::Imc) {
+  // An output the passes proved carries a true obligation. When none is left,
+  // equivalent signals have proved the designs equal without a state-space
+  // traversal (van Eijk, TCAD 2000): the interpolation engine has nothing to
+  // prove, and the transitions of a large design are costly to build.
+  const auto& closedOutputs = proofProblem.structurallyProvedOutputs;
+  const bool provedByPasses =
+      secEngine_ == SecEngine::Imc && proofProblem.lazyTransitions != nullptr &&
+      closedOutputs.size() == proofProblem.observedOutputExprs0.size() &&
+      std::find(closedOutputs.begin(), closedOutputs.end(), false) ==
+          closedOutputs.end();
+  if (secEngine_ == SecEngine::Imc && !provedByPasses) {
     materializeLazyTransitions(proofProblem);
   }
   if (internalRelationOptions_.learnInternalRelations) {
@@ -4478,6 +4488,11 @@ SequentialEquivalenceResult SequentialEquivalenceStrategy::runExtractedModels(
         mismatch.witness));
   }
 
+  if (provedByPasses) {
+    return completeResult(finishDualRailImcProof(
+        proofProblem, {IMCStatus::Equivalent, 0}, aligned.outputCoverage,
+        extractedBoundaryReports));
+  }
   return completeResult(runSelectedSecEngine(
       secEngine_,
       proofProblem,
