@@ -5474,6 +5474,15 @@ void markMultiClockDomainConesAsSkipped(
   // LCOV_EXCL_STOP
     return;
   }
+  // With one clock domain no cone reads two: a step is then a tick of that
+  // clock (Clarke, Kroening and Yorav, ICCD 2003, section 2.2). The cones of
+  // a large memory are costly to walk cell by cell.
+  const SignalKey& onlyDomain = index.domainByStateVarID.begin()->second;
+  if (std::all_of(
+          index.domainByStateVarID.begin(), index.domainByStateVarID.end(),
+          [&](const auto& entry) { return entry.second == onlyDomain; })) {
+    return;
+  }
 
   CandidateDependencyScratch scratch;
   for (const auto& key : model.stateBits) {
