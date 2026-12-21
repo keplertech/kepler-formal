@@ -79,8 +79,8 @@ rule that holds:
 
 | Rule | Meaning | Clauses, for registers L and M | Source |
 |---|---|---|---|
-| Covering | M is at least as known as L: whenever L is known, M has the same value | `M.one -> L.one`, `M.zero -> L.zero` | [HCC01] section 2.4; [WLC21] Definition 1 |
-| Compatible | L and M never show opposite known values | `L.zero or M.one`, `L.one or M.zero` | [KH03] section 6.1, applied to the pair |
+| Covering | M is at least as known as L: whenever L is known, M has the same value | `M.one -> L.one`, `M.zero -> L.zero` | [HCC01] section 2.4; [BS98] section 8; [WLC21] Definition 1 |
+| Compatible | L and M never show opposite known values | `L.zero or M.one`, `L.one or M.zero` | [HCC01] Definition 8 and [KH03] section 6.1, applied to the pair |
 
 Covering is tried in both directions. A pair that is equal on the rails, X
 included, needs none of this: the rail learner has already proved and merged
@@ -93,7 +93,9 @@ equalities as hypotheses ([vE00]; the proof obligation is changed from
 equality to the rule, as [KH03] section 6.1 does for outputs). A rule that
 fails, or that the solver budget cannot decide, is dropped, and the rest
 counts only once a round drops nothing. A pair with no rule left gets
-nothing.
+nothing. [BS98] (sections 3 and 8) keeps the covering relation between the
+latches of two designs the same way: it starts from all pairs and drops the
+failing ones until none fails.
 
 A proved rule is a constraint ([HCC01], section 5): its two clauses are
 added to every frame of the k-induction and PDR queries and of the
@@ -169,7 +171,9 @@ outputs read:
   of two or three of its rails is tried, such as "design 1's bit 0 is not
   known 0, or design 2's bit 2 is not known 0". These are the relations among
   flip-flops of two designs with different state encodings of [GHRZ10],
-  proved together to a fixed point as there. Their number grows with the cube
+  proved together to a fixed point as there; [vEJ96] finds relations between
+  the state variables of two differently encoded machines automatically and
+  drops those whose next-state check fails. Their number grows with the cube
   of the bits, so they are tried only when the pairs leave outputs open,
   smallest registers first, and no more than 2000 in all: about 11 bits of
   one register in both designs together.
@@ -216,6 +220,8 @@ that held at boot and those proved, and the outputs it closed.
   cares", ICCAD 1995. Cited through [HCC01].
 - [BC00] P. Bjesse, K. Claessen, "SAT-based verification without state space
   traversal", FMCAD 2000.
+- [BS98] J. R. Burch, V. Singhal, "Robust latch mapping for combinational
+  equivalence checking", ICCAD 1998.
 - [GHRZ10] N. Goel, M. S. Hsiao, N. Ramakrishnan, M. J. Zaki, "Mining
   complex Boolean expressions for sequential equivalence checking", Asian
   Test Symposium 2010.
@@ -232,6 +238,9 @@ that held at boot and those proved, and the outputs it closed.
 - [vE00] C. A. J. van Eijk, "Sequential equivalence checking based on
   structural similarities", IEEE Transactions on Computer-Aided Design
   19(7), 2000.
+- [vEJ96] C. A. J. van Eijk, J. A. G. Jess, "Exploiting functional
+  dependencies in finite state machine verification", European Design and
+  Test Conference 1996.
 - [WLC21] Y.-N. Wang, Y.-R. Luo, P.-C. Chien, P.-L. Wang, H.-R. Wang, W.-H.
   Lin, J.-H. R. Jiang, C.-Y. R. Huang, "Compatible equivalence checking of
   X-valued circuits", ICCAD 2021.
