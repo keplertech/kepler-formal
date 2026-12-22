@@ -87,6 +87,10 @@ struct SequentialDesignModel {  // LCOV_EXCL_LINE
   // Clock pins of the registers without a clock event: their clock is not a
   // recognized clock input, for example one that is also read as data.
   std::vector<BoolExpr*> unclassifiedClocks;
+  // The clock inputs that write the memory cells of the model, sorted, and
+  // whether a memory is also written on a clock that is not a clock input.
+  std::vector<SignalKey> memoryClockDomains;
+  bool memoryClockUnknown = false;
   // The same clock pins by register: the register takes its next value on a
   // rising edge of the expression.
   std::unordered_map<SignalKey, BoolExpr*, SignalKeyHash> clockExprByStateKey;

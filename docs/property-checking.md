@@ -159,7 +159,8 @@ A [free signal](#model) gets one added input per level in the same way.
 - **One step is one rising edge of the design clock.** Signals in a property
   have the value they hold just before that edge.
 - **Several clocks.** When the design has registers on more than one clock,
-  or a property has another clock than the design, a step is an instant where
+  or a property has another clock than the design, where a memory counts
+  with the clock that writes it, a step is an instant where
   any clock may change, and each clock may change at any step: the clocks
   run at any rate against each other. Registers change at the edges of their
   clock. A memory is not modelled there: a property whose logic reads one is

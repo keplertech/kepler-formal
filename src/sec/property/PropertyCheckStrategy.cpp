@@ -399,6 +399,17 @@ bool needsSeveralClocks(const SequentialDesignModel& model) {
     }
     clockInputs.insert(var->second);
   }
+  // A memory is state on the clock that writes it.
+  if (model.memoryClockUnknown) {
+    return true;
+  }
+  for (const auto& domain : model.memoryClockDomains) {
+    const auto var = model.inputVarByKey.find(domain);
+    if (var == model.inputVarByKey.end()) {
+      return false;  // LCOV_EXCL_LINE
+    }
+    clockInputs.insert(var->second);
+  }
   for (const auto& [key, clock] : model.clockExprByStateKey) {
     if (clock == nullptr) {
       return false;  // LCOV_EXCL_LINE
@@ -425,6 +436,17 @@ std::optional<std::string> describeClockProblem(const SequentialDesignModel& mod
     if (std::find(stateDomains.begin(), stateDomains.end(), event.domain) ==
         stateDomains.end()) {
       stateDomains.push_back(event.domain);
+    }
+  }
+  // A memory is state on the clock that writes it.
+  if (model.memoryClockUnknown) {
+    return "the design has a memory written on a clock that is not a clock "
+           "input";
+  }
+  for (const auto& domain : model.memoryClockDomains) {
+    if (std::find(stateDomains.begin(), stateDomains.end(), domain) ==
+        stateDomains.end()) {
+      stateDomains.push_back(domain);
     }
   }
   if (clock == nullptr) {
@@ -470,7 +492,16 @@ std::optional<std::string> describeClockProblem(const SequentialDesignModel& mod
         return candidate.varID == clock->getId();
       });
   if (carrier == model.clockCarrierClasses.end()) {
-    if (stateDomains.empty()) {
+    // A clock input that only writes memories: a step is a cycle of it.
+    const bool memoryClock =
+        !inverted && !stateDomains.empty() &&
+        std::all_of(stateDomains.begin(), stateDomains.end(),
+                    [&](const SignalKey& domain) {
+                      const auto var = model.inputVarByKey.find(domain);
+                      return var != model.inputVarByKey.end() &&
+                             var->second == clock->getId();
+                    });
+    if (stateDomains.empty() || memoryClock) {
       // No clocked state: every step is a tick of whatever clock is named.
       return inverted && model.hasLatches ? std::optional<std::string>(kLatches)
                                           : std::nullopt;

@@ -5507,6 +5507,61 @@ module top(input logic clk_a, input logic clk_b, input logic rst, input logic we
 endmodule
 )sv";
 
+// Four words written on one clock and a register on another, with the
+// properties on the clock of the register.
+const char* kWordsOnAnotherClock = R"sv(
+module top(input logic clk_a, input logic clk_b, input logic rst, input logic we,
+           input logic [1:0] wa, input logic [3:0] wd, output logic t);
+  logic [3:0] words [0:3];
+  always_ff @(posedge clk_a) if (we) words[wa] <= wd;
+  always_ff @(posedge clk_b) if (rst) t <= 1'b0; else t <= ~t;
+  // Not true of the design: clk_a may write between two edges of clk_b.
+  w_seen:   assert property (@(posedge clk_b) !we |=> words[0] == $past(words[0]));
+  t_toggle: assert property (@(posedge clk_b) disable iff (rst) $past(!rst) |-> t != $past(t));
+endmodule
+)sv";
+
+// The same words with a reset of their own.
+const char* kWordsWithResetOnAnotherClock = R"sv(
+module top(input logic clk_a, input logic clk_b, input logic rst, input logic we,
+           input logic [1:0] wa, input logic [3:0] wd, output logic t);
+  logic [3:0] words [0:3];
+  always_ff @(posedge clk_a)
+    if (rst) begin for (int i = 0; i < 4; i++) words[i] <= '0; end
+    else if (we) words[wa] <= wd;
+  always_ff @(posedge clk_b) if (rst) t <= 1'b0; else t <= ~t;
+  w_seen:   assert property (@(posedge clk_b) disable iff (rst)
+                             !we |=> words[0] == $past(words[0]));
+  t_toggle: assert property (@(posedge clk_b) disable iff (rst) $past(!rst) |-> t != $past(t));
+endmodule
+)sv";
+
+// Four words and no register: a property on the clock that writes them and
+// one on another clock.
+const char* kWordsAlone = R"sv(
+module top(input logic clk_a, input logic clk_b, input logic we,
+           input logic [1:0] wa, input logic [3:0] wd);
+  logic [3:0] words [0:3];
+  always_ff @(posedge clk_a) if (we) words[wa] <= wd;
+  w_same:  assert property (@(posedge clk_a) !we |=> words[0] == $past(words[0]));
+  w_other: assert property (@(posedge clk_b) !we |=> words[0] == $past(words[0]));
+endmodule
+)sv";
+
+// Four words written on a clock that a register makes.
+const char* kWordsOnAHalvedClock = R"sv(
+module top(input logic clk, input logic rst, input logic we,
+           input logic [1:0] wa, input logic [3:0] wd);
+  logic half;
+  logic [3:0] words [0:3];
+  always_ff @(posedge clk) if (rst) half <= 1'b0; else half <= ~half;
+  always_ff @(posedge half) if (we) words[wa] <= wd;
+  // Not true of the design: the write may come a cycle of clk later.
+  w_now:  assert property (@(posedge clk) disable iff (rst) we |=> words[wa] == $past(wd));
+  h_half: assert property (@(posedge clk) disable iff (rst) $past(!rst) |-> half != $past(half));
+endmodule
+)sv";
+
 // Two registers on two clocks that run at any rate against each other.
 const char* kTwoClockDomains = R"sv(
 module top(input logic clk_a, input logic clk_b, input logic rst, input logic d);
@@ -7889,6 +7944,20 @@ TEST_F(PropertyCheckTests, MemoryInADesignWithTwoClocks) {
   expectProvedExcept(
       check(kWordsAndTwoClocks, resetBy("rst", true, 2)),
       {{"w_keep", "a memory in a design checked with several clocks"}});
+}
+
+// A memory is state on the clock that writes it. A property on another clock
+// that reads it is not supported, whatever clock the registers are on, and a
+// property on its clock is checked as with registers.
+TEST_F(PropertyCheckTests, MemoryWrittenOnAnotherClockThanTheProperty) {
+  const std::string memory = "a memory in a design checked with several clocks";
+  expectProvedExcept(check(kWordsOnAnotherClock, resetBy("rst", true, 2)),
+                     {{"w_seen", memory}});
+  expectProvedExcept(check(kWordsWithResetOnAnotherClock, resetBy("rst", true, 2)),
+                     {{"w_seen", memory}});
+  expectProvedExcept(check(kWordsAlone, SecResetSpec{}), {{"w_other", memory}});
+  expectProvedExcept(check(kWordsOnAHalvedClock, resetBy("rst", true, 2)),
+                     {{"w_now", memory}});
 }
 
 TEST_F(PropertyCheckTests, AsynchronousResetAndADividedClock) {

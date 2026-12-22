@@ -137,6 +137,10 @@ struct PendingMemoryInstance {
   std::optional<naja::DNL::DNLID> writeClockTermID;
   // Per cell state, its update before that gate.
   std::vector<BoolExpr*> ungatedCellNextExprs;
+  // The clock pin of every write port, and whether a write port has none:
+  // the clocks the cells are written on.
+  std::vector<naja::DNL::DNLID> writeClockTermIDs;
+  bool writeClockMissing = false;
 };
 
 struct SequentialInstanceScan {
@@ -3300,6 +3304,19 @@ void appendPendingMemoryInstance(
     pending.writePorts.push_back(std::move(pendingWritePort));
   }
 
+  for (const auto& writePort : interface.writePorts) {
+    const naja::NL::SNLBitTerm* clock =
+        writePort.clock != nullptr ? writePort.clock : interface.clock;
+    const auto termIt = termIDsByBitTerm.find(clock);
+    if (clock == nullptr || termIt == termIDsByBitTerm.end()) {
+      pending.writeClockMissing = true;
+    } else if (std::find(pending.writeClockTermIDs.begin(),
+                         pending.writeClockTermIDs.end(),
+                         termIt->second) == pending.writeClockTermIDs.end()) {
+      pending.writeClockTermIDs.push_back(termIt->second);
+    }
+  }
+
   // A gate on the write clock is modeled where the cell update is the writes
   // alone, all on one clock: no memory reset, and a read that is not clocked
   // with the cells.
@@ -3833,6 +3850,11 @@ std::vector<naja::DNL::DNLID> collectStructuredMemoryDependencyTerms(
     if (pendingMemory.writeClockTermID.has_value() &&
         seen.insert(*pendingMemory.writeClockTermID).second) {
       termIDs.push_back(*pendingMemory.writeClockTermID);
+    }
+    for (const auto termID : pendingMemory.writeClockTermIDs) {
+      if (seen.insert(termID).second) {
+        termIDs.push_back(termID);
+      }
     }
     for (const auto& readPort : pendingMemory.readPorts) {
       for (const auto termID : readPort.addressTermIDs) {
@@ -4381,6 +4403,9 @@ struct RebuiltTransitionArtifacts {
   // Cells of the memories with a read port that has a clock, an enable or a
   // reset, which the model reads without them.
   std::unordered_set<SignalKey, SignalKeyHash> registeredReadMemoryCellKeys;
+  // For each memory, in the order of the context: the clock input of each
+  // write clock, and none for a write clock that is not a clock input.
+  std::vector<std::vector<std::optional<SignalKey>>> memoryWriteClocks;
 };
 
 // A clear or preset whose cone folds to constant false, for example a pin
@@ -5251,6 +5276,33 @@ RebuiltTransitionArtifacts rebuildRequiredStateTransitions(
       }
     }
   }
+  for (const auto& pendingMemory : ctx.pendingMemoryInstances) {
+    auto& clocks = artifacts.memoryWriteClocks.emplace_back();
+    if (pendingMemory.writeClockMissing) {
+      clocks.emplace_back();
+    }
+    for (const auto termID : pendingMemory.writeClockTermIDs) {
+      std::optional<SignalKey>& domain = clocks.emplace_back();
+      const auto exprIt = outputExprByTerm.find(termID);
+      if (exprIt == outputExprByTerm.end() || exprIt->second == nullptr) {
+        continue;  // LCOV_EXCL_LINE
+      }
+      if (const auto event = classifyClockEventExpression(
+              exprIt->second, clockEventByCarrierVarID)) {
+        domain = event->domain;
+      } else if (exprIt->second->getOp() == Op::VAR) {
+        // A clock input that clocks no register.
+        for (const auto& key : model.environmentInputs) {
+          const auto var = model.inputVarByKey.find(key);
+          if (var != model.inputVarByKey.end() &&
+              var->second == exprIt->second->getId()) {
+            domain = key;
+            break;
+          }
+        }
+      }
+    }
+  }
 
   if (!highPhaseLatchPendingByKey.empty()) {
     // Reader-edge rule. What a reader sees of a latch depends on the clock
@@ -5569,6 +5621,31 @@ void markMultiClockDomainConesAsSkipped(
             "Observed output cone spans clock domains: " +
             formatClockDomains(model, domains)));
   }
+}
+
+// A memory cell is written at the edges of its write clocks: the model names
+// them for the memories it keeps, so that a caller can tell a memory on
+// another clock than the registers.
+void publishMemoryClocks(const ExtractContext& ctx,
+                         const RebuiltTransitionArtifacts& artifacts,
+                         SequentialDesignModel& model) {
+  std::set<SignalKey, SignalKeyLess> domains;
+  for (size_t i = 0; i < artifacts.memoryWriteClocks.size(); ++i) {
+    const auto& cells = ctx.pendingMemoryInstances[i].cellStates;
+    if (std::none_of(cells.begin(), cells.end(), [&](const auto& cell) {
+          return model.nextStateExprByStateKey.contains(cell.key);
+        })) {
+      continue;
+    }
+    for (const auto& clock : artifacts.memoryWriteClocks[i]) {
+      if (clock.has_value()) {
+        domains.insert(*clock);
+      } else {
+        model.memoryClockUnknown = true;
+      }
+    }
+  }
+  model.memoryClockDomains.assign(domains.begin(), domains.end());
 }
 
 // With clock edges apart the caller gives every register the edge of its
@@ -6309,6 +6386,7 @@ SequentialDesignModel SequentialDesignModel::extract(
   filterUnsupportedAndUnmappedBoundary(ctx, model);
   substituteTransparentLatches(rebuiltArtifacts, model);
   substituteMemoryReads(model, rebuiltArtifacts.holdExprByKey);
+  publishMemoryClocks(ctx, rebuiltArtifacts, model);
   std::optional<SequentialDesignModel> withoutClockEdges;
   if (!clockEdgesApart) {
     composeSameDomainPhaseTransitions(model);
