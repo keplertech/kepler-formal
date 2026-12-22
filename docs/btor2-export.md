@@ -73,7 +73,7 @@ SEC loading, including the identical-input model reuse path.
   with partial coverage must not be treated as a full-design equivalence
   obligation.
 
-Successful `dump_only` exits with code `0` and reports **exported; proof not
+Successful `dump_only` exits with code `6` and reports **exported; proof not
 run**, together with the file path and output coverage. This is an export
 result, not an equivalence verdict. With `dump_only: false`, KF writes the file
 and continues with normal proof results and exit codes. An export failure

@@ -13,6 +13,7 @@
 
 #include <spdlog/spdlog.h>
 
+#include "KeplerFormalUtils.h"
 #include "KeplerVersion.h"
 
 namespace KEPLER_FORMAL {
@@ -151,6 +152,47 @@ std::string replayDebugScript(const std::string& files, bool pair) {
          "echo \"Waveform: $wave\"\n";
 }
 
+void reportLecRun(bool equivalent, size_t comparedOutputs,
+                  const std::vector<std::string>& skippedOutputs,
+                  RunResult& run) {
+  run.coveredOutputs = comparedOutputs;
+  run.totalOutputs = comparedOutputs + skippedOutputs.size();
+  run.skippedObservedOutputs = skippedOutputs;
+  if (!skippedOutputs.empty()) {
+    std::string names;
+    for (const auto& output : skippedOutputs) {
+      names += "\n  - " + output;
+    }
+    SPDLOG_WARN("LEC did not compare {} of {} outputs:{}",
+                skippedOutputs.size(), run.totalOutputs, names);
+  }
+  if (!equivalent) {
+    run.status = RunStatus::Different;
+    run.exitCode = kSecCounterexampleExitCode;
+    SPDLOG_INFO("Difference was found. Please refer to the log({}) for details.",
+                run.logFile);
+    return;
+  }
+  run.provenOutputs = comparedOutputs;
+  if (comparedOutputs == 0) {
+    run.status = RunStatus::Unsupported;
+    run.exitCode = kUnsupportedExitCode;
+    run.reason = "LEC could not compare any output.";
+    SPDLOG_ERROR("{}", run.reason);
+  } else if (!skippedOutputs.empty()) {
+    run.status = RunStatus::PartiallyProved;
+    run.exitCode = kSecPartiallyProvedExitCode;
+    run.reason = "LEC partially proved equivalence: " +
+                 std::to_string(comparedOutputs) + "/" +
+                 std::to_string(run.totalOutputs) + " outputs compared.";
+    SPDLOG_WARN("{}", run.reason);
+  } else {
+    run.status = RunStatus::Equivalent;
+    run.exitCode = kSecProvedExitCode;
+    SPDLOG_INFO("No difference was found.");
+  }
+}
+
 bool reportPropertyRun(const SEC::PropertyCheckResult& result,
                        const PropertyRunReportOptions& options,
                        RunResult& run, std::string& error) {
@@ -160,7 +202,7 @@ bool reportPropertyRun(const SEC::PropertyCheckResult& result,
     SPDLOG_ERROR("The design could not be modelled: {}", result.error);
     run.status = RunStatus::Unsupported;
     run.reason = result.error;
-    run.exitCode = 2;
+    run.exitCode = kUnsupportedExitCode;
     return true;
   }
   for (const auto& name : result.freeSignals) {
@@ -170,7 +212,7 @@ bool reportPropertyRun(const SEC::PropertyCheckResult& result,
     SPDLOG_WARN("No assert, assume or cover statement was found.");
     run.status = RunStatus::Unsupported;
     run.reason = "no properties found";
-    run.exitCode = 2;
+    run.exitCode = kUnsupportedExitCode;
     return true;
   }
 
@@ -332,8 +374,8 @@ bool reportPropertyRun(const SEC::PropertyCheckResult& result,
       run.unprovenOutputs.push_back(property.name);
     }
   }
-  // Same exit codes as SEC: 0 proved, 1 partly proved, 2 inconclusive or
-  // unsupported, 3 a definitive failure. An unreachable cover is a failure.
+  // Same exit codes as SEC: 0 proved, 1 partly proved, 2 inconclusive, 3 a
+  // definitive failure, 5 unsupported. An unreachable cover is a failure.
   if (failed != 0 || unreachable != 0) {
     run.status = RunStatus::Different;
     run.exitCode = 3;
@@ -342,7 +384,9 @@ bool reportPropertyRun(const SEC::PropertyCheckResult& result,
     run.status = anyResult ? RunStatus::PartiallyProved
                                  : (inconclusive != 0 ? RunStatus::Inconclusive
                                                       : RunStatus::Unsupported);
-    run.exitCode = anyResult ? 1 : 2;
+    run.exitCode = anyResult ? kSecPartiallyProvedExitCode
+                             : (inconclusive != 0 ? kSecInconclusiveExitCode
+                                                  : kUnsupportedExitCode);
   } else {
     run.status = RunStatus::Equivalent;
     run.exitCode = EXIT_SUCCESS;

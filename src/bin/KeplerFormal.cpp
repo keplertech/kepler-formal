@@ -1276,6 +1276,7 @@ static KEPLER_FORMAL::MiterStrategy::CompactSnapshot captureCompactSnapshot(
     // LCOV_EXCL_STOP
   }
   // LCOV_EXCL_START
+  snapshot.skips = {builder.getSkippedSignals(), builder.getTopOutputNames()};
   return snapshot;
 }
 // LCOV_EXCL_STOP
@@ -3092,7 +3093,7 @@ static int KeplerFormalMainImpl(
                 btor2ExportConfig.options().path,
                 result.coveredOutputs,
                 result.totalOutputs);
-            return EXIT_SUCCESS;
+            return kExportedExitCode;
           case KEPLER_FORMAL::SEC::SequentialEquivalenceStatus::Equivalent:
             if (runResult != nullptr) {
               runResult->status = KEPLER_FORMAL::RunStatus::Equivalent;
@@ -3177,7 +3178,7 @@ static int KeplerFormalMainImpl(
             // LCOV_EXCL_STOP
                 "SEC cannot run on this design pair: {}", result.reason);
             // LCOV_EXCL_START
-            return kSecInconclusiveExitCode;
+            return kUnsupportedExitCode;
             // LCOV_EXCL_STOP
         }
       };
@@ -3494,6 +3495,7 @@ static int KeplerFormalMainImpl(
           auto outputs = builder.getOutputs();
           builder.setInputs(inputs);
           builder.setOutputs(outputs);
+          builder.setRetainDnl(true);
           builder.build();
           return captureCompactSnapshot(builder, std::move(boundaryInputs));
         };
@@ -3541,14 +3543,8 @@ static int KeplerFormalMainImpl(
         if (runResult != nullptr) {
           runResult->logFile =
               KEPLER_FORMAL::MiterStrategy::getActualLogFileName();
-          runResult->status = equivalent ? KEPLER_FORMAL::RunStatus::Equivalent
-                                         : KEPLER_FORMAL::RunStatus::Different;
-        }
-        if (equivalent) {
-          SPDLOG_INFO("No difference was found.");
-        } else {
-          SPDLOG_INFO("Difference was found. Please refer to the log({}) for details.",
-                      KEPLER_FORMAL::MiterStrategy::getActualLogFileName());
+          KEPLER_FORMAL::reportLecRun(equivalent, MiterS.getComparedOutputs(),
+                                      MiterS.getSkippedOutputs(), *runResult);
           // LCOV_EXCL_STOP
         }
 	      // LCOV_EXCL_START
@@ -3560,7 +3556,7 @@ static int KeplerFormalMainImpl(
       // LCOV_DISABLED_STOP
       // LCOV_EXCL_STOP
       // LCOV_EXCL_START
-      return EXIT_SUCCESS;
+      return runResult != nullptr ? runResult->exitCode : EXIT_SUCCESS;
     }
     // LCOV_EXCL_STOP
 
@@ -4050,6 +4046,8 @@ static int KeplerFormalMainImpl(
       extractor.cleanVerificationScopes(MiterS.getPIs0(), MiterS.getPIs1());
     }
     bool allScopesEquivalent = true;
+    size_t comparedOutputs = 0;
+    std::vector<std::string> skippedOutputs;
     for (auto scopes : extractor.getScopesToVerify()) {
       SPDLOG_INFO("Looking at scope: {} ",
       // LCOV_EXCL_STOP
@@ -4075,7 +4073,12 @@ static int KeplerFormalMainImpl(
           MiterScope.setPoCnfDump(true, outPath);
         }
         MiterScope.init();
-        if (MiterScope.run(compactMode)) {
+        const bool equivalent = MiterScope.run(compactMode);
+        comparedOutputs += MiterScope.getComparedOutputs();
+        for (const auto& output : MiterScope.getSkippedOutputs()) {
+          skippedOutputs.push_back(scopes.first->getName().getString() + "." + output);
+        }
+        if (equivalent) {
           SPDLOG_INFO("No difference was found for scope: {} , {}",
           // LCOV_EXCL_STOP
                       scopes.first->getName().getString(),
@@ -4108,9 +4111,14 @@ static int KeplerFormalMainImpl(
     if (runResult != nullptr) {
       runResult->logFile =
           KEPLER_FORMAL::MiterStrategy::getActualLogFileName();
-      runResult->status = allScopesEquivalent
-                              ? KEPLER_FORMAL::RunStatus::Equivalent
-                              : KEPLER_FORMAL::RunStatus::Different;
+      if (extractor.getScopesToVerify().empty()) {
+        // The designs do not differ in any scope.
+        runResult->status = KEPLER_FORMAL::RunStatus::Equivalent;
+        runResult->exitCode = kSecProvedExitCode;
+      } else {
+        KEPLER_FORMAL::reportLecRun(allScopesEquivalent, comparedOutputs,
+                                    skippedOutputs, *runResult);
+      }
     }
   // LCOV_EXCL_START
   } else {
@@ -4151,14 +4159,8 @@ static int KeplerFormalMainImpl(
       if (runResult != nullptr) {
         runResult->logFile =
             KEPLER_FORMAL::MiterStrategy::getActualLogFileName();
-        runResult->status = equivalent ? KEPLER_FORMAL::RunStatus::Equivalent
-                                       : KEPLER_FORMAL::RunStatus::Different;
-      }
-      if (equivalent) {
-        SPDLOG_INFO("No difference was found.");
-      } else {
-        SPDLOG_INFO("Difference was found. Please refer to the log({}) for details.",
-                    KEPLER_FORMAL::MiterStrategy::getActualLogFileName());
+        KEPLER_FORMAL::reportLecRun(equivalent, MiterS.getComparedOutputs(),
+                                    MiterS.getSkippedOutputs(), *runResult);
         // LCOV_EXCL_STOP
       }
     // LCOV_EXCL_START
@@ -4176,7 +4178,7 @@ static int KeplerFormalMainImpl(
   }
 
   // LCOV_EXCL_START
-  return EXIT_SUCCESS;
+  return runResult != nullptr ? runResult->exitCode : EXIT_SUCCESS;
   // LCOV_EXCL_STOP
 }
 
@@ -4210,8 +4212,8 @@ static int runPropertyVerification(int argc, char** argv,
     SPDLOG_CRITICAL("{}", message);
     runResult.status = RunStatus::Error;
     runResult.reason = message;
-    runResult.exitCode = EXIT_FAILURE;
-    return EXIT_FAILURE;
+    runResult.exitCode = kErrorExitCode;
+    return kErrorExitCode;
   };
 
   size_t maxK = 32;
@@ -4538,7 +4540,7 @@ int runKeplerFormalWorkflow(int argc, char** argv, RunResult& result,
       result.verification = "fpv";
       result.status = RunStatus::Error;
       result.reason = configError;
-      result.exitCode = EXIT_FAILURE;
+      result.exitCode = kErrorExitCode;
       return result.exitCode;
     }
     std::vector<char*> configArgv;
@@ -4548,7 +4550,12 @@ int runKeplerFormalWorkflow(int argc, char** argv, RunResult& result,
     return runPropertyVerification(static_cast<int>(configArgv.size()),
                                    configArgv.data(), result);
   }
-  result.exitCode = KeplerFormalMainImpl(argc, argv, &result, primitiveLoader);
+  int rc = KeplerFormalMainImpl(argc, argv, &result, primitiveLoader);
+  if (rc == EXIT_FAILURE && result.status != RunStatus::PartiallyProved) {
+    // Every error is returned as EXIT_FAILURE, the code of a partial proof.
+    rc = kErrorExitCode;
+  }
+  result.exitCode = rc;
   return result.exitCode;
 }
 

@@ -125,12 +125,10 @@ Flags and YAML keys (shared with SEC): [docs/flags-spec.md](docs/flags-spec.md).
 | Result | Exit code | Meaning |
 | --- | --- | --- |
 | Equivalent | `0` | The logic between the registers is the same in both netlists. |
-| Different | `0` | A top output or a register input differs; the log names the file with the details. |
-| Error | `1` | The run stopped before a result, for example on a name mismatch. |
-
-Both results exit with `0`: the verdict is in the log
-(`No difference was found.` or `Difference was found.`) and, from Python, in
-`result.status`.
+| Partially proved | `1` | The outputs compared are the same, but some could not be compared, for example because no cell drives them. A warning names them. |
+| Different | `3` | A top output or a register input differs; the log names the file with the details. |
+| Error | `4` | The run stopped before a result, for example on a name mismatch. |
+| Unsupported | `5` | No output could be compared. |
 
 ## SEC
 
@@ -168,9 +166,9 @@ Flags and YAML keys (shared with LEC): [docs/flags-spec.md](docs/flags-spec.md).
 | Proved | `0` | Every compared output is proved equal. |
 | Partially proved | `1` | Some outputs are proved, the others are inconclusive. |
 | Inconclusive | `2` | Neither a proof nor a counterexample within the bound. |
-| Unsupported | `2` | The designs could not be modelled for SEC. |
 | Counterexample | `3` | An output differs; `kepler_formal_results/cex/` gets a waveform of both designs and a testbench that replays it. |
-| Error | `1` | The run stopped before a result, for example on a wrong option. |
+| Error | `4` | The run stopped before a result, for example on a wrong option. |
+| Unsupported | `5` | The designs could not be modelled for SEC. |
 
 From Python, the counterexample goes to the folder `output_dir` names.
 Engines, encodings, reset options and result files are in
@@ -216,15 +214,19 @@ Flags and YAML keys: [docs/property-checking.md](docs/property-checking.md#cli).
 | `covered` | `0` | A trace reaches the cover. |
 | `assumed` | `0` | The assumption is applied to every other property. |
 | `inconclusive` | `1` or `2` | Neither a proof nor a trace within the bound. |
-| `unsupported` | `1` or `2` | The property is outside the supported subset; it is never counted as proved. |
+| `unsupported` | `1` or `5` | The property is outside the supported subset; it is never counted as proved. |
 | `failed` | `3` | A trace breaks the assertion. |
 | `unreachable` | `3` | The cover is proved impossible. |
 
-Each property gets one result, and the run exits with the highest code among
-them, `2` rather than `1` when nothing is proved or covered. An error before
-any result exits with `1`. Each failed assertion gets a waveform, a testbench
-and a `debug.sh` that replays it in [Verilator](https://verilator.org), in
-`kepler_formal_results/` (from Python, in the folder `output_dir` names).
+Each property gets one result, and the run one exit code: `3` when an
+assertion fails or a cover is unreachable, `0` when everything is proved or
+covered, `1` when only a part is. With nothing proved or covered it is `2`, or
+`5` when every property is unsupported. An error before any result exits with
+`4`.
+
+Each failed assertion gets a waveform, a testbench and a `debug.sh` that
+replays it in [Verilator](https://verilator.org), in `kepler_formal_results/`
+(from Python, in the folder `output_dir` names).
 
 Not supported yet: more than one clock, unknown (`x`) values, local
 variables, some liveness forms. Details are in

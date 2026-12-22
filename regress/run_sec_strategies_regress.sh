@@ -369,7 +369,7 @@ run_engine() {
     fi
 
     if [[ "${expectation}" == "expect-unsupported" ]]; then
-      if [[ "${kepler_status}" -eq 2 ]] &&
+      if [[ "${kepler_status}" -eq 5 ]] &&
           grep -q "SEC cannot run on this design pair" "${stdout_log}"; then
         grep "SEC cannot run on this design pair" "${stdout_log}"
         return 0
@@ -407,7 +407,7 @@ run_engine() {
         grep "SEC was inconclusive" "${stdout_log}"
         return 0
       fi
-      if [[ "${kepler_status}" -eq 2 ]] &&
+      if [[ "${kepler_status}" -eq 5 ]] &&
           grep -q "No aligned observed outputs remain after skipping unverifiable cones" "${stdout_log}"; then
         grep "SEC cannot run on this design pair" "${stdout_log}"
         return 0
@@ -433,12 +433,12 @@ run_engine() {
         grep "SEC was inconclusive" "${stdout_log}"
         return 0
       fi
-      if [[ "${kepler_status}" -eq 2 ]] &&
+      if [[ "${kepler_status}" -eq 5 ]] &&
           grep -q "No aligned observed outputs remain after skipping cones that depend on reset-unanchored internal state" "${stdout_log}"; then
         grep "SEC cannot run on this design pair" "${stdout_log}"
         return 0
       fi
-      if [[ "${kepler_status}" -eq 2 ]] &&
+      if [[ "${kepler_status}" -eq 5 ]] &&
           grep -q "No aligned observed outputs remain after skipping unverifiable cones" "${stdout_log}"; then
         grep "SEC cannot run on this design pair" "${stdout_log}"
         return 0

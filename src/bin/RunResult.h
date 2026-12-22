@@ -22,7 +22,7 @@ enum class RunStatus {
 
 struct RunResult {
   RunStatus status = RunStatus::Error;
-  int exitCode = 1;
+  int exitCode = 4;  // kErrorExitCode
   std::string inputFormat;
   // SystemVerilog sources were compiled as one slang unit (--sv_single_unit).
   bool svSingleUnit = false;

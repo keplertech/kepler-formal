@@ -947,7 +947,10 @@ bool MiterStrategy::run(bool compact) {
   univ->setTopDesign(top0_);
   builder0_.setInputs(inputs0sort);
   builder0_.setOutputs(outputs0sort);
+  builder0_.setRetainDnl(true);
   builder0_.build();
+  const DesignSkips skips0{builder0_.getSkippedSignals(),
+                           builder0_.getTopOutputNames()};
   const auto& PIs0 = builder0_.getInputs();
   const auto& POs0 = builder0_.getPOs();
   const auto& outputs0 = builder0_.getOutputs();
@@ -963,7 +966,10 @@ bool MiterStrategy::run(bool compact) {
   univ->setTopDesign(top1_);
   builder1_.setInputs(inputs1sort);
   builder1_.setOutputs(outputs1sort);
+  builder1_.setRetainDnl(true);
   builder1_.build();
+  const DesignSkips skips1{builder1_.getSkippedSignals(),
+                           builder1_.getTopOutputNames()};
   const auto& PIs1 = builder1_.getInputs();
   const auto& POs1 = builder1_.getPOs();
   const auto& outputs1 = builder1_.getOutputs();
@@ -1010,14 +1016,24 @@ bool MiterStrategy::run(bool compact) {
     univ->setTopDesign(topInit_);
   }
 
+  std::vector<PathKey> outputPaths;
+  outputPaths.reserve(outputs0.size());
+  for (const auto output : outputs0) {
+    outputPaths.push_back(outputs2outputsIDs0.at(output));
+  }
+  recordSkippedOutputs(
+      outputPaths, POs0, POs1, skips0, skips1,
+      [&](const PathKey& path) { return builder0_.getOutputsMap().contains(path); },
+      [&](const PathKey& path) { return builder1_.getOutputsMap().contains(path); });
+
   if (compact) {
     return runCompactPOs(POs0, POs1);
   }
 
   if (POs0.empty() || POs1.empty()) {
     logger->warn(
-        "No valid outputs to compare. Miter vacuously equivalent.");
-    return true; // vacuously equivalent
+        "No valid outputs to compare.");
+    return true;
   }
   
   if (dumpPoCnf_) {
@@ -1338,7 +1354,7 @@ bool MiterStrategy::run(bool compact) {
     univ->setTopDesign(topInit_);
   }
   // UNSAT means the miter can never be true, so the outputs are identical.
-  logger->info("Circuits are {}", sat ? "DIFFERENT" : "IDENTICAL");
+  logVerdict(sat);
   return !sat;
 }
 
@@ -1372,13 +1388,85 @@ bool MiterStrategy::runCompactSnapshots(const CompactSnapshot& snapshot0,
 
   auto POs0 = reorderCompactPOs(snapshot0, inputs0, outputs0);
   auto POs1 = reorderCompactPOs(snapshot1, inputs1, outputs1);
+  const std::set<PathKey> allOutputs0(snapshot0.outputs.begin(), snapshot0.outputs.end());
+  const std::set<PathKey> allOutputs1(snapshot1.outputs.begin(), snapshot1.outputs.end());
+  recordSkippedOutputs(
+      outputs0, POs0, POs1, snapshot0.skips, snapshot1.skips,
+      [&](const PathKey& path) { return allOutputs0.contains(path); },
+      [&](const PathKey& path) { return allOutputs1.contains(path); });
   return runCompactPOs(POs0, POs1);
+}
+
+void MiterStrategy::recordSkippedOutputs(const std::vector<PathKey>& outputs,
+                                         const tbb::concurrent_vector<BoolExpr*>& POs0,
+                                         const tbb::concurrent_vector<BoolExpr*>& POs1,
+                                         const DesignSkips& skips0,
+                                         const DesignSkips& skips1,
+                                         const HasOutput& hasOutput0,
+                                         const HasOutput& hasOutput1) {
+  std::map<PathKey, BuildPrimaryOutputClauses::SkippedSignal> skipped;
+  const auto addSkips = [&](const DesignSkips& skips, const DesignSkips& other,
+                            const HasOutput& otherHasOutput,
+                            const std::string& design) {
+    for (const auto& [path, signal] : skips.skipped) {
+      // The pin of a cell is no output to compare when only one design has the
+      // cell, or when both designs leave the pin unconnected.
+      const auto otherSkip = other.skipped.find(path);
+      const bool skippedInBoth = otherSkip != other.skipped.end();
+      const bool topOutput = path.first.size() == 1;
+      if (topOutput || otherHasOutput(path) ||
+          (skippedInBoth &&
+           !(signal.unconnected && otherSkip->second.unconnected))) {
+        skipped.emplace(path, BuildPrimaryOutputClauses::SkippedSignal{
+                                  signal.name, signal.reason + " (" + design + ")"});
+      }
+    }
+  };
+  addSkips(skips0, skips1, hasOutput1, "design0");
+  addSkips(skips1, skips0, hasOutput0, "design1");
+  const auto addMissing = [&](const DesignSkips& skips, const DesignSkips& other,
+                              const std::string& design) {
+    for (const auto& [path, name] : skips.topOutputs) {
+      if (!other.topOutputs.contains(path)) {
+        skipped.emplace(path, BuildPrimaryOutputClauses::SkippedSignal{
+                                  name, "no such output (" + design + ")"});
+      }
+    }
+  };
+  addMissing(skips0, skips1, "design1");
+  addMissing(skips1, skips0, "design0");
+
+  comparedOutputs_ = 0;
+  for (size_t i = 0; i < outputs.size(); ++i) {
+    if (POs0[i]->isValid() && POs1[i]->isValid()) {
+      ++comparedOutputs_;
+    } else {
+      skipped.emplace(outputs[i], BuildPrimaryOutputClauses::SkippedSignal{
+                                      pathKeyToString(outputs[i]),
+                                      "logic that could not be built"});
+    }
+  }
+  skippedOutputs_.clear();
+  for (const auto& [path, signal] : skipped) {
+    skippedOutputs_.push_back(signal.name + ": " + signal.reason);
+    logger->warn("Output not compared: {}", skippedOutputs_.back());
+  }
+}
+
+void MiterStrategy::logVerdict(bool different) const {
+  if (different || skippedOutputs_.empty()) {
+    logger->info("Circuits are {}", different ? "DIFFERENT" : "IDENTICAL");
+  } else {
+    logger->info("Circuits are {} on {} of {} outputs, the rest was not compared",
+                 comparedOutputs_ == 0 ? "NOT COMPARED" : "IDENTICAL",
+                 comparedOutputs_, comparedOutputs_ + skippedOutputs_.size());
+  }
 }
 
 bool MiterStrategy::runCompactPOs(const tbb::concurrent_vector<BoolExpr*>& POs0,
                                   const tbb::concurrent_vector<BoolExpr*>& POs1) {
   if (POs0.empty() || POs1.empty()) {
-    logger->warn("No valid outputs to compare. Miter vacuously equivalent.");
+    logger->warn("No valid outputs to compare.");
     return true;
   }
 
@@ -1419,7 +1507,7 @@ bool MiterStrategy::runCompactPOs(const tbb::concurrent_vector<BoolExpr*>& POs0,
   const bool sat = solver.solve();
   logger->info("SAT solver finished: {} in {:.1f} s", sat ? "SAT" : "UNSAT",
                std::chrono::duration<double>(std::chrono::steady_clock::now() - solveStart).count());
-  logger->info("Circuits are {}", sat ? "DIFFERENT" : "IDENTICAL");
+  logVerdict(sat);
   if (sat) {
     logger->warn("Due to compact mode, per PO analysis is skipped.");
   }

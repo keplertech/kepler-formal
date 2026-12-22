@@ -336,7 +336,7 @@ void assignSecResult(const SEC::SequentialEquivalenceResult& proof,
   switch (proof.status) {
     case SEC::SequentialEquivalenceStatus::Exported:
       result.status = RunStatus::Exported;
-      result.exitCode = 0;
+      result.exitCode = kExportedExitCode;
       break;
     case SEC::SequentialEquivalenceStatus::Equivalent:
       result.status = RunStatus::Equivalent;
@@ -356,7 +356,7 @@ void assignSecResult(const SEC::SequentialEquivalenceResult& proof,
       break;
     case SEC::SequentialEquivalenceStatus::Unsupported:
       result.status = RunStatus::Unsupported;
-      result.exitCode = kSecInconclusiveExitCode;
+      result.exitCode = kUnsupportedExitCode;
       break;
   }
 }
@@ -503,8 +503,8 @@ int verifyBorrowedDesigns(naja::NL::SNLDesign* design0,
       strategy.setCollectCounterexample(counterexampleFiles);
       strategy.init();
       result.logFile = MiterStrategy::getActualLogFileName();
-      result.status = strategy.run(false) ? RunStatus::Equivalent : RunStatus::Different;
-      if (result.status == RunStatus::Different && counterexampleFiles) {
+      const bool equivalent = strategy.run(false);
+      if (!equivalent && counterexampleFiles) {
         const auto& found = strategy.getCounterexample();
         if (!found) {
           throw std::runtime_error(
@@ -526,17 +526,16 @@ int verifyBorrowedDesigns(naja::NL::SNLDesign* design0,
         // folder, like its log.
         writeCounterexampleFiles(options, "lec", witness, design0, design1, {});
       }
-      // Match the CLI's LEC exit convention: a completed comparison returns 0
-      // even for Different; the structured status carries the verdict.
-      result.exitCode = 0;
+      reportLecRun(equivalent, strategy.getComparedOutputs(),
+                   strategy.getSkippedOutputs(), result);
     }
   } catch (const std::exception& error) {
     result.status = RunStatus::Error;
-    result.exitCode = 1;
+    result.exitCode = kErrorExitCode;
     result.reason = error.what();
   } catch (...) {
     result.status = RunStatus::Error;
-    result.exitCode = 1;
+    result.exitCode = kErrorExitCode;
     result.reason = "Unknown exception during borrowed-design verification";
   }
   return result.exitCode;
@@ -624,11 +623,11 @@ int checkBorrowedProperties(naja::NL::SNLDesign* design,
     }
   } catch (const std::exception& error) {
     result.status = RunStatus::Error;
-    result.exitCode = 1;
+    result.exitCode = kErrorExitCode;
     result.reason = error.what();
   } catch (...) {
     result.status = RunStatus::Error;
-    result.exitCode = 1;
+    result.exitCode = kErrorExitCode;
     result.reason = "Unknown exception during property checking";
   }
   return result.exitCode;

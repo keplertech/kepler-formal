@@ -67,8 +67,38 @@ class PythonApiTest(unittest.TestCase):
         )
         self.assertEqual(VerificationStatus.DIFFERENT, failed.status)
         self.assertFalse(failed.equivalent)
-        # LEC retains its historical process code for both semantic verdicts.
-        self.assertEqual(0, failed.exit_code)
+        self.assertEqual(3, failed.exit_code)
+
+    def test_lec_names_the_outputs_it_did_not_compare(self):
+        def load(name, ports, body):
+            source = self.root / f"{name}.v"
+            source.write_text(
+                f"module top(input a, {ports}); {body} endmodule\n", encoding="utf-8"
+            )
+            database = najaeda.naja.NLDB.create(self.universe)
+            database.loadGateLevelVerilog([str(source)])
+            return database.getTopDesign()
+
+        partial = verify_designs(
+            load("both0", "output y, output z", "assign y = a;"),
+            load("both1", "output y, output z", "assign y = a;"),
+            options=self._options("partial.log"),
+        )
+        self.assertEqual(VerificationStatus.PARTIALLY_PROVED, partial.status)
+        self.assertEqual(1, partial.exit_code)
+        self.assertEqual((1, 2), (partial.covered_outputs, partial.total_outputs))
+        self.assertEqual(
+            ("z: nothing connected to it (design0)",),
+            partial.skipped_observed_outputs,
+        )
+
+        nothing = verify_designs(
+            load("none0", "output z", ""),
+            load("none1", "output z", ""),
+            options=self._options("nothing.log"),
+        )
+        self.assertEqual(VerificationStatus.UNSUPPORTED, nothing.status)
+        self.assertEqual(5, nothing.exit_code)
 
     def test_repeated_runs_preserve_the_callers_loaded_designs(self):
         top_before = self.universe.getTopDesign()
@@ -135,7 +165,11 @@ class PythonApiTest(unittest.TestCase):
         finally:
             os.chdir(previous_directory)
 
-        self.assertEqual(VerificationStatus.EQUIVALENT, result.status)
+        self.assertEqual(VerificationStatus.PARTIALLY_PROVED, result.status)
+        self.assertEqual(
+            ("conflicting_output: a net with several drivers (design0)",),
+            result.skipped_observed_outputs,
+        )
         self.assertTrue((self.root / "skipped_multi_driver_pos.txt").is_file())
         self.assertIs(self.universe.getTopDesign(), top_before)
         for design, conflicting in zip((self.reference, self.equivalent), conflicting_nets):
@@ -144,7 +178,7 @@ class PythonApiTest(unittest.TestCase):
         repeated = verify_designs(
             self.reference, self.equivalent, options=self._options("after-report.log")
         )
-        self.assertEqual(VerificationStatus.EQUIVALENT, repeated.status)
+        self.assertEqual(VerificationStatus.PARTIALLY_PROVED, repeated.status)
 
     def test_sec_internal_relation_switches(self):
         for learn in (False, True):
@@ -208,7 +242,7 @@ class PythonApiTest(unittest.TestCase):
                 btor2_dump_only=True,
                 log_file=self.root / "export.log"))
         self.assertEqual(VerificationStatus.EXPORTED, result.status)
-        self.assertEqual(0, result.exit_code)
+        self.assertEqual(6, result.exit_code)
         self.assertFalse(result.conclusive)
         self.assertTrue(exported.is_file())
         self.assertIn("proof not run", result.reason)

@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include <vector>
+#include <functional>
+#include <map>
 #include <optional>
 #include "BoolExpr.h"
 #include "DNL.h"
@@ -36,12 +38,27 @@ class MiterStrategy {
     collectCounterexample_ = enabled;
   }
 
+  // What one design could not offer to the comparison.
+  struct DesignSkips {
+    std::map<BuildPrimaryOutputClauses::PathKey,
+             BuildPrimaryOutputClauses::SkippedSignal> skipped;
+    std::map<BuildPrimaryOutputClauses::PathKey, std::string> topOutputs;
+  };
+
   struct CompactSnapshot {
     std::vector<BuildPrimaryOutputClauses::PathKey> inputs;
     std::vector<BuildPrimaryOutputClauses::PathKey> boundaryInputs;
     std::vector<BuildPrimaryOutputClauses::PathKey> outputs;
     tbb::concurrent_vector<BoolExpr*> POs;
+    DesignSkips skips;
   };
+
+  // The outputs that the last run did not compare, as `name: reason`, and the
+  // number of outputs it compared.
+  const std::vector<std::string>& getSkippedOutputs() const {
+    return skippedOutputs_;
+  }
+  size_t getComparedOutputs() const { return comparedOutputs_; }
 
   MiterStrategy(naja::NL::SNLDesign* top0, naja::NL::SNLDesign* top1, const std::string& logFileName = "", const std::string& prefix = "");
 
@@ -78,6 +95,17 @@ class MiterStrategy {
   const std::vector<naja::DNL::DNLID>& getPIs1() const { return PIs1_; }
   // LCOV_EXCL_STOP
  private:
+  using HasOutput =
+      std::function<bool(const BuildPrimaryOutputClauses::PathKey&)>;
+  void recordSkippedOutputs(
+      const std::vector<BuildPrimaryOutputClauses::PathKey>& outputs,
+      const tbb::concurrent_vector<BoolExpr*>& POs0,
+      const tbb::concurrent_vector<BoolExpr*>& POs1,
+      const DesignSkips& skips0,
+      const DesignSkips& skips1,
+      const HasOutput& hasOutput0,
+      const HasOutput& hasOutput1);
+  void logVerdict(bool different) const;
   bool runCompactPOs(const tbb::concurrent_vector<BoolExpr*>& POs0,
                      const tbb::concurrent_vector<BoolExpr*>& POs1);
   BoolExpr* buildMiter(
@@ -103,6 +131,8 @@ class MiterStrategy {
   std::string dumpPoCnfPath_;
   bool allowBoundaryMismatch_ = false;
   bool collectCounterexample_ = false;
+  std::vector<std::string> skippedOutputs_;
+  size_t comparedOutputs_ = 0;
   std::optional<Counterexample> counterexample_;
 };
 

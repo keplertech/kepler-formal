@@ -1959,6 +1959,8 @@ TEST_F(MiterStrategyStandaloneTests, RunCompactSnapshotsPoCnfHandlesInvalidAndWr
   strategy.setPoCnfDump(true, poCnfDir.string());
 
   EXPECT_TRUE(strategy.runCompactSnapshots(snapshot0, snapshot1));
+  EXPECT_EQ(strategy.getComparedOutputs(), 1u);
+  EXPECT_EQ(strategy.getSkippedOutputs().size(), 1u);
 
   std::filesystem::remove_all(tmpDir);
 }
@@ -2001,7 +2003,7 @@ TEST_F(MiterStrategyStandaloneTests, RunCompactSnapshotsPoCnfHandlesDirectoryCre
   std::filesystem::remove_all(tmpDir);
 }
 
-TEST_F(MiterStrategyStandaloneTests, RunCompactSnapshotsWithNoCommonOutputsIsVacuouslyEquivalent) {
+TEST_F(MiterStrategyStandaloneTests, RunCompactSnapshotsWithNoCommonOutputsComparesNothing) {
   using PathKey = BuildPrimaryOutputClauses::PathKey;
   auto makePathKey = [](int nameID, int objectID) -> PathKey {
     return {{static_cast<BuildPrimaryOutputClauses::PathComponentID>(nameID)},
@@ -2020,6 +2022,7 @@ TEST_F(MiterStrategyStandaloneTests, RunCompactSnapshotsWithNoCommonOutputsIsVac
 
   MiterStrategy strategy(nullptr, nullptr, "compactSnapshotsNoCommonOutputs");
   EXPECT_TRUE(strategy.runCompactSnapshots(snapshot0, snapshot1));
+  EXPECT_EQ(strategy.getComparedOutputs(), 0u);
 }
 
 TEST_F(MiterStrategyStandaloneTests, CleanupProcessStateResetsLoggerAndLogPath) {
@@ -3201,7 +3204,7 @@ TEST_F(MiterTests, TestMiterAndWithChainedInverter) {
     cfg << "log_file: \"" << differentLog.string() << "\"\n";
   }
   int rc = runKeplerCliWithArgs({"--config", differentCfg.string()});
-  EXPECT_EQ(rc, EXIT_SUCCESS);
+  EXPECT_EQ(rc, 3);
   ASSERT_TRUE(std::filesystem::exists(differentLog));
   std::ifstream miterLogFile(differentLog);
   std::string line;
@@ -4176,7 +4179,7 @@ TEST(KeplerCliSubprocessTests, ExampleTestRun) {
     config = get_test_data_prefix() + "test/strategies/miter/test_config_verilog_bazel.yaml";
   }
   int rc = run_kepler_cli_with_args({"--config", config});
-  EXPECT_EQ(rc, EXIT_SUCCESS);
+  EXPECT_EQ(rc, 3);
 }
 
 TEST(KeplerCliSubprocessTests, ExampleTestRunCommandLine) {
@@ -4193,7 +4196,7 @@ TEST(KeplerCliSubprocessTests, ExampleTestRunCommandLine) {
                                          pfx + "examples/tinyrocket/fakeram45_64x15.lib",
                                          pfx + "examples/tinyrocket/fakeram45_64x32.lib",
                                          pfx + "examples/tinyrocket/fakeram45_1024x32.lib"});
-  EXPECT_EQ(rc, EXIT_SUCCESS);
+  EXPECT_EQ(rc, 3);
 }
 
 TEST(KeplerCliSubprocessTests, ExampleTestRunNajaIFWithScopeExtraction) {
@@ -4240,7 +4243,7 @@ TEST(KeplerCliSubprocessTests, ExampleTestRunNajaIFWithScopeExtraction) {
   configFile.close();
 
   int rc = run_kepler_cli_with_args({"--config", config.string()});
-  EXPECT_EQ(rc, EXIT_SUCCESS);
+  EXPECT_EQ(rc, 3);
   std::filesystem::remove_all(tempDir);
 }
 
@@ -4291,7 +4294,7 @@ TEST(KeplerCliSubprocessTests, ExampleRunWritesConfiguredLogFile) {
   }
 
   int rc = run_kepler_cli_with_args({"--config", configPath.string()});
-  EXPECT_EQ(rc, EXIT_SUCCESS);
+  EXPECT_EQ(rc, 3);
   ASSERT_TRUE(std::filesystem::exists(logPath));
 
   std::ifstream logFile(logPath);

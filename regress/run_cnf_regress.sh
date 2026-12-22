@@ -131,7 +131,15 @@ rm -f "${output_cnf}" "${output_cnf_archive}" "${output_po_cnf_archive}"
     fi
   } >> "${tmp_config}"
 
-  "${kepler_formal_bin}" --config "${tmp_config}"
+  # Exit code 3 is a difference: the edited cases have one. Exit code 1 means
+  # that some outputs could not be compared. The CNF comparison below checks
+  # both.
+  kepler_status=0
+  "${kepler_formal_bin}" --config "${tmp_config}" || kepler_status=$?
+  case "${kepler_status}" in
+    0|1|3) ;;
+    *) exit "${kepler_status}" ;;
+  esac
 
   if [[ -n "${expect_identical}" ]]; then
     grep "Circuits are IDENTICAL" "${output_log}"

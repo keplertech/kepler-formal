@@ -9,11 +9,15 @@
 
 #include "strategy/SequentialEquivalenceStrategy.h"
 
-// Completed SEC verdicts use stable, distinct process exit codes.
+// Process exit codes: one per result, the same in LEC, SEC and property
+// checking. The first four are the verdicts and keep their values.
 inline constexpr int kSecProvedExitCode = 0;
 inline constexpr int kSecPartiallyProvedExitCode = 1;
 inline constexpr int kSecInconclusiveExitCode = 2;
 inline constexpr int kSecCounterexampleExitCode = 3;
+inline constexpr int kErrorExitCode = 4;
+inline constexpr int kUnsupportedExitCode = 5;
+inline constexpr int kExportedExitCode = 6;
 
 // Shared helper for consistent filename handling.
 std::string sanitizeFileToken(const std::string& input);

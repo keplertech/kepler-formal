@@ -348,8 +348,9 @@ SEC result handling is currently:
 | Partially proved | `1` | Some outputs were proved; all remaining outputs are inconclusive. |
 | Inconclusive | `2` | SEC produced neither a proof nor a counterexample. |
 | Counterexample found | `3` | SEC found a definitive mismatch. |
-| Unsupported | `2` | The extracted model was incomplete or unsupported for SEC. |
-| Exported (`dump_only`) | `0` | BTOR2 was written; no proof engine ran. The log reports the path and output coverage. |
+| Error | `4` | The run stopped before a result, for example on a wrong option. |
+| Unsupported | `5` | The extracted model was incomplete or unsupported for SEC. |
+| Exported (`dump_only`) | `6` | BTOR2 was written; no proof engine ran. The log reports the path and output coverage. |
 
 The log always prints:
 

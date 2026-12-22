@@ -49,9 +49,9 @@ Default input and library paths are relative to the script, so it can also be
 run from another directory.
 
 The log defaults to `tinyrocket_python.log` in the working directory; override
-it with `--log-file PATH`. Exit codes are 0 for equivalent, 1 for different,
-and 2 for an error or another verdict. A difference is expected for the edited
-example and is not an installation failure.
+it with `--log-file PATH`. The exit code is the one of Kepler Formal: 0 for
+equivalent, 3 for different and 4 for an error. A difference is expected for the
+edited example and is not an installation failure.
 
 ## SEC Self-Check
 

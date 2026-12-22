@@ -175,7 +175,8 @@ class PropertyCheckResult:
     ``exit_code`` is the code the standalone program returns for the same
     verdicts: 0 when every property holds, 1 when some hold and none fails,
     2 when nothing could be concluded, 3 when an assertion fails or a cover is
-    unreachable. ``status`` is ``VerificationStatus.EQUIVALENT`` for 0 and
+    unreachable, 4 on an error, 5 when nothing could be checked. ``status`` is
+    ``VerificationStatus.EQUIVALENT`` for 0 and
     ``VerificationStatus.DIFFERENT`` for 3. ``reason`` is the one-line summary
     of the counts, or the reason no property was checked.
     """

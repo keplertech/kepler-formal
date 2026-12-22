@@ -362,6 +362,38 @@ BuildPrimaryOutputClauses::describeUnmappedTerm(
   return {SkippedOutputReason::UnknownConstant, detail.str()};
 }
 
+std::map<BuildPrimaryOutputClauses::PathKey,
+         BuildPrimaryOutputClauses::SkippedSignal>
+BuildPrimaryOutputClauses::getSkippedSignals() const {
+  std::map<PathKey, SkippedSignal> signals;
+  for (const auto& [output, info] : skippedOutputs_) {
+    const auto& terminal = get()->getDNLTerminalFromID(output);
+    SkippedSignal signal;
+    for (const auto& part : terminal.getDNLInstance().getPath().getPathNames()) {
+      signal.name += part.getString() + ".";
+    }
+    signal.name += terminal.getSnlBitTerm()->getString();
+    signal.unconnected = terminal.getIsoID() == DNLID_MAX;
+    switch (info.reason) {
+      case SkippedOutputReason::NoDriver:
+        signal.reason = signal.unconnected ? "nothing connected to it"
+                                           : "a net without a driver";
+        break;
+      case SkippedOutputReason::MultiDriver:
+        signal.reason = "a net with several drivers";
+        break;
+      case SkippedOutputReason::LogicalLoop:
+        signal.reason = "a combinational loop";
+        break;
+      default:
+        signal.reason = info.detail;
+        break;
+    }
+    signals.emplace(getTerminalPathKey(terminal), std::move(signal));
+  }
+  return signals;
+}
+
 BuildPrimaryOutputClauses::PathNameIDs BuildPrimaryOutputClauses::getPathNameIDs(
     const DNLInstanceFull& instance) const {
   const auto instanceID = instance.getID();
@@ -820,8 +852,13 @@ void BuildPrimaryOutputClauses::collect() {
             input;
   }
   outputs_ = collectOutputs();
+  topOutputNames_.clear();
   for (const auto& output : outputs_) {
-    PathKey key = getTerminalPathKey(naja::DNL::get()->getDNLTerminalFromID(output));
+    const auto& terminal = naja::DNL::get()->getDNLTerminalFromID(output);
+    PathKey key = getTerminalPathKey(terminal);
+    if (terminal.isTopPort()) {
+      topOutputNames_[key] = terminal.getSnlBitTerm()->getString();
+    }
     outputsMap_[std::move(key)]  =
             output;
     DEBUG_LOG("Output collected: %s\n", naja::DNL::get()

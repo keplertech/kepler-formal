@@ -65,7 +65,7 @@ class TinyRocketPythonTest(unittest.TestCase):
     def test_default_edited_design_is_different(self):
         # No design arguments: cover the example's default paths from a
         # working directory outside the repository.
-        self._run_example([], "different", 1)
+        self._run_example([], "different", 3)
 
     def test_two_original_designs_are_equivalent(self):
         original = str(EXAMPLE / "tinyrocket.v")

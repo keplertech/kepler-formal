@@ -348,8 +348,10 @@ runs past the last one.
 | --- | --- |
 | `0` | Every assertion is proved and every cover is covered. |
 | `1` | No failure; some properties are proved or covered, others inconclusive or unsupported. |
-| `2` | Nothing was established: no properties, only inconclusive or unsupported ones, or the design could not be modelled. |
+| `2` | Nothing is proved or covered, and at least one property is inconclusive. |
 | `3` | An assertion failed or a cover is unreachable. |
+| `4` | An error stopped the run before a result, for example a wrong option. |
+| `5` | Nothing could be checked: no properties, only unsupported ones, or the design could not be modelled. |
 
 ## How it works
 

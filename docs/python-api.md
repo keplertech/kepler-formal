@@ -307,7 +307,7 @@ CLI's `--sec-reset-cycles` and `--sec-reset-port`; see
 positive, and port names must be non-empty and unique.
 
 `btor2_export_path` matches `--dump-btor2`. With `btor2_dump_only=True` the
-call returns `VerificationStatus.EXPORTED` with `exit_code` zero and no proof
+call returns `VerificationStatus.EXPORTED` with `exit_code` 6 and no proof
 verdict; see [BTOR2 export](btor2-export.md).
 
 ```python
@@ -375,9 +375,9 @@ Always use `result.status` for the semantic outcome:
 | --- | --- |
 | `EQUIVALENT` | LEC found no difference, or SEC completed a proof of equivalence under the selected model and encoding. |
 | `DIFFERENT` | LEC found a difference, or SEC found a counterexample. |
-| `PARTIALLY_PROVED` | SEC proved some observed outputs, but not all of them. |
+| `PARTIALLY_PROVED` | SEC proved some observed outputs, but not all of them, or LEC found no difference but could not compare every output. |
 | `INCONCLUSIVE` | SEC completed without either a full proof or a counterexample, commonly because a bound or engine limit was reached. |
-| `UNSUPPORTED` | The selected SEC workflow cannot analyze the design pair. |
+| `UNSUPPORTED` | The selected SEC workflow cannot analyze the design pair, or LEC could not compare any output. |
 | `EXPORTED` | `btor2_dump_only` wrote the BTOR2 obligation and no proof engine ran. |
 | `ERROR` | An operational step failed before a semantic verdict was produced; inspect `reason`. |
 
@@ -391,11 +391,9 @@ Invalid arguments raise `TypeError` or `ValueError`; destroyed designs raise
 exceptions raise `RuntimeError`. Handles remain reusable after failed calls
 while their caller-owned designs remain live.
 
-Do not infer equivalence from `exit_code == 0`. The value preserves the native
-program's historical exit convention, and LEC uses zero for both equivalent
-and different designs. SEC uses zero for a proof, one for a partial proof, two
-for inconclusive/unsupported, and three for a counterexample, but
-`status` is the stable, mode-independent interpretation.
+`exit_code` is the code of the standalone program, one per result in every
+mode: 0 equivalent, 1 partially proved, 2 inconclusive, 3 different, 4 error,
+5 unsupported and 6 exported.
 
 ## Result fields
 
@@ -404,15 +402,15 @@ for inconclusive/unsupported, and three for a counterexample, but
 | Field or property | Meaning |
 | --- | --- |
 | `status` | A `VerificationStatus` semantic outcome |
-| `exit_code` | The native return code; do not use it alone as the verdict |
+| `exit_code` | The exit code of the standalone program for the same result |
 | `input_format` | `naja_design` for live-design verification |
 | `verification` | Selected `lec` or `sec` mode |
 | `log_file` | The actual log path selected by the engine, or `None` if no log was created |
 | `bound` | The SEC bound associated with the result; zero for LEC or when unavailable |
 | `reason` | Engine detail or an operational error explanation, when available |
-| `covered_outputs` | Outputs included in the extracted SEC comparison |
-| `total_outputs` | Existing observed outputs considered during SEC extraction |
-| `proven_outputs` | Outputs reported proved by the SEC engine |
+| `covered_outputs` | Outputs included in the comparison |
+| `total_outputs` | Existing outputs, compared or not |
+| `proven_outputs` | Outputs reported proved by the SEC engine; for LEC without a difference, the outputs compared |
 | `unproven_outputs` | Names of not-yet-proved outputs when the engine reports per-output proof progress |
 | `skipped_observed_outputs` | Observed-output names excluded because of extraction or coverage limitations |
 | `mismatches` | `OutputMismatch(output, design1, design2)` for every output that differs in the counterexample; LEC fills it only when a counterexample file is asked for |
@@ -423,13 +421,14 @@ for inconclusive/unsupported, and three for a counterexample, but
 | `conclusive` | `True` only for `EQUIVALENT` or `DIFFERENT` |
 | `coverage_percent` | `100 * covered_outputs / total_outputs`, or `None` when `total_outputs` is zero |
 
-The output counters are primarily meaningful for SEC. LEC and early failures
-normally leave them at zero and the name tuples empty.
+LEC fills the output counters and `skipped_observed_outputs`, where each entry
+also gives the reason. Early failures normally leave the counters at zero and
+the name tuples empty.
 
 ### Extraction coverage is not proof progress
 
 `covered_outputs / total_outputs` measures whether observed outputs survived
-extraction and were included in the SEC problem. Consequently,
+extraction and were included in the problem. Consequently,
 `coverage_percent` is **not** “percent proved.” An output can be covered but
 remain unproved.
 
@@ -500,7 +499,7 @@ The two reset fields are given together. Without `output_dir` and
 | Field or property | Meaning |
 | --- | --- |
 | `status` | `EQUIVALENT` when every property holds, `DIFFERENT` when an assertion fails or a cover is unreachable, `PARTIALLY_PROVED`, `INCONCLUSIVE`, `UNSUPPORTED` or `ERROR` otherwise |
-| `exit_code` | The code of the standalone program for the same verdicts: 0, 1, 2 or 3 |
+| `exit_code` | The code of the standalone program for the same verdicts: 0 to 5 |
 | `properties` | One `PropertyResult` per statement |
 | `reason` | The one-line count of verdicts, or why nothing was checked |
 | `log_file`, `output_dir` | The paths that were written, or `None` |

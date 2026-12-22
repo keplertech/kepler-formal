@@ -26,11 +26,25 @@ class MissingResolver:
 
 
 class VerdictTests(unittest.TestCase):
-    def test_lec_difference_is_a_normal_check_failure_despite_zero_exit(self):
-        status, _ = classify_verdict(
-            CheckKind.GATE_LEC, 0, "Difference was found. Please refer to the log", ""
-        )
-        self.assertEqual(status, ResultStatus.CHECK_FAILED)
+    def test_lec_difference_is_a_normal_check_failure(self):
+        # Releases before the unique exit codes returned 0 for a difference.
+        for exit_code in (3, 0):
+            status, _ = classify_verdict(
+                CheckKind.GATE_LEC,
+                exit_code,
+                "Difference was found. Please refer to the log",
+                "",
+            )
+            self.assertEqual(status, ResultStatus.CHECK_FAILED)
+
+    def test_lec_with_skipped_outputs_is_inconclusive(self):
+        for exit_code, line in (
+            (1, "LEC partially proved equivalence: 1/2 outputs compared."),
+            (5, "LEC could not compare any output."),
+        ):
+            status, summary = classify_verdict(CheckKind.GATE_LEC, exit_code, line, "")
+            self.assertEqual(status, ResultStatus.INCONCLUSIVE)
+            self.assertEqual(summary, line)
 
     def test_sec_stable_codes_are_distinct(self):
         self.assertEqual(
@@ -45,12 +59,18 @@ class VerdictTests(unittest.TestCase):
             classify_verdict(CheckKind.GATE_SEC, 3, "", "")[0],
             ResultStatus.CHECK_FAILED,
         )
-
-    def test_generic_exit_one_is_a_crash_not_a_partial_proof(self):
-        status, _ = classify_verdict(
-            CheckKind.RTL_SEC, 1, "", "Netlist loading failed: bad input"
+        self.assertEqual(
+            classify_verdict(CheckKind.GATE_SEC, 5, "", "")[0],
+            ResultStatus.INCONCLUSIVE,
         )
-        self.assertEqual(status, ResultStatus.CRASH)
+
+    def test_an_error_is_a_crash_not_a_partial_proof(self):
+        # Releases before the unique exit codes returned 1 for an error.
+        for exit_code in (4, 1):
+            status, _ = classify_verdict(
+                CheckKind.RTL_SEC, exit_code, "", "Netlist loading failed: bad input"
+            )
+            self.assertEqual(status, ResultStatus.CRASH)
 
     def test_tool_mode_mismatch_is_a_wrapper_crash(self):
         status, summary = classify_verdict(
