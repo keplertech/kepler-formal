@@ -33,9 +33,25 @@ kepler-formal -sv -v fpv \
 | `--cex-vcd-dir <dir>` | none | Also writes the waveform of every failed assertion and covered cover into `<dir>`, as one flat set of files. See [Counterexample waveforms](#counterexample-waveforms). |
 
 The reset flags are the ones of SEC, with the same syntax. Other flags are not
-accepted with `-v fpv`, and the mode is not available yet from a YAML
-configuration. From Python the same check is `check_properties()` on a design
-loaded by NajaEDA; see [Python API](python-api.md#check-properties).
+accepted with `-v fpv`. The same run from a YAML configuration, with
+`kepler-formal --config fpv.yaml`:
+
+```yaml
+verification: fpv
+design:
+  format: systemverilog
+  files: [design_pkg.sv, design.sv]
+sec_reset:
+  cycles: 2
+  ports:
+    - name: rst_n
+      active_value: 0
+```
+
+There `max_k`, `sec_engine` and `output_dir` stand for their flags; `--top`,
+`-f` and `--cex-vcd-dir` have no key yet, and other keys are refused. From
+Python the same check is `check_properties()` on a design loaded by NajaEDA;
+see [Python API](python-api.md#check-properties).
 
 Without reset flags, `imc` finds failures but leaves every other property
 `inconclusive`; use `pdr` or `k_induction` there.
