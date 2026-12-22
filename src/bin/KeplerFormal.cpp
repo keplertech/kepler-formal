@@ -534,6 +534,8 @@ static bool validateConfigKeys(const YAML::Node& cfg) {
       "python_design2_top",
       "design1_format",
       "design2_format",
+      "design0",
+      "design1",
   };
 
   for (auto it = cfg.begin(); it != cfg.end(); ++it) {
@@ -1648,6 +1650,58 @@ static int KeplerFormalMainImpl(
         // liberty_files
         libertyFiles = yamlToVector(cfg["liberty_files"]);
         pythonFiles = yamlToVector(cfg["py_tech_files"]);
+
+        // design0 / design1: the format, files and Liberty files of each
+        // design, in place of input_paths. The Liberty files of both form
+        // one list that both designs use, with no file twice. The format
+        // keys that count designs from 1 are not valid with them.
+        if (cfg["design0"] || cfg["design1"]) {
+          if (!cfg["design0"] || !cfg["design1"] || cfg["input_paths"] ||
+              cfg["design1_format"] || cfg["design2_format"]) {
+            SPDLOG_CRITICAL(
+                "design0 and design1 must be given together, without "
+                "input_paths, design1_format or design2_format");
+            return EXIT_FAILURE;
+          }
+          for (int designIndex = 0; designIndex < 2; ++designIndex) {
+            const std::string name = designIndex == 0 ? "design0" : "design1";
+            const YAML::Node section = cfg[name];
+            if (!section.IsMap()) {
+              SPDLOG_CRITICAL("{} must be a map", name);
+              return EXIT_FAILURE;
+            }
+            for (const auto& entry : section) {
+              const std::string key = entry.first.as<std::string>();
+              if (key != "format" && key != "files" && key != "liberty") {
+                SPDLOG_CRITICAL("Unknown config option: {}.{}", name, key);
+                return EXIT_FAILURE;
+              }
+              if (key != "format" && !entry.second.IsSequence()) {
+                SPDLOG_CRITICAL("{}.{} must be a list", name, key);
+                return EXIT_FAILURE;
+              }
+            }
+            if (section["format"]) {
+              const std::string token = section["format"].IsScalar()
+                                            ? section["format"].as<std::string>()
+                                            : std::string();
+              designFormatOptions[designIndex] = parseDesignFormatToken(token);
+              if (!designFormatOptions[designIndex]) {
+                SPDLOG_CRITICAL("Unrecognized {}.format in config: {}", name,
+                                token);
+                return EXIT_FAILURE;
+              }
+            }
+            (designIndex == 0 ? designInputs.design0 : designInputs.design1) =
+                yamlToVector(section["files"]);
+            for (const auto& libertyFile : yamlToVector(section["liberty"])) {
+              if (std::find(libertyFiles.begin(), libertyFiles.end(),
+                            libertyFile) == libertyFiles.end()) {
+                libertyFiles.push_back(libertyFile);
+              }
+            }
+          }
+        }
 
         // log level
         if (cfg["log_level"] && cfg["log_level"].IsScalar()) {
@@ -3549,7 +3603,7 @@ static int KeplerFormalMainImpl(
                     top, boundaryPairs, static_cast<size_t>(designIndex)).getPorts();
               }
               auto model = KEPLER_FORMAL::SEC::SequentialDesignModel::extract(
-                  top, boundaryPairs, static_cast<size_t>(designIndex));
+                  top, boundaryPairs, static_cast<size_t>(designIndex), true);
               releaseCompactDb(db);
               return model;
             } catch (...) {
@@ -4376,6 +4430,81 @@ static int runPropertyVerification(int argc, char** argv,
   return runResult.exitCode;
 }
 
+// A config with `verification: fpv` stands for the property verification
+// command line of its keys: the files of `design`, with max_k, sec_engine,
+// sec_reset and output_dir. Returns false for a config of another mode.
+static bool propertyVerificationConfigArgs(int argc, char** argv,
+                                           std::vector<std::string>& args,
+                                           std::string& error) {
+  if (argc != 3 || (std::string_view(argv[1]) != "--config" &&
+                    std::string_view(argv[1]) != "-c")) {
+    return false;
+  }
+  YAML::Node cfg;
+  try {
+    cfg = YAML::LoadFile(argv[2]);
+  } catch (const std::exception&) {
+    return false;  // The config reader of the other modes reports it.
+  }
+  if (!cfg.IsMap() || !cfg["verification"] ||
+      !cfg["verification"].IsScalar() ||
+      cfg["verification"].as<std::string>() != "fpv") {
+    return false;
+  }
+  args = {argv[0], "-sv", "-v", "fpv"};
+  std::vector<std::string> files;
+  for (const auto& entry : cfg) {
+    const std::string key = entry.first.as<std::string>();
+    const YAML::Node value = entry.second;
+    if (key == "verification") {
+      continue;
+    }
+    if (key == "design" && value.IsMap()) {
+      for (const auto& field : value) {
+        const std::string name = field.first.as<std::string>();
+        if (name == "files" && field.second.IsSequence()) {
+          files = yamlToVector(field.second);
+        } else if (name != "format" || !field.second.IsScalar() ||
+                   (field.second.as<std::string>() != "systemverilog" &&
+                    field.second.as<std::string>() != "sv")) {
+          error = "design takes format: systemverilog and a list of files";
+          return true;
+        }
+      }
+      continue;
+    }
+    if ((key == "max_k" || key == "sec_engine" || key == "output_dir") &&
+        value.IsScalar()) {
+      args.push_back(key == "max_k"        ? "--max-k"
+                     : key == "sec_engine" ? "--sec-engine"
+                                           : "--output-dir");
+      args.push_back(value.as<std::string>());
+      continue;
+    }
+    if (key == "sec_reset") {
+      KEPLER_FORMAL::SEC::SecResetSpec resetSpec;
+      if (!parseSecResetConfigNode(value, resetSpec, error)) {
+        return true;
+      }
+      args.push_back("--sec-reset-cycles");
+      args.push_back(std::to_string(resetSpec.cycles));
+      for (const auto& port : resetSpec.ports) {
+        args.push_back("--sec-reset-port");
+        args.push_back(port.name + (port.activeValue ? "=1" : "=0"));
+      }
+      continue;
+    }
+    error = key + " is not valid with verification: fpv";
+    return true;
+  }
+  if (files.empty()) {
+    error = "verification: fpv needs the files of design";
+    return true;
+  }
+  args.insert(args.end(), files.begin(), files.end());
+  return true;
+}
+
 namespace KEPLER_FORMAL {
 
 void cleanupKeplerFormalState() {
@@ -4399,6 +4528,25 @@ int runKeplerFormalWorkflow(int argc, char** argv, RunResult& result,
   }
   if (isPropertyVerificationRequest(argc, argv)) {
     return runPropertyVerification(argc, argv, result);
+  }
+  std::vector<std::string> configArgs;
+  std::string configError;
+  if (propertyVerificationConfigArgs(argc, argv, configArgs, configError)) {
+    if (!configError.empty()) {
+      SPDLOG_CRITICAL("Invalid config for verification: fpv: {}", configError);
+      result = RunResult{};
+      result.verification = "fpv";
+      result.status = RunStatus::Error;
+      result.reason = configError;
+      result.exitCode = EXIT_FAILURE;
+      return result.exitCode;
+    }
+    std::vector<char*> configArgv;
+    for (auto& arg : configArgs) {
+      configArgv.push_back(arg.data());
+    }
+    return runPropertyVerification(static_cast<int>(configArgv.size()),
+                                   configArgv.data(), result);
   }
   result.exitCode = KeplerFormalMainImpl(argc, argv, &result, primitiveLoader);
   return result.exitCode;

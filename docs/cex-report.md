@@ -38,7 +38,9 @@ contains:
   strings, highest bit index first. Inputs outside the solved cone are completed
   with zero. `reset.inputs` separately records the reset/bootstrap prefix;
   replay that prefix before public cycle zero. `reset.cycles` and `reset.ports`
-  also record the requested reset setup.
+  also record the requested reset setup. When the clocks are independent (see
+  [sec-clock-handling.md](sec-clock-handling.md)), a clock input's value in a
+  cycle says whether that clock has an edge in the cycle, not its level.
 - `mismatches`: output port, bit, cycle, and `values.reference` /
   `values.candidate`. Dual-rail values are decoded from each design's rails;
   only binary-defined mismatches are reported. SEC report recovery solves the

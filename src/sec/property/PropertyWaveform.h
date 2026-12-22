@@ -44,6 +44,9 @@ struct WaveformSignal {
   // the edge that samples that step. A replay drives it before the other
   // inputs, so that an edge samples the inputs of the step it ends.
   bool clockLevel = false;
+  // A clock whose edges the trace chooses: it rises only in the steps where
+  // its formula is 1.
+  bool edge = false;
 };
 
 // A port of the top design as a signal. A scalar port is reported as its bit

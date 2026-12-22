@@ -33,9 +33,25 @@ kepler-formal -sv -v fpv \
 | `--cex-vcd-dir <dir>` | none | Also writes the waveform of every failed assertion and covered cover into `<dir>`, as one flat set of files. See [Counterexample waveforms](#counterexample-waveforms). |
 
 The reset flags are the ones of SEC, with the same syntax. Other flags are not
-accepted with `-v fpv`, and the mode is not available yet from a YAML
-configuration. From Python the same check is `check_properties()` on a design
-loaded by NajaEDA; see [Python API](python-api.md#check-properties).
+accepted with `-v fpv`. The same run from a YAML configuration, with
+`kepler-formal --config fpv.yaml`:
+
+```yaml
+verification: fpv
+design:
+  format: systemverilog
+  files: [design_pkg.sv, design.sv]
+sec_reset:
+  cycles: 2
+  ports:
+    - name: rst_n
+      active_value: 0
+```
+
+There `max_k`, `sec_engine` and `output_dir` stand for their flags; `--top`,
+`-f` and `--cex-vcd-dir` have no key yet, and other keys are refused. From
+Python the same check is `check_properties()` on a design loaded by NajaEDA;
+see [Python API](python-api.md#check-properties).
 
 Without reset flags, `imc` finds failures but leaves every other property
 `inconclusive`; use `pdr` or `k_induction` there.
@@ -146,7 +162,9 @@ A [free signal](#model) gets one added input per level in the same way.
   or a property has another clock than the design, a step is an instant where
   any clock may change, and each clock may change at any step: the clocks
   run at any rate against each other. Registers change at the edges of their
-  clock. A counterexample with a loop keeps every clock of a register
+  clock. A memory is not modelled there: a property whose logic reads one is
+  unsupported, as when it reads a memory written on one clock and a register
+  on another. A counterexample with a loop keeps every clock of a register
   running. The reset window of `N` cycles takes `2N` steps. The model is in
   [Property Forms](property-forms.md#several-clocks).
 - **Falling edge.** A property on `@(negedge clk)` is read on the falling

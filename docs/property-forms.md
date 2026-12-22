@@ -946,6 +946,8 @@ clock that is not the clock of the design, the check runs on a finer model.
   not a counterexample. A clock that only properties read may stop.
 - **Reset.** The reset window of `N` cycles takes `2N` steps, where every
   clock of a register rises `N` times.
+- **Memories.** A memory is not modelled with several clocks: a property
+  whose logic reads one is `unsupported`.
 - **Ticks.** A property moves at the ticks of its clocking event, read on the
   values just before the edge. The traces show the clocks in each cycle.
 

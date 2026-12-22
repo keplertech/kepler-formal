@@ -970,11 +970,12 @@ PropertyCheckResult PropertyCheckStrategy::check(
   bool severalClocks = severalClocksWanted;
   try {
     ports = BoundarySelection(top_, pairs, 0).getPorts();
-    model = SequentialDesignModel::extract(top_, pairs, 0, severalClocks);
+    model =
+        SequentialDesignModel::extract(top_, pairs, 0, false, severalClocks);
     if (!severalClocks && needsSeveralClocks(model)) {
       // The registers of each clock read the values of the step as they are.
       severalClocks = true;
-      model = SequentialDesignModel::extract(top_, pairs, 0, true);
+      model = SequentialDesignModel::extract(top_, pairs, 0, false, true);
     }
   } catch (const std::exception& error) {
     result.error = error.what();

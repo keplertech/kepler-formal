@@ -5495,6 +5495,18 @@ module top(input logic clk, input logic a, output logic copy, output logic q);
 endmodule
 )sv";
 
+// Four words written on one clock, next to a register on another clock.
+const char* kWordsAndTwoClocks = R"sv(
+module top(input logic clk_a, input logic clk_b, input logic rst, input logic we,
+           input logic [1:0] wa, input logic [3:0] wd, output logic t);
+  logic [3:0] words [0:3];
+  always_ff @(posedge clk_a) if (we) words[wa] <= wd;
+  always_ff @(posedge clk_b) if (rst) t <= 1'b0; else t <= ~t;
+  w_keep:   assert property (@(posedge clk_a) !we |=> words[0] == $past(words[0]));
+  t_toggle: assert property (@(posedge clk_b) disable iff (rst) $past(!rst) |-> t != $past(t));
+endmodule
+)sv";
+
 // Two registers on two clocks that run at any rate against each other.
 const char* kTwoClockDomains = R"sv(
 module top(input logic clk_a, input logic clk_b, input logic rst, input logic d);
@@ -7869,6 +7881,14 @@ TEST_F(PropertyCheckTests, TwoClockDomains) {
                      {"a_sees_b_bad", "b_now_bad", "a_catches_bad", "b_stays_bad"});
   EXPECT_NE(std::string::npos, outcomes.at("b_now_bad").detail.find("With several clocks"));
   EXPECT_NE(std::string::npos, outcomes.at("a_catches_bad").detail.find("Loop: cycle "));
+}
+
+// A memory has no clock in the model of several clocks: a property that
+// reads one is not supported there, and the other properties are checked.
+TEST_F(PropertyCheckTests, MemoryInADesignWithTwoClocks) {
+  expectProvedExcept(
+      check(kWordsAndTwoClocks, resetBy("rst", true, 2)),
+      {{"w_keep", "a memory in a design checked with several clocks"}});
 }
 
 TEST_F(PropertyCheckTests, AsynchronousResetAndADividedClock) {

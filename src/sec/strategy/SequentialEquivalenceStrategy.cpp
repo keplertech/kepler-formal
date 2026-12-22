@@ -2561,7 +2561,8 @@ SequentialDesignModel extractSecDesign(naja::NL::SNLDesign* top,
                                        const BoundaryPairs& pairs,
                                        size_t side) {
   // LCOV_DISABLED_START
-  SequentialDesignModel model = SequentialDesignModel::extract(top, pairs, side);
+  SequentialDesignModel model =
+      SequentialDesignModel::extract(top, pairs, side, true);
   // LCOV_DISABLED_STOP
   logSecDiagLine(secDiagEnabled, extractedMessage);
   return model;
@@ -2997,6 +2998,28 @@ void attachLazyDualRailTransitions(
         LazyTransitionSource{1, expr, LazyTransitionRail::DualRailZero});
   }
   problem.lazyTransitions = std::move(store);
+}
+
+// Turns a lazily remapped problem into one whose transitions are all
+// materialized, as an engine that reads them directly needs.
+void materializeLazyTransitions(KInductionProblem& problem) {
+  if (problem.lazyTransitions == nullptr) {
+    return;
+  }
+  const TransitionExprResolver transitions(problem);
+  const auto& sources = problem.lazyTransitions->sourceByStateSymbol;
+  for (size_t symbol : problem.state0Symbols) {
+    if (sources.contains(symbol)) {
+      problem.transitions0.emplace_back(symbol, transitions.at(symbol));
+    }
+  }
+  for (size_t symbol : problem.state1Symbols) {
+    if (sources.contains(symbol)) {
+      problem.transitions1.emplace_back(symbol, transitions.at(symbol));
+    }
+  }
+  problem.lazyTransitions.reset();
+  problem.inductionTransitionSupportCache.reset();
 }
 
 BoolExpr* buildDualRailBinaryDefinedExpr(const DualRailBoolExpr& value) {
@@ -4189,9 +4212,22 @@ SequentialEquivalenceResult SequentialEquivalenceStrategy::run(size_t maxK) cons
 }
 
 SequentialEquivalenceResult SequentialEquivalenceStrategy::runExtractedModels(
-    const SequentialDesignModel& model0,
-    const SequentialDesignModel& model1,
+    const SequentialDesignModel& extracted0,
+    const SequentialDesignModel& extracted1,
     size_t maxK) const {
+  // A step is an edge of some of the clocks only where both designs have the
+  // same clocks with edges of their own and no reset is declared, as the
+  // reset cycles load a register only at an edge of its clock; otherwise both
+  // take every step as an edge of all clocks.
+  const bool sameClockEdges =
+      extracted0.clockEdgeInputs == extracted1.clockEdgeInputs &&
+      !resetSpec_.enabled();
+  const auto& model0 = sameClockEdges || !extracted0.withoutClockEdges
+                           ? extracted0
+                           : *extracted0.withoutClockEdges;
+  const auto& model1 = sameClockEdges || !extracted1.withoutClockEdges
+                           ? extracted1
+                           : *extracted1.withoutClockEdges;
   const bool secDiagEnabled = std::getenv("KEPLER_SEC_DIAG") != nullptr;
   logSecDiagLine(secDiagEnabled, "SEC diag: start run from extracted models");
 
@@ -4315,8 +4351,7 @@ SequentialEquivalenceResult SequentialEquivalenceStrategy::runExtractedModels(
     auto& report = aligned.outputCoverage.resetReport;
     report.resetCycles = problem.hasResetBootstrap() ? problem.resetBootstrapCycles : 0;
     report.binaryPasses = internalRelationOptions_.learnInternalRelations &&
-                          internalRelationOptions_.binaryRelationRound &&
-                          (secEngine_ == SecEngine::KInduction || secEngine_ == SecEngine::Pdr);
+                          internalRelationOptions_.binaryRelationRound;
     report.unknownState[0] = collectUnknownStateAfterReset(
         model0, resolveResetBootstrapModelVars(model0, aligned.inputs.keys0, problem),
         report.resetCycles);
@@ -4347,8 +4382,12 @@ SequentialEquivalenceResult SequentialEquivalenceStrategy::runExtractedModels(
   // materializes the full ASIC transition relation before output batching can
   // use it. Output remapping happens after the startup coverage filter so
   // skipped top outputs never allocate SAT symbols or proof obligations.
+  // IMC reads every transition directly; it gets the lazy store only for the
+  // binary relation passes, which read the 0/1 functions through it, and its
+  // transitions are materialized once those passes are done.
   const bool useLazyTransitionRemapping =
-      secEngine_ == SecEngine::KInduction || secEngine_ == SecEngine::Pdr;
+      secEngine_ == SecEngine::KInduction || secEngine_ == SecEngine::Pdr ||
+      (secEngine_ == SecEngine::Imc && encoding_ == SecEncoding::DualRailSteady);
   KInductionProblem proofProblem;
   if (encoding_ == SecEncoding::DualRailSteady) {
     proofProblem = buildDualRailSecProblem(
@@ -4392,6 +4431,21 @@ SequentialEquivalenceResult SequentialEquivalenceStrategy::runExtractedModels(
   copyResetBootstrapSpec(symbolSpace.problem, proofProblem);
   learnInternalStateRelations(model0, model1, proofProblem,
       internalRelationOptions_, solverType_, secDiagEnabled || secSummaryStatsEnabled());
+  // An output the passes proved carries a true obligation. On a large design
+  // the interpolation engine proves each output by itself, so when none is
+  // left it has nothing to prove: equivalent signals have proved the designs
+  // equal without a state-space traversal (van Eijk, TCAD 2000), and the
+  // transitions of such a design are costly to build.
+  const auto& closedOutputs = proofProblem.structurallyProvedOutputs;
+  const bool provedByPasses =
+      secEngine_ == SecEngine::Imc && proofProblem.lazyTransitions != nullptr &&
+      proofProblem.usesLargeDualRailImc() &&
+      closedOutputs.size() == proofProblem.observedOutputExprs0.size() &&
+      std::find(closedOutputs.begin(), closedOutputs.end(), false) ==
+          closedOutputs.end();
+  if (secEngine_ == SecEngine::Imc && !provedByPasses) {
+    materializeLazyTransitions(proofProblem);
+  }
   if (internalRelationOptions_.learnInternalRelations) {
     mergeProvedStateRelations(proofProblem, secDiagEnabled);
   }
@@ -4454,6 +4508,11 @@ SequentialEquivalenceResult SequentialEquivalenceStrategy::runExtractedModels(
         mismatch.witness));
   }
 
+  if (provedByPasses) {
+    return completeResult(finishDualRailImcProof(
+        proofProblem, {IMCStatus::Equivalent, 0}, aligned.outputCoverage,
+        extractedBoundaryReports));
+  }
   return completeResult(runSelectedSecEngine(
       secEngine_,
       proofProblem,

@@ -10,8 +10,12 @@ published article each step comes from. The code is in
 
 Both passes are on by default and switched together by
 `binary_relation_round` (`--binary-relation-round <bool>`). They need
-internal relation learning, the dual-rail encoding and an engine that keeps
-the lazy transition store (k-induction or PDR).
+internal relation learning and the dual-rail encoding, and run with every
+engine: IMC reads every transition itself, so its transitions are built in
+full once the passes are done. A design of more than 12 state bits is proved
+by IMC output by output; when the passes prove every output of such a design,
+nothing is left for IMC and the transitions are not built: equal signals then
+prove the designs equal without a search of the state space [vE00].
 
 References are listed in full at the end and cited by a short name.
 
@@ -79,8 +83,8 @@ rule that holds:
 
 | Rule | Meaning | Clauses, for registers L and M | Source |
 |---|---|---|---|
-| Covering | M is at least as known as L: whenever L is known, M has the same value | `M.one -> L.one`, `M.zero -> L.zero` | [HCC01] section 2.4; [WLC21] Definition 1 |
-| Compatible | L and M never show opposite known values | `L.zero or M.one`, `L.one or M.zero` | [KH03] section 6.1, applied to the pair |
+| Covering | M is at least as known as L: whenever L is known, M has the same value | `M.one -> L.one`, `M.zero -> L.zero` | [HCC01] section 2.4; [BS98] section 8; [WLC21] Definition 1 |
+| Compatible | L and M never show opposite known values | `L.zero or M.one`, `L.one or M.zero` | [HCC01] Definition 8 and [KH03] section 6.1, applied to the pair |
 
 Covering is tried in both directions. A pair that is equal on the rails, X
 included, needs none of this: the rail learner has already proved and merged
@@ -93,7 +97,12 @@ equalities as hypotheses ([vE00]; the proof obligation is changed from
 equality to the rule, as [KH03] section 6.1 does for outputs). A rule that
 fails, or that the solver budget cannot decide, is dropped, and the rest
 counts only once a round drops nothing. A pair with no rule left gets
-nothing.
+nothing. [BS98] (sections 3 and 8) keeps the covering relation between the
+latches of two designs the same way: it starts from all pairs and drops the
+failing ones until none fails. Each rule is a pair of two-rail clauses.
+[LC06] proves clause candidates over the signals of two joined designs in
+one such induction, with the failing ones removed until none fails; [BC00]
+and [CMB06] do the same for implications between two signals of one model.
 
 A proved rule is a constraint ([HCC01], section 5): its two clauses are
 added to every frame of the k-induction and PDR queries and of the
@@ -169,7 +178,15 @@ outputs read:
   of two or three of its rails is tried, such as "design 1's bit 0 is not
   known 0, or design 2's bit 2 is not known 0". These are the relations among
   flip-flops of two designs with different state encodings of [GHRZ10],
-  proved together to a fixed point as there. Their number grows with the cube
+  proved together to a fixed point as there; [vEJ96] finds relations between
+  the state variables of two differently encoded machines automatically and
+  drops those whose next-state check fails. [JB04] computes which state
+  variables are functions of others, to a fixed point, and [WSK04] uses
+  implications between the state registers of two coupled machines to make
+  an induction go through. Clauses of three signals that cross the two
+  designs are mined in [WH06] for a bounded check, and clauses of several
+  signals near the registers are proved by induction in [CMB08]. The number
+  of clauses tried here grows with the cube
   of the bits, so they are tried only when the pairs leave outputs open,
   smallest registers first, and no more than 2000 in all: about 11 bits of
   one register in both designs together.
@@ -216,15 +233,26 @@ that held at boot and those proved, and the outputs it closed.
   cares", ICCAD 1995. Cited through [HCC01].
 - [BC00] P. Bjesse, K. Claessen, "SAT-based verification without state space
   traversal", FMCAD 2000.
+- [BS98] J. R. Burch, V. Singhal, "Robust latch mapping for combinational
+  equivalence checking", ICCAD 1998.
+- [CMB06] M. L. Case, A. Mishchenko, R. K. Brayton, "Inductively finding a
+  reachable state space over-approximation", IWLS 2006.
+- [CMB08] M. Case, A. Mishchenko, R. Brayton, "Cut-based inductive invariant
+  computation", IWLS 2008.
 - [GHRZ10] N. Goel, M. S. Hsiao, N. Ramakrishnan, M. J. Zaki, "Mining
   complex Boolean expressions for sequential equivalence checking", Asian
   Test Symposium 2010.
 - [HCC01] S.-Y. Huang, K.-T. Cheng, K.-C. Chen, "Verifying sequential
   equivalence using ATPG techniques", ACM Transactions on Design Automation
   of Electronic Systems 6(2), 2001.
+- [JB04] J.-H. R. Jiang, R. K. Brayton, "Functional dependency for
+  verification reduction", CAV 2004.
 - [KH03] Z. Khasidashvili, Z. Hanna, "SAT-based methods for sequential
   hardware equivalence verification without synchronization", Electronic
   Notes in Theoretical Computer Science 89, 2003.
+- [LC06] F. Lu, K.-T. Cheng, "IChecker: an efficient checker for inductive
+  invariants", IEEE International High-Level Design Validation and Test
+  Workshop 2006.
 - [SBMB10] H. Savoj, D. Berthelot, A. Mishchenko, R. Brayton, "Combinational
   techniques for sequential equivalence checking", FMCAD 2010.
 - [SSS00] M. Sheeran, S. Singh, G. Stålmarck, "Checking safety properties
@@ -232,6 +260,13 @@ that held at boot and those proved, and the outputs it closed.
 - [vE00] C. A. J. van Eijk, "Sequential equivalence checking based on
   structural similarities", IEEE Transactions on Computer-Aided Design
   19(7), 2000.
+- [vEJ96] C. A. J. van Eijk, J. A. G. Jess, "Exploiting functional
+  dependencies in finite state machine verification", European Design and
+  Test Conference 1996.
+- [WH06] W. Wu, M. S. Hsiao, "Mining global constraints for improving
+  bounded sequential equivalence checking", DAC 2006.
 - [WLC21] Y.-N. Wang, Y.-R. Luo, P.-C. Chien, P.-L. Wang, H.-R. Wang, W.-H.
   Lin, J.-H. R. Jiang, C.-Y. R. Huang, "Compatible equivalence checking of
   X-valued circuits", ICCAD 2021.
+- [WSK04] M. Wedler, D. Stoffel, W. Kunz, "Exploiting state encoding for
+  invariant generation in induction-based property checking", ASP-DAC 2004.
