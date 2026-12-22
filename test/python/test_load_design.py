@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import os
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -162,6 +163,53 @@ class LoadDesignTest(unittest.TestCase):
             primitives=[cells],
         )
         self.assertEqual(EQUIVALENT, self._status(mapped, flat))
+
+    def test_a_primitive_file_of_a_yaml_run(self):
+        # One file for both: it imports naja and a file next to it.
+        self._file("cell_tables.py", "INVERTER = 0b01\n")
+        cells = self._file(
+            "cells.py",
+            "import naja\nfrom cell_tables import INVERTER\n\n\n"
+            "def constructPrimitives(lib):\n"
+            "    cell = naja.SNLDesign.createPrimitive(lib, 'NOT')\n"
+            "    naja.SNLScalarTerm.create(\n"
+            "        cell, naja.SNLTerm.Direction.Input, 'A')\n"
+            "    naja.SNLScalarTerm.create(\n"
+            "        cell, naja.SNLTerm.Direction.Output, 'Y')\n"
+            "    cell.setTruthTable(INVERTER)\n",
+        )
+        liberty = self._file("buf.lib", liberty_cell("BUF", "A"))
+        netlist_text = (
+            "module top(input a, output y); wire n, m;\n"
+            "  BUF u0(.A(a), .Y(n)); NOT u1(.A(n), .Y(m));\n"
+            "  {last} u2(.A(m), .Y(y));\nendmodule\n"
+        )
+        search_path = list(sys.path)
+        flat = load_design(self._file("wire.v", WIRE))
+        # The file is read again for each design, also in one process.
+        for last, status in (("NOT", EQUIVALENT), ("BUF", DIFFERENT)):
+            mapped = load_design(
+                self._file(f"{last}.v", netlist_text.format(last=last)),
+                liberty=liberty,
+                primitives=cells,
+            )
+            self.assertEqual(status, self._status(mapped, flat))
+        self.assertNotIn("naja", sys.modules)
+        self.assertEqual(search_path, sys.path)
+
+    def test_a_primitive_file_that_cannot_be_used(self):
+        design = self._file("wire.v", WIRE)
+        with self.assertRaisesRegex(FileNotFoundError, "missing.py"):
+            load_design(design, primitives=self.root / "missing.py")
+        no_cells = self._file("no_cells.py", "import naja\n")
+        other = object()
+        sys.modules["naja"] = other
+        try:
+            with self.assertRaisesRegex(RuntimeError, "constructPrimitives"):
+                load_design(design, primitives=no_cells)
+            self.assertIs(other, sys.modules["naja"])
+        finally:
+            del sys.modules["naja"]
 
     def test_rtl_sources(self):
         leaf = self._file("and2.sv", AND_LEAF)

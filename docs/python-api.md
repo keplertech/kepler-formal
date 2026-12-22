@@ -86,8 +86,9 @@ A `najaeda` package installed on its own is neither needed nor used. Next to
 a wheel it is a second, separate runtime with its own universe: a design
 created through it is not a design of this package, and `verify_designs()`
 and `check_properties()` refuse it with a `TypeError`. Create and load
-designs through `kepler_formal.najaeda`, also in a Python primitives file
-given to `load_design()`.
+designs through `kepler_formal.najaeda`. The exception is a Python
+primitive file given to `load_design()`: it writes `import naja`, as in a YAML
+run, and gets the module of this package.
 
 ## Load designs from files
 
@@ -114,7 +115,7 @@ here.
 | `format` | `verilog` (gate-level netlist), `systemverilog` (Verilog or SystemVerilog RTL), `vhdl` or `naja_if` (snapshot folder). Read from the file names when omitted: `.v`, `.sv`, `.vhd` or `.vhdl`, a folder |
 | `top` | Top module, when the files hold several candidates or a module below the top is the one to check |
 | `liberty` | Liberty files of the cells the design instantiates |
-| `primitives` | Built-in primitive sets, `xilinx` or `yosys`, or `.py` primitive files |
+| `primitives` | Built-in primitive sets, `xilinx` or `yosys`, or `.py` [primitive files](python-primitives.md) |
 | `properties` | `True` keeps the `assert`, `assume` and `cover` statements of a SystemVerilog design for `check_properties()` |
 
 Every other keyword argument goes unchanged to the NajaEDA loader of that

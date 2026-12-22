@@ -48,7 +48,12 @@ def constructPrimitives(lib):
     inv.setTruthTable(0b01)
 ```
 
-## Exampels
+From Python, give the same files to `load_design()`, for example
+`load_design("design0.v", primitives=["my_primitives.py"])`. The sections
+below on finding `naja.so` concern the command only: the Python package
+carries its own.
+
+## Examples
 
 Files are loaded in their listed order. See the
 [Xilinx primitive model](../examples/xilinx/xilinx.py) and its

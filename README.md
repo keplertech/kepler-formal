@@ -42,7 +42,7 @@ libraries, in one of two forms or both together:
 | [Python primitives](docs/python-primitives.md) (`.py`) | Cells without a Liberty model, such as FPGA primitives or cells with a parameterized truth table | `py_tech_files` | `primitives=["cells.py"]` |
 
 A Python primitive file gives the ports and the logic of each cell with the
-Naja API. For a YAML run:
+Naja API. The same file works in YAML and in `load_design()`:
 
 ```python
 # cells.py
@@ -53,16 +53,6 @@ def constructPrimitives(lib):
     naja.SNLScalarTerm.create(inv, naja.SNLTerm.Direction.Input, "I")
     naja.SNLScalarTerm.create(inv, naja.SNLTerm.Direction.Output, "O")
     inv.setTruthTable(0b01)
-```
-
-For `load_design()`, import `naja` from the package instead and add a `load`
-function:
-
-```python
-from kepler_formal.najaeda import naja
-
-def load(db):
-    constructPrimitives(naja.NLLibrary.createPrimitives(db, "cells"))
 ```
 
 `primitives` also takes the built-in sets `"xilinx"` and `"yosys"`. A complete
