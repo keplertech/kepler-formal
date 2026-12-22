@@ -7,13 +7,9 @@ modes:
 
 | Mode | Proves | Inputs |
 | --- | --- | --- |
-| [LEC](#lec) (default) | Two netlists with the same registers compute the same logic | Verilog netlists with Liberty libraries, Naja IF |
+| [LEC](#lec) (default) | Two netlists with the same registers compute the same logic | Netlists: Verilog, Naja IF, Python |
 | [SEC](#sec) | Two designs give the same outputs over time | RTL or netlists: Verilog, SystemVerilog, VHDL, Naja IF, Python |
 | [FPV](#fpv-under-development), under development | The `assert`, `assume` and `cover` statements of one design | SystemVerilog |
-
-The [Naja interchange format](https://github.com/najaeda/naja-if) is meant for
-designs edited with [najaeda](https://pypi.org/project/najaeda/): its stable
-indices let a run check only the edited scopes.
 
 ### Acknowledgement
 
@@ -21,6 +17,27 @@ indices let a run check only the edited scopes.
 [<img src="https://nlnet.nl/image/logos/NGI0Entrust_tag.svg" width=100>](https://nlnet.nl/project/Naja)
 
 This project is supported and funded by NLNet through the [NGI0 Entrust](https://nlnet.nl/entrust) Fund.
+
+## Supported formats
+
+| Format | Designs | Modes |
+| --- | --- | --- |
+| Verilog | Gate-level netlists | LEC, SEC |
+| SystemVerilog | RTL in Verilog or SystemVerilog, or netlists of the library cells | SEC, FPV |
+| [VHDL](docs/vhdl/README.md), experimental | RTL | SEC |
+| [Naja IF](https://github.com/najaeda/naja-if) | Designs edited with [najaeda](https://pypi.org/project/najaeda/); their stable indices let a run check only the edited scopes | LEC, SEC |
+| [Python](docs/python-design-input.md) | Designs built by a Python script with the Naja API | LEC, SEC |
+
+The two designs of a run may have different formats, for example SystemVerilog
+RTL against a Verilog netlist.
+
+The cells of a netlist come from Liberty files. Cells that Liberty cannot
+model, such as FPGA primitives or cells with a parameterized truth table, can
+be written in Python with the Naja API: each script gives the ports and the
+logic of its cells. List the scripts under `py_tech_files` in YAML, or give
+them to `load_design()` as `primitives`, which also takes the built-in sets
+`xilinx` and `yosys`. See [docs/python-primitives.md](docs/python-primitives.md),
+the [Xilinx example](examples/xilinx) and the other [examples](examples).
 
 ## Install
 
@@ -105,6 +122,16 @@ Command line: `kepler-formal -verilog design0.v design1.v cells.lib`.
 
 Flags and YAML keys (shared with SEC): [docs/flags-spec.md](docs/flags-spec.md).
 
+| Result | Exit code | Meaning |
+| --- | --- | --- |
+| Equivalent | `0` | The logic between the registers is the same in both netlists. |
+| Different | `0` | A top output or a register input differs; the log names the file with the details. |
+| Error | `1` | The run stopped before a result, for example on a name mismatch. |
+
+Both results exit with `0`: the verdict is in the log
+(`No difference was found.` or `Difference was found.`) and, from Python, in
+`result.status`.
+
 ## SEC
 
 Compares the outputs of two designs over time, RTL or netlist in any
@@ -136,13 +163,18 @@ SystemVerilog designs.
 
 Flags and YAML keys (shared with LEC): [docs/flags-spec.md](docs/flags-spec.md).
 
-Exit code: `0` proved, `1` partially proved, `2` inconclusive, `3`
-counterexample. A counterexample is written to `kepler_formal_results/cex/`
-(from Python, to the folder `output_dir` names) as a waveform of both
-designs, with a testbench that replays it. Engines, encodings, reset options
-and result files are in [docs/sec-flags-spec.md](docs/sec-flags-spec.md); see
-also [VHDL](docs/vhdl/README.md) (experimental),
-[designs built in Python](docs/python-design-input.md),
+| Result | Exit code | Meaning |
+| --- | --- | --- |
+| Proved | `0` | Every compared output is proved equal. |
+| Partially proved | `1` | Some outputs are proved, the others are inconclusive. |
+| Inconclusive | `2` | Neither a proof nor a counterexample within the bound. |
+| Unsupported | `2` | The designs could not be modelled for SEC. |
+| Counterexample | `3` | An output differs; `kepler_formal_results/cex/` gets a waveform of both designs and a testbench that replays it. |
+| Error | `1` | The run stopped before a result, for example on a wrong option. |
+
+From Python, the counterexample goes to the folder `output_dir` names.
+Engines, encodings, reset options and result files are in
+[docs/sec-flags-spec.md](docs/sec-flags-spec.md); see also
 [latches](docs/sec-latch-support.md) and
 [word-level primitives](docs/sec-primitive-expansion.md).
 
@@ -178,26 +210,26 @@ Command line:
 
 Flags and YAML keys: [docs/property-checking.md](docs/property-checking.md#cli).
 
-Each property ends `proved`, `failed` with a trace, `covered`, `unreachable`,
-`assumed`, `inconclusive` or `unsupported`; a property outside the supported
-subset is never counted as proved. Exit code: `0` all proved or covered, `3`
-a failed assertion or an unreachable cover, `1` or `2` results left open.
-Each failed assertion gets a waveform, a testbench and a `debug.sh` that
-replays it in [Verilator](https://verilator.org), in `kepler_formal_results/`
-(from Python, in the folder `output_dir` names).
+| Result | Exit code | Meaning |
+| --- | --- | --- |
+| `proved` | `0` | The assertion holds on every trace. |
+| `covered` | `0` | A trace reaches the cover. |
+| `assumed` | `0` | The assumption is applied to every other property. |
+| `inconclusive` | `1` or `2` | Neither a proof nor a trace within the bound. |
+| `unsupported` | `1` or `2` | The property is outside the supported subset; it is never counted as proved. |
+| `failed` | `3` | A trace breaks the assertion. |
+| `unreachable` | `3` | The cover is proved impossible. |
+
+Each property gets one result, and the run exits with the highest code among
+them, `2` rather than `1` when nothing is proved or covered. An error before
+any result exits with `1`. Each failed assertion gets a waveform, a testbench
+and a `debug.sh` that replays it in [Verilator](https://verilator.org), in
+`kepler_formal_results/` (from Python, in the folder `output_dir` names).
 
 Not supported yet: more than one clock, unknown (`x`) values, local
 variables, some liveness forms. Details are in
 [docs/property-checking.md](docs/property-checking.md) and
 [docs/property-forms.md](docs/property-forms.md).
-
-## Options
-
-The older `input_paths` and `liberty_files` form of the designs is in
-[docs/flags-spec.md](docs/flags-spec.md).
-Custom cells can be described in Python:
-[docs/python-primitives.md](docs/python-primitives.md) and the
-[Xilinx example](examples/xilinx). More [examples](examples).
 
 ## License
 
