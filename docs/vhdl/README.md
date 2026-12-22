@@ -4,7 +4,7 @@ This document tracks the VHDL flow in `kepler-formal`.
 
 Status:
 
-- experimental: the VHDL frontend in Naja is in beta and accepts a restricted
+- under development: the VHDL frontend in Naja is in beta and accepts a restricted
   RTL subset
 - supported for RTL-level SEC, with both designs given as VHDL
 - the `vhdl` input mode requires SEC verification

@@ -24,7 +24,7 @@ This project is supported and funded by NLNet through the [NGI0 Entrust](https:/
 | --- | --- | --- |
 | Verilog | Gate-level netlists | LEC, SEC |
 | SystemVerilog | RTL in Verilog or SystemVerilog, or netlists of the library cells | SEC, FPV |
-| [VHDL](docs/vhdl/README.md), experimental | RTL | SEC |
+| [VHDL](docs/vhdl/README.md), under development | RTL | SEC |
 | [Naja IF](https://github.com/najaeda/naja-if) | Designs edited with [najaeda](https://pypi.org/project/najaeda/); their stable indices let a run check only the edited scopes | LEC, SEC |
 | [Python](docs/python-design-input.md) | Designs built by a Python script with the Naja API | LEC, SEC |
 
