@@ -1657,6 +1657,14 @@ PropertyCheckResult PropertyCheckStrategy::check(
     // A value at the next tick (IEEE 1800-2017, 16.9.4): in a model whose
     // steps are the ticks of the property clock, read one step late, it is
     // the value of the step.
+    request.firstStep = [&](std::string& firstProblem) -> BoolExpr* {
+      if (resetSteps != 0) {
+        firstProblem = "the start state is inside the reset window, where no "
+                       "property is checked";
+        return nullptr;
+      }
+      return notExpr(propertyStarted);
+    };
     request.future = [&](BoolExpr* bit, std::string& futureProblem) -> BoolExpr* {
       if (severalClocks) {
         futureProblem = "a value of the next tick of the global clock in a "
@@ -1744,6 +1752,7 @@ PropertyCheckResult PropertyCheckStrategy::check(
       unsupported(*clockProblem);
       continue;
     }
+    property.result.actionWrites = translated.actionWrites;
 
     PropertyTerm term;
     try {
@@ -1831,25 +1840,24 @@ PropertyCheckResult PropertyCheckStrategy::check(
       }
     };
     gated(compiled.monitor, property.monitor);
-    // The left side of an implication, under the clock of the property, as a
-    // sequence of its own: the vacuity check asks whether it ever matches.
-    const bool clocked = (term.op() == "clock_iff" || term.op() == "clock_edge") &&
-                         term.items.size() == 3;
-    const PropertyTerm& body = clocked ? term.items[2] : term;
-    if (property.result.kind == PropertyKind::Assert &&
-        (body.op() == "implies" || body.op() == "implies_next") &&
-        body.items.size() == 3) {
-      PropertyTerm left = body.items[1];
-      if (clocked) {
-        left = PropertyTerm{false, {}, {term.items[0], term.items[1], left}};
-      }
-      const CompiledProperty matched = compiler.compileCover(left);
+    // What makes an attempt more than vacuous (IEEE 1800, 16.14.8), as a
+    // detector of its own: for an implication, a match of its left side. The
+    // vacuity check asks whether it is ever reached.
+    if (property.result.kind == PropertyKind::Assert) {
+      bool leftSideOnly = false;
+      const CompiledProperty matched =
+          compiler.compileNotVacuous(term, leftSideOnly);
       if (matched.supported()) {
         property.trigger = BoolExpr::simplify(andExpr(matched.signal, active));
         gated(matched.monitor, property.triggerMonitor);
-        property.vacuity = translated.immediate
-                               ? "the assertion is never reached"
-                               : "the left side of the implication never matches";
+        property.vacuity =
+            translated.immediate
+                ? "the assertion is never reached"
+                : leftSideOnly
+                      ? "the left side of the implication never matches"
+                      : "no attempt meets the conditions inside the "
+                        "property (left sides of implications, `if` "
+                        "conditions)";
       }
     }
     property.usable = true;
@@ -2550,8 +2558,11 @@ PropertyCheckResult PropertyCheckStrategy::check(
         property.result.detail = property.vacuity;
       }
     };
+    // A cover that no step reaches may still be reached by a trace without
+    // an end: the same check, on what the negation of the property owes.
     if (property.obligations.empty() ||
-        property.result.status != PropertyStatus::Proved) {
+        property.result.status !=
+            (isCover ? PropertyStatus::Unreachable : PropertyStatus::Proved)) {
       checkVacuity();
       continue;
     }
@@ -2571,7 +2582,8 @@ PropertyCheckResult PropertyCheckStrategy::check(
         property.result.bound = live.bound;
         break;
       case SequentialEquivalenceStatus::Different: {
-        property.result.status = PropertyStatus::Failed;
+        property.result.status =
+            isCover ? PropertyStatus::Covered : PropertyStatus::Failed;
         // The trace ends in the step that repeats the first step of its loop.
         const size_t last =
             live.bound >= resetSteps ? live.bound - resetSteps : 0;
@@ -2602,7 +2614,7 @@ PropertyCheckResult PropertyCheckStrategy::check(
         break;
       default:
         property.result.status = PropertyStatus::Inconclusive;
-        property.result.detail = searchedDetail(live, false);
+        property.result.detail = searchedDetail(live, isCover);
         break;
     }
     checkVacuity();

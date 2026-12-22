@@ -54,46 +54,48 @@ open-source projects is described in
 
 | Part | Supported |
 | --- | --- |
-| Statements | `assert property`, `assume property` and `cover property` written as module items. Immediate assertions `assert (expr)`, `assume (expr)` and `cover (expr)` in an `always` block, also deferred (`#0`, `final`) and as module items. The label is the property name; without a label the name is the kind and the line, for example `assert_line42`. Action blocks are ignored. |
-| Clock | `@(posedge c)`, `@(negedge c)` and `@(edge c)` of a signal or of an expression, `@(c)`, lists with `or` or a comma, a condition with `iff`, the name of a clocking block and `$global_clock`; written in the property or taken from `default clocking`, also several in one property. An immediate assertion has the clock of its block. |
-| Disable | `disable iff (expr)` and `default disable iff`. |
-| Expressions | Packed signals of the module, constants and parameters; logical, bitwise and reduction operators; `==`, `!=`, `==?`, `!=?`, `<`, `<=`, `>`, `>=`; `+`, `-`, `*`, `**` with a constant exponent that is not negative, and `/` and `%` by a constant that is not zero; shifts; `?:`; `inside`, also with wildcard bits; concatenation and replication; casts to a size, a sign or a packed type; a `min:typ:max` expression, which takes its middle value; bit selects, part selects with constant bounds or with a variable base, and packed structure fields; `$past(x)`, `$past(x, n)`, `$past(x, n, enable)`, `$rose`, `$fell`, `$stable`, `$changed`, also with their own clocking event, `$onehot`, `$onehot0`, `$countones`, `$isunknown`, `$sampled`, `$signed`, `$unsigned`; the functions of the global clock `$past_gclk`, `$rose_gclk`, `$fell_gclk`, `$stable_gclk`, `$changed_gclk`, `$future_gclk`, `$rising_gclk`, `$falling_gclk`, `$steady_gclk` and `$changing_gclk`; `s.triggered` and `s.matched` for a named sequence `s`. Widths and signs follow the SystemVerilog rules. |
+| Statements | `assert property`, `assume property`, `cover property` and `cover sequence`, written as module items, in an `always` block with a clock, or in a checker. Immediate assertions `assert (expr)`, `assume (expr)` and `cover (expr)` in an `always` block, in a function that a block calls and in an `initial` block, also deferred (`#0`, `final`) and as module items. The label is the property name; without a label the name is the kind and the line, for example `assert_line42`. An action block, as in `else $error(...)`, is not run: the assertion is checked as if it had none. |
+| Clock | `@(posedge c)`, `@(negedge c)` and `@(edge c)` of a signal or of an expression, `@(c)`, lists with `or` or a comma, a condition with `iff`, the name of a clocking block and `$global_clock`; written in the property or taken from `default clocking`, also several in one property. An immediate assertion has the clock of its block, and so has a concurrent assertion of a block that names no clock. |
+| Disable | `disable iff (expr)` and `default disable iff`. The condition can read `s.triggered` for a named sequence `s` that is written with a clocking event of its own. |
+| Expressions | Packed signals of the module, constants and parameters; a signal read through a clocking block, as `cb.a`, in a property on the clock of that block; a `let` declaration with its arguments; logical, bitwise and reduction operators; `==`, `!=`, `===`, `!==`, `==?`, `!=?`, `<`, `<=`, `>`, `>=`; `+`, `-`, `*`, `/`, `%` and `**` at any width, also by a signal that cannot be zero and to a power that is a signal or negative; constants with `x` or `z` bits as wildcards and under `===`; shifts; `?:`, also with `matches` on a constant or on the members of a packed structure and with `&&&`; `inside`, also with wildcard bits; `dist`, which is read as `inside`; concatenation and replication; assignment patterns of a packed type; casts to a size, a sign or a packed type; a `min:typ:max` expression, which takes its middle value; bit selects, part selects with constant bounds or with a variable base, and packed structure fields; `$past(x)`, `$past(x, n)`, `$past(x, n, enable)`, `$rose`, `$fell`, `$stable`, `$changed`, also with their own clocking event, `$onehot`, `$onehot0`, `$countones`, `$countbits`, `$isunknown`, `$sampled`, `$signed`, `$unsigned`; the functions of the global clock `$past_gclk`, `$rose_gclk`, `$fell_gclk`, `$stable_gclk`, `$changed_gclk`, `$future_gclk`, `$rising_gclk`, `$falling_gclk`, `$steady_gclk` and `$changing_gclk`; `s.triggered` and `s.matched` for a named sequence `s`. Widths and signs follow the SystemVerilog rules. |
 | Sequences on the left of `\|->` or `\|=>` | Boolean, `##N`, `##[M:N]`, `##[M:$]`, `[*N]`, `[*M:N]`, `[*M:$]`, also on a sequence and with a count of zero, `[->N]`, `[->M:N]`, `[->M:$]`, `[=N]`, `[=M:N]`, `[=M:$]`, `or`, `throughout`, `intersect`, `and`, `within`, `first_match`. |
-| Sequences on the right | Boolean, `##N`, `[*N]`, and one final delay window `##[M:N] expr`. Any sequence of the row above whose matches have an upper bound on their length, with windows and repetition ranges in any place. Also inside `strong(...)` or `weak(...)`. Without such a bound, in the weak form: delays, `[*M:$]`, `[->N]`, `[=N]`, `or`, `throughout`, `intersect`, `and`, `within` and `first_match` in any place, as in `expr[->1] ##1 expr`. |
-| Properties | Boolean, `seq \|-> prop`, `seq \|=> prop`, `not seq`, also `not strong(seq)`, `not weak(seq)` and `not` of an `or` of them, `and`, `or` with a Boolean on one side or between sequences, `implies` with a Boolean on the left, `iff` between two Booleans, `if`/`else`, `case`, `nexttime` and `s_nexttime`, also with `[N]`, `always`, `always [M:N]`, `always [M:$]`, `s_always [M:N]`, `eventually [M:N]` and `s_eventually [M:N]` on a Boolean or on a sequence of fixed length, weak `until` and `until_with` with a Boolean on the right, `accept_on`, `reject_on`, `sync_accept_on` and `sync_reject_on`. Named `property` and `sequence` declarations with arguments. |
-| Liveness | `s_eventually` and `s_eventually [M:$]` on a Boolean, on a sequence of fixed length or on `always` of a Boolean, `strong(...)` of a sequence that ends in `##[M:$] expr`, `s_until` and `s_until_with` with a Boolean on the right, alone, on the right of an implication or under `accept_on`, in an `assert`. In an `assume`, the forms `s_eventually expr` and `expr \|-> s_eventually expr`. |
-| Covers | Sequences, and an implication with a left side of fixed length and a sequence on the right. |
+| Sequences on the right | Boolean, `##N`, `[*N]`, and one final delay window `##[M:N] expr`. Any sequence of the row above whose matches have an upper bound on their length, with windows and repetition ranges in any place. Also inside `strong(...)` or `weak(...)`. Without such a bound, in either form: delays, `[*M:$]`, `[->N]`, `[=N]`, `or`, `throughout`, `intersect`, `and`, `within` and `first_match` in any place, as in `expr[->1] ##1 expr`. |
+| Properties | Boolean, `seq \|-> prop`, `seq \|=> prop`, `seq #-# prop`, `seq #=# prop`, `not`, `and`, `or`, `implies` and `iff` of any properties, `if`/`else`, `case`, `nexttime` and `s_nexttime`, also with `[N]`, `always`, `always [M:N]`, `always [M:$]`, `s_always [M:N]`, `eventually [M:N]` and `s_eventually [M:N]`, weak `until` and `until_with`, `weak(seq)`, `accept_on`, `reject_on`, `sync_accept_on` and `sync_reject_on`. Named `property` and `sequence` declarations with arguments, also a property that names itself, at once or through others ([recursive properties](property-forms.md#recursive-properties)). |
+| Liveness | `s_eventually` and `s_eventually [M:$]` on a Boolean, on a sequence whose matches all have one length or on `always` of a Boolean, `strong(seq)` of a sequence that ends in `##[M:$] expr` or whose matches have an upper bound on their length, `s_until` and `s_until_with` with a Boolean on the right, in an `assert`: alone, on the right of an implication, under `always`, `nexttime`, `and`, `if` or `accept_on`, and beside a Boolean under `or`. Any other property that an attempt can violate by waiting for ever is `unsupported`: `not` of a weak form that can wait, a strong form without a bound under `reject_on`, on a side of `iff` or of an `or` of two properties, after `#-#` or `#=#`, or in a property with several clocks. In an `assume`, the forms `s_eventually expr` and `expr \|-> s_eventually expr`. |
+| Covers | Sequences, and any supported property: a hit is an attempt that holds and is not vacuous. A property that can hold by lasting for ever, such as `always p`, is `unsupported` in a cover. |
 
-Not supported yet: the other liveness forms (`s_eventually` on a sequence
-whose matches differ in length, `s_eventually [M:N]` on `always`, a strong
-sequence, a strong `until` form or `s_eventually always` in an `assume`),
-a liveness form on the falling clock edge, local variables, the followed-by
-operators `#-#` and `#=#`, a sequence without an upper bound on the length of
-its matches in `strong(...)`; `or` of a strong and a weak sequence when the
-strong one has no upper bound on the length of its matches or the ticks of
-the clock may stop, or when `first_match` is inside `intersect` or `within`;
-`not` of a sequence with `[->M:$]` or `[=M:$]`, or with `intersect`, `and`,
-`within` or `first_match` without an upper bound, that is not written
-`strong(...)`, `not weak(s)` of a sequence without an upper bound, `not` of a
-sequence with `first_match` inside `intersect` or `within` and a part on
-another clock, `not` of a
-property that is not a sequence, `or` between two properties that are not
-Booleans or sequences, `implies` between two properties that are not
-Booleans,
-`iff` of properties, `until` with a right side that is not a Boolean,
-`reject_on` on a property with a liveness part, a cover of an implication
-whose left side has matches of several lengths, and in expressions: a power
-with an exponent that is a signal or is negative, a multiplication, power,
-division or modulo wider than 64 bits, a division or modulo by a signal or by
-zero, `triggered` on a sequence with a local variable, an index or a part
-select with constant bounds outside its vector, and constants with unknown
-bits outside a wildcard comparison.
+Not supported yet: the liveness kind that the table leaves out, the other
+liveness forms in an `assume` (a strong sequence, a strong `until` form,
+`s_eventually always`, `s_eventually` on a sequence or with a range), a
+liveness form on the falling clock edge, local variables, a cover of a
+recursive property and the other
+[limits of recursive properties](property-forms.md#recursive-properties),
+a subroutine call on a match of a sequence, `restrict property`, an
+`assume` on a free variable of a checker,
+and in expressions:
+`triggered` on a sequence with a local variable, `triggered` in a disable
+condition on a sequence without a clocking event of its own, `triggered` in
+the condition of a clock or in an immediate assertion, a pattern that names a
+variable or a member of a tagged union, a streaming concatenation, a system
+call that can write its arguments, a wildcard bit outside a whole constant,
+`===`, `!==` or `$isunknown` in a property that also reads a value that can
+be unknown, a value that is unknown by the standard (a division by a value
+that can be zero, 0 to a negative power, a constant with `x` or `z` bits
+used as a value, a constant index outside a four-state vector), and `$time`
+and the other functions of simulation time.
 
-With several clocks, these are not supported yet: a choice of matches before
-a change of clock on the right of an implication, an operator followed by a
-part on another clock right after a change of clock, and the functions on the
-next tick of the global clock in a design with several clocks, on the falling
-edge or in a property that is not on the global clock. Under a clock with
+With several clocks, a property whose parts are on different clocks is
+followed with each part at the ticks of its own clock, also when it has a
+choice of matches before a change of clock, or a form that needs one monitor
+for the whole property
+([class 7](property-forms.md#class-7-operators-with-a-property-on-each-side)).
+What the standard does not allow there is not supported: a delay other than
+`##0` or `##1`, or another sequence operator, between sequences on different
+clocks, and a part beside a change of clock that matches without any step
+([Several clocks](property-forms.md#several-clocks)). The functions on the
+next tick of the global clock are not supported yet in a design with several
+clocks, on the falling edge or in a property that is not on the global
+clock. Under a clock with
 `iff`, a past value in the `iff` condition or in the `disable iff` condition is
 not supported.
 
@@ -107,17 +109,30 @@ listed in [Property Forms](property-forms.md#immediate-assertions).
 Sizes are limited: 4096 steps for a delay, a repetition count or the depth of
 `$past`, 128 steps and 16384 registers for matches that are followed by their
 length, 1024 registers for a sequence on the right without an upper bound,
-and 4096 bits for a value. The exact limits are in
+1024 alternatives for a property that one monitor follows as a whole,
+4096 bits for a value, and 524288 one-bit adders for one `*`, `/`, `%` or
+`**`. The exact limits are in
 [Property Forms](property-forms.md#limits).
 
-The frontend stops the whole run, with the source position, on an assertion
-it cannot keep at all: a concurrent assertion inside procedural code,
-`restrict property` and `cover sequence`. When it keeps the assertion but not
+The frontend stops the whole run, with the source position, on what it
+cannot keep at all: an `expect` statement, a checker instance inside
+procedural code, a checker with an output port, an `always_latch`
+procedure, a `rand const` variable or a `rand` variable that has an initial
+value and no assignment, a block of the design that waits for the name of a
+clocking block, as `always @(cb)`, and a block whose list of events has an
+`iff` condition. A block on one edge with a condition, as
+`always_ff @(posedge clk iff en)`, runs only at the edges where the
+condition is 1 (IEEE 1800-2017, 9.4.2.3). When it keeps the assertion but not
 one of its operands, it warns and goes on, and that assertion is then
-`unsupported`: a whole unpacked array or structure, or a signal named by a
-path that does not lead into the module or below it. An immediate assertion
-never stops the run. An immediate assertion of an `initial` or `final` block,
-of a function or of a task is left out.
+`unsupported`: a whole unpacked array or structure, a variable declared
+inside a block, a signal of another top-level module, or a signal of a
+clocking block with another input skew than `#1step`. An immediate assertion
+never stops the run. An assertion of a `final` block is `unsupported`: it is
+checked when a simulation ends, which no step of a proof is. An immediate
+assertion of a function or a task that no statement of a block calls is left
+out, with a warning. The rules for assertions in procedural code, in
+functions, in `initial` blocks and in checkers are in
+[Property Forms](property-forms.md#assertions-in-procedural-code).
 
 A property reads a signal of an instance below through one added output per
 level of the hierarchy, so the modules in between get one more port for it.
@@ -158,8 +173,16 @@ A [free signal](#model) gets one added input per level in the same way.
   reset is checked like every other one.
 - **Values are two-valued.** An unknown value is an arbitrary 0 or 1,
   `!==`/`===` behave as `!=`/`==`, and `$isunknown` is always 0. A property
-  that reads a bit outside its vector reads such a value, a new one at each
-  read. A vector of two-state bits reads 0 there.
+  that reads a bit outside its vector, at an index that a signal gives,
+  reads such a value, a new one at each read. A vector of two-state bits
+  reads 0 there. A signal never has an `x` or `z` bit: `===` with a constant
+  that has one is 0, and a `case` item with one is never selected, unless
+  `casez` or `casex` makes the bit a wildcard. The standard is stricter:
+  there a condition that reads an unknown value is not true (IEEE 1800-2017,
+  16.6). So every other value that the standard makes unknown is not
+  supported: a quotient or a remainder by a value that can be zero, 0 to a
+  negative power, and a bit of a constant written `x` or `z` that is used
+  as a value.
 - **Clock with `iff`.** The property advances only in the steps where the
   condition is 1. The design advances in every step.
 - **History.** `$past` and the other sampled-value functions keep their
@@ -228,7 +251,9 @@ A proved implication is checked once more: can its left side match at all?
 When it cannot, the result ends with `vacuously: the left side of the
 implication never matches`, and for an immediate assertion with `vacuously:
 the assertion is never reached`. The assertion stays `proved`: the note tells
-that nothing was asked of the right side. The summary counts these proofs:
+that nothing was asked of the right side. An implication or an `if` further
+inside a property is checked in the same way; there the result ends with
+`vacuously: no attempt meets the conditions inside the property`. The summary counts these proofs:
 `3 proved (1 vacuously)`. When the engine cannot tell within its bound, the
 result says `vacuity not decided`.
 
@@ -436,10 +461,15 @@ a_grant: assert property (@(posedge clk) disable iff (rst) req |=> gnt);
    Assertion-Checker Synthesis of SEREs for Hardware Emulation" (ASP-DAC
    2007). `intersect`, `and` and `within` read both of their sequences at
    once, on pairs of states, and `first_match` reads the sets of states of
-   its sequence and stops at the first set that holds its end. Each edge also
+   its sequence and stops at the first set that holds its end (A. Martin, E.
+   Renault and A. Duret-Lutz, "Translation of Semi-Extended Regular
+   Expressions using Derivatives", CIAA 2024). Each edge also
    says whether the step that makes every Boolean 1 can take it, and a weak
    sequence fails in the step after which no match is left even on such
-   steps, as the standard reads it (IEEE 1800, Annex F). They differ from
+   steps, as the standard reads it (IEEE 1800, Annex F; the weak view of a
+   trace that ends, C. Eisner, D. Fisman, J. Havlicek, Y. Lustig, A. McIsaac
+   and D. Van Campenhout, "Reasoning with Temporal Logic on Truncated
+   Paths", CAV 2003). They differ from
    the steps of the trace only inside `first_match`, which stops at its first
    end on them. On the left of an implication, where only the end of a match
    counts, the automaton of `intersect`, `and`, `within` and `first_match`,
@@ -449,6 +479,44 @@ a_grant: assert property (@(posedge clk) disable iff (rst) req |=> gnt);
    Boolean 1. The automaton is used as
    built: no two states are merged and it is not made smaller, apart from
    the states from which no match can be completed, which are left out.
+
+   A property with `or`, `implies` or `iff` of two properties, `not` of a
+   property, a followed-by operator, or a property on the right of `until`
+   is read as an automaton with two kinds of choice, "one of" and
+   "all of" (M. Vardi, "An Automata-Theoretic Approach to Linear Temporal
+   Logic", 1996; for sequences inside it, D. Bustan, D. Fisman and
+   J. Havlicek, "Automata Construction for PSL", 2005). Negation is moved to
+   the Booleans and the sequences first, each operator replaced by its dual
+   (J. Esparza, J. Křetínský and S. Sickert, "One Theorem to Rule Them All:
+   A Unified Translation of LTL into ω-Automata", 2018; IEEE 1800, Annex F,
+   for the operators of SystemVerilog).
+   The automaton is followed deterministically: the state is what an attempt
+   still asks, a list of alternatives that must all be met, each by one of
+   its open parts, and one step rewrites that list over the values of the
+   Booleans (A. Chandra, D. Kozen and L. Stockmeyer, "Alternation", 1981;
+   J. Esparza and J. Křetínský, "From LTL to Deterministic Automata: A
+   Safraless Compositional Approach", 2014). The alternatives are the sets
+   of states of the automaton of the violation, the dual one, where "one
+   of" and "all of" are exchanged (L. Doyen and J.-F. Raskin, "Antichains
+   for the Automata-Based Approach to Model-Checking", 2009, section 2). One
+   register per alternative is shared by all attempts, and an alternative
+   with no part left is the violation. A property with no strong operator without a
+   bound is a safety property, and that is all of its monitor (A. P. Sistla,
+   "Safety, Liveness and Fairness in Temporal Logic", 1994; restated by
+   S. Zhu, L. Tabajara, J. Li, G. Pu and M. Vardi, "A Symbolic Approach to
+   Safety LTL Synthesis", 2017, theorem 2). A property that an attempt can
+   also violate by waiting for ever is not followed this way: it is reported
+   as `unsupported`, unless it is one of the strong forms that are read
+   operator by operator.
+
+   A property that names itself holds when every unrolling of it holds:
+   the largest solution of its own definition, the reading of an automaton
+   that accepts by never getting stuck (M. Vardi and P. Wolper, "Reasoning
+   about Infinite Computations", 1994). Its body becomes one monitor for
+   each tuple of arguments that the unrolling meets. A step in which an
+   attempt reaches the name is fed back to the start of that monitor, the
+   way `always` begins its operand again in every step. The attempts share
+   the registers of the body.
 
    In the example, the monitor has one register, which remembers that `req`
    was 1 at the previous step. Its output is 1 when this register is 1 and

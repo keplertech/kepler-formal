@@ -65,6 +65,9 @@ struct PropertyResult {
   // other character but letters, digits, `_`, `-` and `.` made `_`. Unique in
   // the result, also without regard to case.
   std::string fileName;
+  // The variables that the action block of the statement writes. The block
+  // is not run, so they keep the values the rest of the design gives them.
+  std::vector<std::string> actionWrites;
 };
 
 struct PropertyCheckResult {
@@ -116,6 +119,10 @@ struct PropertyTranslationRequest {
   // The value `bit` has at the next tick of the clock of the property, or
   // null with `problem` set.
   std::function<BoolExpr*(BoolExpr* bit, std::string& problem)> future;
+  // 1 in the first step of the trace, where the design is in its start
+  // state. Null, with the reason in `problem`, when no property is checked
+  // in that step.
+  std::function<BoolExpr*(std::string& problem)> firstStep;
 };
 
 // A captured property reduced to logic over its DATA bits.
@@ -136,6 +143,8 @@ struct TranslatedProperty {
   // The property reads the ticks of another clock than its own, which a
   // model whose steps are the cycles of one clock does not have.
   bool severalClocks = false;
+  // The variables that the action block of the statement writes.
+  std::vector<std::string> actionWrites;
 };
 
 // A frontend captures a property without giving it a meaning. The translator

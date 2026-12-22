@@ -20,6 +20,7 @@ and its monitors reuse theirs.
 | [4. Sequences](#class-4-sequences) | Delays `##N`, repetitions `[*N]`, `[->N]`, `[=N]`, also of a sequence and with a count of zero, `throughout`, `or`, `intersect`, `and`, `within`, `first_match`. Then the forms that take a sequence: an implication with a sequence on its left, `not`, `eventually [M:N]`, `triggered`. | Atoms, and the delay register of class 2. |
 | [5. Strong forms](#class-5-strong-forms) | `s_nexttime`, `s_always`, `s_until`, `strong(s)`, and `s_eventually` with a range, on a sequence or on `always`. | A weak form of classes 2 to 4, and the obligation of `s_eventually`. |
 | [6. Operators around a property](#class-6-operators-around-a-property) | The clock, of any form and also several in one property, `disable iff`, `accept_on`, `reject_on`, named declarations, the statements `assert`, `assume`, `cover`, also as immediate assertions, and the vacuity of a proof. | Any property of the classes before. |
+| [7. Operators with a property on each side](#class-7-operators-with-a-property-on-each-side) | `or`, `implies` and `iff` of two properties, `not` of a property, `#-#` and `#=#`, `until` with a property on its right, `eventually [M:N]` on a property: where no attempt can be violated by waiting for ever. | Any property of the classes before. One monitor follows the whole property. |
 
 ## Steps, attempts and meanings
 
@@ -115,16 +116,20 @@ earlier steps. Values are two-valued: no bit is `x` or `z`.
 | `!`, `&&`, `\|\|`, `->`, `<->` | Not, and, or, "if then" and "if and only if" of conditions. | One gate on the conditions. |
 | `~`, `&`, `\|`, `^`, `~^` and the reduction operators | The same operators bit by bit, or over all the bits of one value. | One gate per bit, or one chain of gates over the bits. |
 | `==`, `!=` | The two values are equal on every bit, or not. `===` and `!==` say the same, since values are two-valued. | One comparison per bit, then the AND of all. |
+| A constant with `x` or `z` bits, as in `4'b1x00` | Not supported as a value: a condition with an unknown bit is false in the standard (IEEE 1800-2017, 16.6), which a value of 0 or 1 cannot give. With `===` or `!==` the bit is compared as written, and no bit of a signal is `x` or `z`: `===` is false and `!==` is true. On the right of `==?`, in a set of `inside` and in an item of `casez` or `casex` it is a wildcard. A bit written `x`, `z` or `?` inside an operand that is not a whole constant is not supported there. | For `===` and `!==`, a constant. For a wildcard, a comparison without that bit. |
 | `==?`, `!=?` | Equal, or not, on the bits where the constant on the right is not `x`, `z` or `?`. | The comparison of `==`, without those bits. |
 | `<`, `<=`, `>`, `>=` | The order of the two values. It is signed when both operands are signed. | A comparator, built from the low bit up. |
 | `+`, `-`, unary `-` and unary `+` | Sum, difference and negation, at the width of the expression. Unary `+` is the value itself. | A ripple-carry adder. A subtraction adds the inverted operand with a carry of 1. |
-| `*` | The product, at the width of the expression. | A shift-and-add multiplier: one adder for each bit of the right operand that is not a constant 0. Operands of up to 64 bits. |
-| `**` with a constant exponent that is not negative | The product of as many copies of the left operand as the exponent says. The exponent 0 gives 1. The width is the one of the left operand in its context. | A chain of multipliers: one squaring for each bit of the exponent above its lowest, and one product for each bit that is 1. Up to 64 bits. |
-| `/`, `%` by a constant that is not zero | The quotient, cut toward zero, and the remainder, which has the sign of the left operand. | A divider: one comparison and one subtraction per bit, from the top bit down. Signed operands are divided as magnitudes. Operands of up to 64 bits. |
+| `*` | The product, at the width of the expression. | A shift-and-add multiplier: one adder for each bit of the right operand that is not a constant 0. |
+| `**` | The product of as many copies of the left operand as the exponent says. The exponent 0 gives 1. The width is the one of the left operand in its context. The exponent can be a signal. A negative exponent gives 1 for the base 1, 1 or -1 for the base -1 by the low bit of the exponent, 0 for a base above 1 or below -1. The base 0 gives an unknown value then: a base that can be 0 with an exponent that can be negative is not supported. | A chain of multipliers: one squaring for each bit of the exponent above its lowest, and one product for each bit that is 1 or that is a signal, which then chooses between the value before and after that product. For a signed exponent, a choice by its sign bit between that chain and the values of the negative case. |
+| `/`, `%` | The quotient, cut toward zero, and the remainder, which has the sign of the left operand. The divisor can be a signal that cannot be zero, such as `{1'b1, d}`. By zero both are unknown (IEEE 1800-2017, 11.4.3), and a condition with an unknown value is false (16.6), which a value of 0 or 1 cannot give: a divisor that can be zero is not supported. | A divider: one comparison and one subtraction per bit, from the top bit down. Signed operands are divided as magnitudes. |
 | `<<`, `>>`, `<<<`, `>>>` | The bits moved left or right by the amount. The emptied positions are filled with 0; `>>>` of a signed value fills them with the sign bit. | A constant amount only moves the bits. A variable amount takes one multiplexer stage per bit of the amount. |
 | `?:` | The second operand when the condition is true, the third when it is false. | One multiplexer per bit. |
-| `inside` | The value is equal to one of the listed values, or lies in one of the listed ranges. A listed value with `x`, `z` or `?` bits is compared like `==?`. | One equality per value and two comparisons per range, then the OR of all. |
-| Concatenation, replication, constant bit and part selects, fields of a packed structure | The chosen bits, in the order written. | A choice of bits: no logic. |
+| `x matches pattern` as the condition of `?:`, also with `&&& condition` | `x` has the value of the pattern: a constant, `.*` for any value, or `'{member: pattern, ...}` with a pattern for each member of a packed structure. `&&&` adds a condition that must hold as well, and that is evaluated only when what comes before it holds (IEEE 1800-2017, 12.6.2). A pattern that names a variable, `.v`, is not supported. | One equality per constant, then the AND of all. |
+| `inside` | The value is equal to one of the listed values, or lies in one of the listed ranges. A listed value with `x`, `z` or `?` bits is compared like `==?`. Each listed value is compared apart, with the size and the sign of that pair (IEEE 1800-2017, 11.4.13). Two forms where that could differ from one size for the whole set are not supported: an operator, as in `a + b`, as the value or in a list of more than one plain value; and a signed value with a list of signed and unsigned values. | One equality per value and two comparisons per range, then the OR of all. |
+| `x dist {a := 2, [b:c] :/ 1}` | Same as `x inside {a, [b:c]}`: a weight says how often a simulator draws a value, which has no meaning in a proof. | The logic of `inside`. |
+| Concatenation, replication, constant bit and part selects, fields of a packed structure | The chosen bits, in the order written. A constant index or part select that leaves a vector of two-state bits reads 0 for the bits outside. In a four-state vector those bits are unknown, which is not supported. | A choice of bits: no logic. |
+| An assignment pattern of a packed type: `t'{a, b}`, `t'{hi: a, lo: b}`, `t'{default: a}`, `t'{2{a}}` | The members in the order of the type, the first one in the highest bits. | A choice of bits: no logic. |
 | A cast to a size, to a sign or to a packed type: `4'(x)`, `signed'(x)`, `unsigned'(x)`, `int'(x)` | The value of `x`, cut or extended to the new width and read with the new sign. An extension copies the sign bit when `x` is signed, and adds zeros when it is not. | A choice of bits: no logic. |
 | A `min:typ:max` expression, `(a:b:c)` | The middle value, `b`. | The logic of `b`. |
 | A select with a variable index | The element that the index names. Every value that the index can take must name an element. | A multiplexer over the elements. |
@@ -138,7 +143,8 @@ earlier steps. Values are two-valued: no bit is `x` or `z`.
 | `$stable(x)`, `$changed(x)` | Same as `x == $past(x)`, and as `x != $past(x)`. | One history register per bit. |
 | `$onehot(x)`, `$onehot0(x)` | Exactly one bit of `x` is 1, or at most one. | One chain over the bits, which records that a 1 was met and that a second one was. |
 | `$countones(x)` | The number of bits of `x` that are 1. | The sum of the bits, made with adders. |
-| `$isunknown(x)` | A bit of `x` is `x` or `z`. That is never so, since values are two-valued. | The constant 0. |
+| `$countbits(x, c1, c2, ...)` | The number of bits of `x` that are equal to the low bit of one of the controls. A control that is `x` or `z` counts nothing, since no bit of a signal has that value. | One equality per bit and control, then the sum, made with adders. |
+| `$isunknown(x)` | A bit of `x` is `x` or `z`. That is never so for a signal, since values are two-valued. | The constant 0. |
 | `$sampled(x)`, `$signed(x)`, `$unsigned(x)` | The value of `x`, read as signed or as unsigned for the last two. | The value itself. |
 | `$past(x, n, e, @(c))`, `$rose(x, @(c))` and the others with a clocking event | The same, at the ticks of that event instead of the steps of the property. | History registers that move at those ticks only. |
 | `$past_gclk(x)`, `$rose_gclk(x)`, `$fell_gclk(x)`, `$stable_gclk(x)`, `$changed_gclk(x)` | Same as `$past(x, 1, 1, @$global_clock)` and the others on the global clock: the clock of the `global clocking` declaration. | The history registers of that clock. |
@@ -149,14 +155,44 @@ during reset and while the property is disabled, and it starts from an
 arbitrary value. Inside one property, a bit that is read twice has one history
 register.
 
-A function can hold variables, assignments to a variable or to a part of it
-at a fixed place, `if`, `case`, `return`, calls of other functions, and `for`
-loops whose number of turns does not depend on a signal. A print or a stop of
-the simulation inside it is ignored. The call is not supported when the
-function has an output argument, a static variable with a start value, a
-`while` loop, a `casez`, `casex` or `case inside`, a variable that is read
-before it is set, a path that ends without a value, or a read of an unpacked
-value of the module.
+A function can hold variables, assignments to a variable or to a part of it,
+`if`, also with a pattern, `case`, `casez`, `casex` and `case inside`,
+`return`, calls of other functions, also as statements, immediate assertions,
+which only choose the action that runs, and the loops `for`, `while`,
+`do while`, `repeat`, `foreach` and `forever` with `break` and `continue`. A
+print or a stop of the simulation inside it is ignored. An argument is an
+input or a `const ref`.
+
+- A loop runs turn by turn. When its end depends on a signal, the values of
+  the signal that leave after a turn keep the values of that turn, and the
+  loop goes on for the others, until none is left. A loop that is not over
+  for every value after 4096 turns is not supported.
+- A write to an element or a part that a signal chooses changes the place
+  that the signal names. A write outside the vector changes nothing.
+- A variable of an automatic function starts each call from the default of
+  its type: 0 for a two-state type. A four-state one is unknown until it is
+  set: reading it before that, or ending such a function without a value, is
+  not supported.
+- In `casez` a `z` or `?` bit of an item is a wildcard, in `casex` an `x` bit
+  as well. Any other item with an `x` or `z` bit is never selected.
+- A read at an index that a signal can put outside a four-state vector is
+  unknown, which is 0 or 1 here. `===`, `!==`, `$isunknown`, `$countbits`
+  with an `x` or `z` control, `casex`, `==?` with a right side that is not a
+  constant, and an item written with `x` tell an unknown from 0 and 1, and no
+  value of two does that for them. A property that has such an operator and
+  also such a read is not supported. Every other unknown value is not
+  supported where it is made: a division by a value that can be zero, 0 to a
+  negative power, a constant with `x` used as a value, a four-state variable
+  that is not set.
+
+The call is not supported when the function has an output, inout or `ref`
+argument, a static variable with a start value, a static variable that is
+read before it is set or a static function that ends without a value (it
+would return what an earlier call left), a write to a signal of the module,
+a system call that can write its arguments (`$cast`, `$sscanf`,
+`std::randomize`), a `case ... matches`, a streaming concatenation, a
+variable that is not packed, a read of an unpacked value of the module, or calls nested more than
+16 deep, as in a function that calls itself.
 
 The examples use `|->` and `|=>`, from classes 2 and 3, to choose the step
 where the Boolean is read.
@@ -263,7 +299,7 @@ blocks. Its monitor is made of their pieces.
 | `b implies p` | Same as `b \|-> p`. | `p` starts where `start` is 1 and `b` is 1. |
 | `b1 iff b2` | Same as the Boolean `b1 <-> b2`: `b1` and `b2` have the same value in the `start` step. | The check on that Boolean: no register. |
 | `if (b) p1 else p2` | Same as `(b \|-> p1) and (!b \|-> p2)`: `p1` holds when `b` is 1 in the `start` step, `p2` when it is 0. The `else` part may be left out. | `p1` starts where `start` is 1 and `b` is 1, `p2` where `start` is 1 and `b` is 0. |
-| `case (e) v1: p1; v2, v3: p2; default: p3; endcase` | Same as `if (e == v1) p1 else if (e == v2 \|\| e == v3) p2 else p3`: the property of the first item with a value equal to `e` holds. When no value is equal it is the `default` one, and nothing is asked if there is none. | That chain of `if` and `else`. The values are compared as in a case statement: at the width of the widest expression, signed only when all of them are. An expression narrower than that must be a signal, a select, a concatenation, a function call or a number. |
+| `case (e) v1: p1; v2, v3: p2; default: p3; endcase` | Same as `if (e == v1) p1 else if (e == v2 \|\| e == v3) p2 else p3`: the property of the first item with a value equal to `e` holds. When no value is equal it is the `default` one, and nothing is asked if there is none. | That chain of `if` and `else`. The values are compared as in a case statement: at the width of the widest expression, signed only when all of them are. A narrower expression is evaluated at that width, so `case (a + b) 2'd2: ...` with two signals of one bit sees the sum 2. When one expression is unsigned, a narrower signed one is extended with zeros. |
 | `b1 until_with b2` | Same as `b1 until (b1 && b2)`: `b1` is 1 in every step from the `start` step up to the first step where `b2` is 1, that step included. | The register that waits. It fails where an attempt starts or waits, and `b1` is 0. |
 | `p until b`, `p until_with b`, where `p` is not a Boolean | `p` holds from every step, from the `start` step on, that comes before the first step where `b` is 1. With `until_with`, from that step too. | The register that waits, which here stays while `b` is 0. `p` starts in every step where an attempt starts or waits and `b` is 0. With `until_with` it also starts in the step where `b` is 1. |
 
@@ -283,6 +319,8 @@ blocks. Its monitor is made of their pieces.
 | `(t == 3'd0) iff !run` | proved | 0 |
 | `if (launch) nexttime run else nexttime (t != 3'd1)` | proved | 2 |
 | `case (t) 3'd0: go \|=> run; 3'd4: nexttime !run; default: nexttime run; endcase` | proved | 3 |
+| `case (t + 3'd4) 4'd8: t == 3'd4; default: t != 3'd4; endcase` | proved | 0 |
+| `case (t + 3'd4) 4'd8: 1'b0; default: 1'b1; endcase` | failed at cycle 4 | 0 |
 | `launch \|=> run until (t == 3'd4)` | proved | 2 |
 | `launch \|=> (t == 3'd1) until (t == 3'd4)` | failed at cycle 2 | 2 |
 | `launch \|=> run until_with (t == 3'd4)` | proved | 2 |
@@ -620,8 +658,8 @@ after every step a later step where `t` is 3 is still possible as far as the
 sequence can tell, and a weak form is not violated by what has not come yet.
 Only what the sequence rules out is a failure, as in the fourth row.
 
-Such a sequence is taken in its weak form. It is `unsupported` in
-`strong(...)`, unless its only open part is a final window `##[M:$] b`
+Such a sequence is taken in its weak form, unless `strong(...)` is written.
+The strong form also asks that a match comes
 ([class 5](#class-5-strong-forms)). Its sizes are limited ([Limits](#limits)).
 
 The weak form is read as the standard reads it: an attempt fails in the first
@@ -657,27 +695,24 @@ launch on: in cycle 2, where `t` is 2, and in cycle 3, where it is 3.
 | Form | Meaning | Monitor |
 | --- | --- | --- |
 | `s \|-> p`, `s \|=> p` | For every match of `s` that begins in the `start` step, `p` holds from the last step of that match with `\|->`, and from the step after it with `\|=>`. `s \|=> p` is the same as `s ##1 1'b1 \|-> p`. | The forms of classes 2 and 3, unchanged: the match of the detector of `s` is the `start` of `p`. |
-| `not s` | `s` does not hold as a property from the `start` step. For a sequence that cannot wait without a bound, that is: no match of `s` begins in the `start` step. | The match detector of `s`. A match is the failure. |
+| `not s` | `s` does not hold as a property from the `start` step. For a sequence that cannot wait without a bound, that is: no match of `s` begins in the `start` step. For one that can, it also asks that from some step on no match is possible any more. | The match detector of `s`. A match is the failure. For a sequence that can wait without a bound the form is `unsupported` ([what is not followed](#what-is-not-followed)). |
 | `not strong(s)` | No match of `s` begins in the `start` step, however long it waits. | The match detector of `s`. A match is the failure. |
 | `not weak(s)` | Same as `not s`. | The same. |
 | `not (p1 or p2)`, for sequences `p1` and `p2` with a strength written | Same as `not p1 and not p2`. | The monitors of both. Either one fails it. |
 | `eventually [M:N] b` | Same as the sequence `##[M:N] b` as a property: `b` is 1 in one of the steps `M` to `N` after the `start` step. | The monitor of that window. It fails at the deadline, when `b` was 0 in every step of the window. |
 | `eventually [M:N] s`, for a sequence `s` whose matches all have one length | A match of `s` begins in one of the steps `M` to `N` after the `start` step. | One chain of registers follows the matches of `s` that are under way, whichever step they began in. A second chain follows the attempt for as long as a match begun in its range is possible. It fails in the first step, from the end of the range on, where none is left. |
 | `s.triggered`, for a named sequence `s` | A Boolean: 1 in a step where a match of `s` ends, whichever step it began in. | The match detector of `s`, started in every step. A clocking event written in `s` must be the one of the property. |
+| `(s, f(x))`, `(s, $display(...))`: a subroutine call on a match of `s` | The sequence `s`. The call runs when `s` matches and gives nothing back to the property (IEEE 1800, 16.11). | Not supported, whatever is called: the property is `unsupported`. An assignment to a local variable in that place is not supported either. |
 
-`not s` is checked through the matches of `s` only. A sequence can wait
-without a bound when it has an open delay `##[M:$]`, a goto or nonconsecutive
-repetition, or an open repetition `[*M:$]` before another element. A match
-can then stay possible for ever and never come. By the standard, `s` holds as
-a weak property in that case and `not s` fails. The tool does not report that
-failure: for such a sequence it reports `not s` as failed only when a match
-comes. `not strong(s)` is that form: it fails only when a match comes. For
-`intersect`, `and`, `within` and `first_match` without an upper bound, plain
-`not` is `unsupported`: write `not strong(...)`. `not weak(s)` is
-`unsupported` for a sequence without an upper bound, and so is `not s` with
-`first_match` inside `intersect` or `within` and a part on another clock.
-With `first_match` inside `intersect` or `within`, a match that comes after
-the weak form has failed is not a failure of `not s`.
+A sequence can wait without a bound when it has an open delay `##[M:$]`, a
+goto or nonconsecutive repetition, or an open repetition `[*M:$]` before
+another element. A match can then stay possible for ever and never come. By
+the standard, `s` holds as a weak property in that case, so `not s` fails: on
+a match, and where a match stays possible for ever. The second way shows in
+no step, and `not s` of such a sequence is `unsupported`. `not strong(s)`
+fails only when a match comes: it is the form to write for "no match ever
+comes". With `first_match` inside `intersect` or `within`, a match that comes
+after the weak form has failed is not a failure of `not s`.
 
 | Assertion | Result | Registers |
 | --- | --- | --- |
@@ -690,6 +725,7 @@ the weak form has failed is not a failure of `not s`.
 | `launch \|-> eventually [1:3] (run ##1 !run)` | failed at cycle 4 | 5 |
 | `whole.triggered \|-> t == 3'd4` | proved | 0 |
 | `whole.triggered \|-> !go` | failed at cycle 4 | 0 |
+| `(launch, $display("launch")) \|=> run` | unsupported | |
 
 The sequence `run ##1 !run` begins in the last step of a run, four steps after
 the launch. That is one step too late for the range `[1:3]`. The last match
@@ -725,13 +761,13 @@ on a sequence and on `always`.
 | `s_nexttime p`, `s_nexttime [N] p` | Same as `nexttime p` and `nexttime [N] p`. The strong form adds that the later step exists, and every step exists. | The registers of `nexttime`. |
 | `s_always [M:N] p` | Same as `always [M:N] p`. The strong form adds that every step of the range exists. | The registers of `always [M:N]`. |
 | `s_eventually [M:N] b`, `s_eventually [M:N] s` | Same as `eventually [M:N]` on `b` or on `s`. The two forms differ only on a trace that ends inside the range. | The monitor of `eventually [M:N]`. |
-| `weak(s)`, `strong(s)` | `weak(s)` is `s` as a property. `strong(s)` adds that the match comes. That is the same as `s`, unless `s` ends in an open window `##[M:$] b`: then `b` must come. | The monitor of `s` as a property. For the open window, an obligation: its trigger is the attempt, delayed to the first step of the window, and its target is `b`. |
-| `strong(s1) or strong(s2)`, `weak(s1) or weak(s2)` | Same as `strong(s1 or s2)` and `weak(s1 or s2)`, also through more than one `or`. A Boolean side has either strength. A strong side with a weak one is supported where strength makes no difference: the strong side has an upper bound on the length of its matches, and the ticks of the clock cannot stop. With `first_match` inside `intersect` or `within`, all sides with a strength written must be strong. | The monitor of `s1 or s2`, in that strength. |
+| `weak(s)`, `strong(s)` | `weak(s)` is `s` as a property. `strong(s)` adds that the match comes. That is the same as `s`, unless `s` can wait without a bound. | The monitor of `s` as a property. For a sequence that ends in an open window `##[M:$] b`, an obligation: its trigger is the attempt, delayed to the first step of the window, and its target is `b`. For another sequence that can wait without a bound, `strong(s)` is `unsupported` ([what is not followed](#what-is-not-followed)). |
+| `strong(s1) or strong(s2)`, `weak(s1) or weak(s2)`, a strong side with a weak one | The `or` of two properties: one of the two holds. Written without a strength, `s1 or s2` is the sequence `or`. | The monitor of [class 7](#class-7-operators-with-a-property-on-each-side), which takes no strong side that can wait without a bound: with one, the property is `unsupported`. With a Boolean on one side, the other side is checked where the Boolean is 0. |
 | `b1 s_until b2` | Same as `(b1 until b2) and s_eventually b2`. | The monitor of `until` checks `b1`. The obligation adds that `b2` comes: its trigger is `start` and its target is `b2`. |
 | `b1 s_until_with b2` | Same as `(b1 until_with b2) and s_eventually b2`. | The monitor of `until_with`, and the same obligation. |
 | `p s_until b`, `p s_until_with b`, where `p` is not a Boolean | The weak form of class 3, and `b` comes. | The monitor of the weak form, and the same obligation. |
-| `s_eventually [M:$] b` | Same as `nexttime [M] s_eventually b`: `b` is 1 in a step that is `M` steps or more after the `start` step. | The trigger is `start`, delayed by `M` registers. The target is `b`. |
-| `s_eventually s`, `s_eventually [M:$] s`, for a sequence `s` whose matches all have one length | A match of `s` begins in the `start` step or in a later one. With a range, it begins `M` steps or more after the `start` step. | The target is the match of `s`, detected with `start` at 1 in every step. The trigger is `start`, delayed by `M` and by the length of `s`: a match counts only if it began at the `start` step or later. |
+| `s_eventually [M:$] b` | Same as `s_nexttime [M] s_eventually b`: `b` is 1 in a step that is `M` steps or more after the `start` step. | The trigger is `start`, delayed by `M` registers. The target is `b`. |
+| `s_eventually s`, `s_eventually [M:$] s`, for a sequence `s` whose matches all have one length | A match of `s` begins in the `start` step or in a later one. With a range, it begins `M` steps or more after the `start` step. | The target is the match of `s`, detected with `start` at 1 in every step. The trigger is `start`, delayed by `M` and by the length of `s`: a match counts only if it began at the `start` step or later. A sequence with a choice of matches is `unsupported` here ([what is not followed](#what-is-not-followed)). |
 | `s_eventually always b`, `s_eventually [M:$] always b` | From some step on, `b` is 1 in every step. A range changes nothing: such a step can always be taken later. | The trigger is `start`, delayed by `M` registers. No step is a target: the obligation is met when `b` stays at 1 from some step on. In the second part of the check, unmet then means that `b` is 0 again and again. |
 
 Where the wait has a bound, the strong form has the result and the registers
@@ -784,6 +820,7 @@ for.
 | `@(negedge clk)`, also with `iff` | The steps of the property are the falling edges of `clk`. | No register. A step of the model is one clock period, read just before its rising edge. The falling edge comes half a period later. There, a register that the rising edge updates is read with the value it takes at that edge, and every other signal with its value of the step. |
 | `@(posedge clk iff c)` | The steps of the property are the rising edges where `c` is 1: its *ticks*. An attempt begins at every tick, a delay of one step is the next tick, and a past value is the value at the tick before. | `c` is one more Boolean of the property. In a step where it is 0, the output is 0, and the monitor registers and the history registers of the property keep their value. |
 | `disable iff (c)`, in the property or from `default disable iff` | A step where `c` is 1 makes no claim, and the attempts that are not decided yet are dropped. A failure of an earlier step stands. | `c` is one more Boolean of the property. In a step where it is 1, the output is forced to 0 and the monitor registers are cleared. |
+| `disable iff (s.triggered)`, also inside a larger condition | The same, with `c` at 1 in a step where a match of `s` ends. The condition does not take the clock of the property, so `s` must be written with a clocking event of its own, as in `sequence s; @(posedge clk) a ##1 b; endsequence`. | The match detector of `s` on that clock, started in every step. Without a clocking event in `s` the property is `unsupported`. |
 
 | Assertion | Result | Registers |
 | --- | --- | --- |
@@ -792,6 +829,20 @@ for.
 
 The first one fails two steps after the launch, where `t` is 2. In the second
 one that step is disabled, so it makes no claim.
+
+A disable condition can read the end point of a sequence that has a clocking
+event of its own. This one ends in the last step of each run, where `t` is 4:
+
+```systemverilog
+sequence whole_clocked;
+  @(posedge clk) launch ##1 run[*4];
+endsequence
+```
+
+| Assertion | Result | Registers |
+| --- | --- | --- |
+| `disable iff (rst \|\| whole_clocked.triggered) t != 3'd4` | proved | 0 |
+| `disable iff (rst \|\| whole_clocked.triggered) t != 3'd3` | failed at cycle 3 | 0 |
 
 | Assertion | Result | Registers |
 | --- | --- | --- |
@@ -839,6 +890,46 @@ cannot be read in the `iff` condition itself, nor in a `disable iff` condition
 under such a clock: the standard gives such a value at the ticks only, and
 these conditions are read in every step.
 
+A property needs a clock (IEEE 1800, 16.16): the one written in it, the one
+of the `always` block that holds it, or the `default clocking`. With none of
+them it is `unsupported`: `the property has no clocking event: none is
+written, and there is no default clocking`.
+
+A clocking event that is the name of a sequence, as in `@(s) a |=> b`, is
+`unsupported`: `a clocking event that is a sequence or a named event, not the
+edge of a signal`. For a statement of a procedure the standard gives such an
+event a meaning: the statement waits for the end of a match (IEEE 1800,
+9.4.2.4). For the clock of a property it defines the ticks of a signal or of
+an expression only.
+
+### Signals of a clocking block
+
+A clocking block samples its inputs at its event. With the default skew,
+`#1step`, the sampled value is the one the signal has just before the edge
+(IEEE 1800, 14.13), and that is how a property on that event reads every
+signal (16.5.1). So in a property on the clock of the block, a signal read
+through the block is the signal itself at the tick. It adds no logic.
+
+```systemverilog
+clocking cb @(posedge clk);
+  input go, run;
+endclocking
+```
+
+| Assertion | Result |
+| --- | --- |
+| `@(cb) cb.go && !cb.run \|=> cb.run` | proved |
+| `@(cb) cb.go \|=> cb.run` | failed at cycle 5 |
+
+These are `go && !run |=> run` and `go |=> run` of the tables above. A signal
+of a clocking block is `unsupported`, with the reason, where its value is not
+the one at the tick of the property:
+
+- with another input skew, as `input #2 go` or `input negedge go`;
+- in a property on another clock than the one of the block;
+- in a `disable iff` condition, which is read in every step, and in an
+  immediate assertion.
+
 ### Several clocks
 
 When the design has registers on more than one clock, or a property has a
@@ -874,6 +965,21 @@ after `|->` or `##0` at the first tick at or after it. `s.matched` reads, at a
 tick of the property, the end of a match of `s` on another clock since the
 tick before. Of two clocks in a row, the second one counts.
 
+An attempt begins at each tick of the one clock that the first parts of the
+property are on, its leading clock (IEEE 1800-2017, 16.16.1). That must be
+the clock written in front: a property whose first part is on another clock,
+as in `@(posedge a) not (@(posedge b) x)`, is not supported yet, and one
+whose first parts are on two clocks is not legal. A part under a clock that
+itself begins on a clock of its own, as in
+`@(posedge b) weak(@(posedge c) x)`, waits for its own clock only.
+
+After `|=>` with a clock on either side, the right side begins one step
+after the match and waits for its own tick by its own strength:
+`x |=> @(posedge b) strong(y)` fails when `b` never ticks again, and with a
+weak `y` it holds (IEEE 1800-2017, Annex F, derived forms). With both sides
+on one clock the right side begins at the next tick of that clock, and
+nothing is asked when no such tick comes.
+
 An event whose edges are not edges of a clock of the model, as an expression,
 a clock made by a register or the declared reset, makes the property read
 every value one step late: the values just before the edge are then those of
@@ -897,12 +1003,89 @@ For example, with `qa` on `clk_a` and `qb <= qa` on `clk_b`:
 The second row reads `qb` at the edges of the wrong clock. The last one fails
 with a loop where `qa` drops again before `clk_b` has an edge.
 
-Not taken: a choice of matches before a change of clock on the right of an
-implication, an operator that is followed by a part on another clock right
-after a change of clock, the functions on the next tick of the global clock
-in a design with several clocks, on the falling edge or in a property that is
-not on the global clock, and a design with latches: a latch is read by clock
-phase, which the model of several clocks does not give yet.
+**A property followed as a whole.** Some properties with a change of clock
+are not read part by part: a choice of matches before a change of clock, as
+in `go |-> @(posedge c1) (a ##[1:2] b) ##1 @(posedge c2) t`; an operator that
+is reached between two clocks, as in `go |=> (a or @(posedge c2) b)`; and the
+forms of [class 7](#class-7-operators-with-a-property-on-each-side) with a
+part on another clock. Such a property is followed as a whole, one step of
+the model at a time, the way class 7 follows a property. Each part waits for
+the ticks of its own clock, as the standard defines a clock (IEEE 1800,
+Annex F, the rewrite rules for clocks; C. Eisner, D. Fisman, J. Havlicek,
+A. McIsaac and D. Van Campenhout, "The Definition of a Temporal Clock
+Operator", 2003):
+
+- A Boolean `b` under clock `c` waits for the first tick of `c` at or after
+  the step where it is reached, and is read there. `##N` and the repetitions
+  under `c` count ticks of `c`.
+- `always p` under `c` begins `p` at every tick of `c`, and `s_eventually p`
+  at some tick. `p until q` reads both sides at the ticks of `c`. `nexttime p`
+  goes from the first tick of `c` to the one after it, and the ranges count
+  ticks the same way.
+- `and`, `or`, `not`, `implies`, `iff`, `|->` and `#-#` hand the step on as it
+  is, and each side waits for its own clock. `|=>` and `#=#` with a clock on
+  either side first take one step of the model, whatever the clocks. With
+  both sides on one clock they take the next tick of that clock. `if` reads
+  its condition at the first tick of its clock.
+- `accept_on` and `reject_on` are seen in every step. `sync_accept_on` and
+  `sync_reject_on` are seen at the ticks of the clock they are written under.
+
+A wait is weak or strong as its operator is. A weak part that waits for a
+clock that never ticks again holds. A strong part fails then, and so does a
+part under `not`. The clock of a register never stops, so a wait for it asks
+nothing more. On a clock that may stop, a strong part is violated by a wait
+that never ends, which no step shows: such a property is `unsupported`
+([what is not followed](#what-is-not-followed)). The first tick counts too:
+`a |-> @(posedge c iff en) strong(b)` is `unsupported`, and with a weak `b`
+a trace where `c` never ticks with `en` again is not a failure.
+
+The registers of such a monitor move in every step, and a failure is reported
+in the step that shows it, which need not be a tick of the property clock.
+
+For example, with `a` set by `go` on `c1` and kept, and with `b <= a` and
+`t <= b` on `c2`, all on `@(posedge c1) disable iff (rst)`:
+
+| Assertion | Result |
+| --- | --- |
+| `a \|-> (@(posedge c2) ##[1:2] b) ##1 @(posedge c1) a` | proved |
+| `a \|-> (@(posedge c2) ##[0:1] t) ##1 @(posedge c1) a` | failed |
+| `go \|=> (a or @(posedge c2) b)` | proved |
+| `a \|-> (!t s_until @(posedge c2) b)` | unsupported |
+| `a \|-> (!b s_until @(posedge c2) t)` | unsupported |
+| `go \|-> (a[->1] #-# @(posedge c2) ##2 t)` | unsupported |
+| `a \|-> not (@(posedge c2) b ##1 !b)` | proved |
+| `a \|-> ((@(posedge c2) b ##1 t) iff (@(posedge c2) b))` | proved |
+
+In the second row `t` is still 0 at the first two ticks of `c2`. The fourth,
+fifth and sixth rows can be violated by waiting for ever: a strong `until`,
+and `#-#` after a sequence that can wait without a bound
+([what is not followed](#what-is-not-followed)).
+
+**What the standard does not allow** stays `unsupported`, and the reason says
+so (IEEE 1800, 16.13.1):
+
+- A delay other than `##0` or `##1` between two parts on different clocks,
+  as in `@(posedge c1) a ##2 @(posedge c2) b`.
+- `intersect`, `within` and `throughout`, and `and` or `or` inside a
+  sequence, with sides on different clocks. `and` and `or` of two properties
+  on different clocks are allowed: each side is then a property of its own.
+  Two sides on the same clock are joined as on one clock. For `and`, `within`
+  and `throughout` it must also be the clock of the part around them, whose
+  ticks they count.
+- A part that can match empty next to a change of clock, as in
+  `@(posedge c1) a[*0:1] ##1 @(posedge c2) b`.
+- A repetition or a `first_match` of a sequence that changes clock, as in
+  `(@(posedge c1) a ##1 @(posedge c2) b)[*2]`.
+- A property whose first parts are on two clocks, as in
+  `@(posedge c1) a and (@(posedge c2) b)` (IEEE 1800, 16.16).
+
+Not taken: the functions on the next tick of the global clock in a design
+with several clocks, on the falling edge or in a property that is not on the
+global clock; a property that an attempt can violate by waiting for ever,
+also when the wait is for a clock that may stop
+([What is not followed](#what-is-not-followed)); and a design with
+latches: a latch is read by clock phase, which the model of several clocks
+does not give yet.
 
 ### Abort operators
 
@@ -927,13 +1110,21 @@ property that fails in class 5: here each attempt is accepted in the last step
 of its run.
 
 The `sync_` forms see `c` at the ticks of the clock only. They differ from the
-other two under a clock with `iff`, where only they are supported. When one
+other two under a clock with `iff`, where `accept_on` and `reject_on` also see
+`c` between two ticks. When one
 abort operator is inside another and both conditions are 1 in one step, the
-outer one decides. Under `reject_on`, two forms of `p` are `unsupported`: a
-liveness part and `eventually` on a sequence. What is under way is read from
-the registers of `p`, and these forms keep none for it, or keep some that say
-something else. Every sequence under `reject_on` is followed through places
+outer one decides. Under `reject_on`, what is under way is read from the
+registers of `p`. A liveness part and `eventually` on a sequence keep none
+for it, or keep some that say something else: with them the whole property
+is followed as in [class 7](#class-7-operators-with-a-property-on-each-side).
+Every sequence under `reject_on` is followed through places
 ([class 4](#matches-without-an-upper-bound)).
+
+An abort operator around a sequence with `first_match` inside `intersect` or
+`within` is `unsupported`. An abort decides by what was seen so far, followed
+by steps that make every Boolean 1 (IEEE 1800-2017, F.5.3.1). The monitors
+take such steps as the best case for a match, and with such a `first_match`
+they are not: it then ends at its first possible end.
 
 ### Named properties and sequences
 
@@ -953,13 +1144,91 @@ the assertion `runs_after(launch)` is `launch |=> run`:
 | --- | --- | --- |
 | `runs_after(launch)` | proved | 1 |
 
+A `let` declaration is handled in the same way (IEEE 1800, 11.12): its body
+takes the place of its name, with the arguments filled in and the defaults
+for those that are left out. It can be used in a property, in an immediate
+assertion and in another `let`, and it can come from a package. With
+`let starts(e) = e && !run;`:
+
+| Assertion | Result |
+| --- | --- |
+| `starts(go) \|=> run` | proved |
+| `starts(go) \|=> starts(go)` | failed at cycle 1 |
+
+### Recursive properties
+
+A property can name itself in its body, at once or through other properties
+(IEEE 1800-2017, 16.12.17). It holds when every unrolling of it holds, however
+deep. So
+
+```systemverilog
+property stays(x);
+  x and (1'b1 |=> stays(x));
+endproperty
+property holds_until(x, y);
+  y or (x and (1'b1 |=> holds_until(x, y)));
+endproperty
+```
+
+mean `always x` and `x until y`: what ends `holds_until` need not come.
+
+The body cannot be put in the place of the name for ever. Instead the
+property is made of *instances*, one for each tuple of arguments that the
+unrolling meets: `stays(run)` is one instance, and two properties that name
+each other with the same arguments are one instance that holds both bodies.
+The monitor of an instance is the monitor of its body, built once. It begins
+in the `start` step, and again in every step where an attempt reaches the
+name: that step is fed back to the `start` of the body. An attempt that
+begins in a step asks the same whichever attempt began it, so all of them
+share the registers of the body. For `stays(run)` the result is the monitor
+of `always run`, with its one register.
+
+The standard asks that a property names itself only after a step in time,
+that `not` and the strong operators are not applied to it, that its
+declaration has no `disable iff`, and that an argument passed on is a formal
+argument as it is or an expression without any of them. The frontend reports
+a property that breaks one of these rules as an error.
+
+| Assertion | Result | Registers |
+| --- | --- | --- |
+| `launch \|=> stays(t <= 3'd4)` | proved | 2 |
+| `launch \|=> stays(run)` | failed at cycle 5 | 2 |
+| `launch \|=> holds_until(run, t == 3'd4)` | proved | 2 |
+| `launch \|=> holds_until(run, t == 3'd6)` | failed at cycle 5 | 2 |
+
+These are `unsupported`, with the reason:
+
+- a `cover` of a recursive property;
+- a recursive property under `reject_on` or `sync_reject_on`, and a name
+  under an abort operator that is written inside the body;
+- a recursive property under an operator that needs one monitor for the whole
+  property ([class 7](#class-7-operators-with-a-property-on-each-side)), such
+  as `or` with a property on each side: each attempt would need its own copy
+  of the instance;
+- a recursive property with a part on another clock;
+- a property that passes its arguments on in an order that never comes back
+  after two rounds, such as three arguments that rotate, and one whose
+  innermost name leaves out an argument that has a default value, when the
+  arguments change from one round to the next;
+- a local variable as an argument, like every local variable.
+
 ### Statements
 
 | Statement | Meaning | Implementation |
 | --- | --- | --- |
 | `assert property` | The property holds from every step, on every trace that keeps the assumptions. | The monitor of the property detects a violation. The engine proves that its output is never 1: `proved`. If it is not so, the counterexample of the engine is the trace: `failed`. |
 | `assume property` | Only the traces where the property holds from every step are looked at. | The same violation monitor. It is added to the model of every other property, with one register that remembers that an assumption was violated in an earlier step. A violation of an assertion, or a hit of a cover, counts only if no assumption was violated up to that step, that step included. The status is `assumed`. |
-| `cover property` | Some trace that keeps the assumptions has a match of the sequence. | The monitor of the sequence detects a match. A trace where its output is 1 is the hit: `covered`. A proof that it is never 1 gives `unreachable`. |
+| `cover property` | Some trace that keeps the assumptions has a match of the sequence. For a property that is not a sequence: some attempt holds, and not vacuously. | The monitor of the sequence detects a match. A trace where its output is 1 is the hit: `covered`. A proof that it is never 1 gives `unreachable`. |
+| `restrict property` | For a proof, the same as `assume property`: only the traces where the property holds are looked at (IEEE 1800, 16.14.4). A simulator does not check it. | Not supported: the statement is `unsupported` and the other properties are checked without it. |
+| `cover sequence` | Some trace that keeps the assumptions has a match of the sequence (IEEE 1800, 16.14.3). A simulator counts every match; for a proof one match is the hit. | The same match monitor as `cover property` of a sequence. |
+
+An action block is not run. `assert property (a |-> b) else $error("...");`,
+a statement to run on success, and `$fatal` in either place are read as
+`assert property (a |-> b);`. The assertion keeps its name and gets its result in
+every case, and so do `assume`, `cover` and the immediate forms. A variable
+that an action block writes, as `seen` in `assert property (a |-> b) else seen = 1;`,
+keeps the value that the rest of the design gives it, also for the other
+properties that read it. The run names each such variable in a warning.
 
 The assumption `assume property (!(run && go))` keeps `go` at 0 during a run:
 
@@ -967,6 +1236,11 @@ The assumption `assume property (!(run && go))` keeps `go` at 0 during a run:
 | --- | --- | --- |
 | `assert property (go \|=> run)` | failed at cycle 5 | proved |
 | `cover property (run && go)` | covered at cycle 1 | unreachable |
+
+`restrict property (!(run && go))` is `unsupported`, and the two properties
+then give the results of the first column.
+`cover sequence (launch ##1 run[*4] ##1 !run)` is covered at cycle 5, like
+the first cover of the table below.
 
 An `assume` with an obligation takes the two forms `s_eventually b` and
 `b1 |-> s_eventually b2`. Its obligation removes the infinite traces that
@@ -996,10 +1270,51 @@ output of its monitor is the match.
 
 A cover of an implication `s1 |-> s2` or `s1 |=> s2` counts the attempts
 where both sides match. An implication also holds when its left side never
-matches, and that is not a hit. The monitor is the detector of `s1`, whose
-match is the `start` of the detector of `s2`. It is supported when every match
-of `s1` has one length and the right side is a sequence: with several matches
-of `s1` for one attempt, every one of them would have to be followed.
+matches, and that is not a hit. When every match of `s1` has one length and
+the right side is a sequence, the monitor is the detector of `s1`, whose match
+is the `start` of the detector of `s2`.
+
+A cover of any other property counts the attempts that hold and are not
+vacuous (IEEE 1800, 16.14.8). An attempt is not vacuous when the conditions
+inside the property are met:
+
+| Property | An attempt is not vacuous when |
+| --- | --- |
+| a sequence, `strong(s)`, `weak(s)` | always |
+| `s \|-> p`, `s #-# p` | some match of `s` is followed, from its last step, by an attempt of `p` that is not vacuous |
+| `s \|=> p`, `s #=# p` | the same, from the step after the match. A match of no step counts: `p` is then read from the first step. |
+| `not p` | the attempt of `p` is not vacuous |
+| `p1 and p2`, `p1 or p2`, `p1 iff p2` | the attempt of either side is not vacuous |
+| `p1 implies p2` | `p1` holds, and the attempts of both sides are not vacuous |
+| `if (c) p1 else p2`, `case` | the attempt of the branch that is taken is not vacuous. With no branch taken: never. |
+| `nexttime p`, `s_nexttime p`, also with a count | the tick that is read comes, and the attempt of `p` is not vacuous there |
+| `always p`, `s_always [M:N] p`, also with a range | the attempt of `p` is not vacuous in one of the steps that are read, and `p` holds from every step read before that one |
+| `s_eventually p`, `eventually [M:N] p`, also with a range | the attempt of `p` is not vacuous in one of the steps that are read, and `p` does not hold from any step read before that one |
+| `p1 until p2`, `p1 s_until p2` | the attempt of `p1` or of `p2` is not vacuous in some step, and from every step before it `p1` holds and `p2` does not |
+| `p1 until_with p2`, `p1 s_until_with p2` | the same, for the attempt of `p1` only |
+| `accept_on (c) p`, `reject_on (c) p`, and the `sync_` forms | the attempt of `p` is not vacuous on the trace as it goes on, and `c` does not come before `p` is decided, one way or the other (IEEE 1800-2017, F.5.3.3) |
+
+A rule that reads a later tick, as for `nexttime`, a range that begins
+after the first step, and `|=>`, also asks that this tick comes. On a clock
+that never stops it always does. On a clock that may stop the rule is not
+evaluated: the cover, or the report of a vacuous proof, is then
+`unsupported`.
+
+"The attempt holds and is not vacuous" is itself a property, built from the
+cover by these rules. In a cover, a sequence written without `weak` or
+`strong` is strong (IEEE 1800, 16.12.2). The negation of that property is
+checked like an assertion of
+[class 7](#class-7-operators-with-a-property-on-each-side): a failure of the
+negation is a hit of the cover.
+
+- The step where the violation monitor reports is the step from which the
+  attempt holds whatever comes next. With several matches of `s1` in
+  `s1 |-> s2`, that is the step where the last possible match of `s1` has
+  been followed.
+- A property such as `always p`, a weak `until` or `weak(s)` of a sequence
+  that can wait without a bound can hold by lasting for ever, which no step
+  shows. Its cover is `unsupported`
+  ([what is not followed](#what-is-not-followed)).
 
 | Cover | Result | Registers |
 | --- | --- | --- |
@@ -1009,6 +1324,93 @@ of `s1` for one attempt, every one of them would have to be followed.
 | `!go throughout (run[*4])` | covered at cycle 4 | 3 |
 | `launch \|=> run[*4]` | covered at cycle 4 | 4 |
 | `launch \|=> !run` | unreachable | 1 |
+| `(launch ##[1:2] run) \|-> (t <= 3'd2)` | covered at cycle 2 | 3 |
+| `(launch ##[1:2] run) \|-> (t == 3'd2)` | unreachable: the match that ends after one step has `t` at 1 | 3 |
+| `launch \|-> nexttime [4] (t == 3'd4)` | covered at cycle 4 | 4 |
+| `launch \|-> always [1:4] run` | covered at cycle 4 | 4 |
+| `not (launch \|=> run)` | unreachable: the implication holds on every attempt | 1 |
+| `if (go) (nexttime run) else (nexttime !run)` | covered at cycle 1 | 2 |
+| `run until !run` | unsupported | |
+| `(launch \|=> run) until_with (t == 3'd4)` | unsupported | |
+| `(launch \|=> run) implies (nexttime [4] (t == 3'd4))` | covered at cycle 4 | 5 |
+| `accept_on (t == 3'd3) (launch \|=> run[*4])` | unreachable: the abort comes before the fourth step of the run | 8 |
+| `always (launch \|=> run)` | unsupported | |
+| `always (launch \|=> !run)` | unsupported | |
+| `weak(launch ##[1:$] (t == 3'd5))` | unsupported | |
+| `launch ##[1:$] (t == 3'd5)` | unreachable: without `weak`, the match has to be seen | 2 |
+
+### Assertions in procedural code
+
+A concurrent assertion can be a statement of an `always` block (IEEE 1800,
+16.14.6). The block gives what the statement leaves out:
+
+| Part | Rule |
+| --- | --- |
+| Clock | The one written in the assertion. Without one, the clock of the block: the edge in its event control whose signal no statement of the block reads. It comes before `default clocking`. |
+| Condition | The conditions of the `if` and `case` statements around the assertion. The assertion of `p` under the condition `c` is checked as `c \|-> p`, with `c` read at the tick like the rest of the property. A cover under `c` is hit by an attempt that begins at a tick where `c` is 1, and an assumption under `c` limits those attempts only. |
+| Loop | A `for` loop gives one assertion for each turn, with the value that the loop variable has in that turn. The name ends with that value: `a_next_3` and `a_next_4` below, `p_1_2` under two loops. A loop without a turn gives no assertion. |
+
+```systemverilog
+default disable iff (rst);
+always_ff @(posedge clk) begin
+  if (launch) a_start: assert property (##1 run);
+  if (go) a_go_bad: assert property (##1 run);
+  case (t)
+    3'd4: a_end: assert property (##1 !run);
+    default: ;
+  endcase
+  for (int i = 3; i < 5; i++)
+    if (t == i) a_next: assert property (##1 t == i + 1);
+  if (run) c_in: cover property (go ##1 !run);
+end
+```
+
+| Statement | Checked as | Result |
+| --- | --- | --- |
+| `a_start` | `launch \|-> ##1 run` | proved |
+| `a_go_bad` | `go \|-> ##1 run` | failed at cycle 5 |
+| `a_end` | `t == 3'd4 \|-> ##1 !run` | proved |
+| `a_next_3` | `t == 3 \|-> ##1 t == 4` | proved |
+| `a_next_4` | `t == 4 \|-> ##1 t == 5` | failed at cycle 5 |
+| `c_in` | a match of `go ##1 !run` from a tick where `run` is 1 | covered at cycle 5 |
+
+Written as module items on the same clock, `launch |-> ##1 run` and
+`go |-> ##1 run` give the same two results as `a_start` and `a_go_bad`.
+
+The standard reads the conditions when the block runs and the property from
+the tick on (IEEE 1800-2017, 16.14.6). Both are the values just before the
+clock edge, as long as the block itself has not changed what a condition
+reads. Each run of the block that reaches the statement starts an attempt,
+also a run at the edge of an asynchronous reset. Here only the clock edges
+start one, so the statement must not be reached at another edge: under the
+`else` of the reset test it is not.
+
+`always assert property (a |-> b);` is the module item
+`assert property (a |-> b);`.
+
+A concurrent assertion of a block is `unsupported`, with the reason, when:
+
+- its block has no clock: `always_comb`, `always @*`, a list of signals
+  without an edge, both edges of one signal, or the event of a clocking
+  block;
+- the clock of its block cannot be told: two edges, and no statement that
+  reads the signal of one of them;
+- it names another clock than the one of its block;
+- a loop around it does not give its turns by constants: a bound that is a
+  signal, a loop variable that is declared outside the loop header or that
+  the body assigns, a `break` or a `continue`, or more than 4096 turns;
+- a condition around it reads a variable that the block assigns with a
+  blocking assignment;
+- its block also reaches it when another edge than its clock wakes the
+  block, as a statement written before the reset test of a block with an
+  asynchronous reset;
+- it has a `const'` cast: the value at the time the block runs, which is not
+  the value that the tick samples (IEEE 1800-2017, 16.14.6.1);
+- it is in an `initial` block, where it is tried once, at the first tick of
+  its clock, or in a `final` block.
+
+An `expect` statement stops the run: its procedure waits for the end of the
+property.
 
 ### Immediate assertions
 
@@ -1064,8 +1466,7 @@ its clock cannot be told from the block:
 - It reads a variable that its own block assigns: with a blocking assignment
   in a clocked block, with a nonblocking one in a block without a clock, or
   after the statement.
-- It is inside a loop, a `fork`, a `casez`, a `casex` or a `case inside`,
-  under a condition with a pattern, or in the action block of another
+- It is inside a loop or a `fork`, or in the action block of another
   assertion.
 - Its condition, or a condition that leads to it, calls a function, uses `++`
   or `--`, reads a sampled value function such as `$past`, or reads something
@@ -1077,29 +1478,179 @@ its clock cannot be told from the block:
   edges or more than one clock: a step then does not show every value that
   the block sees.
 
-An immediate assertion of an `initial` or `final` block is not a check of the
-design, and one inside a function or a task has no block of its own: both are
-left out.
+An immediate assertion of a function has no block of its own. It is checked
+for each statement of a block that calls the function, with the arguments of
+that call: one property for each such statement. The first one has the label
+as its name, the next ones `label_1`, `label_2` and so on, in the order of
+the source, and each is reported at the line of its statement. It is reached
+when the block reaches the statement and the call reaches the assertion. A
+call on the right of `&&`, `||` or `->`, or in a branch of `?:`, counts only
+where the operator evaluates that side. When the statement calls the function
+more than once, the assertion must hold in each call that is reached, and a
+cover is hit by any of them.
+
+```systemverilog
+function automatic logic [2:0] step(input logic [2:0] v);
+  f_range: assert (v <= 3'd4);
+  f_idle: assert (v != 3'd0);
+  return v + 3'd1;
+endfunction
+logic [2:0] one, two;
+always_ff @(posedge clk) begin
+  if (run) one <= step(t);
+  if (!rst && go) two <= step(t);
+end
+```
+
+| Statement | Calling statement | Result |
+| --- | --- | --- |
+| `f_range` | `if (run) one <= step(t);` | proved |
+| `f_idle` | the same | proved |
+| `f_range_1` | `if (!rst && go) two <= step(t);` | proved |
+| `f_idle_1` | the same | failed at cycle 0 |
+
+The calls that are followed are those of a statement of a block: on the
+right side of an assignment, as a statement, and in the condition of an `if`,
+of a `case` or of another immediate assertion. The limits of an immediate
+assertion above hold for the calling statement, and those of a
+[function call](#class-1-atoms) for the function. An assertion of a function
+that is only called from a continuous assignment or from a property, or of a
+function or task that is not called, is left out with a warning. A call of a
+task in a block is not supported by the frontend.
+
+An `initial` block runs once, before the first clock edge. Its immediate
+assertions are checked in the first step of the proof, on the start state:
+the initial values of the registers, any value for a register that has none,
+and any value of the inputs. The conditions around the statement are read in
+that step too.
+
+```systemverilog
+logic r = 1'b0;
+always_ff @(posedge clk) r <= 1'b1;
+initial begin
+  s_ok: assert (r == 1'b0);
+  s_bad: assert (go == 1'b0);
+  if (go) s_cond: assert (!r);
+  s_never: cover (r);
+end
+```
+
+| Statement | Result, without a reset window |
+| --- | --- |
+| `s_ok` | proved |
+| `s_bad` | failed at cycle 0: `go` is an input |
+| `s_cond` | proved |
+| `s_never` | unreachable |
+
+With a reset window the first step is a reset step, where no property is
+checked. The assertion is then `unsupported`: `the start state is inside the
+reset window, where no property is checked`. An assertion of an `initial`
+block whose condition is a constant, as `initial assert (WIDTH > 0);`, is
+decided when the design is loaded: it gets no result, and one that fails
+stops the run.
+
+An assertion of a `final` block is checked when a simulation ends. No step of
+a proof is that moment: the result is `unsupported`, with that reason.
+
+### Checkers
+
+A checker instance is built inside the module that holds it, like a generate
+block of that module (IEEE 1800, clause 17):
+
+| Part of the checker | In the model |
+| --- | --- |
+| An argument | Put in the place of the port, as for a named property: a signal, an expression, a sequence, a property or a clocking event. |
+| A variable that an `always_ff` procedure assigns | A register of the module, with its initial value if it has one. |
+| A variable with `assign` or `always_comb` | Logic of the module. |
+| A `rand` variable, a *free variable* | An input of the proof, like a free signal: any value in every step. No assumption can limit it. |
+| Assertions, `default clocking`, `default disable iff`, functions, `let`, a checker instance inside | As in a module. |
+
+The name of a property of a checker is the path of the instance and the
+label: `timer_u_chk_a_start` for `a_start` in the instance `u_chk` of the
+module `timer`.
+
+```systemverilog
+checker follows(logic start, logic busy, event clock, logic off);
+  default clocking @clock; endclocking
+  default disable iff off;
+  logic [2:0] count = 3'd0;
+  rand bit pick;
+  always_ff @clock count <= busy ? count + 3'd1 : 3'd0;
+  a_start: assert property (start |=> busy);
+  a_count: assert property (count <= 3'd4);
+  a_count_bad: assert property (count <= 3'd3);
+  c_pick: cover property (pick ##1 !busy);
+  a_pick_bad: assert property (pick |=> busy);
+endchecker
+```
+
+With the instance `follows u_chk(launch, run, posedge clk, rst);` in the
+timer:
+
+| Statement | Result |
+| --- | --- |
+| `a_start` | proved |
+| `a_count` | proved |
+| `a_count_bad` | failed at cycle 5 |
+| `c_pick` | covered at cycle 1 |
+| `a_pick_bad` | failed at cycle 1 |
+
+`count` is a register: it counts the steps of a run and reaches 4 in the step
+after the last one. `pick` is free: the cover and the last assertion choose
+it at 1 in a step that no run follows.
+
+Some parts of a checker have no such meaning in the model. These stop the
+run, with the reason:
+
+- an output port;
+- an `always_latch` procedure;
+- a `rand const` variable, a free value that never changes;
+- a `rand` variable with an initial value that the checker never assigns:
+  it has that value in the first step only and is free after it (IEEE
+  1800-2017, 17.7), which the frontend does not build: it stops with
+  an error;
+- a checker instance inside procedural code, and an array of checker
+  instances;
+- a covergroup.
+
+These are `unsupported`:
+
+- an immediate assertion that reads a free variable;
+- an `assume` that reads a free variable, or another variable of a checker
+  that has a free variable, which may carry its value;
+- a property on a clock argument that is left to its default
+  `$inferred_clock`: the instance must name its clock;
+- an assertion of a `final` block.
 
 ### Vacuity
 
 An implication holds when its left side never matches, and so does an
 immediate assertion that is never reached. Such a proof says nothing about the
-right side. So for every proved `assert` that is an implication `|->` or
-`|=>`, or an immediate assertion under a condition, a second check asks
-whether the left side can match at all, on a trace that keeps the assumptions:
+right side. So for every proved `assert` with an implication or an `if`
+inside, or an immediate assertion under a condition, a second check asks
+whether some attempt is more than vacuous, on a trace that keeps the
+assumptions:
 
 | Answer | Result |
 | --- | --- |
-| It can. | `proved (k = n)` |
-| It cannot. | `proved (k = n), vacuously: the left side of the implication never matches`. For an immediate assertion: `... the assertion is never reached`. |
+| One is. | `proved (k = n)` |
+| None is, and the property is an implication with a sequence on the right. | `proved (k = n), vacuously: the left side of the implication never matches`. For an immediate assertion: `... the assertion is never reached`. |
+| None is, in any other property. | ``proved (k = n), vacuously: no attempt meets the conditions inside the property (left sides of implications, `if` conditions)`` |
 | Not decided within the bound of the engine. | `proved (k = n): vacuity not decided`, with the reason. |
 
-The second check is a cover of the left side, read by the match detector that
-the implication already has. The verdict is `proved` in the three cases, and
-the exit code is the same. The left side is the one of the outer implication:
-`a |-> (b |-> c)` is checked for `a`. An assumption is not checked, and
-neither is an implication under another operator, as `always` or `accept_on`.
+For an implication with a sequence on the right, the second check is a cover
+of the left side, read by the match detector that the implication already
+has. For the other properties, "the attempt is not vacuous" is built by the
+rules of the table under [Statements](#statements), and the check is a cover of it:
+`a |-> (b |-> c)` is checked for a match of `a` with `b` at its end, and
+`always (a |-> b)` for a step with `a`. The verdict is `proved` in every case,
+and the exit code is the same. An assumption is not checked.
+
+The second check is a search for a step. When what makes an attempt not
+vacuous can hold by lasting for ever, no step shows it: the check is not run
+and the result is the plain `proved`. With a property under a clock of its
+own inside, an implication is checked for its left side alone, and any other
+property is not checked.
 
 A proved `assert` with a `disable iff` condition, an implication or not, holds
 for no better reason when that condition is true in every step. A check of the
@@ -1111,6 +1662,165 @@ checked`. Assertions that share a disable condition share this check.
 | --- | --- | --- |
 | `(t == 3'd4) \|=> !run` | proved | 1 |
 | `(t == 3'd5) \|=> !run` | proved, vacuously: the left side of the implication never matches | 1 |
+| `launch \|=> ((t == 3'd1) \|=> (t == 3'd2))` | proved | 2 |
+| `launch \|=> ((t == 3'd5) \|-> go)` | proved, vacuously: no attempt meets the conditions inside the property | 1 |
+| `((t == 3'd5) \|-> go) and ((t == 3'd6) \|-> go)` | proved, vacuously: no attempt meets the conditions inside the property | 0 |
+| `((t == 3'd5) \|-> go) and (launch \|=> run)` | proved: one side is enough | 1 |
+| `if (t == 3'd7) go` | proved, vacuously: no attempt meets the conditions inside the property | 0 |
+| `always ((t == 3'd6) \|-> go)` | proved, vacuously: no attempt meets the conditions inside the property | 1 |
+| `accept_on (run) (run \|=> go)` | proved, vacuously: no attempt meets the conditions inside the property (the abort comes with every match of the left side) | 0 |
+| `accept_on (t == 3'd6) (launch \|=> run)` | proved | 1 |
+
+## Class 7: Operators with a property on each side
+
+The monitors of the classes before follow a property operator by operator:
+each operator has its piece, and the failure of one piece is the failure of
+the whole. The forms of this class do not work that way. `p1 or p2` fails
+only when both sides have failed, which may be in different steps. `not p`
+fails where `p` succeeds. For these forms one monitor follows what an attempt
+still asks, as a whole. It reports the violations that a step shows. A
+property that an attempt can also violate by waiting for ever is not followed
+this way ([What is not followed](#what-is-not-followed)).
+
+| Form | Meaning |
+| --- | --- |
+| `p1 or p2` | `p1` holds from the `start` step, or `p2` does. |
+| `p1 implies p2` | Same as `(not p1) or p2`. |
+| `p1 iff p2` | Same as `(p1 implies p2) and (p2 implies p1)`: both hold from the `start` step, or neither does. |
+| `not p` | `p` does not hold from the `start` step. `not` turns each form into its dual: a weak form into a strong one, `always` into `s_eventually`, `\|->` into `#-#`. So `not (always b)` is `s_eventually !b`, and `not (a \|=> b)` is `a #=# !b`. |
+| `s #-# p`, `s #=# p` | Same as `not (s \|-> not p)` and `not (s \|=> not p)`: `s` has a match that begins in the `start` step, and `p` holds from the last step of that match. With `#=#`, from the step after it. |
+| `p1 until p2`, `p1 until_with p2`, `p1 s_until p2`, `p1 s_until_with p2` | The forms of classes 2, 3 and 5 with any property on the right: `p1` holds from every step, from the `start` step on, that comes before the first step from which `p2` holds. With `_with`, from that step too. The strong forms add that there is such a step. |
+| `eventually [M:N] p`, `s_eventually [M:N] p` | `p` holds from one of the steps `M` to `N` after the `start` step. |
+| `accept_on (c) p`, `reject_on (c) p` and their `sync_` forms, around any of these | As in [class 6](#abort-operators). |
+
+`p`, `p1` and `p2` are properties of the classes before, or of this table.
+`always`, `nexttime`, `and`, `if`, `case` and the implications keep their
+meaning around them.
+
+### What an attempt still asks
+
+The monitor is built in five steps.
+
+1. **Negation goes inward.** Each `not` is moved to the operands of its
+   operator, which is replaced by its dual, until `not` stands on Booleans
+   and on sequences only.
+2. **Open parts.** In a given step an attempt is following some *open parts*:
+   a sequence that is being matched, with the places that its match can be
+   at; a ranged form, with the number of steps gone; an `always` or an `until`
+   that goes on. What the attempt still asks is a list of *alternatives* over
+   them. Every alternative must be met, and an alternative is met by any one
+   of its parts.
+3. **One step.** Each open part reads the Booleans of the step. It is then
+   met, or failed, or replaced by the parts that follow it. A met part removes
+   its alternative. A failed part leaves its alternative. An alternative with
+   no part left can no longer be met: that step is the violation.
+4. **Registers.** The alternatives that an attempt can reach are found before
+   the proof, by following the property from its `start` over every
+   combination of values of its Booleans. Each one gets a register. As in
+   every monitor it is shared by all attempts: it is 1 when some attempt asks
+   for that alternative.
+5. **Nothing owed.** A part *owes* when waiting on it for ever is a failure: a
+   strong sequence whose match has not come, `s_eventually`, a strong `until`.
+   A part that is a success when it goes on for ever owes nothing: `always`, a
+   weak `until`, a weak sequence that can wait. A property with no part that
+   owes is a safety property: every failure of it shows in a step, and the
+   registers above are its whole monitor. A property with a part that owes
+   is not followed.
+
+For example, `(a |=> b) or (nexttime c)`. After a `start` step where `a` is 1,
+the attempt has one alternative with two parts: `b` in this step, or `c` in
+this step. It is a violation when both are 0. After a `start` step where `a`
+is 0 it has no alternative: it is a success. The monitor has one register.
+
+On a clock that may stop ([Clock and disable](#clock-and-disable)), an
+alternative that would be a failure if the trace ended there also asks for a
+tick, as the strong forms of class 5 do.
+
+### What is not followed
+
+A violation by waiting for ever shows in no step. To find it, the monitor
+would have to tell "some attempt owes for ever" from "attempts owe again and
+again, each for a while". This monitor does not: a property with a part
+that owes is `unsupported`, and the reason names the form. The
+strong forms of [class 5](#class-5-strong-forms) have their own obligation
+and are checked as that class says. What is left out:
+
+- `not` of `always`, of a weak `until`, or of a sequence that can wait
+  without a bound; `not strong(s)` is supported;
+- `strong(s)` of a sequence that can wait without a bound and does not end
+  in an open window `##[M:$] b`;
+- `s_eventually` without an upper bound on a sequence with a choice of
+  matches, or on a property that is not an operand of class 5;
+- a strong `until` with a right side that is not a Boolean;
+- a strong form without a bound on a side of `or` whose other side is not a
+  Boolean, on a side of `iff`, under `reject_on` or `sync_reject_on`, and
+  after `#-#` or `#=#`; `#-#` and `#=#` of a sequence that can wait without a
+  bound; `(always p1) implies p2`, whose left side is negated;
+- a cover of a property that can hold by lasting for ever: `always p`, a
+  weak `until`, `weak(s)` of a sequence that can wait without a bound;
+- with a part on another clock ([Several clocks](#several-clocks)): any
+  strong form without a bound, and a strong part or a part under `not` that
+  waits for a clock that may stop.
+
+One more kind is left out. "From some step on, `p` holds for good" cannot be
+told by a monitor of this kind when `p` itself can hold by waiting for ever.
+No circuit that only reads the trace can raise a flag again and again exactly
+on the traces where it is true (L. Landweber, "Decision Problems for
+ω-Automata", 1969; for temporal formulas, S. Sickert and J. Esparza, "An
+Efficient Normalisation Procedure for Linear Temporal Logic and Very Weak
+Alternating Automata", 2020). `s_eventually always b` for a Boolean `b` is
+the form of [class 5](#class-5-strong-forms), whose obligation is met when
+`b` stays.
+
+With a part on another clock ([Several clocks](#several-clocks)), a property
+of this class is followed the same way, one step of the model at a time: each
+part waits for the ticks of its own clock.
+
+### Examples
+
+| Assertion | Result | Registers |
+| --- | --- | --- |
+| `(go \|=> run) or (nexttime (t == 3'd0))` | proved | 1 |
+| `(go \|=> run) or (nexttime go)` | failed at cycle 5 | 1 |
+| `(always [1:4] run) implies launch` | proved | 4 |
+| `(always [1:3] run) implies launch` | failed at cycle 4 | 3 |
+| `(nexttime run) iff (launch \|\| (run && t != 3'd4))` | proved | 2 |
+| `(launch \|=> run) iff (go \|=> run)` | failed at cycle 5 | 6 |
+| `launch \|-> not (nexttime [5] run)` | proved | 5 |
+| `launch \|-> not (nexttime [4] run)` | failed at cycle 4 | 4 |
+| `not (always run)` | unsupported | |
+| `not (always !run)` | unsupported | |
+| `launch \|-> (##2 run) #-# (t == 3'd2)` | proved | 2 |
+| `launch \|-> (##[1:$] !run) #=# (t <= 3'd1)` | unsupported | |
+| `launch \|-> (##[1:$] !run) #-# go` | unsupported | |
+| `(t == 3'd0 && !go) \|=> ((t == 3'd0) until (launch ##1 run))` | proved | 4 |
+| `(t == 3'd0 && !go) \|=> ((t == 3'd0) until (launch ##1 !run))` | failed at cycle 3 | 4 |
+| `launch \|-> eventually [4:5] (!run until go)` | proved | 7 |
+| `launch \|-> s_eventually [1:5] always !run` | failed at cycle 6 | 10 |
+| `launch \|-> s_eventually (run ##[1:2] !run)` | unsupported | |
+| `launch \|=> strong(run[*1:$] ##1 !run)` | unsupported | |
+| `launch \|=> strong(run[->5])` | unsupported | |
+| `reject_on (t == 3'd5) (launch \|-> s_eventually !run)` | unsupported | |
+| `not (launch ##[1:$] (t == 3'd5))` | unsupported | |
+| `(always !run) or (s_eventually run)` | unsupported | |
+| `launch \|-> s_eventually (run until go)` | unsupported | |
+
+A `go` in the last step of a run starts nothing: the step after it has no run
+and may have no `go`, which fails the second row and the sixth. Four steps
+with `run` in a row are a whole run, so the step before them is a launch.
+Three of them are also the last three steps of a run.
+
+`s_eventually [1:5] always !run` fails in cycle 6: a launch in cycle 5 starts
+a new run, after the last step of the range.
+
+The rows marked `unsupported` can be violated by waiting for ever
+([What is not followed](#what-is-not-followed)). `not (always run)` asks that
+every run ends, and `not (always !run)` that a run comes.
+`(##[1:$] !run) #-# go` asks for a `go` in a step without a run, and
+`strong(run[->5])` for a fifth step with `run`. `not (launch ##[1:$] (t ==
+3'd5))` fails where a match stays possible for ever, as the
+[forms that take a sequence](#forms-that-take-a-sequence) explain. In the
+last row `run until go` holds by waiting, here when the run never ends.
 
 ## Limits
 
@@ -1126,7 +1836,12 @@ for one operator: `a |-> ##4096 b ##4096 c` is accepted.
 | An open window or range, `[M:$]` | `M` is at most 4096. For `s_eventually [M:$]` on a sequence, so is `M` plus the length of the sequence. |
 | A match of a sequence that is followed by length: `intersect`, `and`, `within`, `first_match`, and a choice of matches on the right of an implication, when their matches have an upper bound on their length | 128 steps from the first step of a match to its last, both counted: `first_match(a ##[1:127] b)` is followed by length. On the right of an implication, the steps in front of the first choice are not counted. Longer matches are followed through places. The registers that carry the signals of these matches from step to step: 16384 for one property. |
 | A sequence that is followed through places | 4096 places and 16384 edges. 10 Booleans in the edges that leave one set of places. On the right of an implication, 1024 sets of places, each with one register. In `first_match`, 1024 sets of places. |
-| A value | 4096 bits. The operands of `*`, `**`, `/` and `%`: 64 bits. |
+| A property of [class 7](#class-7-operators-with-a-property-on-each-side) | 1024 alternatives. 10 Booleans in one step, the clocks among them when parts are on several clocks. A range `[M:N]` of `eventually`, `s_eventually`, `always` or `s_always`: `N - M` is at most 4096. |
+| A value | 4096 bits. |
+| One `*`, `/`, `%` or `**` | 524288 one-bit adders. A multiplier takes its width for each bit of its right operand that is not a constant 0: two signals of 724 bits fit. A divider takes three for each bit of its quotient and each bit of its rest, which has one more bit than its operands: 417 bits fit. A power takes one multiplier for each bit of its exponent that is not a constant 0, and one more for each bit above the lowest. |
+| A loop in a function | 4096 turns. |
+| A loop around a concurrent assertion | 4096 turns, all loops around it counted together. |
+| Calls of functions inside one another | 16. |
 
 The length of a sequence is the number of steps from its first step to its
 last: 1 for `a ##1 b`.

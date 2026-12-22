@@ -81,8 +81,14 @@ struct CompiledProperty {
 // left so are those four operators. Under `reject_on` every sequence is
 // followed through places. Liveness comes from `s_eventually`, from the strong
 // `until` forms and from a strong sequence that ends in an open delay window,
-// returned as obligations. Everything else is reported through
-// unsupportedReason, never approximated.
+// returned as obligations. A property that these operator-by-operator
+// monitors do not take (an operator with a property on each side, `not` of a
+// property, a property under `s_eventually`, any strong sequence) is followed
+// as a whole, through the parts of an attempt that are still open.
+// `(recursive n body)` is an instance of a recursive property and
+// `(call n)` a later use of that instance: the attempts that reach a call
+// begin the body again.
+// Everything else is reported through unsupportedReason, never approximated.
 class PropertyCompiler {
  public:
   using VarAllocator = std::function<size_t()>;
@@ -93,6 +99,11 @@ class PropertyCompiler {
   CompiledProperty compileViolation(const PropertyTerm& property);
   // Match detector for cover.
   CompiledProperty compileCover(const PropertyTerm& property);
+  // Detector of an attempt of the property that is not vacuous. Not supported
+  // when every attempt is. `leftSideOnly`: it is a match of the left side of
+  // the implication that the property is.
+  CompiledProperty compileNotVacuous(const PropertyTerm& property,
+                                     bool& leftSideOnly);
 
  private:
   struct Unsupported {
@@ -154,6 +165,10 @@ class PropertyCompiler {
                           BoolExpr** matched = nullptr);
   BoolExpr* matchUnbounded(const PropertyTerm& sequence, BoolExpr* start);
   BoolExpr* failProperty(const PropertyTerm& property, BoolExpr* start);
+  BoolExpr* failDirect(const PropertyTerm& property, BoolExpr* start);
+  // A property as the parts of an attempt that are still open.
+  struct Parts;
+  BoolExpr* failByParts(const PropertyTerm& property, BoolExpr* start);
   BoolExpr* failNot(const PropertyTerm& operand, BoolExpr* start);
   bool matchesOnTop(const PropertyTerm& sequence);
   bool failsOnBottom(const PropertyTerm& property);
@@ -182,6 +197,9 @@ class PropertyCompiler {
                          bool leading);
   PropertyTerm partOf(const PropertyTerm& sequence, size_t first, size_t end,
                       bool fromHere) const;
+  void checkAcrossClocks(const PropertyTerm& sequence) const;
+  BoolExpr* clockOfOperand(const PropertyTerm& operand,
+                           const PropertyTerm* around) const;
   BoolExpr* matchClocked(const PropertyTerm& sequence, BoolExpr* start);
   BoolExpr* failClocked(const PropertyTerm& sequence, BoolExpr* start,
                         bool strong, BoolExpr** match);
@@ -190,9 +208,35 @@ class PropertyCompiler {
   BoolExpr* failOneWay(const PropertyTerm& part, BoolExpr* start, bool strong,
                        BoolExpr** match);
   CompiledProperty finishCover(BoolExpr* match);
+  // What makes an attempt of the property not vacuous, as a property. No
+  // value: every attempt is.
+  std::optional<PropertyTerm> notVacuous(const PropertyTerm& property) const;
+  // The property with every sequence that has no strength written made
+  // strong, as a cover reads it.
+  PropertyTerm strongInCover(const PropertyTerm& property) const;
+  // The failure of the negation of the property: a hit of the property.
+  CompiledProperty finishHit(PropertyTerm property);
+
+  // An instance of a recursive property: the variable that stands for "an
+  // attempt reaches a call of it in this step" while the property is
+  // compiled, the attempts that do, each with the conditions it lives under,
+  // and those conditions where the instance is written.
+  using Around = std::tuple<BoolExpr*, BoolExpr*, BoolExpr*>;
+  struct Recursion {
+    size_t var = 0;
+    bool defined = false;
+    Around around;
+    std::vector<std::pair<BoolExpr*, Around>> calls;
+  };
+  BoolExpr* resolveRecursions(BoolExpr* signal);
 
   const PropertyTerm& begin(const PropertyTerm& property);
   bool mayStop() const;
+  void strongBegins(BoolExpr* start) const;
+  void leadingClocks(const PropertyTerm& term, BoolExpr* around,
+                     std::set<BoolExpr*>& clocks, bool waits = false) const;
+  BoolExpr* enter(const PropertyTerm& body, BoolExpr* start, BoolExpr* from,
+                  bool property);
   std::vector<BoolExpr*>* beginWait(std::vector<BoolExpr*>& carried);
   void endWait(const std::vector<BoolExpr*>& carried,
                std::vector<BoolExpr*>* outer);
@@ -257,15 +301,31 @@ class PropertyCompiler {
   std::map<BoolExpr*, BoolExpr*> tokenClock_;
   // A signal of nextStep, by the signal it is one step after.
   std::map<BoolExpr*, BoolExpr*> nextOf_;
+  // The attempts that have waited for the first tick of a clock they
+  // entered.
+  std::set<BoolExpr*> entered_;
   std::map<std::tuple<BoolExpr*, BoolExpr*, BoolExpr*>, BoolExpr*> aligned_;
   std::map<std::pair<BoolExpr*, BoolExpr*>, BoolExpr*> nextSteps_;
   // What parts on other clocks report, already limited to the ticks of their
   // clock: violations for an assertion, matches for a cover.
   std::vector<BoolExpr*> elsewhere_;
   bool severalClocks_ = false;
+  // The ticks of the property clock as they are written: none without a
+  // clock.
+  const PropertyTerm* tickTerm_ = nullptr;
+  // While a property with a part on another clock is followed through its
+  // open parts, an automaton reads every step of the model: the clock that
+  // the steps of a sequence wait for, whether that clock may stop, and
+  // whether some step read so far waits for a clock that may.
+  bool everyStep_ = false;
+  const PropertyTerm* stepClock_ = nullptr;
+  bool stepStops_ = false;
+  bool stepWaited_ = false;
   // The conditions of the asynchronous aborts around the attempt being
   // compiled: none of them holds in a step it lives through.
   BoolExpr* notAborted_ = BoolExpr::createTrue();
+  // The instances of recursive properties, by their number in the term.
+  std::map<size_t, Recursion> recursions_;
 };
 
 }  // namespace KEPLER_FORMAL::SEC

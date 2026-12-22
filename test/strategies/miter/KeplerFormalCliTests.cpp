@@ -8583,7 +8583,7 @@ TEST_F(KeplerFormalCliTests, PropertyCheckReportsEveryVerdict) {
                       "  c_two:     cover property (n == 2'd2);\n"
                       "  c_three:   cover property (n == 2'd3);\n"
                       "  a_product: assert property ((n * n) <= 4'd4);\n"
-                      "  a_ratio:   assert property ((n / n) <= 2'd1);\n"),
+                      "  a_far:     assert property ($past(n, 5000) == n);\n"),
       kCounterReset);
   const std::string output = testing::internal::GetCapturedStdout();
 
@@ -8600,7 +8600,7 @@ TEST_F(KeplerFormalCliTests, PropertyCheckReportsEveryVerdict) {
   EXPECT_EQ(run.result.provenOutputs, 3u);
   EXPECT_EQ(run.result.coveredOutputs, 5u);
   EXPECT_EQ(run.result.unprovenOutputs,
-            (std::vector<std::string>{"a_low_bad", "c_three", "a_ratio"}));
+            (std::vector<std::string>{"a_low_bad", "c_three", "a_far"}));
 
   const auto line = [&](const std::string& name) {
     return logLineContaining(output, "Property " + name + " ");
@@ -8619,7 +8619,7 @@ TEST_F(KeplerFormalCliTests, PropertyCheckReportsEveryVerdict) {
   expectLine("c_two", "cover", ": covered at cycle ");
   expectLine("c_three", "cover", ": unreachable (k = ");
   expectLine("a_product", "assert", ": proved (k = ");
-  expectLine("a_ratio", "assert", ": unsupported: ");
+  expectLine("a_far", "assert", ": unsupported: ");
   // A failure and a cover hit are followed by their input trace.
   EXPECT_NE(output.find("Input trace:\n  reset cycle 0:"), std::string::npos)
       << output;
@@ -8630,8 +8630,8 @@ TEST_F(KeplerFormalCliTests, PropertyCheckReportsEveryVerdict) {
 
 TEST_F(KeplerFormalCliTests, PropertyCheckExitCodesFollowTheVerdicts) {
   const std::string proved = "  a_max: assert property (n <= 2'd2);\n";
-  // A division by a signal is refused: it has no value when the divisor is 0.
-  const std::string unsupported = "  a_ratio: assert property ((n / n) <= 2'd1);\n";
+  // A past value from further back than the limit is refused.
+  const std::string unsupported = "  a_far: assert property ($past(n, 5000) == n);\n";
 
   // Everything proved, covered or assumed.
   auto options = kCounterReset;
