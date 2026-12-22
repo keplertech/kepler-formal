@@ -59,7 +59,7 @@ root:
 ```bash
 export PYTHONPATH="$PWD/build/python-regress/packages"
 build/python-regress/venv/bin/python examples/tinyrocket/verify_python.py
-# Exit 1 is expected: this pair is intentionally different.
+# Exit 3 is expected: this pair is intentionally different.
 
 build/python-regress/venv/bin/python examples/tinyrocket/verify_python.py \
   examples/tinyrocket/tinyrocket.v examples/tinyrocket/tinyrocket.v

@@ -31,13 +31,43 @@ This project is supported and funded by NLNet through the [NGI0 Entrust](https:/
 The two designs of a run may have different formats, for example SystemVerilog
 RTL against a Verilog netlist.
 
-The cells of a netlist come from Liberty files. Cells that Liberty cannot
-model, such as FPGA primitives or cells with a parameterized truth table, can
-be written in Python with the Naja API: each script gives the ports and the
-logic of its cells. List the scripts under `py_tech_files` in YAML, or give
-them to `load_design()` as `primitives`, which also takes the built-in sets
-`xilinx` and `yosys`. See [docs/python-primitives.md](docs/python-primitives.md),
-the [Xilinx example](examples/xilinx) and the other [examples](examples).
+### Technology libraries
+
+In LEC and SEC, the cells a netlist instantiates come from technology
+libraries, in one of two forms or both together:
+
+| Library | Use it for | YAML | `load_design()` |
+| --- | --- | --- | --- |
+| Liberty (`.lib`, also gzipped) | Standard cells and memories | `liberty` under `design0` and `design1` | `liberty=["cells.lib"]` |
+| [Python primitives](docs/python-primitives.md) (`.py`) | Cells without a Liberty model, such as FPGA primitives or cells with a parameterized truth table | `py_tech_files` | `primitives=["cells.py"]` |
+
+A Python primitive file gives the ports and the logic of each cell with the
+Naja API. For a YAML run:
+
+```python
+# cells.py
+import naja
+
+def constructPrimitives(lib):
+    inv = naja.SNLDesign.createPrimitive(lib, "INV")
+    naja.SNLScalarTerm.create(inv, naja.SNLTerm.Direction.Input, "I")
+    naja.SNLScalarTerm.create(inv, naja.SNLTerm.Direction.Output, "O")
+    inv.setTruthTable(0b01)
+```
+
+For `load_design()`, import `naja` from the package instead and add a `load`
+function:
+
+```python
+from kepler_formal.najaeda import naja
+
+def load(db):
+    constructPrimitives(naja.NLLibrary.createPrimitives(db, "cells"))
+```
+
+`primitives` also takes the built-in sets `"xilinx"` and `"yosys"`. A complete
+library is in the [Xilinx example](examples/xilinx); more runs are in
+[examples](examples).
 
 ## Install
 
