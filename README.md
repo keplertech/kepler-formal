@@ -210,19 +210,15 @@ Flags and YAML keys: [docs/property-checking.md](docs/property-checking.md#cli).
 
 | Result | Exit code | Meaning |
 | --- | --- | --- |
-| `proved` | `0` | The assertion holds on every trace. |
-| `covered` | `0` | A trace reaches the cover. |
-| `assumed` | `0` | The assumption is applied to every other property. |
-| `inconclusive` | `1` or `2` | Neither a proof nor a trace within the bound. |
-| `unsupported` | `1` or `5` | The property is outside the supported subset; it is never counted as proved. |
-| `failed` | `3` | A trace breaks the assertion. |
-| `unreachable` | `3` | The cover is proved impossible. |
+| Proved | `0` | Every assertion is proved and every cover is reached. |
+| Partially proved | `1` | Some properties are proved or covered, the others are inconclusive or unsupported. |
+| Inconclusive | `2` | Nothing is proved or covered, and at least one property is inconclusive. |
+| Failed | `3` | An assertion fails or a cover is unreachable. |
+| Error | `4` | The run stopped before a result, for example on a wrong option. |
+| Unsupported | `5` | Nothing could be checked, for example because every property is unsupported. |
 
-Each property gets one result, and the run one exit code: `3` when an
-assertion fails or a cover is unreachable, `0` when everything is proved or
-covered, `1` when only a part is. With nothing proved or covered it is `2`, or
-`5` when every property is unsupported. An error before any result exits with
-`4`.
+The log also gives each property its own result: `proved`, `covered`, `assumed`,
+`inconclusive`, `unsupported`, `failed` or `unreachable`.
 
 Each failed assertion gets a waveform, a testbench and a `debug.sh` that
 replays it in [Verilator](https://verilator.org), in `kepler_formal_results/`
