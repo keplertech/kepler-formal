@@ -103,6 +103,8 @@ print(result.status, result.reason)
 
 Command line: `kepler-formal -verilog design0.v design1.v cells.lib`.
 
+Flags and YAML keys (shared with SEC): [docs/flags-spec.md](docs/flags-spec.md).
+
 ## SEC
 
 Compares the outputs of two designs over time, RTL or netlist in any
@@ -131,6 +133,8 @@ print(result.status, result.reason)
 
 Command line: `kepler-formal -sv -v sec design0.sv design1.sv` for two
 SystemVerilog designs.
+
+Flags and YAML keys (shared with LEC): [docs/flags-spec.md](docs/flags-spec.md).
 
 Exit code: `0` proved, `1` partially proved, `2` inconclusive, `3`
 counterexample. A counterexample is written to `kepler_formal_results/cex/`
@@ -172,6 +176,8 @@ print(result.status, result.reason)
 Command line:
 `kepler-formal -sv -v fpv --sec-reset-cycles 1 --sec-reset-port rst=1 counter.sv`.
 
+Flags and YAML keys: [docs/property-checking.md](docs/property-checking.md#cli).
+
 Each property ends `proved`, `failed` with a trace, `covered`, `unreachable`,
 `assumed`, `inconclusive` or `unsupported`; a property outside the supported
 subset is never counted as proved. Exit code: `0` all proved or covered, `3`
@@ -187,8 +193,8 @@ variables, some liveness forms. Details are in
 
 ## Options
 
-Every flag and YAML key is listed in [docs/flags-spec.md](docs/flags-spec.md),
-including the older `input_paths` and `liberty_files` form of the designs.
+The older `input_paths` and `liberty_files` form of the designs is in
+[docs/flags-spec.md](docs/flags-spec.md).
 Custom cells can be described in Python:
 [docs/python-primitives.md](docs/python-primitives.md) and the
 [Xilinx example](examples/xilinx). More [examples](examples).
