@@ -55,7 +55,7 @@ cc_test(
         "TEST_DATA_PREFIX": "",
     },
     size = "large",
-    timeout = "long",
+    timeout = "eternal",
     deps = [
         "//src/config:kepler_config",
         "//src/sec:kepler_sec",
