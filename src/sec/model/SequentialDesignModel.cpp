@@ -93,6 +93,20 @@ struct PendingTransition {  // LCOV_EXCL_LINE
 struct PendingMemoryReadPort {
   std::vector<naja::DNL::DNLID> addressTermIDs;
   std::vector<naja::DNL::DNLID> dataTermIDs;
+  // A clocked read port of a DB0 memory: its data is a register on this clock,
+  // with this enable and this reset. One digit per data bit, bit 0 first, for
+  // the value the reset gives and for the value at the start, `x` when the
+  // start is not given.
+  std::optional<naja::DNL::DNLID> clockTermID;
+  std::vector<naja::DNL::DNLID> enableTermIDs;
+  bool enableActiveLow = false;
+  std::optional<naja::DNL::DNLID> resetTermID;
+  naja::NL::SNLDesignModeling::MemoryResetMode resetMode =
+      naja::NL::SNLDesignModeling::MemoryResetMode::None;
+  naja::NL::SNLDesignModeling::MemoryReadPort::Mode mode =
+      naja::NL::SNLDesignModeling::MemoryReadPort::Mode::ReadFirst;
+  std::string resetValues;
+  std::string initialValues;
 };
 
 struct PendingMemoryWritePort {
@@ -116,6 +130,16 @@ struct PendingMemoryReadOutput {
   size_t bitIndex = 0;
 };
 
+// A read data bit of a clocked read port: the value it takes at an edge of
+// the port clock, and its asynchronous reset with the value that gives.
+struct PendingMemoryReadRegister {
+  SignalKey key;
+  size_t portIndex = 0;
+  BoolExpr* atEdge = nullptr;
+  BoolExpr* asyncReset = nullptr;
+  BoolExpr* resetValue = nullptr;
+};
+
 struct PendingMemoryInstance {
   size_t width = 0;
   size_t depth = 0;
@@ -127,11 +151,14 @@ struct PendingMemoryInstance {
   std::vector<PendingMemoryWritePort> writePorts;
   std::vector<PendingMemoryCellState> cellStates;
   std::vector<PendingMemoryReadOutput> readOutputs;
-  // A DB0 memory reads asynchronously; a memory macro's read output is clocked.
+  // A DB0 memory reads asynchronously, its clocked read ports aside: see
+  // readRegisters. A memory macro's read output is clocked.
   bool asynchronousRead = false;
-  // A read port with a clock, an enable or a reset, which the model does not
-  // show: such a memory is in no clock domain.
+  // A read port of a memory macro with a clock, an enable or a reset, which
+  // the model does not show: such a memory is in no clock domain.
   bool registeredRead = false;
+  // The read data bits of the clocked read ports of a DB0 memory.
+  std::vector<PendingMemoryReadRegister> readRegisters;
   // The clock pin the write ports share, when a gate on that clock is modeled:
   // see gateStructuredMemoryWritesByClock.
   std::optional<naja::DNL::DNLID> writeClockTermID;
@@ -3162,6 +3189,38 @@ bool isDisabledMemoryWriteEnable(naja::DNL::DNLID termID) {
   return isConstantZeroTerm(termID) || isNoDriverTerm(termID);
 }
 
+// One digit per data bit of a read port, bit 0 first, from a parameter of a
+// DB0 memory that holds one word per read port, the word of the last port
+// first and each word from its top bit down. `missing` stands for a digit
+// that the parameter does not give.
+std::string readMemoryReadPortDigits(
+    const naja::NL::SNLInstance* instance,
+    const char* parameterName,
+    size_t portIndex,
+    size_t width,
+    char missing) {
+  std::string digits(width, missing);
+  const auto* parameter =
+      instance->getInstParameter(naja::NL::NLName(parameterName));
+  if (parameter == nullptr) {
+    return digits;
+  }
+  const std::string value = parameter->getValue();
+  const auto base = value.find("'b");
+  if (base == std::string::npos) {
+    return digits;  // LCOV_EXCL_LINE
+  }
+  const size_t count = value.size() - base - 2;
+  for (size_t bit = 0; bit < width; ++bit) {
+    const size_t index = portIndex * width + bit;
+    if (index < count) {
+      digits[bit] = static_cast<char>(std::tolower(
+          static_cast<unsigned char>(value[value.size() - 1 - index])));
+    }
+  }
+  return digits;
+}
+
 void appendPendingMemoryInstance(
     ExtractContext& ctx,
     SequentialDesignModel& model,
@@ -3174,12 +3233,6 @@ void appendPendingMemoryInstance(
   pending.abits = interface.abits;
   pending.resetMode = interface.resetMode;
   pending.asynchronousRead = NLDB0::isMemory(instance.getSNLInstance()->getModel());
-  for (const auto& readPort : interface.readPorts) {
-    pending.registeredRead = pending.registeredRead || readPort.clocked ||
-                             readPort.clock != nullptr ||
-                             !readPort.enables.empty() ||
-                             readPort.reset != nullptr;
-  }
   const std::string instancePath = instance.getFullPath();
 
   for (size_t cellIndex = 0; cellIndex < interface.depth; ++cellIndex) {
@@ -3192,6 +3245,15 @@ void appendPendingMemoryInstance(
   }
 
   const auto termIDsByBitTerm = collectInstanceTermIDByBitTerm(instance);
+  for (const auto& readPort : interface.readPorts) {
+    // A clocked read port of a DB0 memory is modeled as a register: see below.
+    const bool modeled = pending.asynchronousRead && readPort.clocked &&
+                         termIDsByBitTerm.contains(readPort.clock);
+    pending.registeredRead =
+        pending.registeredRead ||
+        (!modeled && (readPort.clocked || readPort.clock != nullptr ||
+                      !readPort.enables.empty() || readPort.reset != nullptr));
+  }
   // Modeled memories always expose a reset terminal on the lowered primitive,
   // but SEC should only rebuild that cone when the memory semantics actually
   // use reset. Otherwise a disabled RST pin becomes a fake dependency surface.
@@ -3232,6 +3294,30 @@ void appendPendingMemoryInstance(
       }
       pending.readOutputs.push_back({keyIt->second, portIndex, bitIndex});
       ++bitIndex;
+    }
+    if (const auto clockIt = termIDsByBitTerm.find(readPort.clock);
+        pending.asynchronousRead && readPort.clocked &&
+        clockIt != termIDsByBitTerm.end()) {
+      pendingReadPort.clockTermID = clockIt->second;
+      for (auto* enableTerm : readPort.enables) {
+        pendingReadPort.enableTermIDs.push_back(getRequiredInstanceTermID(
+            termIDsByBitTerm, enableTerm, instancePath, "read-enable"));
+      }
+      pendingReadPort.enableActiveLow = readPort.enableActiveLow;
+      if (readPort.resetMode !=
+              naja::NL::SNLDesignModeling::MemoryResetMode::None &&
+          readPort.reset != nullptr) {
+        pendingReadPort.resetTermID = getRequiredInstanceTermID(
+            termIDsByBitTerm, readPort.reset, instancePath, "read-reset");
+        pendingReadPort.resetMode = readPort.resetMode;
+      }
+      pendingReadPort.mode = readPort.mode;
+      pendingReadPort.resetValues = readMemoryReadPortDigits(
+          instance.getSNLInstance(), "RD_RESET_VALUE", portIndex,
+          interface.width, '0');
+      pendingReadPort.initialValues = readMemoryReadPortDigits(
+          instance.getSNLInstance(), "RD_INIT", portIndex, interface.width,
+          'x');
     }
     pending.readPorts.push_back(std::move(pendingReadPort));
   }
@@ -3862,6 +3948,16 @@ std::vector<naja::DNL::DNLID> collectStructuredMemoryDependencyTerms(
           termIDs.push_back(termID);
         }
       }
+      for (const auto termID : readPort.enableTermIDs) {
+        if (seen.insert(termID).second) {
+          termIDs.push_back(termID);
+        }
+      }
+      for (const auto& termID : {readPort.clockTermID, readPort.resetTermID}) {
+        if (termID.has_value() && seen.insert(*termID).second) {
+          termIDs.push_back(*termID);
+        }
+      }
     }
     for (const auto& writePort : pendingMemory.writePorts) {
       for (const auto termID : writePort.addressTermIDs) {
@@ -4252,6 +4348,54 @@ void buildStructuredMemoryTransitions(
       cellNextExprs[cellState.cellIndex][cellState.bitIndex] = next;
     }
 
+    // The clock, the enable and the reset of each clocked read port, the two
+    // last ones as the condition that is true when they act.
+    struct ReadRegisterControls {
+      BoolExpr* clock = nullptr;
+      BoolExpr* enable = nullptr;
+      BoolExpr* reset = nullptr;
+    };
+    std::vector<ReadRegisterControls> readRegisterControls(
+        pendingMemory.readPorts.size());
+    for (size_t portIndex = 0; portIndex < pendingMemory.readPorts.size();
+         ++portIndex) {
+      const auto& readPort = pendingMemory.readPorts[portIndex];
+      auto& portSkip = readPortSkips[portIndex];
+      if (!readPort.clockTermID.has_value() || portSkip.has_value()) {
+        continue;
+      }
+      std::vector<BoolExpr*> built;
+      bool complete =
+          appendStructuredMemoryExpr(*readPort.clockTermID, built, portSkip);
+      for (const auto termID : readPort.enableTermIDs) {
+        complete = complete &&
+                   appendStructuredMemoryExpr(termID, built, portSkip);
+      }
+      if (readPort.resetTermID.has_value()) {
+        complete = complete && appendStructuredMemoryExpr(
+                                   *readPort.resetTermID, built, portSkip);
+      }
+      if (!complete) {
+        continue;  // LCOV_EXCL_LINE
+      }
+      using ResetMode = naja::NL::SNLDesignModeling::MemoryResetMode;
+      auto& controls = readRegisterControls[portIndex];
+      controls.clock = built.front();
+      for (size_t i = 0; i < readPort.enableTermIDs.size(); ++i) {
+        BoolExpr* enable = readPort.enableActiveLow
+                               ? BoolExpr::Not(built[1 + i])
+                               : built[1 + i];
+        controls.enable = controls.enable == nullptr
+                              ? enable
+                              : BoolExpr::And(controls.enable, enable);
+      }
+      if (readPort.resetTermID.has_value()) {
+        const bool activeLow = readPort.resetMode == ResetMode::AsyncLow ||
+                               readPort.resetMode == ResetMode::SyncLow;
+        controls.reset = activeLow ? BoolExpr::Not(built.back()) : built.back();
+      }
+    }
+
     for (const auto& readOutput : pendingMemory.readOutputs) {
       const auto varIt = model.inputVarByKey.find(readOutput.key);
       if (varIt == model.inputVarByKey.end()) {
@@ -4279,6 +4423,68 @@ void buildStructuredMemoryTransitions(
             buildAddressEqualsExpr(addressExprs, cellIndex),
             cells[cellIndex][readOutput.bitIndex],
             next);
+      }
+      if (const auto& readPort = pendingMemory.readPorts[readOutput.portIndex];
+          readPort.clockTermID.has_value()) {
+        const auto& controls = readRegisterControls[readOutput.portIndex];
+        if (controls.clock == nullptr) {
+          continue;  // LCOV_EXCL_LINE
+        }
+        // A clocked read port is a register on the read data. At an edge of
+        // the port clock it takes the value its reset gives, else, under its
+        // enable, the addressed word as it is before the writes of that edge,
+        // and else it keeps its value. A write to the address read at that
+        // edge passes its data to a port that reads the new word, and leaves
+        // the register as it is on a port that keeps its data on a write.
+        using Mode = naja::NL::SNLDesignModeling::MemoryReadPort::Mode;
+        using ResetMode = naja::NL::SNLDesignModeling::MemoryResetMode;
+        BoolExpr* current = BoolExpr::Var(varIt->second);
+        BoolExpr* atEdge = next;
+        if (readPort.mode != Mode::ReadFirst) {
+          for (const auto& exprs : writePortExprs) {
+            if (exprs.disabled) {
+              continue;  // LCOV_EXCL_LINE
+            }
+            std::vector<BoolExpr*> conditions = exprs.enableExprs;
+            for (size_t i = 0; i < addressExprs.size(); ++i) {
+              conditions.push_back(BoolExpr::Not(
+                  BoolExpr::Xor(exprs.addressExprs[i], addressExprs[i])));
+            }
+            atEdge = makeIte(makeAndChain(conditions),
+                             readPort.mode == Mode::WriteFirst
+                                 ? exprs.dataExprs[readOutput.bitIndex]
+                                 : current,
+                             atEdge);
+          }
+        }
+        if (controls.enable != nullptr) {
+          atEdge = makeIte(controls.enable, atEdge, current);
+        }
+        BoolExpr* resetValue =
+            readPort.resetValues[readOutput.bitIndex] == '1'
+                ? BoolExpr::createTrue()
+                : BoolExpr::createFalse();
+        const bool asyncReset = readPort.resetMode == ResetMode::AsyncLow ||
+                                readPort.resetMode == ResetMode::AsyncHigh;
+        if (controls.reset != nullptr && !asyncReset) {
+          atEdge = makeIte(controls.reset, resetValue, atEdge);
+        }
+        pendingMemory.readRegisters.push_back(
+            {readOutput.key, readOutput.portIndex, atEdge,
+             asyncReset ? controls.reset : nullptr, resetValue});
+        // The port clock as built stands in for its edge until the clocks are
+        // known, as the write clock does above: clockMemoryReadRegisters then
+        // replaces it.
+        next = makeIte(controls.clock, atEdge, current);
+        if (asyncReset && controls.reset != nullptr) {
+          next = makeIte(controls.reset, resetValue, next);
+        }
+        model.nextStateExprByStateKey.emplace(readOutput.key, next);
+        if (const char digit = readPort.initialValues[readOutput.bitIndex];
+            digit == '0' || digit == '1') {
+          model.initialStateValueByKey.emplace(readOutput.key, digit == '1');
+        }
+        continue;
       }
       if (pendingMemory.asynchronousRead) {
         model.memoryReadExprByKey.emplace(readOutput.key, next);
@@ -4335,6 +4541,66 @@ void gateStructuredMemoryWritesByClock(
       nextIt->second = enable == nullptr
           ? ungated
           : makeIte(enable, ungated, BoolExpr::Var(model.inputVarByKey.at(key)));
+    }
+  }
+}
+
+// The data of a clocked read port is a register like any other. At an edge of
+// the port clock it takes the value built with the cells, and without one it
+// keeps its value; an asynchronous reset acts in both. Its clock is read as
+// the clock of a flip-flop is, a gate on it being an enable, and a clock that
+// is no recognized clock event stays with the register as an expression.
+// Registers and memories are both state with a next value (Niemetz, Preiner,
+// Wolf and Biere, "Btor2, BtorMC and Boolector 3.0", CAV 2018, section 2).
+void clockMemoryReadRegisters(
+    const ExtractContext& ctx,
+    const std::unordered_map<naja::DNL::DNLID, BoolExpr*>& outputExprByTerm,
+    const std::unordered_set<naja::DNL::DNLID>& pureClockCarrierTermIDs,
+    const std::unordered_set<size_t>& topClockCarrierVarIDs,
+    const std::unordered_map<size_t, ClockEvent>& clockEventByCarrierVarID,
+    std::unordered_map<BoolExpr*, BoolExpr*>& clockCarrierStripMemo,
+    SequentialDesignModel& model,
+    std::unordered_map<SignalKey, BoolExpr*, SignalKeyHash>& holdExprByKey) {
+  for (const auto& pendingMemory : ctx.pendingMemoryInstances) {
+    for (const auto& reg : pendingMemory.readRegisters) {
+      const auto nextIt = model.nextStateExprByStateKey.find(reg.key);
+      const auto varIt = model.inputVarByKey.find(reg.key);
+      if (nextIt == model.nextStateExprByStateKey.end() ||
+          varIt == model.inputVarByKey.end()) {
+        continue;  // LCOV_EXCL_LINE
+      }
+      const auto clockTermID =
+          *pendingMemory.readPorts[reg.portIndex].clockTermID;
+      const auto clockIt = outputExprByTerm.find(clockTermID);
+      if (clockIt == outputExprByTerm.end() || clockIt->second == nullptr) {
+        continue;  // LCOV_EXCL_LINE
+      }
+      BoolExpr* clockExpr = clockIt->second;
+      BoolExpr* current = BoolExpr::Var(varIt->second);
+      BoolExpr* next = reg.atEdge;
+      if (const auto event = classifyClockEventExpression(
+              clockExpr, clockEventByCarrierVarID)) {
+        if (!pureClockCarrierTermIDs.contains(clockTermID) &&
+            !clockEventIsUngated(*event)) {
+          next = makeIte(stripClockCarriersFromSequentialUpdate(
+                             event->enable, topClockCarrierVarIDs,
+                             clockCarrierStripMemo),
+                         next, current);
+        }
+        model.clockEventByStateKey.emplace(reg.key, *event);
+      } else {
+        model.unclassifiedClocks.push_back(clockExpr);
+        model.clockExprByStateKey.emplace(reg.key, clockExpr);
+      }
+      BoolExpr* hold = current;
+      if (reg.asyncReset != nullptr) {
+        next = makeIte(reg.asyncReset, reg.resetValue, next);
+        hold = makeIte(reg.asyncReset, reg.resetValue, current);
+        model.asyncControlByStateKey.emplace(
+            reg.key, AsyncStateControl{reg.asyncReset, reg.resetValue});
+      }
+      nextIt->second = next;
+      holdExprByKey.emplace(reg.key, hold);
     }
   }
 }
@@ -5269,6 +5535,10 @@ RebuiltTransitionArtifacts rebuildRequiredStateTransitions(
       ctx, outputExprByTerm, pureClockCarrierTermIDs, topClockCarrierVarIDs,
       clockEventByCarrierVarID, transitionClockStripMemo, model,
       artifacts.memoryClockEventByKey);
+  clockMemoryReadRegisters(
+      ctx, outputExprByTerm, pureClockCarrierTermIDs, topClockCarrierVarIDs,
+      clockEventByCarrierVarID, transitionClockStripMemo, model,
+      artifacts.holdExprByKey);
   for (const auto& pendingMemory : ctx.pendingMemoryInstances) {
     if (pendingMemory.registeredRead) {
       for (const auto& cell : pendingMemory.cellStates) {

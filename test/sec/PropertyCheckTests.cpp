@@ -5562,6 +5562,47 @@ module top(input logic clk, input logic rst, input logic we,
 endmodule
 )sv";
 
+// Four words read into two registers: one takes the word on every edge, the
+// other under an enable and with a clear to a value.
+const char* kWordsReadIntoARegister = R"sv(
+module top(input logic clk, input logic we, input logic re, input logic clr,
+           input logic [1:0] wa, input logic [1:0] ra, input logic [3:0] wd,
+           output logic [3:0] late, output logic [3:0] held);
+  logic [3:0] words [0:3];
+  always_ff @(posedge clk) if (we) words[wa] <= wd;
+  always_ff @(posedge clk) late <= words[ra];
+  always_ff @(posedge clk) if (clr) held <= 4'h5; else if (re) held <= words[ra];
+  l_late: assert property (@(posedge clk) 1'b1 |=> late == $past(words[ra]));
+  // Not true of the design: the register is one cycle behind the words.
+  l_now:  assert property (@(posedge clk) late == words[ra]);
+  h_take: assert property (@(posedge clk) !clr && re |=> held == $past(words[ra]));
+  h_keep: assert property (@(posedge clk) !clr && !re |=> held == $past(held));
+  h_clr:  assert property (@(posedge clk) clr |=> held == 4'h5);
+endmodule
+)sv";
+
+// Words read at the address that is written: one register takes the written
+// data on a write, the other keeps its value on a write.
+const char* kWordsReadWithTheWrite = R"sv(
+module top(input logic clk, input logic we, input logic [1:0] a,
+           input logic [3:0] wd, output logic [3:0] fresh, output logic [3:0] kept);
+  logic [3:0] words [0:3];
+  logic [3:0] others [0:3];
+  always_ff @(posedge clk)
+    if (we) begin words[a] <= wd; fresh <= wd; end
+    else fresh <= words[a];
+  always_ff @(posedge clk)
+    if (we) others[a] <= wd;
+    else kept <= others[a];
+  f_new:  assert property (@(posedge clk) we |=> fresh == $past(wd));
+  f_old:  assert property (@(posedge clk) !we |=> fresh == $past(words[a]));
+  // Not true of the design: on a write the register takes the written data.
+  f_word: assert property (@(posedge clk) 1'b1 |=> fresh == $past(words[a]));
+  k_keep: assert property (@(posedge clk) we |=> kept == $past(kept));
+  k_take: assert property (@(posedge clk) !we |=> kept == $past(others[a]));
+endmodule
+)sv";
+
 // Two registers on two clocks that run at any rate against each other.
 const char* kTwoClockDomains = R"sv(
 module top(input logic clk_a, input logic clk_b, input logic rst, input logic d);
@@ -7958,6 +7999,15 @@ TEST_F(PropertyCheckTests, MemoryWrittenOnAnotherClockThanTheProperty) {
   expectProvedExcept(check(kWordsAlone, SecResetSpec{}), {{"w_other", memory}});
   expectProvedExcept(check(kWordsOnAHalvedClock, resetBy("rst", true, 2)),
                      {{"w_now", memory}});
+}
+
+// A register that takes the read data of a memory is a register: its value is
+// the word of the cycle before, under its enable and its clear, and a write at
+// the address it reads passes the written data or leaves it, as the design
+// says.
+TEST_F(PropertyCheckTests, MemoryReadIntoARegister) {
+  expectProvedExcept(check(kWordsReadIntoARegister, SecResetSpec{}), {}, {"l_now"});
+  expectProvedExcept(check(kWordsReadWithTheWrite, SecResetSpec{}), {}, {"f_word"});
 }
 
 TEST_F(PropertyCheckTests, AsynchronousResetAndADividedClock) {

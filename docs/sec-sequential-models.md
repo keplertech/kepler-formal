@@ -101,6 +101,19 @@ constant table lookup over the address bits, as described in
 [sec-primitive-expansion.md](sec-primitive-expansion.md). Memories with write
 ports keep the structured-memory model.
 
+## Registered Memory Reads
+
+A register that takes the read data of a memory is state like any other
+register, also when the frontend has made it part of the memory. At an edge of
+its clock it takes the value its reset gives, else, under its enable, the
+addressed word, and else it keeps its value. The word is the one before the
+writes of that edge. When the design writes the address it reads on that edge,
+the register takes the written data if the design passes it on, and keeps its
+value if the design reads only when it does not write. Registers and memories
+are both state with a next value (Niemetz, Preiner, Wolf, Biere, "Btor2, BtorMC
+and Boolector 3.0", CAV 2018, section 2). A table of constants read into a
+register is not modelled.
+
 ## Gated Memory Write Clocks
 
 A memory cell takes a write on the step when the write enable is set and the

@@ -19315,34 +19315,103 @@ TEST_F(SequentialEquivalenceStrategyTests,
   EXPECT_EQ(skipIt->second.origin, ConnectivitySkipOrigin::MultiClockDomain);
 }
 
-TEST_F(SequentialEquivalenceStrategyTests,
-       MemoryWithARegisteredReadKeepsClockEdgesOut) {
-  NLUniverse::create();
-  auto* db = NLDB::create(NLUniverse::get());
-  auto* library =
-      NLLibrary::create(db, NLLibrary::Type::Standard, NLName("designs"));
-  // The frontend folds the read register on b_clk into the memory written on
-  // a_clk; the model reads the words directly, so neither clock is known
-  // for them.
-  auto* top = loadSystemVerilogTopFromSource(library, "registered_read", R"(
-module registered_read(input logic a_clk, input logic b_clk, input logic we,
+// A memory written on a_clk and read into a register on `readClock`, next to
+// a register on a_clk that a register on b_clk reads.
+std::string registeredReadModuleSource(const std::string& name,
+                                       const std::string& readClock) {
+  return "module " + name +
+         R"((input logic a_clk, input logic b_clk, input logic we,
                        input logic wa, input logic wd, input logic ra,
                        input logic in2, output logic out, output logic out2);
   logic mem [0:1];
   logic x;
   always_ff @(posedge a_clk) if (we) mem[wa] <= wd;
-  always_ff @(posedge b_clk) out <= mem[ra];
+  always_ff @(posedge )" + readClock + R"() out <= mem[ra];
   always_ff @(posedge a_clk) x <= in2;
   always_ff @(posedge b_clk) out2 <= x;
 endmodule
-)");
+)";
+}
+
+TEST_F(SequentialEquivalenceStrategyTests,
+       MemoryWithARegisteredReadTakesClockEdges) {
+  NLUniverse::create();
+  auto* db = NLDB::create(NLUniverse::get());
+  auto* library =
+      NLLibrary::create(db, NLLibrary::Type::Standard, NLName("designs"));
+  // The frontend folds the read register on b_clk into the memory written on
+  // a_clk. The register is state on b_clk and the words are state on a_clk,
+  // so both outputs read two domains and each clock gets its edge.
+  auto* top = loadSystemVerilogTopFromSource(
+      library, "registered_read",
+      registeredReadModuleSource("registered_read", "b_clk"));
+  auto* copy = loadSystemVerilogTopFromSource(
+      library, "registered_read_copy",
+      registeredReadModuleSource("registered_read_copy", "b_clk"));
+  auto* readOnA = loadSystemVerilogTopFromSource(
+      library, "registered_read_on_a",
+      registeredReadModuleSource("registered_read_on_a", "a_clk"));
 
   const auto extracted = SequentialDesignModel::extract(top, {}, 0, true);
-  EXPECT_TRUE(extracted.clockEdgeInputs.empty());
-  const auto skipIt = extracted.connectivitySkipInfoByKey.find(
-      findKeyByDisplayName(extracted, "out2[0]"));
-  ASSERT_NE(skipIt, extracted.connectivitySkipInfoByKey.end());
-  EXPECT_EQ(skipIt->second.origin, ConnectivitySkipOrigin::MultiClockDomain);
+  EXPECT_FALSE(extracted.hasUnsupportedFeatures());
+  EXPECT_EQ(extracted.clockEdgeInputs.size(), 2u);
+  EXPECT_TRUE(extracted.connectivitySkipInfoByKey.empty());
+
+  const auto compare = [&](SNLDesign* top0, SNLDesign* top1) {
+    SequentialEquivalenceStrategy strategy(
+        top0, top1, KEPLER_FORMAL::Config::SolverType::KISSAT, SecEngine::Pdr,
+        SecEncoding::DualRailSteady);
+    return strategy.run(8).status;
+  };
+  EXPECT_EQ(compare(top, copy), SequentialEquivalenceStatus::Equivalent);
+  // An edge of a_clk without one of b_clk tells the clock of the read apart.
+  EXPECT_EQ(compare(top, readOnA), SequentialEquivalenceStatus::Different);
+}
+
+// Four words with a read into a register or a direct read.
+std::string memoryReadModuleSource(const std::string& name, bool intoRegister) {
+  return "module " + name +
+         R"((input logic clk, input logic we, input logic [1:0] wa,
+  input logic [1:0] ra, input logic [3:0] wd, output logic [3:0] rd);
+  logic [3:0] mem [0:3];
+  always_ff @(posedge clk) if (we) mem[wa] <= wd;
+)" + (intoRegister ? "  always_ff @(posedge clk) rd <= mem[ra];\n"
+                   : "  assign rd = mem[ra];\n") +
+         "endmodule\n";
+}
+
+TEST_F(SequentialEquivalenceStrategyTests,
+       MemoryReadIntoARegisterIsOneCycleLate) {
+  NLUniverse::create();
+  auto* db = NLDB::create(NLUniverse::get());
+  auto* library =
+      NLLibrary::create(db, NLLibrary::Type::Standard, NLName("designs"));
+  auto* intoRegister = loadSystemVerilogTopFromSource(
+      library, "read_register", memoryReadModuleSource("read_register", true));
+  auto* intoRegisterCopy = loadSystemVerilogTopFromSource(
+      library, "read_register_copy",
+      memoryReadModuleSource("read_register_copy", true));
+  auto* direct = loadSystemVerilogTopFromSource(
+      library, "read_direct", memoryReadModuleSource("read_direct", false));
+
+  // The frontend folds the read register into the memory. It stays state of
+  // the model, next to the sixteen bits of the words.
+  const auto extracted = SequentialDesignModel::extract(intoRegister);
+  EXPECT_FALSE(extracted.hasUnsupportedFeatures());
+  EXPECT_EQ(extracted.stateBits.size(), 20u);
+  EXPECT_EQ(SequentialDesignModel::extract(direct).stateBits.size(), 16u);
+
+  const auto compare = [&](SNLDesign* top0, SNLDesign* top1) {
+    SequentialEquivalenceStrategy strategy(
+        top0, top1, KEPLER_FORMAL::Config::SolverType::KISSAT, SecEngine::Pdr,
+        SecEncoding::DualRailSteady);
+    return strategy.run(8).status;
+  };
+  EXPECT_EQ(compare(intoRegister, intoRegisterCopy),
+            SequentialEquivalenceStatus::Equivalent);
+  // The direct read shows a written word one cycle before the register does.
+  EXPECT_EQ(compare(intoRegister, direct),
+            SequentialEquivalenceStatus::Different);
 }
 
 enum class ClearKind { Asynchronous, Synchronous, GatedData };
