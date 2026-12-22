@@ -125,7 +125,9 @@ A [free signal](#model) gets one added input per level in the same way.
 - **One step is one rising edge of the design clock.** Signals in a property
   have the value they hold just before that edge.
 - **One clock.** A property is unsupported when the model has registers on
-  another clock than the property, also when that clock is read as data.
+  another clock than the property, also when that clock is read as data. A
+  property whose logic reads a memory written on one clock, with a direct
+  read, and a register on another clock is unsupported too.
 - **Falling edge.** A property on `@(negedge clk)` is read on the falling
   edge of the same clock period, half a period later. A register that the
   rising edge updates has its new value there. Inputs and all other signals

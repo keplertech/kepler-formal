@@ -167,10 +167,68 @@ clock event is known. It then checks whether:
 - a state next-state cone depends on state from another clock domain
 - an observed output cone depends on state from more than one clock domain
 
-When an observed output cone spans more than one extracted clock domain, SEC
-marks that output as skipped with the `multi-clock-domain` origin. This is a
-coverage decision: SEC avoids silently proving such an output under an
-unstated synchronous-clock assumption.
+When a cone reads more than one domain, SEC models the clocks as independent
+(Clarke, Kroening and Yorav, "Specifying and Verifying Systems with Multiple
+Clocks", ICCD 2003):
+
+- In every step each clock may have an edge or not, as its clock input says
+  (section 2.2 of the article). The inputs are free, so every order of the
+  edges is a run of the model, simultaneous edges included, whatever the
+  frequencies and phases. A step may also have no edge: the data inputs,
+  clears and presets may change between edges.
+- Both designs read the same clock inputs, so they see the same edges.
+- A flip-flop takes its next value in a step where its clock has an edge and
+  otherwise keeps its value, through a multiplexer on its next value (Ganai
+  and Gupta, "Efficient BMC for Multi-Clock Systems with Clocked
+  Specifications", ASP-DAC 2007, section III.A). As the cell defines them, an
+  asynchronous clear or preset acts in every step, with or without an edge,
+  and a synchronous reset or set only in a step with an edge. As in the
+  single-clock model, a clear or preset shows in the step after the one where
+  it is active.
+- A memory word is written only in a step where its write clock has an edge.
+- Outputs are compared in every step.
+
+Example: a register `a` on clock `clk_a` feeds a register `b` on clock
+`clk_b`. In a step where only `clk_b` has an edge, `b` takes the value of `a`
+and `a` keeps its value; in a step where both have an edge, `b` takes the old
+value of `a`.
+
+Each register keeps its own unknown power-up value, so no power-up relation
+between the designs is assumed. Like the single-clock model, this model has no
+setup and hold times and no metastability: it proves the designs equal under
+any interleaving of edges, not that a crossing is safe. Clocks that the
+system drives together, or at a fixed ratio, are still independent here:
+designs that agree only for such clocks are reported different.
+
+Once a crossing makes the model apply, it covers every register of the two
+designs, also those behind outputs on one clock. An asynchronous clear then
+acts between the edges of its own clock, so a register with an asynchronous
+clear and one cleared at its next edge are told apart, which the previous
+rule does not do.
+
+The model applies when every flip-flop and every memory samples the rising
+edge of a clock input with no gate on the clock; a state that keeps its value
+in every step needs no clock. A gate can open between two edges of its clock,
+for example when its enable rises while the clock is high, and no step of the
+model shows that edge. The previous rule stays for a design with falling-edge
+state, latches, a gated clock, a clock that is not an input, a clock input
+that is also read as data, or a memory with a reset, several write clocks or
+a read through a register. Under that rule an output whose cone spans more
+than one domain is skipped with the `multi-clock-domain` origin. A memory with
+one write clock, no reset and a direct read belongs to the domain of its write
+clock. Another memory, and a register whose clock is not recognized, belong to
+no domain, so a cone that crosses clocks through them is compared as if every
+step were an edge of all clocks.
+
+Both designs are compared with the previous rule when they do not have the
+same clocks with edges of their own, and when a reset is declared: the reset
+cycles load a register only at an edge of its clock, and with free clocks a
+register set only by a synchronous reset could stay unknown after them.
+
+In a counterexample, the value of a clock input in a step says whether that
+clock has an edge in it. The waveform and the replay testbench raise the
+clock in the middle of those steps only, and lower it where the next step
+begins.
 
 ## CDC Boundary
 
@@ -178,10 +236,11 @@ SEC clock handling is not CDC analysis.
 
 The current model does not prove synchronizer correctness, metastability
 containment, handshakes, asynchronous FIFO protocols, or clock-ratio
-relationships. If a design has CDC logic, SEC may still prove outputs whose
-cones remain inside one abstract clock domain, and it may skip outputs whose
-cones span domains. That skip should be read as "outside this SEC timing
-model", not as a CDC pass or fail.
+relationships. If a design has CDC logic, SEC may prove outputs whose cones
+span domains with the independent edges above: the designs then agree for
+every order of edges, which says nothing about metastability or timing. An
+output it skips should be read as "outside this SEC timing model", not as a
+CDC pass or fail.
 
 ## Reports And Coverage
 

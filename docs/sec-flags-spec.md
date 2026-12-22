@@ -114,7 +114,7 @@ liberty_files:
 | `--sec-encoding <mode>` | `sec_encoding: <mode>` | `dual_rail_steady` | `binary`, `dual_rail_steady` | Selects how SEC models unknown or reset-unanchored state values. Omit the key/flag to use the dual-rail default. |
 | `--learn-internal-relations <bool>` | `learn_internal_relations: <bool>` | `true` | `true`, `false`, `1`, `0` | Discover and prove internal register equalities before the output proof. |
 | `--allow-x-equality-in-internal-relations <bool>` | `allow_x_equality_in_internal_relations: <bool>` | `true` | `true`, `false`, `1`, `0` | Allow X/X in proved internal ternary relations only. Has no effect when learning is disabled or encoding is binary. |
-| `--binary-relation-round <bool>` | `binary_relation_round: <bool>` | `true` | `true`, `false`, `1`, `0` | Retry unproved internal relations on the binary next-state functions, constrain the proved pairs on the rails and discharge outputs equal in binary semantics, and let signal correspondence run on the binary functions; see [sec-dual-rail-binary-passes.md](sec-dual-rail-binary-passes.md). Has no effect when learning is disabled, the encoding is binary or the engine is IMC. A run whose reset leaves state unknown warns that these passes are on; see [sec-reset-bootstrap.md](sec-reset-bootstrap.md). |
+| `--binary-relation-round <bool>` | `binary_relation_round: <bool>` | `true` | `true`, `false`, `1`, `0` | Retry unproved internal relations on the binary next-state functions, constrain the proved pairs on the rails and discharge outputs equal in binary semantics, and let signal correspondence run on the binary functions; see [sec-dual-rail-binary-passes.md](sec-dual-rail-binary-passes.md). Has no effect when learning is disabled or the encoding is binary. A run whose reset leaves state unknown warns that these passes are on; see [sec-reset-bootstrap.md](sec-reset-bootstrap.md). |
 | `--signal-correspondence <bool>` | `signal_correspondence: <bool>` | `true` | `true`, `false`, `1`, `0` | Try the outputs the register relations leave open by signal correspondence, which relates signals and not only registers and starts from the state the reset bootstrap leaves, first on the binary functions (with `binary_relation_round`) and then on the rail values; see [sec-internal-relations.md](sec-internal-relations.md). Has no effect when learning is disabled, X equality in internal relations is disallowed or the encoding is binary. |
 | `--signal-correspondence-step <n>` | `signal_correspondence_step: <n>` | `1` | Positive integer | Clock cycles one induction step of the runs of signal correspondence on the binary functions spans. Above 1 the registers are compared every `n` cycles and the outputs at every cycle, for two designs that order the work of one multi-cycle operation differently, such as one instruction of a processor; `n` is then the length of that operation. Any `n` is sound; a wrong one only proves less. The rail runs keep one cycle per step. See [sec-internal-relations.md](sec-internal-relations.md). |
 | `--sec-reset-cycles <n>` | `sec_reset.cycles: <n>` | omitted | Positive integer | Holds user-listed reset ports active for the first `n` SEC cycles. |
@@ -245,7 +245,9 @@ and the outputs, one clock period per cycle. The reset cycles of the run come
 first. A register its design gives no first value starts unknown, and an
 unknown value is shown as `x`. Example: with one reset cycle and a difference
 at cycle 2 the waveform has four clock periods, and the outputs part in the
-last one.
+last one. When the clocks are independent (see
+[sec-clock-handling.md](sec-clock-handling.md)), a clock rises only in the
+cycles where the trace gives it an edge, in `trace.vcd` and in `replay.sv`.
 
 `replay.sv` holds both designs, driven by the same inputs. It gives the
 registers the first values the trace knows and, in the last cycle, compares
@@ -371,7 +373,7 @@ write the following files in the current working directory:
 | `skipped_multi_driver_pos.txt` | shared cone builder | Outputs skipped because the relevant iso has multiple drivers. |
 | `skipped_logical_loop_pos.txt` | shared cone builder | Outputs skipped because the relevant cone contains a logical loop. |
 | `skipped_reset_unanchored_pos.txt` | SEC | Outputs skipped in binary SEC because their cones depend on reset-unanchored internal state. |
-| `skipped_multi_clock_domain_pos.txt` | SEC clock model | Outputs skipped because the observed output cone spans multiple extracted clock domains. |
+| `skipped_multi_clock_domain_pos.txt` | SEC clock model | Outputs skipped because the observed output cone spans multiple extracted clock domains and the run takes every step as an edge of all clocks; see [sec-clock-handling.md](sec-clock-handling.md). |
 | `skipped_opaque_cells_pos.txt` | SEC | One entry per ignored top-level output whose backward cone reached an opaque internal cell or pin. Each entry names the output, cell, pin, and reason. |
 
 `boundary_terms.txt` starts with a category legend. Current categories are:

@@ -119,6 +119,8 @@ struct Variable {
   // Sampled signals behind the bits, most significant first. None: a clock.
   std::vector<size_t> rows;
   std::string code;
+  // A clock that rises only in the steps where its sampled signal is 1.
+  bool edge = false;
 };
 
 struct Scope {
@@ -129,6 +131,7 @@ struct Scope {
     bool indexed = false;
     bool clock = false;
     std::vector<std::pair<size_t, size_t>> bits;
+    bool edge = false;
   };
   std::vector<Group> groups;
   std::unordered_map<std::string, size_t> groupByName;
@@ -137,12 +140,16 @@ struct Scope {
 
 // Files the signal under its scopes: "u_core.count[2]" is bit 2 of `count`
 // in the scope `u_core`. A name that is already there is ignored.
-void addSignal(Scope& root, const std::string& name, bool clock, size_t row) {
+void addSignal(Scope& root,
+               const std::string& name,
+               bool clock,
+               size_t row,
+               bool edge = false) {
   size_t end = name.size();
   bool indexed = false;
   size_t bit = 0;
   if (const auto open = name.rfind('[');
-      !clock && open != std::string::npos && name.back() == ']' &&
+      !clock && !edge && open != std::string::npos && name.back() == ']' &&
       open + 2 < name.size() && name.size() - open < 12 &&
       std::all_of(name.begin() + static_cast<std::ptrdiff_t>(open) + 1,
                   name.end() - 1, [](unsigned char character) {
@@ -163,7 +170,7 @@ void addSignal(Scope& root, const std::string& name, bool clock, size_t row) {
   const auto [group, added] = scope->groupByName.emplace(
       indexed ? base + "[" : base, scope->groups.size());
   if (added) {
-    scope->groups.push_back({base, indexed, clock, {}});
+    scope->groups.push_back({base, indexed, clock, {}, edge});
   }
   auto& bits = scope->groups[group->second].bits;
   if (std::none_of(bits.begin(), bits.end(),
@@ -188,6 +195,7 @@ void declare(const Scope& scope,
       }
       Variable variable;
       variable.code = identifierCode(variables.size());
+      variable.edge = group.edge;
       out << "$var wire " << last - first + 1 << " " << variable.code << " "
           << group.name;
       if (group.indexed) {
@@ -383,6 +391,7 @@ std::string writeTestbench(const std::vector<std::string>& comment,
   std::vector<Side> sides(designs.size());
   // A port that carries the clock of one design runs for all of them.
   std::unordered_set<std::string> clocks;
+  std::unordered_set<std::string> edges;
   for (size_t d = 0; d < designs.size(); ++d) {
     for (size_t i = designs[d].first; i < designs[d].last; ++i) {
       const auto& signal = signals[i];
@@ -390,9 +399,12 @@ std::string writeTestbench(const std::vector<std::string>& comment,
         continue;
       }
       if (signal.role == WaveformSignal::Role::Input) {
-        addSignal(sides[d].inputs, signal.name, signal.clock, i);
+        addSignal(sides[d].inputs, signal.name, signal.clock, i, signal.edge);
         if (signal.clock) {
           clocks.insert(token(signal.name));
+        }
+        if (signal.edge) {
+          edges.insert(token(signal.name));
         }
       } else if (signal.role == WaveformSignal::Role::Register) {
         addSignal(sides[d].registers, signal.name, false, i);
@@ -427,6 +439,8 @@ std::string writeTestbench(const std::vector<std::string>& comment,
   // The input ports, as the top design declares them. The designs of a pair
   // share the ports of the same name.
   std::vector<Piece> ports;
+  // The clocks whose edges the trace chooses.
+  std::vector<Piece> edgeClocks;
   std::unordered_map<std::string, std::string> declared;
   for (auto& side : sides) {
     for (const auto& group : side.inputs.groups) {
@@ -442,6 +456,9 @@ std::string writeTestbench(const std::vector<std::string>& comment,
         declaration << "  logic " << group.name << " = 1'b0;\n  always #"
                     << kHalfPeriod << " " << group.name << " = ~"
                     << group.name << ";\n";
+      } else if (edges.find(group.name) != edges.end()) {
+        declaration << "  logic " << group.name << " = 1'b0;\n";
+        port.rows.emplace_back(group.bits.front().second);
       } else if (!group.indexed) {
         declaration << "  logic " << group.name << ";\n";
         port.rows.emplace_back(group.bits.front().second);
@@ -479,7 +496,8 @@ std::string writeTestbench(const std::vector<std::string>& comment,
       }
       out << declaration.str();
       if (!port.rows.empty()) {
-        ports.push_back(std::move(port));
+        (edges.find(group.name) != edges.end() ? edgeClocks : ports)
+            .push_back(std::move(port));
       }
     }
   }
@@ -515,11 +533,26 @@ std::string writeTestbench(const std::vector<std::string>& comment,
       now = time;
     }
   };
+  // A clock whose edges the trace chooses rises in the middle of the steps
+  // that have its edge and falls where the next step begins.
+  const auto setEdgeClocks = [&](size_t step, const char* level) {
+    for (const auto& clock : edgeClocks) {
+      if (clock.value(samples, step) == "1'b1") {
+        if (level[0] == '1') {
+          waitUntil(waveformSampleTime(step));
+        }
+        out << "    " << clock.target << " = 1'b" << level << ";\n";
+      }
+    }
+  };
   for (size_t step = 0; step < steps; ++step) {
     out << "    // Step " << step << ".\n";
     // A step begins where the clock falls. What is sampled on that edge
     // belongs to the step before, so the inputs change after it.
     waitUntil(2 * kHalfPeriod * step + (fallingEdge && step != 0 ? 1 : 0));
+    if (step != 0) {
+      setEdgeClocks(step - 1, "0");
+    }
     for (const auto& port : ports) {
       if (const auto value = port.value(samples, step);
           step == 0 || value != port.value(samples, step - 1)) {
@@ -552,6 +585,9 @@ std::string writeTestbench(const std::vector<std::string>& comment,
             << " = " << piece.value(samples, 0) << ";\n";
       }
     }
+    if (step + 1 != steps) {
+      setEdgeClocks(step, "1");
+    }
   }
   out << "    // The last step, before the rising edge that samples it.\n";
   waitUntil(waveformSampleTime(steps - 1) - 1);
@@ -582,6 +618,7 @@ std::string writeTestbench(const std::vector<std::string>& comment,
          "simulation follows the trace.\");\n"
          "    else $display(\"kepler-formal replay: the simulation does not "
          "follow the trace.\");\n";
+  setEdgeClocks(steps - 1, "1");
   // What is sampled on the falling edge that ends the last step is evaluated
   // at that edge: the simulation runs past it.
   waitUntil(2 * kHalfPeriod * steps + (fallingEdge ? 1 : 0));
@@ -642,17 +679,23 @@ std::string writeVcd(const std::vector<std::string>& comment,
       out << "b" << bits << " " << variable.code << "\n";
     }
   };
-  const auto writeClocks = [&](char level) {
+  // A clock whose edges the trace chooses moves only in the steps that have
+  // its edge; its value at time 0 is written with the data.
+  const auto writeClocks = [&](char level, std::optional<size_t> step) {
     for (const auto& variable : variables) {
-      if (variable.rows.empty()) {
+      if (variable.rows.empty() ||
+          (variable.edge && step.has_value() &&
+           samples[variable.rows.front()][*step] == '1')) {
         out << level << variable.code << "\n";
       }
     }
   };
   out << "#0\n$dumpvars\n";
-  writeClocks('0');
+  writeClocks('0', std::nullopt);
   for (const auto& variable : variables) {
-    if (!variable.rows.empty()) {
+    if (variable.edge) {
+      write(variable, "0");
+    } else if (!variable.rows.empty()) {
       write(variable, bitsOf(variable, 0));
     }
   }
@@ -661,9 +704,9 @@ std::string writeVcd(const std::vector<std::string>& comment,
     // The rising edge that samples this step: the registers and the inputs
     // take the values of the next step there.
     out << "#" << waveformSampleTime(step) << "\n";
-    writeClocks('1');
+    writeClocks('1', step);
     for (const auto& variable : variables) {
-      if (step + 1 == steps || variable.rows.empty()) {
+      if (step + 1 == steps || variable.rows.empty() || variable.edge) {
         continue;
       }
       if (const auto bits = bitsOf(variable, step + 1);
@@ -673,7 +716,7 @@ std::string writeVcd(const std::vector<std::string>& comment,
     }
     if (anyClock || step + 1 == steps) {
       out << "#" << waveformSampleTime(step) + kHalfPeriod << "\n";
-      writeClocks('0');
+      writeClocks('0', step);
     }
   }
   return out.str();
@@ -817,8 +860,9 @@ std::string buildVcd(const SequentialDesignModel& model,
     if (request.signals[i].name.empty()) {
       continue;
     }
-    addSignal(root, request.signals[i].name, request.signals[i].clock, i);
-    anyClock = anyClock || request.signals[i].clock;
+    addSignal(root, request.signals[i].name, request.signals[i].clock, i,
+              request.signals[i].edge);
+    anyClock = anyClock || request.signals[i].clock || request.signals[i].edge;
   }
   return writeVcd(request.comment, token(request.top), root, anyClock, samples,
                   steps);
@@ -891,10 +935,14 @@ std::string buildComparisonVcd(
       WaveformSignal signal =
           portSignal(top, name->second, BoolExpr::Var(variable->second));
       signal.role = WaveformSignal::Role::Input;
-      signal.clock = std::find(model.clockCarrierVarIDs.begin(),
+      signal.edge = std::find(model.clockEdgeInputs.begin(),
+                              model.clockEdgeInputs.end(),
+                              key) != model.clockEdgeInputs.end();
+      signal.clock = !signal.edge &&
+                     std::find(model.clockCarrierVarIDs.begin(),
                                model.clockCarrierVarIDs.end(),
                                variable->second) !=
-                     model.clockCarrierVarIDs.end();
+                         model.clockCarrierVarIDs.end();
       side.driven = side.driven &&
                     (signal.range.has_value() ||
                      top->getScalarTerm(naja::NL::NLName(signal.name)) !=
@@ -1020,6 +1068,11 @@ std::string buildComparisonVcd(
         std::to_string(witness.outputMismatches.size() - kListedOutputs) +
         " more output bit(s) differ.");
   }
+  if (std::any_of(signals.begin(), signals.end(),
+                  [](const auto& signal) { return signal.edge; })) {
+    comment.push_back("A step has an edge of some of the clocks, or of none: "
+                      "a clock rises only in the steps that have its edge.");
+  }
   if (resetSteps != 0) {
     comment.push_back("The first " + std::to_string(resetSteps) +
                       " clock period(s) are the reset cycles; cycle 0 "
@@ -1050,8 +1103,8 @@ std::string buildComparisonVcd(
         continue;
       }
       addSignal(root, (d == 0 ? "design1." : "design2.") + signals[i].name,
-                signals[i].clock, i);
-      anyClock = anyClock || signals[i].clock;
+                signals[i].clock, i, signals[i].edge);
+      anyClock = anyClock || signals[i].clock || signals[i].edge;
     }
   }
   return writeVcd(comment, {}, root, anyClock, samples, steps);

@@ -253,8 +253,8 @@ designs encode differently. Each step, and the article behind it, is in
 other pair and output stays with the dual-rail engines unchanged.
 
 The round is on by default and switched by `binary_relation_round`
-(`--binary-relation-round <bool>`). It needs learning, the dual-rail encoding
-and an engine that keeps the lazy transition store (k-induction or PDR). The
+(`--binary-relation-round <bool>`). It needs learning and the dual-rail
+encoding, and runs with every engine. The
 summary line `SEC summary: binary_relation_round candidates=... binary_pairs=... covering_clauses=... compatible_clauses=... discharged_outputs=...`
 reports the pairs it retried, the pairs it proved, the clauses of the rules
 proved for them and the outputs it discharged; each proof of rules prints a
@@ -407,8 +407,7 @@ It is on by default and switched by `signal_correspondence`
 (`--signal-correspondence <bool>`). It needs learning and the dual-rail
 encoding. Its classes may relate signals that are unknown, X on both sides, so
 it is also left out with `allow_x_equality_in_internal_relations: false`. The
-runs on the binary functions need what the binary round needs as well:
-`binary_relation_round` and an engine that keeps the lazy transition store.
+runs on the binary functions need `binary_relation_round` as well.
 The line `SEC summary: signal_correspondence scope=... frames=... completed=... signals=... classes=... rounds=... solver_calls=... proved_outputs=... state_equalities=... seconds=... semantics=... stopped_by=... step_cycles=...`
 reports each run: `semantics` is `binary` or `rails`, `stopped_by` names
 the limit that ended a run with `completed=0` (`model` for a size limit or an

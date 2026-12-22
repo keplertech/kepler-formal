@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -79,6 +80,12 @@ struct SequentialDesignModel {  // LCOV_EXCL_LINE
   // Clock pins of the registers without a clock event: their clock is not a
   // recognized clock input, for example one that is also read as data.
   std::vector<BoolExpr*> unclassifiedClocks;
+  // Clock inputs read as the edge of their domain in each step, sorted. Empty
+  // when every step is an edge of all clocks. See docs/sec-clock-handling.md.
+  std::vector<SignalKey> clockEdgeInputs;
+  // With clock edges as inputs, the model where every step is an edge of all
+  // clocks, for a comparison with a design whose clocks differ.
+  std::shared_ptr<const SequentialDesignModel> withoutClockEdges;
   // Whether a latch of the design is part of the model. What reads a latch
   // sees it by clock phase, so a value at the falling edge is not derived
   // from the step values of such a model.
@@ -90,9 +97,12 @@ struct SequentialDesignModel {  // LCOV_EXCL_LINE
 
   // Extract the model from the given top design. Opaque per-output cones are
   // skipped; globally unsupported structures are recorded in unsupportedReasons.
+  // clockEdgesAsInputs lets a cone that reads two clock domains be modeled
+  // with the edges of each clock as inputs instead of skipped.
   static SequentialDesignModel extract(naja::NL::SNLDesign* top,
                                        const BoundaryPairs& pairs = {},
-                                       size_t side = 0);
+                                       size_t side = 0,
+                                       bool clockEdgesAsInputs = false);
 
   bool hasUnsupportedFeatures() const {
     return !unsupportedReasons.empty();
