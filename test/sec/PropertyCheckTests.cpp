@@ -110,8 +110,9 @@ std::string unsupportedReason(const std::string& expression, size_t leafCount,
 // some values of the free variables of its monitor, an obligation is
 // triggered in a step and then never met.
 bool failsByWaiting(const std::string& expression,
-                    const std::vector<std::string>& waves, size_t loop) {
-  const auto compiled = compile(expression, waves.size());
+                    const std::vector<std::string>& waves, size_t loop,
+                    bool cover = false) {
+  const auto compiled = compile(expression, waves.size(), cover);
   EXPECT_TRUE(compiled.supported()) << compiled.unsupportedReason;
   if (!compiled.supported()) {
     return false;
@@ -619,8 +620,70 @@ module top(input logic clk, input logic rst, input logic a, output logic q);
   m_from:  assume property (s_eventually [2:$] !a);        // the same delay, written as a range
   l_seq:   assert property (a |-> s_eventually (q ##1 q)); // false: q need not hold twice in a row
   l_vary:  assert property (a |-> s_eventually (q ##[1:2] q)); // false too: the same with a choice of matches
-  m_until: assume property (a |-> q s_until !a);           // liveness assumption with a monitor
+  m_until: assume property (q |-> q s_until !a);           // liveness assumption with a monitor
   l_q:     assert property (a |=> s_eventually q);         // true
+  l_drop:  assert property (a |=> s_eventually !q);        // true with the assumptions only
+endmodule
+)sv";
+
+const char* kLivenessTogether = R"sv(
+// on sets with go and clears with stop when go is low.
+module top(input logic clk, input logic rst, input logic go, input logic stop,
+           output logic on);
+  always_ff @(posedge clk) on <= rst ? 1'b0 : (go ? 1'b1 : (stop ? 1'b0 : on));
+  global clocking gc @(posedge clk); endclocking
+  default clocking cb @(posedge clk); endclocking
+
+  // Two assumptions in forms that need a monitor, without a disable
+  // condition, and one that the liveness check takes as it is.
+  m_pause:    assume property (go |=> s_eventually !go);
+  m_release:  assume property (on |-> on s_until (stop && !go));
+  m_some:     assume property (s_eventually stop);
+  t_off:      assert property (disable iff (rst) on |-> s_eventually !on);                // true with m_release
+  t_off_late: assert property (disable iff (rst) on |-> s_eventually !$future_gclk(on)); // true too, read one step late
+  t_stop:     assert property (disable iff (rst) s_eventually (stop || on));              // true with m_some
+  t_go_bad:   assert property (disable iff (rst) s_eventually go);                        // false: go need not come
+  t_stay_bad: assert property (disable iff (rst) on |-> s_eventually always !on);         // false: go may come again
+  t_late_bad: assert property (disable iff (rst) s_eventually $future_gclk(on));          // false
+  c_off:      cover property (disable iff (rst) on ##1 !on);                              // covered
+endmodule
+)sv";
+
+const char* kLivenessTooWide = R"sv(
+module top(input logic clk, input logic rst, input logic a, input logic b, output logic q);
+  always_ff @(posedge clk) q <= rst ? 1'b0 : a;
+  default clocking cb @(posedge clk); endclocking
+  default disable iff (rst);
+  m_wide: assume property (a |-> ##[1:30] b ##[1:30] 1'b1 |-> s_eventually !a);
+  w_drop: assert property (a |=> s_eventually !q);
+endmodule
+)sv";
+
+const char* kLivenessGatedAssumption = R"sv(
+module top(input logic clk, input logic rst, input logic a, input logic en, output logic q);
+  always_ff @(posedge clk) q <= rst ? 1'b0 : a;
+  default disable iff (rst);
+  m_gated:       assume property (@(posedge clk iff en) a |=> s_eventually !a);
+  m_gated_plain: assume property (@(posedge clk iff en) a |-> s_eventually !a);
+  g_drop_bad:    assert property (@(posedge clk) a |=> s_eventually !q); // false: en may stay low
+  // The falling edge of a clock that only properties read.
+  g_fall:        assert property (@(negedge en) s_eventually q);
+endmodule
+)sv";
+
+const char* kLivenessTwoClocks = R"sv(
+module top(input logic clk, input logic clk2, input logic rst, input logic a,
+           output logic q, output logic p);
+  always_ff @(posedge clk) q <= rst ? 1'b0 : a;
+  always_ff @(posedge clk2) p <= rst ? 1'b0 : q;
+  default disable iff (rst);
+  m_two:   assume property (@(posedge clk) a |=> s_eventually !a);
+  m_plain: assume property (@(posedge clk) s_eventually !a);
+  k_drop:  assert property (@(posedge clk) s_eventually !q); // true with m_plain
+  // On the falling edge of a clock of the design.
+  k_fall:     assert property (@(negedge clk) s_eventually !q); // true with m_plain
+  k_fall_bad: assert property (@(negedge clk) s_eventually q);  // false: a may stay low
+  k_stay:     cover property (@(negedge clk) always q);         // unreachable with m_plain
 endmodule
 )sv";
 
@@ -1377,7 +1440,7 @@ module top(input logic clk, input logic rst, input logic a, input logic b,
   pl_strong:           assert property ((t == 3'd1) |-> strong(##[1:$] (t == 3'd0))); // true
   pl_strong_bad:       assert property ((t == 3'd1) |-> strong(##[1:$] (a && b)));  // false
   pl_wait_bad:         assert property (s_eventually (a until b));                  // false: neither a nor b need come
-  ps_assumed:          assume property (s_eventually always (a || !a));             // unsupported
+  ps_assumed:          assume property (s_eventually always (a || !a));             // assumed
 
   // The end point of a named sequence: 1 in the step where a match ends.
   tr_end:              assert property (s_pair.triggered |-> $past(a));     // true
@@ -1404,16 +1467,16 @@ module top(input logic clk, input logic rst, input logic a, input logic b,
   cv_prop_never:       cover property (a |-> (nexttime !q));     // unreachable: q follows a
   cv_not:              cover property (not (a |=> q));           // unreachable: the implication always holds
   cv_or:               cover property ((a |=> !q) or (nexttime b)); // covered
-  cv_until:            cover property (a until b);               // unsupported: also holds by waiting for ever
+  cv_until:            cover property (a until b);               // covered: also holds by waiting for ever
   // The rules reach inside every operator: what stands before the step that
   // counts must hold, and an abort must not come first.
-  cv_until_with:       cover property ((a |=> q) until_with b);  // unsupported: also holds by waiting for ever
+  cv_until_with:       cover property ((a |=> q) until_with b);  // covered: also holds by waiting for ever
   cv_abort:            cover property (accept_on (b) (a |=> q)); // covered
   cv_abort_never:      cover property (accept_on (a) (a |=> q)); // unreachable: the abort comes with the match
   cv_implies:          cover property ((a |=> q) implies (nexttime q)); // covered
   // Met by a trace without an end only: a loop is the witness.
-  cv_always:           cover property (always (a |=> q));        // unsupported: holds by waiting for ever
-  cv_always_never:     cover property (always (a |=> !q));       // unsupported: holds by waiting for ever
+  cv_always:           cover property (always (a |=> q));        // covered: holds by waiting for ever
+  cv_always_never:     cover property (always (a |=> !q));       // unreachable: it holds only where a never comes
 endmodule
 )sv";
 
@@ -1456,14 +1519,18 @@ module top(input logic clk, input logic rst, input logic x, input logic y,
   o_accept_bad:    assert property (accept_on (y) (x |-> s_eventually (x until y)));            // false
   o_reject_bad:    assert property (reject_on (x) ((always !y) or (s_eventually y)));           // false: x may come
   o_disabled:      assert property (disable iff (t == 3'd7) ((always !y) or (s_eventually (x && y)))); // true: disabled before it is decided
-  o_disabled_bad:  assert property (disable iff (met) ((always !y) or (s_eventually (x && y)))); // false: without an x
+  // In an assumption: with it an x follows every y, and disables.
+  a_assumed:       assume property ((always !y) or (s_eventually x));
+  a_disabled:      assert property (disable iff (met) ((always !y) or (s_eventually (x && y)))); // true with the assumption only
+  // In a cover: the hit is a trace without an end.
+  c_either:        cover property ((always !y) or (s_eventually x));                            // covered
+  c_never:         cover property ((always (t == 3'd1)) or (s_eventually (met && !x && t > 3'd7))); // unreachable
+  // On the falling edge.
+  f_either:        assert property (@(negedge clk) ((always !y) or (s_eventually y)));          // true
+  f_either_bad:    assert property (@(negedge clk) ((always !x) or (s_eventually y)));          // false: y need not come
 
-  // Refused: in an assumption, in a cover of what holds by lasting for
-  // ever, on a clock that may stop and on the falling edge.
-  r_assumed:       assume property ((always !y) or (s_eventually x));
-  r_cover:         cover property ((always !y) or (s_eventually x));
+  // Refused: on a clock that may stop.
   r_gated:         assert property (@(posedge clk iff x) ((always !y) or (s_eventually y)));
-  r_falling:       assert property (@(negedge clk) ((always !y) or (s_eventually y)));
 endmodule
 )sv";
 
@@ -1680,7 +1747,12 @@ module top(input logic clk, input logic rst, input logic d, output logic q, outp
   f_seq:        assert property (@(negedge clk) d |=> n);           // true
   f_cover:      cover property (@(negedge clk) q && !n);            // covered
   f_follow_bad: assert property (@(negedge clk) !(n ^ q));          // false: n is one edge late
-  f_live:       assert property (@(negedge clk) s_eventually q);    // liveness on this edge
+  // A liveness part on this edge is checked with the falling edge as a step
+  // of its own.
+  f_live:       assert property (@(negedge clk) d |-> s_eventually n); // true
+  f_live_bad:   assert property (@(negedge clk) s_eventually q);    // false: d may stay low
+  f_stay:       cover property (@(negedge clk) always (q && !n));   // unreachable: n follows q
+  f_stay_low:   cover property (@(negedge clk) always !n);          // covered
 endmodule
 )sv";
 
@@ -2432,10 +2504,36 @@ TEST_F(PropertyExpressionTests, CoverReportsSequenceMatches) {
   ASSERT_TRUE(compiled.supported()) << compiled.unsupportedReason;
   EXPECT_EQ("01000", simulate(compiled, {"10100", "01000"}));
   // `until` also holds when the left side lasts for ever, which no step
-  // shows: its cover is refused.
+  // shows: one attempt is followed, and a hit is a trace without an end on
+  // which it begins and never fails.
   compiled = compile("(until (leaf 0) (leaf 1))", 2, true);
+  ASSERT_TRUE(compiled.supported()) << compiled.unsupportedReason;
+  EXPECT_EQ(1u, compiled.obligations.size());
+  EXPECT_EQ(1u, compiled.choices.size());
+  EXPECT_EQ("000", simulate(compiled, {"110", "001"}));
+  const char* const lasting = "(until (leaf 0) (leaf 1))";
+  EXPECT_TRUE(failsByWaiting(lasting, {"111", "000"}, 0, true));
+  EXPECT_TRUE(failsByWaiting(lasting, {"110", "001"}, 0, true));
+  EXPECT_TRUE(failsByWaiting(lasting, {"011", "000"}, 1, true));
+  EXPECT_FALSE(failsByWaiting(lasting, {"110", "000"}, 0, true));
+  EXPECT_FALSE(failsByWaiting(lasting, {"000", "000"}, 0, true));
+  // What makes the attempt not vacuous must be seen on that trace too.
+  const char* const implied = "(always (implies_next (leaf 0) (leaf 1)))";
+  EXPECT_TRUE(failsByWaiting(implied, {"100", "010"}, 2, true));
+  EXPECT_TRUE(failsByWaiting(implied, {"010", "001"}, 0, true));
+  EXPECT_FALSE(failsByWaiting(implied, {"000", "010"}, 0, true));
+  EXPECT_FALSE(failsByWaiting(implied, {"100", "000"}, 0, true));
+  // A property that is not a safety property: its negation is followed for
+  // one attempt.
+  const char* const either = "(or (always (leaf 0)) (s_eventually (leaf 1)))";
+  ASSERT_TRUE(compile(either, 2, true).supported());
+  EXPECT_TRUE(failsByWaiting(either, {"11", "00"}, 0, true));
+  EXPECT_TRUE(failsByWaiting(either, {"00", "01"}, 0, true));
+  EXPECT_FALSE(failsByWaiting(either, {"10", "00"}, 0, true));
+  // Not on a clock that may stop.
   EXPECT_NE(std::string::npos,
-            compiled.unsupportedReason.find("can violate by waiting for ever"));
+            unsupportedReason("(clock_iff (leaf 2) (until (leaf 0) (leaf 1)))", 3, true)
+                .find("can violate by waiting for ever"));
   // An abort that comes with the match of the left side leaves nothing that
   // is not vacuous.
   compiled = compile("(accept_on (leaf 0) (implies_next (leaf 0) (leaf 1)))", 2, true);
@@ -2741,16 +2839,17 @@ TEST_F(PropertyExpressionTests, OperatorsWithAPropertyOnEachSide) {
   // Nothing of the negation of this one has to be left, so nothing may stay.
   EXPECT_EQ(nullptr, compile(drops, 2).obligations[0].stay);
   EXPECT_NE(nullptr, followed.obligations[0].stay);
-  // On a clock that may stop these forms are refused, and so is a hit of a
-  // property that holds by lasting for ever.
+  // On a clock that may stop these forms are refused. A hit of a property
+  // that holds by lasting for ever is a trace without an end.
   for (const char* term : {drops, mixed, rejected, open, right}) {
     EXPECT_NE(std::string::npos,
               unsupportedReason(std::string("(clock_iff (leaf 2) ") + term + ")", 3)
                   .find("can violate by waiting for ever"))
         << term;
   }
-  EXPECT_NE(std::string::npos, unsupportedReason("(always (leaf 0))", 2, true)
-                                   .find("can violate by waiting for ever"));
+  EXPECT_TRUE(compile("(always (leaf 0))", 2, true).supported());
+  EXPECT_TRUE(failsByWaiting("(always (leaf 0))", {"011", "000"}, 1, true));
+  EXPECT_FALSE(failsByWaiting("(always (leaf 0))", {"110", "000"}, 0, true));
 
   // `and` of two sequences is a sequence: a side that also matches on no
   // step at all asks nothing of the other one. With two such sides, a match
@@ -7229,21 +7328,85 @@ TEST_F(PropertyCheckTests, InterpolationEngineFindsLivenessFailures) {
 
 TEST_F(PropertyCheckTests, LivenessFormsOutsideTheSubset) {
   const auto outcomes = check(kLivenessForms, resetBy("rst", true, 1));
-  expectStatuses(outcomes, {{"m_next", kUnsupported},
-                            {"m_from", kUnsupported},
+  // An assumed obligation that needs a monitor register is read in one
+  // property with each liveness claim.
+  expectStatuses(outcomes, {{"m_next", kAssumed},
+                            {"m_from", kAssumed},
                             {"l_seq", kFailed},
                             {"l_vary", kFailed},
-                            {"m_until", kUnsupported},
-                            {"l_q", kProved}});
-  // An assumed obligation that needs a monitor register is refused.
-  for (const char* name : {"m_next", "m_from", "m_until"}) {
-    EXPECT_NE(std::string::npos, outcomes.at(name).detail.find("liveness assumption"))
-        << name;
-  }
+                            {"m_until", kAssumed},
+                            {"l_q", kProved},
+                            {"l_drop", kProved}});
   // A sequence is an operand; its failure is a loop without a match of it.
   EXPECT_NE(std::string::npos, outcomes.at("l_seq").detail.find("Loop: cycle "));
   // With a choice of matches too.
   EXPECT_NE(std::string::npos, outcomes.at("l_vary").detail.find("Loop: cycle "));
+  // The variables added for the reading are not part of the trace.
+  EXPECT_EQ(std::string::npos, outcomes.at("l_seq").detail.find("__kepler"));
+
+  // Without the assumptions a may stay for ever.
+  std::string unconstrained = kLivenessForms;
+  const std::string keyword = "assume property";
+  for (auto position = unconstrained.find(keyword); position != std::string::npos;
+       position = unconstrained.find(keyword)) {
+    unconstrained.replace(position, keyword.size(), "cover property ");
+  }
+  const auto free = check(unconstrained, resetBy("rst", true, 1));
+  EXPECT_EQ(kFailed, free.at("l_drop").status);
+  EXPECT_NE(std::string::npos, free.at("l_drop").detail.find("Loop: cycle "));
+  EXPECT_EQ(kProved, free.at("l_q").status);
+}
+
+TEST_F(PropertyCheckTests, LivenessAssumptionsReadWithEachClaim) {
+  const auto outcomes = check(kLivenessTogether, resetBy("rst", true, 1));
+  expectStatuses(outcomes, {{"m_pause", kAssumed},
+                            {"m_release", kAssumed},
+                            {"m_some", kAssumed},
+                            {"t_off", kProved},
+                            {"t_off_late", kProved},
+                            {"t_stop", kProved},
+                            {"t_go_bad", kFailed},
+                            {"t_stay_bad", kFailed},
+                            {"t_late_bad", kFailed},
+                            {"c_off", kCovered}});
+  for (const char* name : {"t_go_bad", "t_stay_bad", "t_late_bad"}) {
+    const auto& detail = outcomes.at(name).detail;
+    EXPECT_NE(std::string::npos, detail.find("Loop: cycle ")) << name;
+    EXPECT_EQ(std::string::npos, detail.find("__kepler")) << name;
+    EXPECT_EQ(std::string::npos, detail.find("Note:")) << name << ": " << detail;
+  }
+
+  // An assumption that takes more monitor bits than one attempt is followed
+  // with is left out of the liveness check, which says so.
+  const auto wide = check(kLivenessTooWide, resetBy("rst", true, 1));
+  expectStatuses(wide, {{"m_wide", kAssumed}, {"w_drop", kFailed}});
+  EXPECT_NE(std::string::npos,
+            wide.at("w_drop").detail.find(
+                "1 liveness assumption(s) could not be read together with this property"))
+      << wide.at("w_drop").detail;
+
+  // On a clock with a condition, and in a design with several clocks, the
+  // other forms are refused.
+  const char* const reason = "on the one clock of the design";
+  const auto gated = check(kLivenessGatedAssumption, resetBy("rst", true, 1));
+  expectStatuses(gated, {{"m_gated", kUnsupported},
+                         {"m_gated_plain", kAssumed},
+                         {"g_drop_bad", kFailed},
+                         {"g_fall", kUnsupported}});
+  EXPECT_NE(std::string::npos, gated.at("m_gated").detail.find(reason));
+  EXPECT_NE(std::string::npos,
+            gated.at("g_fall").detail.find("falling edge of a clock that is not a clock of the"));
+  // With several clocks a falling edge is a step like any other: a liveness
+  // part on it is checked there.
+  const auto clocks = check(kLivenessTwoClocks, resetBy("rst", true, 1));
+  expectStatuses(clocks, {{"m_two", kUnsupported},
+                          {"m_plain", kAssumed},
+                          {"k_drop", kProved},
+                          {"k_fall", kProved},
+                          {"k_fall_bad", kFailed},
+                          {"k_stay", kUnreachable}});
+  EXPECT_NE(std::string::npos, clocks.at("m_two").detail.find(reason));
+  EXPECT_NE(std::string::npos, clocks.at("k_fall_bad").detail.find("Loop: cycle "));
 }
 
 TEST_F(PropertyCheckTests, StrongAndRangedForms) {
@@ -8107,11 +8270,6 @@ TEST_F(PropertyCheckTests, TemporalFormsAndClockingEvents) {
 TEST_F(PropertyCheckTests, AbortsOpenRepetitionsUntilAndEndPoints) {
   const auto outcomes = check(kMoreForms, resetBy("rst", true, 1));
   const std::map<std::string, std::string> refused = {
-      {"cv_until", "can violate by waiting for ever"},
-      {"cv_until_with", "can violate by waiting for ever"},
-      {"cv_always", "can violate by waiting for ever"},
-      {"cv_always_never", "can violate by waiting for ever"},
-      {"ps_assumed", "liveness assumption"},
       {"tr_var", "local variables"},
       {"tr_disable", "`triggered` outside the body of the property"},
       {"tr_assumed", "liveness assumption"}};
@@ -8128,7 +8286,12 @@ TEST_F(PropertyCheckTests, AbortsOpenRepetitionsUntilAndEndPoints) {
                                                         {"cv_or", kCovered},
                                                         {"cv_abort", kCovered},
                                                         {"cv_abort_never", kUnreachable},
-                                                        {"cv_implies", kCovered}};
+                                                        {"cv_implies", kCovered},
+                                                        {"cv_until", kCovered},
+                                                        {"cv_until_with", kCovered},
+                                                        {"cv_always", kCovered},
+                                                        {"cv_always_never", kUnreachable},
+                                                        {"ps_assumed", kAssumed}};
   EXPECT_EQ(85u, outcomes.size());
   for (const auto& [name, outcome] : outcomes) {
     if (const auto reason = refused.find(name); reason != refused.end()) {
@@ -8155,6 +8318,11 @@ TEST_F(PropertyCheckTests, AbortsOpenRepetitionsUntilAndEndPoints) {
   for (const char* name : {"ps_bad", "ps_q_bad", "ab_live_bad", "un_strong_bad"}) {
     EXPECT_NE(std::string::npos, outcomes.at(name).detail.find("Loop: cycle ")) << name;
   }
+  // A hit of what holds by lasting for ever is a loop too.
+  for (const char* name : {"cv_until", "cv_until_with", "cv_always"}) {
+    EXPECT_NE(std::string::npos, outcomes.at(name).detail.find("Loop: cycle ")) << name;
+    EXPECT_EQ(std::string::npos, outcomes.at(name).detail.find("__kepler_")) << name;
+  }
   // So is what one attempt violates by waiting for ever, and the variables
   // that its monitor leaves free are not printed.
   for (const char* name : {"pl_wait_bad", "ab_reject_live_bad", "rp_not_bad", "pl_mixed_bad",
@@ -8165,17 +8333,21 @@ TEST_F(PropertyCheckTests, AbortsOpenRepetitionsUntilAndEndPoints) {
 }
 
 // What one attempt violates by waiting for ever, in forms that are not
-// followed step by step: the failure is a loop, and the refused uses keep
-// their reasons.
+// followed step by step: the failure is a loop, and the refused use keeps
+// its reason.
 TEST_F(PropertyCheckTests, OneAttemptThatWaitsForEver) {
   const auto outcomes = check(kOneAttempt, resetBy("rst", true, 1));
   const std::map<std::string, std::string> refused = {
-      {"r_assumed", "liveness assumption"},
-      {"r_cover", "can violate by waiting for ever"},
-      {"r_gated", "can violate by waiting for ever"},
-      {"r_falling", "falling clock edge"}};
-  EXPECT_EQ(22u, outcomes.size());
+      {"r_gated", "can violate by waiting for ever"}};
+  const std::map<std::string, PropertyStatus> others = {
+      {"a_assumed", kAssumed}, {"c_either", kCovered}, {"c_never", kUnreachable}};
+  EXPECT_EQ(24u, outcomes.size());
   for (const auto& [name, outcome] : outcomes) {
+    if (const auto other = others.find(name); other != others.end()) {
+      EXPECT_STREQ(propertyStatusName(other->second), propertyStatusName(outcome.status))
+          << name << ": " << outcome.detail;
+      continue;
+    }
     if (const auto reason = refused.find(name); reason != refused.end()) {
       EXPECT_STREQ("unsupported", propertyStatusName(outcome.status)) << name;
       EXPECT_NE(std::string::npos, outcome.detail.find(reason->second))
@@ -8194,6 +8366,20 @@ TEST_F(PropertyCheckTests, OneAttemptThatWaitsForEver) {
   for (const auto& [name, reason] : refused) {
     EXPECT_EQ(1u, outcomes.count(name)) << name;
   }
+  for (const auto& [name, status] : others) {
+    EXPECT_EQ(1u, outcomes.count(name)) << name;
+  }
+  EXPECT_NE(std::string::npos, outcomes.at("c_either").detail.find("Loop: cycle "));
+
+  // Without the assumption no x need follow a y.
+  std::string unconstrained = kOneAttempt;
+  const std::string keyword = "a_assumed:       assume";
+  const auto position = unconstrained.find(keyword);
+  ASSERT_NE(std::string::npos, position);
+  unconstrained.replace(position, keyword.size(), "a_assumed:       cover ");
+  const auto free = check(unconstrained, resetBy("rst", true, 1));
+  EXPECT_EQ(kFailed, free.at("a_disabled").status);
+  EXPECT_NE(std::string::npos, free.at("a_disabled").detail.find("Loop: cycle "));
 }
 
 // The sequence operators that are followed by the length of a match: on both
@@ -8477,9 +8663,14 @@ TEST_F(PropertyCheckTests, PropertiesOnTheFallingClockEdge) {
                             {"f_seq", kProved},
                             {"f_cover", kCovered},
                             {"f_follow_bad", kFailed},
-                            {"f_live", kUnsupported}});
-  EXPECT_NE(std::string::npos,
-            outcomes.at("f_live").detail.find("liveness part is not supported on the falling"));
+                            {"f_live", kProved},
+                            {"f_live_bad", kFailed},
+                            {"f_stay", kUnreachable},
+                            {"f_stay_low", kCovered}});
+  // Its failure is a loop, and so is the hit of what lasts for ever.
+  for (const char* name : {"f_live_bad", "f_stay_low"}) {
+    EXPECT_NE(std::string::npos, outcomes.at(name).detail.find("Loop: cycle ")) << name;
+  }
 
   // The trace of a failure on that edge says how to read it, and its replay
   // changes the inputs after the falling edge and runs past the last one.

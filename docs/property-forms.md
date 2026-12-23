@@ -873,7 +873,10 @@ period that this edge ends.
 
 A register that the falling edge updates is read with its value of the step:
 it changes at that edge, after the property has read it. A property on the
-falling edge is `unsupported` when it has a liveness part. It is also
+falling edge with a liveness part is checked over the model of
+[several clocks](#several-clocks), where the falling edge ends a step of its
+own. An input keeps its value there from one falling edge to the next, as it
+does in a clock period here. A property on the falling edge is
 `unsupported` in a design with latches: a latch changes within the clock
 period, and the values of a step do not tell what it holds at the falling
 edge.
@@ -1017,9 +1020,7 @@ forms of [class 7](#class-7-operators-with-a-property-on-each-side) with a
 part on another clock. Such a property is followed as a whole, one step of
 the model at a time, the way class 7 follows a property. Each part waits for
 the ticks of its own clock, as the standard defines a clock (IEEE 1800,
-Annex F, the rewrite rules for clocks; C. Eisner, D. Fisman, J. Havlicek,
-A. McIsaac and D. Van Campenhout, "The Definition of a Temporal Clock
-Operator", 2003):
+Annex F, the rewrite rules for clocks):
 
 - A Boolean `b` under clock `c` waits for the first tick of `c` at or after
   the step where it is reached, and is read there. `##N` and the repetitions
@@ -1362,14 +1363,16 @@ then give the results of the first column.
 `cover sequence (launch ##1 run[*4] ##1 !run)` is covered at cycle 5, like
 the first cover of the table below.
 
-An `assume` with an obligation takes the two forms `s_eventually b` and
-`b1 |-> s_eventually b2`. Its obligation removes the infinite traces that
-leave it unmet. It is used for the second part of the check of an obligation
-only: safety assertions and covers are checked without it. The strong `until`
-forms, a range `[M:$]`, a sequence under `s_eventually` and a strong sequence
-are not accepted in an `assume`: their obligation comes with monitor
-registers. Neither is `s_eventually always`, nor a liveness assumption that
-reads `triggered`.
+An `assume` with an obligation removes the infinite traces that leave it
+unmet. It is used for the second part of the check of an obligation only:
+safety assertions, and covers that a step shows, are checked without it. In
+the two forms `s_eventually b` and `b1 |-> s_eventually b2` the obligation
+goes into that check as it is. In every other form (the strong `until`
+forms, a range `[M:$]`, a sequence under `s_eventually`, a strong sequence,
+`s_eventually always`) the assumption is read in one property with each
+checked obligation, as [one attempt](#one-attempt-in-an-assumption-and-in-a-cover)
+says. That takes the one clock of the design, without a condition on it. A
+liveness assumption that reads `triggered` is `unsupported`.
 
 The assumption `assume property (s_eventually go)` makes `go` come again and
 again:
@@ -1433,8 +1436,8 @@ negation is a hit of the cover.
   been followed.
 - A property such as `always p`, a weak `until` or `weak(s)` of a sequence
   that can wait without a bound can hold by lasting for ever, which no step
-  shows. Its cover is `unsupported`
-  ([what is not followed](#what-is-not-followed)).
+  shows. Its cover is hit by a trace that ends in a loop
+  ([one attempt in a cover](#one-attempt-in-an-assumption-and-in-a-cover)).
 
 | Cover | Result | Registers |
 | --- | --- | --- |
@@ -1902,21 +1905,48 @@ loop, also when a single step would be enough to show it. The automaton is
 used as it is built: no two parts are joined, and whether a part must be left
 follows from its operator alone.
 
+### One attempt in an assumption and in a cover
+
+**In an assumption.** A liveness assumption outside the two forms that the
+[statements](#statements) name is not checked on its own. For each
+obligation that is checked, one property is formed: "if every attempt of
+every such assumption holds, the obligation is met". It begins once, in the
+first checked step, and it is followed as the steps above say: the trace
+that violates it keeps the assumptions and leaves the obligation unmet.
+
+For example, with `assume property (s_eventually always !go)`, the assertion
+`s_eventually (!run ##1 !run)` is proved: once `go` stays low, the run under
+way ends and the timer stays idle. Without the assumption it fails, on a
+loop with a `go` at the end of every run. Each checked obligation gets its
+own property. An assumption that takes more registers than one attempt is
+followed with is left out of that check, and a failure then says so.
+
+**In a cover.** A property that can hold by lasting for ever, such as
+`always p` or a weak `until`, is hit by a trace without an end. A free
+variable picks the step where one attempt begins, and the attempt is then
+followed like the attempts of an assertion. The hit is the trace on which it
+begins and never fails. A side of an `and` that a step can show, such as
+what makes the attempt not vacuous, must be seen on that trace too. For
+example, `cover property (always (launch |=> run))` is covered by a loop
+with a launch, and `cover property (always (launch |=> !run))` is
+unreachable: it holds only where no launch comes, and such an attempt is
+vacuous. A property that is not a safety property, such as
+`(always p) or (s_eventually q)`, has its negation followed as above.
+
 ### What is not followed
 
-One attempt is followed for an assertion on the rising edge of one clock
-that never stops. In these uses the property is `unsupported`, and the reason
-names the form. The strong forms of [class 5](#class-5-strong-forms) have
-their own obligation and are checked as that class says.
+One attempt is followed on one clock that never stops. In these uses the
+property is `unsupported`, and the reason names the form. The strong forms
+of [class 5](#class-5-strong-forms) have their own obligation and are
+checked as that class says.
 
-- In an `assume`: the liveness assumptions are the two forms that the
+- In an `assume` in a design with several clocks, or on a clock with a
+  condition: the liveness assumptions are then the two forms that the
   [statements](#statements) name.
-- In a cover, a property that can hold by lasting for ever: `always p`, a
-  weak `until`, `weak(s)` of a sequence that can wait without a bound. Where
-  telling the vacuity of a proof would take such a cover, the proof is
-  reported without it.
+- Where telling the vacuity of a proof would take a cover of a property
+  that can hold by lasting for ever, the proof is reported without it.
 - On a clock that may stop ([Clock and disable](#clock-and-disable)), and on
-  the falling edge.
+  the falling edge of a clock that only properties read.
 - With a part on another clock ([Several clocks](#several-clocks)): any
   strong form without a bound, and a strong part or a part under `not` that
   waits for a clock that may stop.

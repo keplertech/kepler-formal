@@ -3438,9 +3438,8 @@ struct PropertyCompiler::Parts {
   bool pauses = false;
   // The property has a part on another clock. Every step of the model is
   // then read, and each part waits for the ticks of its own clock by the
-  // rewrite rules for clocks (IEEE 1800-2017, Annex F; Eisner, Fisman,
-  // Havlicek, McIsaac and Van Campenhout, "The Definition of a Temporal
-  // Clock Operator", ICALP 2003): a Boolean `b` under clock `c` is
+  // rewrite rules for clocks (IEEE 1800-2017, Annex F): a Boolean `b` under
+  // clock `c` is
   // `!c[*0:$] ##1 c && b`, `always p` is `always (c implies p)`,
   // `s_eventually p` is `s_eventually (c and p)`, `p until q` is
   // `(c implies p) until (c and q)`, `nexttime p` waits for a tick and then
@@ -4672,8 +4671,8 @@ BoolExpr* PropertyCompiler::failProperty(const PropertyTerm& property,
         }
       };
       restore();
-      // A hit of a property that holds by lasting for ever is not searched
-      // this way.
+      // A hit of a property that holds by lasting for ever is searched from
+      // finishHit, for the property as a whole.
       if (!hit_) {
         try {
           return failOneAttempt(property, start);
@@ -4837,9 +4836,8 @@ BoolExpr* PropertyCompiler::enter(const PropertyTerm& body, BoolExpr* start,
 }
 
 // A strong operator also asks for every tick it waits for (IEEE 1800-2017,
-// Annex F, rewrite rules for clocks; Eisner, Fisman, Havlicek, McIsaac and
-// Van Campenhout, "The Definition of a Temporal Clock Operator", ICALP
-// 2003). A clock that ticks in every step or never stops asks nothing. A clock
+// Annex F, rewrite rules for clocks). A clock that ticks in every step or
+// never stops asks nothing. A clock
 // of the design never stops: the clock of a system that runs without end is a
 // sequence of ticks without end (Zhang, Mallet, Zhang and Liu, "Specification
 // and Verification of Multi-Clock Systems Using a Temporal Logic with Clock
@@ -5276,7 +5274,108 @@ CompiledProperty PropertyCompiler::finishHit(PropertyTerm property) {
   negated.items.back().atom = "not";
   negated.items.push_back(std::move(property));
   hit_ = true;
-  return finish(failProperty(negated, tick_));
+  const PropertyCompiler before = *this;
+  try {
+    return finish(failProperty(negated, tick_));
+  } catch (const Unsupported& unsupported) {
+    // The property may hold by lasting for ever: one attempt of it is
+    // followed.
+    *this = before;
+    try {
+      return finish(holdOneAttempt(negated.items[1]));
+    } catch (const Parts::Owes&) {
+      // Not a safety property. Its negation is violated by waiting for ever,
+      // and is followed as an assertion of that kind is.
+      *this = before;
+      try {
+        return finish(failOneAttempt(negated, tick_));
+      } catch (const Parts::NotRead&) {
+        throw unsupported;
+      }
+    } catch (const Parts::NotRead&) {
+      throw unsupported;
+    } catch (const Unsupported&) {
+      throw unsupported;
+    }
+  }
+}
+
+// A hit of a property that holds by lasting for ever, as `always b` does:
+// some attempt of it is never violated, on a trace without an end.
+//
+// One attempt is followed. A variable that is free in every step picks the
+// step where it begins, as the free input that picks one attempt in Long
+// and Seawright, "Synthesizing SVA Local Variables for Formal Verification",
+// DAC 2007, section 4.3. From there the attempt is followed the way every
+// attempt of an assertion is, with the same deterministic monitors: no
+// variable picks among the parts of an `or`. Each side of an `and` is read
+// on its own. A side that a step shows to hold, as what makes the attempt
+// not vacuous is, is seen in a step: the failure of its negation. Any other
+// side must be a safety property (Sistla, "Safety, Liveness and Fairness in
+// Temporal Logic", 1994; restated by Zhu, Tabajara, Li, Pu and Vardi, "A
+// Symbolic Approach to Safety LTL Synthesis", 2017, theorem 2): it holds on
+// the trace exactly when no step shows a violation. The hit is then the trace without an end on which the attempt
+// begins, no step shows a violation, and every side of the first kind is
+// seen: an obligation, for the loop search of Biere, Artho and Schuppan,
+// "Liveness Checking as Safety Checking", 2002. A side that is neither
+// throws Parts::Owes.
+BoolExpr* PropertyCompiler::holdOneAttempt(const PropertyTerm& property) {
+  // On the clock of the property, which never stops.
+  if (containsClock(property) || mayStop() || clock_ != tick_ ||
+      guard_ != clock_ || conditions_ != constTrue() || rejecting_ ||
+      waiting_ != nullptr) {
+    throw Parts::NotRead{};
+  }
+  std::vector<const PropertyTerm*> sides;
+  const std::function<void(const PropertyTerm&)> split =
+      [&](const PropertyTerm& term) {
+        if (isOp(term, "and", 3) &&
+            !(isSequence(term) && !Parts::hasStrength(term))) {
+          split(term.items[1]);
+          split(term.items[2]);
+          return;
+        }
+        sides.push_back(&term);
+      };
+  split(property);
+
+  const size_t begunVar = allocateVar_();
+  choices_.push_back(allocateVar_());
+  BoolExpr* begins =
+      andExpr(tick_, andExpr(BoolExpr::Var(choices_.back()),
+                             notExpr(BoolExpr::Var(begunVar))));
+  BoolExpr* fails = constFalse();
+  // 1 once every side of the first kind has been seen to hold.
+  BoolExpr* seen = constTrue();
+  for (const PropertyTerm* side : sides) {
+    const PropertyCompiler before = *this;
+    BoolExpr* holds = nullptr;
+    try {
+      PropertyTerm negated;
+      negated.items.emplace_back();
+      negated.items.back().isAtom = true;
+      negated.items.back().atom = "not";
+      negated.items.push_back(*side);
+      holds = failProperty(negated, begins);
+      if (obligations_.size() != before.obligations_.size()) {
+        holds = nullptr;
+      }
+    } catch (const Unsupported&) {
+    }
+    if (holds != nullptr) {
+      const size_t var = allocateVar_();
+      BoolExpr* sofar = orExpr(BoolExpr::Var(var), holds);
+      monitor_.push_back({var, sofar});
+      seen = andExpr(seen, sofar);
+      continue;
+    }
+    *this = before;
+    fails = orExpr(fails, failByParts(*side, begins));
+  }
+  monitor_.push_back({begunVar, orExpr(BoolExpr::Var(begunVar), begins)});
+  obligations_.push_back(
+      {begins, fails, seen == constTrue() ? nullptr : notExpr(seen)});
+  return constFalse();
 }
 
 CompiledProperty PropertyCompiler::compileNotVacuous(const PropertyTerm& property,

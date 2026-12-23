@@ -362,7 +362,49 @@ struct PreparedProperty {
   // Reads every value one step after the model has it: its verdict for a
   // step comes in the next step.
   bool delayed = false;
+  // The reset window as the property sees it.
+  BoolExpr* inReset = nullptr;
+  // A liveness assumption in another form than the two that the tableau of
+  // the liveness check takes: its term, its leaves and its disable condition,
+  // to be read in one property with each liveness claim.
+  bool joined = false;
+  PropertyTerm term;
+  std::vector<BoolExpr*> leaves;
+  BoolExpr* disable = nullptr;
 };
+
+// The term (name operand...).
+PropertyTerm listTerm(const std::string& name,
+                      std::vector<PropertyTerm> operands) {
+  PropertyTerm term;
+  term.items.emplace_back();
+  term.items.back().isAtom = true;
+  term.items.back().atom = name;
+  for (auto& operand : operands) {
+    term.items.push_back(std::move(operand));
+  }
+  return term;
+}
+
+// The term that reads leaf `index`.
+PropertyTerm leafTerm(size_t index) {
+  PropertyTerm number;
+  number.isAtom = true;
+  number.atom = std::to_string(index);
+  return listTerm("leaf", {std::move(number)});
+}
+
+// Moves every leaf of the term `offset` places up, for a list of leaves that
+// begins with those of other terms.
+void shiftLeaves(PropertyTerm& term, size_t offset) {
+  if (term.op() == "leaf" && term.items.size() == 2 && term.items[1].isAtom) {
+    term.items[1].atom = std::to_string(std::stoul(term.items[1].atom) + offset);
+    return;
+  }
+  for (auto& item : term.items) {
+    shiftLeaves(item, offset);
+  }
+}
 
 // Every state bit of a checked model has an initial value: the engines then
 // start from that one state and assume nothing about the first step.
@@ -1405,8 +1447,6 @@ PropertyCheckResult PropertyCheckStrategy::check(
 
   // The model value behind a value a property reads, for its clock.
   std::unordered_map<BoolExpr*, BoolExpr*> modelValueOf;
-  // The property being translated reads a falling clock edge.
-  bool fallingTick = false;
   // With several clocks, a property whose clock is not a clock of the model
   // (an expression, a register, the reset port) reads every value one step
   // late: the edge of its clock is then the change from the value it reads
@@ -1420,6 +1460,52 @@ PropertyCheckResult PropertyCheckStrategy::check(
   // Top-level inputs that clock a property and no register, met for the
   // first time: the model gets them as clocks in a new run.
   std::vector<std::string> moreClockInputs;
+  // The property being translated reads the falling edge of this clock of
+  // the design state, or a falling edge of another kind.
+  std::optional<size_t> fallingOf;
+  bool fallingOther = false;
+  // 1 from the step on where an input of the design changes at another time
+  // than just after a falling edge of the clock: the condition that an input
+  // is stable between two falling edges, which Melham, "Formalizing
+  // Abstraction Mechanisms for Hardware Verification in Higher Order Logic"
+  // (1990, section 6.3.5.2), puts on an input of a model with the clock as a
+  // signal, to read it at the edges of that clock. It is what the model of
+  // one clock gives every input.
+  std::vector<MonitorState> heldInputs;
+  std::vector<MonitorState> afterFalling;
+  std::map<size_t, BoolExpr*> movedOf;
+  const auto inputsMoved = [&](size_t clock) {
+    if (const auto found = movedOf.find(clock); found != movedOf.end()) {
+      return found->second;  // LCOV_EXCL_LINE
+    }
+    // 1 in the first step and in the step after a falling edge.
+    afterFalling.push_back(
+        newState("__kepler_input_step[0]", clockEdge(clock, false)));
+    BoolExpr* changed = constFalse();
+    for (const auto& key : model.environmentInputs) {
+      const auto var = model.inputVarByKey.find(key);
+      if (var == model.inputVarByKey.end() ||
+          resetPortKeys.find(key) != resetPortKeys.end() ||
+          modelClockByLevel.count(var->second) != 0) {
+        continue;
+      }
+      BoolExpr* value = BoolExpr::Var(var->second);
+      heldInputs.push_back(newState(
+          "__kepler_input_held_" + std::to_string(heldInputs.size()) + "[0]",
+          value));
+      changed =
+          orExpr(changed, xorExpr(value, BoolExpr::Var(heldInputs.back().var)));
+    }
+    MonitorState moved = newState("__kepler_input_moved[0]", nullptr);
+    BoolExpr* now =
+        orExpr(BoolExpr::Var(moved.var),
+               andExpr(changed,
+                       notExpr(BoolExpr::Var(afterFalling.back().var))));
+    moved.next = andExpr(notExpr(inReset), now);
+    heldInputs.push_back(std::move(moved));
+    movedOf.emplace(clock, now);
+    return now;
+  };
   // With several clocks: the steps that end with a rising edge of `level`.
   const auto clockTick = [&](BoolExpr* level, bool& endless,
                              std::string& tickProblem) -> BoolExpr* {
@@ -1442,7 +1528,7 @@ PropertyCheckResult PropertyCheckStrategy::check(
                              : modelClockByLevel.end();
       endless = clock != modelClockByLevel.end() &&
                 !modelClocks[clock->second].free;
-      fallingTick = fallingTick || !up;
+      fallingOther = fallingOther || !up;
       return andExpr(notExpr(level), now);
     }
     bool rising = true;
@@ -1461,7 +1547,10 @@ PropertyCheckResult PropertyCheckStrategy::check(
       if (const auto clock = modelClockByLevel.find(level->getId());
           clock != modelClockByLevel.end()) {
         endless = !modelClocks[clock->second].free;
-        fallingTick = fallingTick || !rising;
+        if (!rising && endless) {
+          fallingOf = clock->second;
+        }
+        fallingOther = fallingOther || (!rising && !endless);
         return clockEdge(clock->second, rising);
       }
       for (const auto& key : model.environmentInputs) {
@@ -1486,8 +1575,11 @@ PropertyCheckResult PropertyCheckStrategy::check(
             model.inputVarByKey.count(carrier.domain) != 0) {
           endless = true;
           rising = (carrier.phase == ClockPhase::Pos) == rising;
-          fallingTick = fallingTick || !rising;
-          return clockEdge(addClock(carrier.domain), rising);
+          const size_t clock = addClock(carrier.domain);
+          if (!rising) {
+            fallingOf = clock;
+          }
+          return clockEdge(clock, rising);
         }
       }
     }
@@ -1531,7 +1623,8 @@ PropertyCheckResult PropertyCheckStrategy::check(
     // design itself.
     PropertyTranslationRequest request;
     request.instance = site.instance;
-    fallingTick = false;
+    fallingOf.reset();
+    fallingOther = false;
     wantsDelay = false;
     delayedProperty = delayEvery;
     // The value one step before, for a property read one step late.
@@ -1733,7 +1826,8 @@ PropertyCheckResult PropertyCheckStrategy::check(
       unknownCount = 0;
       syntheticStateCount = firstState;
       readsEndpoint = false;
-      fallingTick = false;
+      fallingOf.reset();
+      fallingOther = false;
       delayedValue.clear();
       delayedProperty = true;
       readLate();
@@ -1807,9 +1901,28 @@ PropertyCheckResult PropertyCheckStrategy::check(
       unsupported(compiled.unsupportedReason);
       continue;
     }
-    if ((property.falling || fallingTick) && !compiled.obligations.empty()) {
+    if (property.falling && !compiled.obligations.empty()) {
+      // A step of this model is a whole clock period: the falling edge is no
+      // step of its own. A liveness part on that edge is checked over the
+      // model of several clocks, where the clock is a signal like any other
+      // and each of its edges ends a step (Melham, 1990, section 3.1.3;
+      // Clarke, Kroening and Yorav, 2003): the property is then read at the
+      // steps that end with a falling edge, as it is written, and the search
+      // of a trace without an end is the one of any property there. An input
+      // keeps its one value of a clock period there: inputsMoved.
+      if (wanted != nullptr) {
+        otherClock("a property with a liveness part on the falling clock edge "
+                   "is checked over the model of several clocks");
+      } else {
+        unsupported("a property with a liveness part is not supported on "  // LCOV_EXCL_LINE
+                    "the falling clock edge");  // LCOV_EXCL_LINE
+      }
+      continue;
+    }
+    if (fallingOther && !compiled.obligations.empty()) {
       unsupported("a property with a liveness part is not supported on the "
-                  "falling clock edge");
+                  "falling edge of a clock that is not a clock of the design "
+                  "state");
       continue;
     }
     if (diag) {
@@ -1821,6 +1934,10 @@ PropertyCheckResult PropertyCheckStrategy::check(
               translated.expression.c_str());
       fflush(stderr);
     }
+    // A liveness assumption in the forms `s_eventually b` and
+    // `a |-> s_eventually b` goes into the tableau of the liveness check as
+    // it is. One in another form is read in one property with each liveness
+    // claim: joinClaim below.
     if (property.result.kind == PropertyKind::Assume &&
         !compiled.obligations.empty() &&
         (!compiled.monitor.empty() || readsEndpoint ||
@@ -1828,9 +1945,23 @@ PropertyCheckResult PropertyCheckStrategy::check(
                      [](const PropertyObligation& obligation) {
                        return obligation.stay != nullptr;
                      }))) {
-      unsupported("a liveness assumption is supported in the forms "
-                  "`s_eventually b` and `a |-> s_eventually b` only");
-      continue;
+      if (readsEndpoint) {
+        unsupported("a liveness assumption that reads the end point of a "
+                    "sequence is not supported");
+        continue;
+      }
+      if (severalClocks || term.op() == "clock_iff" ||
+          term.op() == "clock_edge") {
+        unsupported("a liveness assumption in another form than "
+                    "`s_eventually b` and `a |-> s_eventually b` is supported "
+                    "on the one clock of the design, without a condition on "
+                    "that clock, only");
+        continue;
+      }
+      property.joined = true;
+      property.term = term;
+      property.leaves = leaves;
+      property.disable = translated.disable;
     }
     // A property makes no claim during the reset window or while disabled,
     // and drops its pending attempts then.
@@ -1846,14 +1977,31 @@ PropertyCheckResult PropertyCheckStrategy::check(
       property.history.push_back(std::move(live));
       property.delayed = true;
     }
+    property.inReset = propertyInReset;
     BoolExpr* active =
         andExpr(notExpr(propertyInReset), notExpr(translated.disable));
-    property.signal = BoolExpr::simplify(andExpr(compiled.signal, active));
+    BoolExpr* enabled = active;
+    if (only != nullptr && fallingOf && !compiled.obligations.empty()) {
+      // Sent here from the model of one clock, where an input has one value
+      // in a clock period: the property makes no claim on a trace where an
+      // input changes at another time.
+      active = andExpr(active, notExpr(inputsMoved(*fallingOf)));
+    }
+    // Of an assumption kept for the one-property reading, what a step shows
+    // is used as of any assumption. When only a trace without an end shows
+    // its violations, nothing of this compilation is used.
+    const bool monitored = !property.joined || compiled.choices.empty();
+    property.signal =
+        monitored ? BoolExpr::simplify(andExpr(compiled.signal, active))
+                  : constFalse();
     if (property.result.kind != PropertyKind::Assume &&
         translated.disable != constFalse()) {
-      property.enabled = BoolExpr::simplify(active);
+      property.enabled = BoolExpr::simplify(enabled);
     }
     for (const auto& obligation : compiled.obligations) {
+      if (property.joined) {
+        break;
+      }
       BoolExpr* trigger = BoolExpr::simplify(andExpr(obligation.trigger, active));
       BoolExpr* target =
           BoolExpr::simplify(orExpr(obligation.target, notExpr(active)));
@@ -1875,7 +2023,9 @@ PropertyCheckResult PropertyCheckStrategy::check(
         states.push_back(std::move(state));
       }
     };
-    gated(compiled.monitor, property.monitor);
+    if (monitored) {
+      gated(compiled.monitor, property.monitor);
+    }
     // What makes an attempt more than vacuous (IEEE 1800, 16.14.8), as a
     // detector of its own: for an implication, a match of its left side. The
     // vacuity check asks whether it is ever reached.
@@ -1898,6 +2048,9 @@ PropertyCheckResult PropertyCheckStrategy::check(
     }
     // What the monitor leaves free in every step is an input of the model.
     for (const size_t var : compiled.choices) {
+      if (property.joined) {
+        break;
+      }
       InitialInput input;
       input.key = propertyInitialKey(initialInputs.size());
       input.var = var;
@@ -1917,11 +2070,18 @@ PropertyCheckResult PropertyCheckStrategy::check(
   }
   // An assumption read one step late rules out a trace one step late: every
   // property is then read one step late, so that no check ends a step early.
-  if (!delayEvery &&
+  // So is a liveness claim that is read in one property with an assumption.
+  const bool anyJoined =
       std::any_of(prepared.begin(), prepared.end(),
                   [](const PreparedProperty& property) {
+                    return property.usable && property.joined;
+                  });
+  if (!delayEvery &&
+      std::any_of(prepared.begin(), prepared.end(),
+                  [&](const PreparedProperty& property) {
                     return property.usable && property.delayed &&
-                           property.result.kind == PropertyKind::Assume;
+                           (property.result.kind == PropertyKind::Assume ||
+                            (anyJoined && !property.obligations.empty()));
                   })) {
     return check(maxK, severalClocks, only, wanted, everyProperty,
                  std::move(clockInputs), true);
@@ -2078,6 +2238,8 @@ PropertyCheckResult PropertyCheckStrategy::check(
   // Liveness assumptions restrict the infinite traces, so they bear on the
   // liveness part of an assertion only.
   std::vector<PropertyObligation> assumedObligations;
+  // Those in another form: read in one property with each liveness claim.
+  std::vector<const PreparedProperty*> joinedAssumptions;
   size_t livenessAssumptions = 0;
   for (auto& property : prepared) {
     if (property.result.kind != PropertyKind::Assume) {
@@ -2088,6 +2250,10 @@ PropertyCheckResult PropertyCheckStrategy::check(
       continue;
     }
     property.result.status = PropertyStatus::Assumed;
+    if (property.joined) {
+      ++livenessAssumptions;
+      joinedAssumptions.push_back(&property);
+    }
     if (!property.obligations.empty()) {
       ++livenessAssumptions;
       assumedObligations.insert(assumedObligations.end(),
@@ -2101,6 +2267,12 @@ PropertyCheckResult PropertyCheckStrategy::check(
     for (const auto& state : property.history) {
       addState(base, state, false);
     }
+  }
+  for (const auto& state : heldInputs) {
+    addState(base, state, false);
+  }
+  for (const auto& state : afterFalling) {
+    addState(base, state, true);
   }
   // An assumption broken in an earlier step rules the trace out for good.
   BoolExpr* constraintBroken = assumptionViolated;
@@ -2239,11 +2411,38 @@ PropertyCheckResult PropertyCheckStrategy::check(
     BoolExpr* inLoop = nullptr;
     std::vector<std::string> hiddenNames;
   };
+  // What a claim becomes when it is read in one property with the liveness
+  // assumptions that the tableau does not take.
+  struct JoinedClaim {
+    std::vector<PropertyObligation> obligations;
+    std::vector<MonitorState> states;
+    // Variables that are free in every step.
+    std::vector<size_t> choices;
+    // Non-empty when the assumptions could not be read with the claim.
+    std::string problem;
+  };
   const auto addLivenessCheck =
       [&](SequentialDesignModel& candidate,
-          const std::vector<PropertyObligation>& claimed) {
+          const std::vector<PropertyObligation>& claimed,
+          const JoinedClaim* joined = nullptr) {
         LivenessCheck check;
         size_t inputCount = initialInputs.size();
+        if (joined != nullptr) {
+          for (const auto& state : joined->states) {
+            addState(candidate, state, false);
+          }
+          for (const size_t var : joined->choices) {
+            const SignalKey key = propertyInitialKey(inputCount);
+            const std::string displayName =
+                "__kepler_property_choice_" + std::to_string(inputCount++) +
+                "[0]";
+            candidate.environmentInputs.push_back(key);
+            candidate.topInputKeys.push_back(key);
+            candidate.inputVarByKey.emplace(key, var);
+            candidate.displayNameByKey.emplace(key, displayName);
+            check.hiddenNames.push_back(displayName);
+          }
+        }
         const auto newInput = [&](const std::string& displayName) {
           const SignalKey key = propertyInitialKey(inputCount++);
           const size_t var = nextVar++;
@@ -2398,6 +2597,90 @@ PropertyCheckResult PropertyCheckStrategy::check(
         addState(candidate, saved, false);
         return check;
       };
+
+  // A liveness assumption in a form that the tableau does not take is read
+  // in one property with the claim: "the assumptions imply the claim", begun
+  // once, in the first checked step. A trace violates that property when the
+  // automaton of its negation accepts it (Vardi, "An Automata-Theoretic
+  // Approach to Linear Temporal Logic", 1996, section 4.2): one automaton of
+  // the assumptions and the negated claim together, with one set of parts
+  // that must be left again and again (Miyano and Hayashi, "Alternating
+  // Finite Automata on omega-Words", 1984, theorem 5.1). It is the automaton
+  // that PropertyCompiler follows for any property that an attempt can
+  // violate by waiting for ever. Each claim gets its own: no automaton of an
+  // assumption alone is added to the design, and no assumption becomes a
+  // fairness condition of its own.
+  const auto joinClaim = [&](const PreparedProperty& property) {
+    JoinedClaim joined;
+    std::vector<BoolExpr*> leaves;
+    const auto read = [&](BoolExpr* value) {
+      leaves.push_back(value);
+      return leafTerm(leaves.size() - 1);
+    };
+    // The first checked step.
+    MonitorState begun = newState("__kepler_joined_begun[0]", nullptr);
+    BoolExpr* checked = notExpr(property.inReset);
+    begun.next = orExpr(BoolExpr::Var(begun.var), checked);
+    BoolExpr* first = andExpr(checked, notExpr(BoolExpr::Var(begun.var)));
+    joined.states.push_back(begun);
+    // Every attempt of every assumption holds. An attempt that the disable
+    // condition ends is disabled, neither held nor violated (IEEE 1800-2017,
+    // 16.12 and Annex F): it rules no trace out, as `accept_on` of the
+    // condition says.
+    std::optional<PropertyTerm> assumed;
+    for (const auto* assumption : joinedAssumptions) {
+      PropertyTerm term = assumption->term;
+      shiftLeaves(term, leaves.size());
+      leaves.insert(leaves.end(), assumption->leaves.begin(),
+                    assumption->leaves.end());
+      if (assumption->disable != constFalse()) {
+        term =
+            listTerm("accept_on", {read(assumption->disable), std::move(term)});
+      }
+      term = listTerm("always", {std::move(term)});
+      assumed = assumed ? listTerm("and", {std::move(*assumed), std::move(term)})
+                        : std::move(term);
+    }
+    // The claim: every obligation is met.
+    std::optional<PropertyTerm> claim;
+    for (const auto& obligation : property.obligations) {
+      PropertyTerm met = read(obligation.target);
+      if (obligation.stay != nullptr) {
+        met = listTerm(
+            "or", {std::move(met), listTerm("always", {read(obligation.stay)})});
+      }
+      PropertyTerm term = listTerm(
+          "always",
+          {listTerm("implies", {read(obligation.trigger),
+                                listTerm("s_eventually", {std::move(met)})})});
+      claim = claim ? listTerm("and", {std::move(*claim), std::move(term)})
+                    : std::move(term);
+    }
+    PropertyTerm whole = listTerm(
+        "implies",
+        {read(first), listTerm("property_implies",
+                               {std::move(*assumed), std::move(*claim)})});
+    const CompiledProperty compiled =
+        PropertyCompiler(leaves, [&nextVar]() { return nextVar++; })
+            .compileViolation(whole);
+    if (!compiled.supported()) {
+      joined.problem = compiled.unsupportedReason;
+      return joined;
+    }
+    for (const auto& bit : compiled.monitor) {
+      MonitorState state;
+      state.key = propertyStateKey(syntheticStateCount);
+      state.var = bit.var;
+      state.next = bit.next;
+      state.displayName = "__kepler_property_state_" +
+                          std::to_string(syntheticStateCount) + "[0]";
+      ++syntheticStateCount;
+      joined.states.push_back(std::move(state));
+    }
+    joined.obligations = compiled.obligations;
+    joined.choices = compiled.choices;
+    return joined;
+  };
 
   const bool anyFalling =
       std::any_of(prepared.begin(), prepared.end(),
@@ -2625,8 +2908,14 @@ PropertyCheckResult PropertyCheckStrategy::check(
     }
 
     SequentialDesignModel candidate = base;
+    JoinedClaim joined;
+    if (!joinedAssumptions.empty()) {
+      joined = joinClaim(property);
+    }
+    const bool together = !joinedAssumptions.empty() && joined.problem.empty();
     const LivenessCheck check =
-        addLivenessCheck(candidate, property.obligations);
+        together ? addLivenessCheck(candidate, joined.obligations, &joined)
+                 : addLivenessCheck(candidate, property.obligations);
     SequentialEquivalenceResult live;
     if (const auto error =
             proveNever(ConeFinder(candidate), check.bad, index, live)) {
@@ -2659,6 +2948,12 @@ PropertyCheckResult PropertyCheckStrategy::check(
               " to " + std::to_string(last - 1) + " go on forever.";
         }
         property.result.detail += unsupportedAssumptionNote;
+        if (!joinedAssumptions.empty() && !together) {
+          property.result.detail +=
+              "\nNote: " + std::to_string(joinedAssumptions.size()) +
+              " liveness assumption(s) could not be read together with this "
+              "property (" + joined.problem + "), so this trace may break them.";
+        }
         if (waveforms_) {
           addWaveform(candidate, live, property.result, property.signals,
                       check.bad, check.inLoop, property.falling);
