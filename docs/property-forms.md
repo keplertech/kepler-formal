@@ -179,8 +179,9 @@ input or a `const ref`.
   unknown, which is 0 or 1 here. `===`, `!==`, `$isunknown`, `$countbits`
   with an `x` or `z` control, `casex`, `==?` with a right side that is not a
   constant, and an item written with `x` tell an unknown from 0 and 1, and no
-  value of two does that for them. A property that has such an operator and
-  also such a read is not supported. Every other unknown value is not
+  value of two does that for them. Such an operator is not supported on a
+  value that holds such a read, nor inside a function in a property that has
+  such a read anywhere. Every other unknown value is not
   supported where it is made: a division by a value that can be zero, 0 to a
   negative power, a constant with `x` used as a value, a four-state variable
   that is not set.

@@ -4911,7 +4911,7 @@ endmodule
 )sv";
 
 const char* kUnknownTests = R"sv(
-// An unknown value made in the property, next to an operator that tells an
+// An unknown value made in the property, under an operator that tells an
 // unknown from 0 and 1: no value of two does that.
 module top(input logic clk, input logic [3:0] a, input logic [3:0] b,
            input logic [2:0] j);
@@ -4919,12 +4919,21 @@ module top(input logic clk, input logic [3:0] a, input logic [3:0] b,
     logic [3:0] v;
     return v === 4'bxxxx;
   endfunction
+  function automatic logic is_zero(logic x);
+    return x === 1'b0;
+  endfunction
   default clocking cb @(posedge clk); endclocking
   // The unknown value that a property can read: a bit of a logic vector at an
   // index that can be outside it.
   k_index:    assert property (!$isunknown(a[j]));         // unsupported
   k_index_eq: assert property (a[j] === a[j]);             // unsupported
   k_index_any: assert property ((a[j] | 1'b1) == 1'b1);    // proved for any value
+  // Such an operator reads it through other operators and through the
+  // variables of a function. One that reads other values does not.
+  k_through:  assert property (((a[j] & b[0]) === 1'b0) || b[0]);   // unsupported
+  k_call:     assert property (is_zero(a[j]) || b[0]);              // unsupported
+  k_disable:  assert property (disable iff (b[0] !== 1'b0) (a[j] | 1'b1) == 1'b1);
+  k_beside:   assert property ((a === a) && (a[j] | 1'b1) == 1'b1);
   k_plain:   assert property (!$isunknown(a));             // proved: no unknown is made
   k_same:    assert property (a === a);                    // proved
   // Any other unknown value is refused where it is made, with or without
@@ -8638,13 +8647,15 @@ TEST_F(PropertyCheckTests, WildcardBitsOutsideAConstantAreRefused) {
 
 TEST_F(PropertyCheckTests, TestsForUnknownOnAnUnknownValueAreRefused) {
   const auto outcomes = check(kUnknownTests, SecResetSpec{});
-  EXPECT_EQ(9u, outcomes.size());
-  const char* const reason = "a property that also reads a value that can be unknown";
+  EXPECT_EQ(13u, outcomes.size());
+  const char* const reason = "on a value that can be unknown";
   const char* const byZero = "a division or a modulo by a value that can be zero: its result "
                              "is unknown then";
   expectProvedExcept(outcomes,
                      {{"k_index", reason},
                       {"k_index_eq", reason},
+                      {"k_through", reason},
+                      {"k_call", "a property that also reads a value that can be unknown"},
                       {"k_concat", "a constant with unknown bits"},
                       {"k_unset", "function variable `v` read before it is set"},
                       {"k_divide", byZero},
@@ -9913,7 +9924,7 @@ TEST_F(PropertyCheckTests, UnknownValuesAreRefusedWhereTheyAreMade) {
   EXPECT_EQ(22u, outcomes.size());
   const char* byZero = "a division or a modulo by a value that can be zero: its result is "
                        "unknown then";
-  const char* tells = "a property that also reads a value that can be unknown";
+  const char* tells = "on a value that can be unknown";
   expectByName(outcomes,
                {{"x_constant", "a constant with unknown bits"},
                 {"x_divide", byZero},
@@ -9925,7 +9936,7 @@ TEST_F(PropertyCheckTests, UnknownValuesAreRefusedWhereTheyAreMade) {
                 {"x_value", "function `no_value` can end without a value"},
                 {"x_case_eq", tells},
                 {"x_countbits", tells},
-                {"x_casex", tells},
+                {"x_casex", "a property that also reads a value that can be unknown"},
                 {"x_wild", tells}});
 }
 

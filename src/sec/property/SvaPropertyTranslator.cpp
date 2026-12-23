@@ -405,9 +405,21 @@ class ExpressionCompiler {
   // A Boolean operand is true when its value is not zero.
   BoolExpr* truth(const Expression& expr) { return orReduce(compile(expr)); }
 
-  // Whether the property both made an unknown value and used an operator
-  // that tells one from 0 and 1.
-  bool mixesUnknown() const { return madeUnknown_ && tellsUnknown_; }
+  // Why the property is refused when an operator that tells an unknown value
+  // from 0 and 1 can read one, and null otherwise: its own operands made one,
+  // or it reads the variables of a function call in a property that made one
+  // anywhere.
+  const char* unknownProblem() const {
+    if (toldUnknown_) {
+      return "`===`, `!==`, `$isunknown` or an item written with x, on a "
+             "value that can be unknown";
+    }
+    if (tellsAnyUnknown_ && madeUnknown_ != 0) {
+      return "`===`, `!==`, `$isunknown` or an item written with x, in a "
+             "property that also reads a value that can be unknown";
+    }
+    return nullptr;
+  }
 
   // a == b as a case compares them, with both operands brought to `width`
   // bits, extended by their sign only when `isSigned`. A bit of the design is
@@ -444,25 +456,42 @@ class ExpressionCompiler {
 
   // The unknown value of a read outside a vector is any value here: 0 or 1.
   // `===`, `!==`, `$isunknown` and an item written with x tell an unknown
-  // from 0 and 1, which no value of two does for them: a property that has
-  // both is refused. Every other unknown value is refused where it is made:
-  // a Boolean that is x or z is false (IEEE 1800-2017, 16.6), which a value
-  // of two does not give.
+  // from 0 and 1, which no value of two does for them: such an operator on a
+  // value that can be unknown is refused. Every other unknown value is
+  // refused where it is made: a Boolean that is x or z is false (IEEE
+  // 1800-2017, 16.6), which a value of two does not give.
   BoolExpr* unknown() const {
-    madeUnknown_ = true;
+    ++madeUnknown_;
     return unknown_();
+  }
+
+  // Where the reading of the operands of such an operator starts.
+  struct Operands {
+    size_t madeUnknown;
+    size_t calls;
+  };
+  Operands operands() const { return {madeUnknown_, callsRun_}; }
+
+  // Such an operator, with its operands read since `read`. A variable of a
+  // function call can hold an unknown value made before: with one in reach
+  // the whole property counts.
+  void tellsUnknown(const Operands& read) {
+    toldUnknown_ = toldUnknown_ || madeUnknown_ != read.madeUnknown;
+    tellsAnyUnknown_ =
+        tellsAnyUnknown_ || !calls_.empty() || callsRun_ != read.calls;
   }
 
   // The operands of such an operator whose result is known without them:
   // each one that is not a constant with x is still read, to see whether it
   // makes an unknown value.
   void readForUnknown(const Expression& a, const Expression* b = nullptr) {
-    tellsUnknown_ = true;
+    const Operands read = operands();
     for (const Expression* operand : {&a, b}) {
       if (operand != nullptr && !hasUnknownBits(*operand)) {
         (void)compile(*operand);
       }
     }
+    tellsUnknown(read);
   }
 
   Bits fromConstant(const slang::SVInt& value, size_t width) const {
@@ -759,6 +788,8 @@ class ExpressionCompiler {
 
   Bits binary(const slang::ast::BinaryExpression& expr, size_t width) {
     const auto bit = [&](BoolExpr* value) { return resize({value}, width, false); };
+    const Operands read = operands();
+    bool tells = false;
     switch (expr.op) {
       // The right side of `&&`, `||` and `->` is evaluated only when the
       // left side does not decide the result (IEEE 1800-2017, 11.3.5).
@@ -804,7 +835,7 @@ class ExpressionCompiler {
         } else if (!pattern) {
           // An unknown bit of a right side that is not a constant is a
           // wildcard too.
-          tellsUnknown_ = true;
+          tells = true;
         }
         refuseWildcard(expr.right());
         break;
@@ -813,7 +844,7 @@ class ExpressionCompiler {
         // === compares x and z as values (IEEE 1800-2017, 11.4.5), and a bit
         // of the design is neither: a constant with such a bit is equal to no
         // value.
-        tellsUnknown_ = true;
+        tells = true;
         if (hasUnknownBits(expr.left()) || hasUnknownBits(expr.right())) {
           readForUnknown(expr.left(), &expr.right());
           return bit(expr.op == BinaryOperator::CaseEquality ? constFalse()
@@ -830,6 +861,9 @@ class ExpressionCompiler {
         expr.left().type->isSigned() && expr.right().type->isSigned();
     Bits left = compile(expr.left());
     Bits right = compile(expr.right());
+    if (tells) {
+      tellsUnknown(read);
+    }
     const size_t common = std::max(left.size(), right.size());
     left = resize(std::move(left), common, isSigned);
     right = resize(std::move(right), common, isSigned);
@@ -1123,7 +1157,7 @@ class ExpressionCompiler {
       case slang::ast::PatternKind::Constant: {
         const auto& expected = pattern.as<slang::ast::ConstantPattern>().expr;
         if (hasUnknownBits(expected)) {
-          tellsUnknown_ = true;
+          tellsAnyUnknown_ = true;
           return constFalse();
         }
         const Bits bits = compile(expected);
@@ -1185,8 +1219,8 @@ class ExpressionCompiler {
     const auto pattern = constant(item);
     if (choice.condition != CaseStatementCondition::Normal) {
       // `casex` takes an unknown bit of the case expression as a wildcard.
-      tellsUnknown_ = tellsUnknown_ ||
-                      choice.condition == CaseStatementCondition::WildcardXOrZ;
+      tellsAnyUnknown_ = tellsAnyUnknown_ ||
+                         choice.condition == CaseStatementCondition::WildcardXOrZ;
       refuseWildcard(choice.expr);
       if (!pattern) {
         refuseWildcard(item);
@@ -1209,7 +1243,7 @@ class ExpressionCompiler {
       } else if (choice.condition == CaseStatementCondition::Normal ||
                  (choice.condition == CaseStatementCondition::WildcardJustZ &&
                   bit.value != slang::logic_t::z.value)) {
-        tellsUnknown_ = true;
+        tellsAnyUnknown_ = true;
         return constFalse();
       }
     }
@@ -1724,16 +1758,22 @@ class ExpressionCompiler {
       // arguments (IEEE 1800-2017, 20.9). A bit of the design is never x or
       // z, so a control that is one of them counts nothing.
       std::vector<BoolExpr*> controls;
+      bool tells = false;
       for (size_t i = 1; i < arguments.size(); ++i) {
         if (const auto control = constant(*arguments[i]);
             !control || !(*control)[0].isUnknown()) {
           controls.push_back(compile(*arguments[i]).front());
         } else {
-          tellsUnknown_ = true;
+          tells = true;
         }
       }
+      const Operands read = operands();
+      const Bits counted = compile(argument);
+      if (tells) {
+        tellsUnknown(read);
+      }
       Bits count(width, constFalse());
-      for (auto* value : compile(argument)) {
+      for (auto* value : counted) {
         Bits addend(width, constFalse());
         for (auto* control : controls) {
           addend.front() =
@@ -1951,6 +1991,7 @@ class ExpressionCompiler {
           Bits(variableWidth(*function->returnValVar), nullptr);
     }
     Reach entered(*this, here());
+    ++callsRun_;
     calls_.push_back(&call);
     try {
       run(function->getBody());
@@ -2540,8 +2581,11 @@ class ExpressionCompiler {
   std::unordered_map<const slang::ast::Symbol*, Bits> fixed_;
   const std::function<BoolExpr*(BoolExpr*, BoolExpr*)>& previous_;
   const std::function<BoolExpr*()>& unknown_;
-  mutable bool madeUnknown_ = false;
-  bool tellsUnknown_ = false;
+  // Unknown values made and function calls run so far.
+  mutable size_t madeUnknown_ = 0;
+  size_t callsRun_ = 0;
+  bool toldUnknown_ = false;
+  bool tellsAnyUnknown_ = false;
   bool procedural_ = false;
   const std::function<BoolExpr*(const std::string&, const std::vector<BoolExpr*>&,
                                 std::string&)>& endpoint_;
@@ -3935,10 +3979,8 @@ TranslatedProperty translate(const PropertyTranslationRequest& request) {
                           ")";
     }
     result.leaves = std::move(transcriber.leaves);
-    if (compiler.mixesUnknown()) {
-      throw Unsupported{"`===`, `!==`, `$isunknown` or an item written with "
-                        "x, in a property that also reads a value that can "
-                        "be unknown"};
+    if (const char* problem = compiler.unknownProblem()) {
+      throw Unsupported{problem};
     }
     result.actionWrites = actionWrites(*assertion);
   } catch (const Unsupported& unsupported) {

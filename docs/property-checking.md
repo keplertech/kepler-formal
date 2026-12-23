@@ -94,8 +94,8 @@ condition on a sequence without a clocking event of its own, `triggered` in
 the condition of a clock or in an immediate assertion, a pattern that names a
 variable or a member of a tagged union, a streaming concatenation, a system
 call that can write its arguments, a wildcard bit outside a whole constant,
-`===`, `!==` or `$isunknown` in a property that also reads a value that can
-be unknown, a value that is unknown by the standard (a division by a value
+`===`, `!==` or `$isunknown` on a value that can be unknown,
+a value that is unknown by the standard (a division by a value
 that can be zero, 0 to a negative power, a constant with `x` or `z` bits
 used as a value, a constant index outside a four-state vector), and `$time`
 and the other functions of simulation time.
