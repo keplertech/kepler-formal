@@ -212,6 +212,30 @@ bool failsByWaiting(const std::string& expression,
   return false;
 }
 
+// The same for a property on a clock that may stop: each step of the trace
+// is a tick of that clock, followed by a step without a tick that shows the
+// same values. A property on that clock reads its ticks only (IEEE
+// 1800-2017, Annex F.5.1), so the answer is the one of the trace itself.
+bool failsByWaitingAtTicks(const std::string& expression,
+                           std::vector<std::string> waves, size_t loop,
+                           bool cover = false) {
+  std::string ticks;
+  for (auto& wave : waves) {
+    std::string wide;
+    for (const char value : wave) {
+      wide.append(2, value);
+    }
+    wave = std::move(wide);
+  }
+  for (size_t step = 0; step < waves.front().size(); step += 2) {
+    ticks += "10";
+  }
+  const std::string gate = "(leaf " + std::to_string(waves.size()) + ")";
+  waves.push_back(ticks);
+  return failsByWaiting("(clock_iff " + gate + " " + expression + ")", waves, 2 * loop,
+                        cover);
+}
+
 // Reference for `a |-> eventually [low:high] s`: every attempt fails in the
 // first step where no match of s that begins in its range is possible any
 // more. `needs` is what a match needs in each of its steps, as waveforms.
@@ -684,6 +708,26 @@ module top(input logic clk, input logic clk2, input logic rst, input logic a,
   k_fall:     assert property (@(negedge clk) s_eventually !q); // true with m_plain
   k_fall_bad: assert property (@(negedge clk) s_eventually q);  // false: a may stay low
   k_stay:     cover property (@(negedge clk) always q);         // unreachable with m_plain
+endmodule
+)sv";
+
+// Liveness assumptions of other forms than the two that the liveness check
+// takes as they are, each alone: one on a clock of a design with two clocks,
+// one on a clock with a condition. q follows a on clk, and p follows b on
+// clk2.
+const char* kLivenessAssumptionsOnTheirClocks = R"sv(
+module top(input logic clk, input logic clk2, input logic rst, input logic a,
+           input logic b, input logic en, output logic q, output logic p);
+  always_ff @(posedge clk) q <= rst ? 1'b0 : a;
+  always_ff @(posedge clk2) p <= rst ? 1'b0 : b;
+  default disable iff (rst);
+  m_next:     assume property (@(posedge clk) a |=> s_eventually !a);
+  m_gated:    assume property (@(posedge clk2 iff en) b |=> s_eventually !b);
+  o_drop:     assert property (@(posedge clk) q |=> s_eventually !q);      // true with m_next
+  o_gated:    assert property (@(posedge clk2 iff en) b ##1 b |-> s_eventually !b); // true with m_gated
+  o_fall:     assert property (@(negedge clk) q |=> s_eventually !q);      // true with m_next
+  o_bad:      assert property (@(posedge clk) s_eventually q);             // false: a may stay low
+  o_stop_bad: assert property (@(posedge clk2) p |=> s_eventually !p);     // false: en may stay low
 endmodule
 )sv";
 
@@ -1529,8 +1573,9 @@ module top(input logic clk, input logic rst, input logic x, input logic y,
   f_either:        assert property (@(negedge clk) ((always !y) or (s_eventually y)));          // true
   f_either_bad:    assert property (@(negedge clk) ((always !x) or (s_eventually y)));          // false: y need not come
 
-  // Refused: on a clock that may stop.
-  r_gated:         assert property (@(posedge clk iff x) ((always !y) or (s_eventually y)));
+  // On a clock that may stop: x is 1 at each of its ticks.
+  g_either:        assert property (@(posedge clk iff x) ((always !y) or (s_eventually y)));    // true
+  g_either_bad:    assert property (@(posedge clk iff x) ((always !y) or (s_eventually !x)));   // false: y may come at a tick
 endmodule
 )sv";
 
@@ -2530,10 +2575,14 @@ TEST_F(PropertyExpressionTests, CoverReportsSequenceMatches) {
   EXPECT_TRUE(failsByWaiting(either, {"11", "00"}, 0, true));
   EXPECT_TRUE(failsByWaiting(either, {"00", "01"}, 0, true));
   EXPECT_FALSE(failsByWaiting(either, {"10", "00"}, 0, true));
-  // Not on a clock that may stop.
-  EXPECT_NE(std::string::npos,
-            unsupportedReason("(clock_iff (leaf 2) (until (leaf 0) (leaf 1)))", 3, true)
-                .find("can violate by waiting for ever"));
+  // On a clock that may stop the same holds at its ticks. When that clock
+  // stops for good, the left side lasts: a hit, if the attempt began well.
+  EXPECT_TRUE(failsByWaitingAtTicks(lasting, {"111", "000"}, 0, true));
+  EXPECT_TRUE(failsByWaitingAtTicks(either, {"11", "00"}, 0, true));
+  EXPECT_FALSE(failsByWaitingAtTicks(lasting, {"110", "000"}, 0, true));
+  const char* const lastingAtTicks = "(clock_iff (leaf 2) (until (leaf 0) (leaf 1)))";
+  EXPECT_TRUE(failsByWaiting(lastingAtTicks, {"100", "000", "100"}, 1, true));
+  EXPECT_FALSE(failsByWaiting(lastingAtTicks, {"000", "000", "100"}, 1, true));
   // An abort that comes with the match of the left side leaves nothing that
   // is not vacuous.
   compiled = compile("(accept_on (leaf 0) (implies_next (leaf 0) (leaf 1)))", 2, true);
@@ -2578,10 +2627,14 @@ TEST_F(PropertyExpressionTests, StrongEventuallyBecomesAnObligation) {
   const char* choice = "(s_eventually (concat (0 0 (leaf 0)) (1 2 (leaf 1))))";
   EXPECT_FALSE(failsByWaiting(choice, {"1000", "0010"}, 0));
   EXPECT_TRUE(failsByWaiting(choice, {"1000", "0001"}, 0));
-  // On a clock that may stop it is refused.
-  EXPECT_NE(std::string::npos,
-            unsupportedReason(std::string("(clock_iff (leaf 2) ") + choice + ")", 3)
-                .find("can violate by waiting for ever"));
+  // On a clock that may stop it reads the ticks of that clock. When the
+  // clock stops for good, a match under way holds by waiting, as a weak
+  // sequence does; without one begun, the attempt fails.
+  EXPECT_FALSE(failsByWaitingAtTicks(choice, {"1000", "0010"}, 0));
+  EXPECT_TRUE(failsByWaitingAtTicks(choice, {"1000", "0001"}, 0));
+  const std::string choiceAtTicks = std::string("(clock_iff (leaf 2) ") + choice + ")";
+  EXPECT_FALSE(failsByWaiting(choiceAtTicks, {"1100", "0100", "1000"}, 1));
+  EXPECT_TRUE(failsByWaiting(choiceAtTicks, {"0100", "0100", "1000"}, 1));
   // In a cover it is a hit on the step that shows the operand, and nothing
   // is owed.
   compiled = compile("(s_eventually (leaf 0))", 1, true);
@@ -2653,15 +2706,13 @@ TEST_F(PropertyExpressionTests, EventuallyOnASequenceOfFixedLength) {
   EXPECT_EQ("00000", violations(repeated, {"10000", "00110"}));
   EXPECT_EQ("00100", violations(repeated, {"10000", "00011"}));
 
-  // With matches of more than one length under it, one attempt is followed.
-  // On a clock that may stop that is refused.
+  // With matches of more than one length under it, one attempt is followed,
+  // on a clock that may stop too.
   for (const char* operand :
        {"(concat (0 0 (leaf 0)) (1 2 (leaf 1)))", "(repeat consecutive 1 2 (leaf 0))"}) {
     const std::string term = std::string("(s_eventually ") + operand + ")";
     EXPECT_EQ("", unsupportedReason(term, 2)) << operand;
-    EXPECT_NE(std::string::npos,
-              unsupportedReason("(clock_iff (leaf 2) " + term + ")", 3).find("fixed length"))
-        << operand;
+    EXPECT_EQ("", unsupportedReason("(clock_iff (leaf 2) " + term + ")", 3)) << operand;
   }
   // s_eventually a[*1:2] is s_eventually a.
   const char* once = "(s_eventually (repeat consecutive 1 2 (leaf 0)))";
@@ -2672,9 +2723,10 @@ TEST_F(PropertyExpressionTests, EventuallyOnASequenceOfFixedLength) {
   const char* waits = "(s_eventually (repeat goto 1 1 (leaf 0)))";
   EXPECT_FALSE(failsByWaiting(waits, {"0000", "0000"}, 0));
   EXPECT_FALSE(failsByWaiting(waits, {"0100", "0000"}, 2));
-  EXPECT_NE(std::string::npos,
-            unsupportedReason(std::string("(clock_iff (leaf 2) ") + waits + ")", 3)
-                .find("can hold by waiting for ever"));
+  // The same on a clock that may stop, and when it stops.
+  EXPECT_FALSE(failsByWaitingAtTicks(waits, {"0000", "0000"}, 0));
+  EXPECT_FALSE(failsByWaiting(std::string("(clock_iff (leaf 2) ") + waits + ")",
+                              {"0000", "0000", "1000"}, 1));
   EXPECT_NE(std::string::npos,
             unsupportedReason("(s_eventually (concat x))", 2).find(": concat element"));
   // The limit on a delay holds inside the operand too.
@@ -2839,14 +2891,29 @@ TEST_F(PropertyExpressionTests, OperatorsWithAPropertyOnEachSide) {
   // Nothing of the negation of this one has to be left, so nothing may stay.
   EXPECT_EQ(nullptr, compile(drops, 2).obligations[0].stay);
   EXPECT_NE(nullptr, followed.obligations[0].stay);
-  // On a clock that may stop these forms are refused. A hit of a property
-  // that holds by lasting for ever is a trace without an end.
-  for (const char* term : {drops, mixed, rejected, open, right}) {
-    EXPECT_NE(std::string::npos,
-              unsupportedReason(std::string("(clock_iff (leaf 2) ") + term + ")", 3)
-                  .find("can violate by waiting for ever"))
-        << term;
-  }
+  // On a clock that may stop these forms read the ticks of that clock.
+  EXPECT_TRUE(failsByWaitingAtTicks(drops, {"0111", "0000"}, 1));
+  EXPECT_FALSE(failsByWaitingAtTicks(drops, {"1101", "0000"}, 0));
+  EXPECT_TRUE(failsByWaitingAtTicks(mixed, {"1101", "0000"}, 0));
+  EXPECT_FALSE(failsByWaitingAtTicks(mixed, {"1101", "0010"}, 0));
+  EXPECT_FALSE(failsByWaitingAtTicks(rejected, {"0000", "0010"}, 0));
+  EXPECT_TRUE(failsByWaitingAtTicks(rejected, {"0100", "1111"}, 0));
+  EXPECT_TRUE(failsByWaitingAtTicks(open, {"1000", "0000"}, 0));
+  EXPECT_FALSE(failsByWaitingAtTicks(open, {"1001", "0010"}, 0));
+  EXPECT_FALSE(failsByWaitingAtTicks(right, {"1000", "0100"}, 0));
+  EXPECT_TRUE(failsByWaitingAtTicks(right, {"1000", "0001"}, 0));
+  // When that clock stops for good, a strong part that waits for a tick is
+  // violated, and `always` holds: its negation is violated too.
+  const auto onStoppedClock = [](const char* term, const std::string& a) {
+    return failsByWaiting(std::string("(clock_iff (leaf 2) ") + term + ")",
+                          {a, "000", "100"}, 1);
+  };
+  EXPECT_TRUE(onStoppedClock(open, "100"));
+  EXPECT_FALSE(onStoppedClock(open, "000"));
+  EXPECT_TRUE(onStoppedClock(drops, "100"));
+  EXPECT_FALSE(onStoppedClock(drops, "000"));
+  // A hit of a property that holds by lasting for ever is a trace without
+  // an end.
   EXPECT_TRUE(compile("(always (leaf 0))", 2, true).supported());
   EXPECT_TRUE(failsByWaiting("(always (leaf 0))", {"011", "000"}, 1, true));
   EXPECT_FALSE(failsByWaiting("(always (leaf 0))", {"110", "000"}, 0, true));
@@ -2878,12 +2945,13 @@ TEST_F(PropertyExpressionTests, OperatorsWithAPropertyOnEachSide) {
   EXPECT_TRUE(failsByWaiting(lasts, {"1111", "0000"}, 0));
   EXPECT_FALSE(failsByWaiting(lasts, {"1100", "0011"}, 2));
   EXPECT_TRUE(failsByWaiting(lasts, {"1000", "0011"}, 2));
-  for (const char* term : {until_, settles, lasts}) {
-    EXPECT_NE(std::string::npos,
-              unsupportedReason(std::string("(clock_iff (leaf 2) ") + term + ")", 3)
-                  .find("can hold by waiting for ever"))
-        << term;
-  }
+  // On a clock that may stop they read the ticks of that clock.
+  EXPECT_TRUE(failsByWaitingAtTicks(until_, {"0100", "0000"}, 0));
+  EXPECT_FALSE(failsByWaitingAtTicks(until_, {"1111", "0000"}, 0));
+  EXPECT_FALSE(failsByWaitingAtTicks(settles, {"0100", "1111"}, 0));
+  EXPECT_TRUE(failsByWaitingAtTicks(settles, {"0100", "1110"}, 0));
+  EXPECT_TRUE(failsByWaitingAtTicks(lasts, {"1111", "0000"}, 0));
+  EXPECT_FALSE(failsByWaitingAtTicks(lasts, {"1100", "0011"}, 2));
 }
 
 TEST_F(PropertyExpressionTests, NonconsecutiveRepetitionAndThroughout) {
@@ -3309,9 +3377,9 @@ TEST_F(PropertyExpressionTests, NegatedStrongSequenceAndStrongOr) {
   EXPECT_TRUE(failsByWaiting(product, {"1000", "0000", "1111"}, 0));
   EXPECT_TRUE(failsByWaiting(product, {"1000", "0010", "1110"}, 0));
   EXPECT_FALSE(failsByWaiting(product, {"1000", "0010", "1100"}, 0));
-  EXPECT_NE(std::string::npos,
-            unsupportedReason(std::string("(clock_iff (leaf 3) ") + product + ")", 4)
-                .find("can violate by waiting for ever"));
+  // The same at the ticks of a clock that may stop.
+  EXPECT_TRUE(failsByWaitingAtTicks(product, {"1000", "0000", "1111"}, 0));
+  EXPECT_FALSE(failsByWaitingAtTicks(product, {"1000", "0010", "1100"}, 0));
 }
 
 // A sequence with a choice of matches on the right of an implication fails
@@ -3637,29 +3705,25 @@ TEST_F(PropertyExpressionTests, ConsequentsWithoutAnUpperBound) {
 
 TEST_F(PropertyExpressionTests, ReportsWhatItCannotCompile) {
   // A sequence on the left side of until is supported. One on the right of
-  // a strong until is followed for one attempt, and refused on a clock that
-  // may stop.
+  // a strong until is followed for one attempt, on a clock that may stop
+  // too.
   EXPECT_EQ("", unsupportedReason("(implies (leaf 0) (s_until (concat (1 1 (leaf 1))) (leaf 0)))", 2));
   EXPECT_EQ("", unsupportedReason("(implies (leaf 0) (s_until (leaf 0) (concat (1 1 (leaf 1)))))", 2));
-  EXPECT_NE(std::string::npos,
-            unsupportedReason("(clock_iff (leaf 2) (implies (leaf 0) "
-                              "(s_until (leaf 0) (concat (1 1 (leaf 1))))))",
-                              3)
-                .find("until is supported with a Boolean right side only"));
+  EXPECT_EQ("", unsupportedReason("(clock_iff (leaf 2) (implies (leaf 0) "
+                                  "(s_until (leaf 0) (concat (1 1 (leaf 1))))))",
+                                  3));
   // A choice of matches on the right is followed with or without an upper
   // bound on the length of the matches. The strong form without such a
-  // bound is followed for one attempt, and refused on a clock that may stop.
+  // bound is followed for one attempt, on a clock that may stop too.
   EXPECT_EQ("", unsupportedReason(
                     "(implies (leaf 0) (concat (1 2 (leaf 1)) (1 1 (leaf 0))))", 2));
   EXPECT_EQ("", unsupportedReason(
                     "(implies (leaf 0) (concat (1 $ (leaf 1)) (1 1 (leaf 0))))", 2));
   EXPECT_EQ("", unsupportedReason(
                     "(implies (leaf 0) (strong (concat (1 $ (leaf 1)) (1 1 (leaf 0)))))", 2));
-  EXPECT_NE(std::string::npos,
-            unsupportedReason("(clock_iff (leaf 2) (implies (leaf 0) "
-                              "(strong (concat (1 $ (leaf 1)) (1 1 (leaf 0))))))",
-                              3)
-                .find("upper bound on their length"));
+  EXPECT_EQ("", unsupportedReason("(clock_iff (leaf 2) (implies (leaf 0) "
+                                  "(strong (concat (1 $ (leaf 1)) (1 1 (leaf 0))))))",
+                                  3));
   // The steps in front of the choice do not count for the limit of 128.
   EXPECT_EQ("", unsupportedReason("(implies (leaf 0) (concat (0 0 (leaf 1)) (200 200 (leaf 0)) "
                                   "(1 100 (leaf 1)) (1 1 (leaf 0))))",
@@ -3708,18 +3772,16 @@ TEST_F(PropertyExpressionTests, ReportsWhatItCannotCompile) {
   EXPECT_EQ("0000", violations(openSide, {"0000", "0000", "0000"}));
   EXPECT_TRUE(failsByWaiting(openSide, {"0000", "0000", "0000"}, 0));
   EXPECT_FALSE(failsByWaiting(openSide, {"1010", "0101", "0000"}, 0));
-  EXPECT_NE(std::string::npos,
-            unsupportedReason("(clock_iff (leaf 2) " + openSide + ")", 3)
-                .find("can violate by waiting for ever"));
+  EXPECT_TRUE(failsByWaitingAtTicks(openSide, {"0000", "0000", "0000"}, 0));
+  EXPECT_FALSE(failsByWaitingAtTicks(openSide, {"1010", "0101", "0000"}, 0));
   // The same through a nested `or`.
   const std::string nested = "(or (or (strong (concat (0 0 (leaf 1)) (1 $ (leaf 0)))) "
                              "(strong (concat (0 0 (leaf 1)) (1 $ (leaf 2))))) "
                              "(concat (0 0 (leaf 0)) (1 1 (leaf 1))))";
   EXPECT_TRUE(failsByWaiting(nested, {"0000", "0000", "0000"}, 0));
   EXPECT_FALSE(failsByWaiting(nested, {"0000", "1111", "0010"}, 0));
-  EXPECT_NE(std::string::npos,
-            unsupportedReason("(clock_iff (leaf 3) " + nested + ")", 4)
-                .find("can violate by waiting for ever"));
+  EXPECT_TRUE(failsByWaitingAtTicks(nested, {"0000", "0000", "0000"}, 0));
+  EXPECT_FALSE(failsByWaitingAtTicks(nested, {"0000", "1111", "0010"}, 0));
   // A strong side with a bound, on a clock that may stop.
   EXPECT_EQ("", unsupportedReason(
                     "(clock_iff (leaf 2) (or " + strongStep + " (concat (1 1 (leaf 0)))))", 3));
@@ -3871,10 +3933,6 @@ TEST_F(PropertyExpressionTests, RefusesMalformedAndUnsupportedTerms) {
       // Abort operators.
       {"(accept_on (leaf 0))", ": accept_on"},
       {"(accept_on (concat (1 1 (leaf 0))) (leaf 1))", ": abort condition"},
-      // s_eventually on always of other than a Boolean, on a clock that may
-      // stop.
-      {"(clock_iff (leaf 1) (s_eventually (always (concat (1 1 (leaf 0))))))",
-       "can hold by waiting for ever"},
       // The gate belongs to the whole property.
       {"(implies (leaf 0) (clock_iff (leaf 1) (leaf 0)))", "`clock_iff`"},
       {"(clock_iff (concat (1 1 (leaf 0))) (leaf 1))", "`clock_iff`"},
@@ -3905,7 +3963,7 @@ TEST_F(PropertyExpressionTests, RefusesMalformedAndUnsupportedTerms) {
   }
   // The strong form of a choice of matches without an upper bound on their
   // length, `not` of such a sequence and a liveness part under `reject_on`
-  // are followed for one attempt, and refused on a clock that may stop.
+  // are followed for one attempt, on a clock that may stop too.
   for (const char* term :
        {"(implies (leaf 0) (strong (repeat goto 1 1 (leaf 1))))",
         "(implies (leaf 0) (strong (repeat consecutive 1 $ (concat (0 0 (leaf 1)) (1 1 (leaf 0))))))",
@@ -3916,15 +3974,15 @@ TEST_F(PropertyExpressionTests, RefusesMalformedAndUnsupportedTerms) {
         "(reject_on (leaf 0) (s_eventually (leaf 1)))",
         "(reject_on (leaf 0) (implies (leaf 1) (s_until (leaf 1) (leaf 0))))"}) {
     EXPECT_EQ("", unsupportedReason(term, 2)) << term;
-    EXPECT_NE(std::string::npos,
-              unsupportedReason(std::string("(clock_iff (leaf 2) ") + term + ")", 3)
-                  .find("can violate by waiting for ever"))
+    EXPECT_EQ("", unsupportedReason(std::string("(clock_iff (leaf 2) ") + term + ")", 3))
         << term;
   }
   // s_eventually always (##1 a): from some step on a holds for good.
   const char* forGood = "(s_eventually (always (concat (1 1 (leaf 0)))))";
   EXPECT_FALSE(failsByWaiting(forGood, {"0011", "0000"}, 2));
   EXPECT_TRUE(failsByWaiting(forGood, {"0110", "0000"}, 0));
+  EXPECT_FALSE(failsByWaitingAtTicks(forGood, {"0011", "0000"}, 2));
+  EXPECT_TRUE(failsByWaitingAtTicks(forGood, {"0110", "0000"}, 0));
 }
 
 TEST_F(PropertyExpressionTests, AbortOperators) {
@@ -4272,17 +4330,22 @@ TEST_F(PropertyExpressionTests, PartsOnSeveralClocksFollowedAsAWhole) {
   EXPECT_EQ(0u, owed(top("(implies " + a + " (not (clock " + k2 + " " + ab + ")))")));
   // A strong part that waits for a clock that may stop can be violated by
   // waiting for ever, and so can `s_eventually` of a part on another clock.
-  // Both are refused. The clock of the property itself may stop under
-  // `clock_iff`.
+  // One attempt is followed, and it owes. The clock of the property itself
+  // may stop under `clock_iff`.
+  const std::string strongGated = top("(implies " + a + " (strong " + parts("clock_gated") + "))");
   for (const std::string& term :
-       {top("(implies " + a + " (strong " + parts("clock_gated") + "))"),
-        top("(implies " + a + " (not (clock_gated " + k2 + " " + ab + ")))"),
+       {strongGated, top("(implies " + a + " (not (clock_gated " + k2 + " " + ab + ")))"),
         "(clock_iff " + k1 + " (implies " + a + " (strong " + parts("clock") + ")))",
         top("(implies " + a + " (s_eventually " + under(k2, ab) + "))")}) {
-    EXPECT_NE(std::string::npos,
-              unsupportedReason(term, 4).find("can violate by waiting for ever"))
-        << term;
+    EXPECT_EQ(1u, owed(term)) << term;
   }
+  // a at the tick of k1 in step 0; b, then a, at the ticks of k2 in steps 1
+  // and 2; b at the tick of k1 in step 3. It fails when k2 stops after its
+  // first tick, or never ticks.
+  const std::vector<std::string> met = {"10100", "01010", "10011", "01100"};
+  EXPECT_FALSE(failsByWaiting(strongGated, met, 4));
+  EXPECT_TRUE(failsByWaiting(strongGated, {met[0], met[1], met[2], "01000"}, 4));
+  EXPECT_TRUE(failsByWaiting(strongGated, {met[0], met[1], met[2], "00000"}, 4));
 
   // What the standard does not allow stays refused, and the reason names the
   // clause (IEEE 1800-2017, 16.13.1).
@@ -4387,14 +4450,16 @@ TEST_F(PropertyExpressionTests, ChangesOfClockByTheRulesOfTheStandard) {
       "(implies (concat (0 0 " + aOnK1 + ") " + after(k2, b) + " (1 1 " + anyStep +
           ")) (concat " + at(k1, a) + "))");
   // The right side waits by its own strength: a weak one owes nothing when
-  // its clock stops. A strong one can be violated by waiting for ever, and
-  // is refused.
-  const auto refusedAsOwing = [](const std::string& term) {
-    return unsupportedReason(term, 5).find("can violate by waiting for ever") !=
-           std::string::npos;
-  };
-  EXPECT_TRUE(refusedAsOwing(
-      top("(implies_next " + a + " " + mayStop(k2, "(strong " + b + ")") + ")")));
+  // its clock stops. A strong one can be violated by waiting for ever: one
+  // attempt is followed, and it owes that tick.
+  const std::string strongNext =
+      top("(implies_next " + a + " " + mayStop(k2, "(strong " + b + ")") + ")");
+  EXPECT_EQ(1u, owed(strongNext));
+  // a at the tick of k1 in step 0, and the tick of k2 in step 2.
+  EXPECT_FALSE(failsByWaiting(strongNext, {"1000", "0010", "1001", "0010", "0000"}, 3));
+  EXPECT_TRUE(failsByWaiting(strongNext, {"1000", "0010", "1001", "0000", "0000"}, 3));
+  // A tick of k2 in the step of a comes too early for `|=>`.
+  EXPECT_TRUE(failsByWaiting(strongNext, {"1000", "1000", "1001", "1000", "0000"}, 3));
   EXPECT_EQ(0u, owed(top("(implies_next " + a + " " + mayStop(k2, "(weak " + b + ")") + ")")));
   EXPECT_EQ(0u, owed(top("(implies_next " + a + " " + mayStop(k2, b) + ")")));
   EXPECT_EQ(0u, owed(top("(implies_next " + a + " " + under(k2, "(strong " + b + ")") + ")")));
@@ -4411,13 +4476,12 @@ TEST_F(PropertyExpressionTests, ChangesOfClockByTheRulesOfTheStandard) {
       "(implies " + aOnK1 + " (or " + b + " (implies (concat " + at(k2, b) +
           " (1 1 (repeat goto 1 1 " + k2 + "))) " + a + ")))");
   // So a strong right side owes nothing when that clock stops. `#=#` asks
-  // for the tick, and is refused.
+  // for the tick, and owes it.
   const std::string nextStrong = "(implies_next " + b + " (strong " + b + "))";
   EXPECT_EQ(0u, owed(top("(implies " + a + " " + mayStop(k2, nextStrong) + ")")));
   EXPECT_EQ(0u, owed(top("(implies " + a + " (or " + b + " " + mayStop(k2, nextStrong) + "))")));
-  EXPECT_TRUE(refusedAsOwing(top(
-      "(implies " + a + " " + mayStop(k2, "(followed_by_next " + b + " (strong " + b + "))") +
-      ")")));
+  EXPECT_EQ(1u, owed(top("(implies " + a + " " +
+                         mayStop(k2, "(followed_by_next " + b + " (strong " + b + "))") + ")")));
 
   // A part under k2 whose body begins on a clock of its own does not wait
   // for k2 first (IEEE 1800-2017, 16.16.1). With k1 as that clock, b is read
@@ -4429,7 +4493,7 @@ TEST_F(PropertyExpressionTests, ChangesOfClockByTheRulesOfTheStandard) {
   }
   EXPECT_EQ(0u, owed(top("(implies " + a + " " +
                          mayStop(k2, "(strong " + under(k1, b) + ")") + ")")));
-  EXPECT_TRUE(refusedAsOwing(top("(implies " + a + " " + mayStop(k2, "(strong " + b + ")") + ")")));
+  EXPECT_EQ(1u, owed(top("(implies " + a + " " + mayStop(k2, "(strong " + b + ")") + ")")));
   // With a third clock: a at the tick of k1 in step 0, k3 ticks in steps 1
   // and 4, k2 in step 2. b is read in step 1, not at the tick of k3 after
   // the one of k2.
@@ -6070,7 +6134,6 @@ module top(input logic c1, input logic c2, input logic rst, input logic go);
   p_after_bad:  assert property (@(posedge c1) disable iff (rst) go |=> (t or @(posedge c2) b));
   // A property on each side. t is set one tick of c2 after b, so t is clear
   // until a tick of c1 that sees b set; b is not clear until one sees t set.
-  // The strong form is refused: so are p_follow, p_some and p_strong below.
   p_until_ok:   assert property (@(posedge c1) disable iff (rst)
                                  a |-> (!t s_until @(posedge c2) b));
   p_until_bad:  assert property (@(posedge c1) disable iff (rst)
@@ -6157,8 +6220,8 @@ endmodule
 // list, a vector.
 const char* kFirstTickOfAGatedClock = R"sv(
 // A part that begins on a clock that may stop waits for the first tick of
-// that clock. A strong part is violated when the tick never comes, and is
-// refused; a weak one holds.
+// that clock. A strong part is violated when the tick never comes; a weak
+// one holds.
 module top(input logic c1, input logic c2, input logic rst, input logic a,
            input logic b, input logic en, output logic seen);
   always_ff @(posedge c1) seen <= rst ? 1'b0 : (seen | a);
@@ -7386,27 +7449,35 @@ TEST_F(PropertyCheckTests, LivenessAssumptionsReadWithEachClaim) {
       << wide.at("w_drop").detail;
 
   // On a clock with a condition, and in a design with several clocks, the
-  // other forms are refused.
-  const char* const reason = "on the one clock of the design";
+  // other forms are read at the ticks of their clock.
   const auto gated = check(kLivenessGatedAssumption, resetBy("rst", true, 1));
-  expectStatuses(gated, {{"m_gated", kUnsupported},
+  expectStatuses(gated, {{"m_gated", kAssumed},
                          {"m_gated_plain", kAssumed},
                          {"g_drop_bad", kFailed},
                          {"g_fall", kUnsupported}});
-  EXPECT_NE(std::string::npos, gated.at("m_gated").detail.find(reason));
   EXPECT_NE(std::string::npos,
             gated.at("g_fall").detail.find("falling edge of a clock that is not a clock of the"));
   // With several clocks a falling edge is a step like any other: a liveness
   // part on it is checked there.
   const auto clocks = check(kLivenessTwoClocks, resetBy("rst", true, 1));
-  expectStatuses(clocks, {{"m_two", kUnsupported},
+  expectStatuses(clocks, {{"m_two", kAssumed},
                           {"m_plain", kAssumed},
                           {"k_drop", kProved},
                           {"k_fall", kProved},
                           {"k_fall_bad", kFailed},
                           {"k_stay", kUnreachable}});
-  EXPECT_NE(std::string::npos, clocks.at("m_two").detail.find(reason));
   EXPECT_NE(std::string::npos, clocks.at("k_fall_bad").detail.find("Loop: cycle "));
+  // Each such assumption alone, on its own clock.
+  const auto alone = check(kLivenessAssumptionsOnTheirClocks, resetBy("rst", true, 1));
+  expectStatuses(alone, {{"m_next", kAssumed},  {"m_gated", kAssumed},
+                         {"o_drop", kProved},   {"o_gated", kProved},
+                         {"o_fall", kProved},   {"o_bad", kFailed},
+                         {"o_stop_bad", kFailed}});
+  for (const char* name : {"o_bad", "o_stop_bad"}) {
+    const auto& detail = alone.at(name).detail;
+    EXPECT_NE(std::string::npos, detail.find("Loop: cycle ")) << name;
+    EXPECT_EQ(std::string::npos, detail.find("Note:")) << name << ": " << detail;
+  }
 }
 
 TEST_F(PropertyCheckTests, StrongAndRangedForms) {
@@ -8337,11 +8408,10 @@ TEST_F(PropertyCheckTests, AbortsOpenRepetitionsUntilAndEndPoints) {
 // its reason.
 TEST_F(PropertyCheckTests, OneAttemptThatWaitsForEver) {
   const auto outcomes = check(kOneAttempt, resetBy("rst", true, 1));
-  const std::map<std::string, std::string> refused = {
-      {"r_gated", "can violate by waiting for ever"}};
+  const std::map<std::string, std::string> refused = {};
   const std::map<std::string, PropertyStatus> others = {
       {"a_assumed", kAssumed}, {"c_either", kCovered}, {"c_never", kUnreachable}};
-  EXPECT_EQ(24u, outcomes.size());
+  EXPECT_EQ(25u, outcomes.size());
   for (const auto& [name, outcome] : outcomes) {
     if (const auto other = others.find(name); other != others.end()) {
       EXPECT_STREQ(propertyStatusName(other->second), propertyStatusName(outcome.status))
@@ -8552,15 +8622,11 @@ TEST_F(PropertyCheckTests, PropertiesAcrossClocksFollowedAsAWhole) {
   const auto outcomes = check(kPropertiesAcrossClocks, resetBy("rst", true, 2));
   expectStatuses(outcomes, {{"p_choice_ok", kProved},  {"p_choice_bad", kFailed},
                             {"p_after_ok", kProved},   {"p_after_bad", kFailed},
-                            {"p_until_ok", kUnsupported},
-                            {"p_until_bad", kUnsupported},
+                            {"p_until_ok", kProved},   {"p_until_bad", kFailed},
                             {"p_not_ok", kProved},     {"p_not_bad", kFailed},
-                            {"p_follow_ok", kUnsupported},
-                            {"p_follow_bad", kUnsupported},
-                            {"p_some_ok", kUnsupported},
-                            {"p_some_bad", kUnsupported},
-                            {"p_strong_ok", kUnsupported},
-                            {"p_strong_bad", kUnsupported},
+                            {"p_follow_ok", kProved},  {"p_follow_bad", kFailed},
+                            {"p_some_ok", kProved},    {"p_some_bad", kFailed},
+                            {"p_strong_ok", kProved},  {"p_strong_bad", kFailed},
                             {"p_implies_ok", kProved}, {"p_implies_bad", kFailed},
                             {"p_iff_ok", kProved},     {"p_iff_bad", kFailed},
                             {"c_not", kCovered},       {"c_never", kUnreachable},
@@ -8570,11 +8636,10 @@ TEST_F(PropertyCheckTests, PropertiesAcrossClocksFollowedAsAWhole) {
                             {"n_iff_c2_t", kUnsupported},
                             {"n_cover_c2", kUnsupported},
                             {"n_cover_c2_any", kUnsupported}});
-  // A strong part across a change of clock is refused.
-  for (const char* name : {"p_until_ok", "p_until_bad", "p_follow_ok", "p_follow_bad",
-                           "p_some_ok", "p_some_bad", "p_strong_ok", "p_strong_bad"}) {
+  // A strong part across a change of clock fails on a trace without an end.
+  for (const char* name : {"p_until_bad", "p_some_bad", "p_strong_bad"}) {
     ASSERT_EQ(1u, outcomes.count(name)) << name;
-    EXPECT_NE(std::string::npos, outcomes.at(name).detail.find("can violate by waiting for ever"))
+    EXPECT_NE(std::string::npos, outcomes.at(name).detail.find("Loop: cycle "))
         << name << ": " << outcomes.at(name).detail;
   }
   ASSERT_EQ(1u, outcomes.count("n_implies_two"));
@@ -8598,14 +8663,12 @@ TEST_F(PropertyCheckTests, PropertiesAcrossClocksFollowedAsAWhole) {
 // part: the failure is a loop where that clock has stopped.
 TEST_F(PropertyCheckTests, PartsThatWaitForTheFirstTickOfAGatedClock) {
   const auto outcomes = check(kFirstTickOfAGatedClock, resetBy("rst", true, 2));
-  expectStatuses(outcomes, {{"w_strong_bad", kUnsupported},
-                            {"w_some_bad", kUnsupported},
-                            {"w_not_bad", kUnsupported},
-                            {"w_until_bad", kUnsupported},
+  expectStatuses(outcomes, {{"w_strong_bad", kFailed},  {"w_some_bad", kFailed},
+                            {"w_not_bad", kFailed},     {"w_until_bad", kFailed},
                             {"w_weak_ok", kProved},     {"w_weak_some_ok", kProved},
                             {"w_next_ok", kProved}});
   for (const char* name : {"w_strong_bad", "w_some_bad", "w_not_bad", "w_until_bad"}) {
-    EXPECT_NE(std::string::npos, outcomes.at(name).detail.find("can violate by waiting for ever"))
+    EXPECT_NE(std::string::npos, outcomes.at(name).detail.find("Loop: cycle "))
         << name << ": " << outcomes.at(name).detail;
   }
 }
@@ -10187,8 +10250,8 @@ module top(input logic clk, input logic clk2, input logic rst, input logic a,
 
   // After |=> the right side begins one step after the match and waits for
   // its own clock by its own strength: a strong one is violated when clk2
-  // stops, and is refused; a weak one holds. q is set by then; after |-> the tick of clk2 can come in
-  // the step of a.
+  // stops; a weak one holds. q is set by then; after |-> the tick of clk2
+  // can come in the step of a.
   n_strong_bad: assert property (@(posedge clk) disable iff (rst)
                                  a |=> @(posedge clk2) strong(b || !b));
   n_some_bad:   assert property (@(posedge clk) disable iff (rst)
@@ -10277,12 +10340,7 @@ TEST_F(PropertyCheckTests, ChangesOfClockInProperties) {
                 {"x_two", "the standard asks that a property begins on one clock only (IEEE "
                           "1800-2017, 16.16)"},
                 {"x_other", "a property whose first part is on another clock than the one "
-                            "written in front of it is not supported yet"},
-                // A strong part is violated when clk2 stops for ever.
-                {"n_strong_bad", "can violate by waiting for ever"},
-                {"n_some_bad", "can violate by waiting for ever"},
-                {"n_followed_bad", "can violate by waiting for ever"},
-                {"i_followed_bad", "can violate by waiting for ever"}});
+                            "written in front of it is not supported yet"}});
 }
 
 // An abort operator around a first_match that is inside intersect or within.

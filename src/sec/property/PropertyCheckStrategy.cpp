@@ -1950,14 +1950,6 @@ PropertyCheckResult PropertyCheckStrategy::check(
                     "sequence is not supported");
         continue;
       }
-      if (severalClocks || term.op() == "clock_iff" ||
-          term.op() == "clock_edge") {
-        unsupported("a liveness assumption in another form than "
-                    "`s_eventually b` and `a |-> s_eventually b` is supported "
-                    "on the one clock of the design, without a condition on "
-                    "that clock, only");
-        continue;
-      }
       property.joined = true;
       property.term = term;
       property.leaves = leaves;
@@ -2627,17 +2619,36 @@ PropertyCheckResult PropertyCheckStrategy::check(
     // condition ends is disabled, neither held nor violated (IEEE 1800-2017,
     // 16.12 and Annex F): it rules no trace out, as `accept_on` of the
     // condition says.
+    // An assumption on a clock begins an attempt at each tick of that
+    // clock: `always` under the clock, which counts its ticks (IEEE
+    // 1800-2017, Annex F.5.1, rewrite rules for clocks, and F.5.3.1).
     std::optional<PropertyTerm> assumed;
     for (const auto* assumption : joinedAssumptions) {
       PropertyTerm term = assumption->term;
       shiftLeaves(term, leaves.size());
       leaves.insert(leaves.end(), assumption->leaves.begin(),
                     assumption->leaves.end());
+      // The clock written in front, and of two clocks in a row the second.
+      std::optional<PropertyTerm> ticks;
+      std::string clock;
+      while (term.items.size() == 3 &&
+             (ticks ? term.op() == "clock" || term.op() == "clock_gated"
+                    : term.op() == "clock_edge" || term.op() == "clock_iff")) {
+        clock = term.op() == "clock_edge" || term.op() == "clock"
+                    ? "clock"
+                    : "clock_gated";
+        ticks = std::move(term.items[1]);
+        PropertyTerm body = std::move(term.items[2]);
+        term = std::move(body);
+      }
       if (assumption->disable != constFalse()) {
         term =
             listTerm("accept_on", {read(assumption->disable), std::move(term)});
       }
       term = listTerm("always", {std::move(term)});
+      if (ticks) {
+        term = listTerm(clock, {std::move(*ticks), std::move(term)});
+      }
       assumed = assumed ? listTerm("and", {std::move(*assumed), std::move(term)})
                         : std::move(term);
     }

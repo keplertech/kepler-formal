@@ -3896,7 +3896,10 @@ struct PropertyCompiler::Parts {
   }
 
   // Whether a part that is still open when the trace ends holds: the weak
-  // forms do, the strong ones do not (IEEE 1800-2017, Annex F).
+  // forms do, the strong ones do not (IEEE 1800-2017, Annex F). A Boolean
+  // and an `if` are open only while they wait for a tick of their clock: a
+  // weak wait, and under a negation a strong one (Annex F, rewrite rules for
+  // clocks).
   bool holdsAtEnd(size_t index) const {
     const Node& node = nodes[index];
     switch (node.kind) {
@@ -3904,7 +3907,10 @@ struct PropertyCompiler::Parts {
         return node.strong == node.negated;
       case Kind::Match:
       case Kind::Loop:
+      case Kind::If:
         return node.all;
+      case Kind::Boolean:
+        return !node.negated;
       default:
         return !node.strong;
     }
@@ -4295,13 +4301,14 @@ struct PropertyCompiler::Parts {
 // its attempts begin, one step of the model at a time: the bits move in
 // every step, and a failure is reported in the step that shows it.
 BoolExpr* PropertyCompiler::failByParts(const PropertyTerm& property,
-                                        BoolExpr* start) {
+                                        BoolExpr* start, bool atTicks) {
   const bool severalClocks = containsClock(property);
   // What waits, or has waited, for the first tick of a clock that may stop
   // is followed from the start of the whole property, where that wait is
-  // counted.
+  // counted. With `atTicks` the start is one attempt of the whole property.
   if (conditions_ != constTrue() || rejecting_ || waiting_ != nullptr ||
-      guard_ != clock_ || (severalClocks && (start != tick_ || clock_ != tick_)) ||
+      guard_ != clock_ ||
+      (severalClocks && ((start != tick_ && !atTicks) || clock_ != tick_)) ||
       (mayStop() &&
        (entered_.count(start) != 0 || clockOf(start) != clock_)) ||
       (clockOf(start) != clock_ && beginsWithAbort(property))) {
@@ -4516,20 +4523,59 @@ BoolExpr* PropertyCompiler::failByParts(const PropertyTerm& property,
 //
 // The automaton is used as it is built: no two parts are joined into one,
 // and whether a part must be left follows from its operator alone.
+//
+// A property with a part on another clock, on a clock that may stop, or
+// with an abort that is seen between the ticks, is followed from the step
+// where its attempts begin, one step of the model at a time. Each part
+// waits for the ticks of its own clock, by the rewrite rules for clocks
+// that define the property (IEEE 1800-2017, Annex F.5.1): the automaton is
+// the one of the property those rules give. A part that waits for a tick is
+// open as any other part: a strong wait must be left, a weak one may stay
+// open for ever.
 BoolExpr* PropertyCompiler::failOneAttempt(const PropertyTerm& property,
                                            BoolExpr* start) {
-  // On the clock of the property, which never stops, and outside the
-  // operators that end or hold attempts from around them.
-  if (containsClock(property) || mayStop() || clock_ != tick_ ||
-      guard_ != clock_ || conditions_ != constTrue() || rejecting_ ||
-      waiting_ != nullptr || clockOf(start) != clock_) {
+  // Outside the operators that end or hold attempts from around them.
+  bool everyStep = containsClock(property) || mayStop();
+  if (clock_ != tick_ || guard_ != clock_ || conditions_ != constTrue() ||
+      rejecting_ || waiting_ != nullptr || clockOf(start) != clock_) {
     throw Parts::NotRead{};
   }
-  Parts all(*this);
-  const size_t root = all.build(property, true, {});
-  if (all.pauses) {
-    throw Parts::NotRead{};
+  std::optional<Parts> read;
+  size_t root = 0;
+  for (;;) {
+    // Every step is read from the start of the whole property.
+    if (everyStep && start != tick_) {
+      throw Parts::NotRead{};
+    }
+    read.emplace(*this);
+    if (everyStep) {
+      read->severalClocks = true;
+      read->clock = tickTerm_;
+      read->stops = mayStop();
+      read->begun = tick_;
+      if (tickTerm_ != nullptr) {
+        read->clockTicks.emplace(tickTerm_, tick_);
+      }
+    }
+    root = read->build(property, true, {});
+    if (!read->pauses) {
+      break;
+    }
+    everyStep = true;
   }
+  Parts& all = *read;
+  // With `everyStep` a bit moves in every step of the model, and an attempt
+  // is at a part in the steps where its bit is 1.
+  const auto at = [&](size_t var) {
+    return everyStep ? BoolExpr::Var(var) : state(var);
+  };
+  const auto addBit = [&](size_t var, BoolExpr* next) {
+    if (everyStep) {
+      addFreeBit(var, next);
+    } else {
+      monitor_.push_back({var, next});
+    }
+  };
   using Alternative = Parts::Alternative;
   using Asked = Parts::Asked;
   // By source, the attempt as it begins and then each open part: in which
@@ -4540,6 +4586,8 @@ BoolExpr* PropertyCompiler::failOneAttempt(const PropertyTerm& property,
       Parts::tooLarge();
     }
     std::map<std::pair<Asked, bool>, BoolExpr*> when;
+    // An attempt begins at a tick of the clock of the property.
+    all.ticking = everyStep && source == 0 ? tick_ : nullptr;
     all.decide(
         [&]() { return source == 0 ? all.begin(root) : all.step(source - 1); },
         constTrue(), 0, when);
@@ -4591,19 +4639,19 @@ BoolExpr* PropertyCompiler::failOneAttempt(const PropertyTerm& property,
   std::vector<BoolExpr*> nextOwed(count, constFalse());
   BoolExpr* fails = constFalse();
   for (size_t source = 0; source <= count; ++source) {
-    BoolExpr* at = begins;
+    BoolExpr* from = begins;
     // What the source leads to is owed when the source is, and when nothing
     // is owed: the second set is then filled again.
     BoolExpr* owed = constTrue();
     if (source != 0) {
-      at = state(atVar[source - 1]);
+      from = at(atVar[source - 1]);
       owed = notExpr(owing);
       if (owedVar[source - 1] != kNoBound) {
         owed = orExpr(owed, BoolExpr::Var(owedVar[source - 1]));
       }
     }
     for (const auto& [inStep, asked] : moves[source]) {
-      BoolExpr* taken = andExpr(at, inStep);
+      BoolExpr* taken = andExpr(from, inStep);
       for (const auto& alternative : asked) {
         if (alternative.empty()) {
           fails = orExpr(fails, taken);
@@ -4621,17 +4669,25 @@ BoolExpr* PropertyCompiler::failOneAttempt(const PropertyTerm& property,
       }
     }
   }
-  monitor_.push_back({begunVar, orExpr(BoolExpr::Var(begunVar), begins)});
+  addBit(begunVar, orExpr(BoolExpr::Var(begunVar), begins));
   for (size_t part = 0; part < count; ++part) {
-    monitor_.push_back({atVar[part], nextAt[part]});
+    addBit(atVar[part], nextAt[part]);
     if (owedVar[part] != kNoBound) {
-      monitor_.push_back({owedVar[part], nextOwed[part]});
+      addBit(owedVar[part], nextOwed[part]);
     }
   }
   // After the step where the attempt begins some part must fail, unless the
-  // second set stays filled for good.
+  // second set stays filled for good. With `everyStep` both are read in
+  // every step of the model.
+  if (everyStep) {
+    severalClocks_ = true;
+    markBitClock(constTrue());
+  }
   obligations_.push_back(
       {begins, fails, owing == constFalse() ? nullptr : owing});
+  if (everyStep) {
+    markBitClock(clock_);
+  }
   return constFalse();
 }
 
@@ -5319,13 +5375,27 @@ CompiledProperty PropertyCompiler::finishHit(PropertyTerm property) {
 // seen: an obligation, for the loop search of Biere, Artho and Schuppan,
 // "Liveness Checking as Safety Checking", 2002. A side that is neither
 // throws Parts::Owes.
+//
+// On a clock that may stop a side with a strong wait for a tick is not a
+// safety property: an attempt of it is violated when the tick never comes
+// (IEEE 1800-2017, Annex F.5.1). What a side reports between two ticks, as
+// an abort that is seen there does, counts in the step where it comes.
 BoolExpr* PropertyCompiler::holdOneAttempt(const PropertyTerm& property) {
-  // On the clock of the property, which never stops.
-  if (containsClock(property) || mayStop() || clock_ != tick_ ||
-      guard_ != clock_ || conditions_ != constTrue() || rejecting_ ||
-      waiting_ != nullptr) {
+  if (clock_ != tick_ || guard_ != clock_ || conditions_ != constTrue() ||
+      rejecting_ || waiting_ != nullptr) {
     throw Parts::NotRead{};
   }
+  // What a side reports, in the step where it is reported: at a tick of the
+  // clock of the property, between two ticks, or at a tick of another clock.
+  const auto reported = [&](BoolExpr* signal) {
+    signal = orExpr(andExpr(signal, tick_), betweenTicks_);
+    for (BoolExpr* part : elsewhere_) {
+      signal = orExpr(signal, part);
+    }
+    betweenTicks_ = constFalse();
+    elsewhere_.clear();
+    return signal;
+  };
   std::vector<const PropertyTerm*> sides;
   const std::function<void(const PropertyTerm&)> split =
       [&](const PropertyTerm& term) {
@@ -5364,17 +5434,24 @@ BoolExpr* PropertyCompiler::holdOneAttempt(const PropertyTerm& property) {
     }
     if (holds != nullptr) {
       const size_t var = allocateVar_();
-      BoolExpr* sofar = orExpr(BoolExpr::Var(var), holds);
-      monitor_.push_back({var, sofar});
+      BoolExpr* sofar = orExpr(BoolExpr::Var(var), reported(holds));
+      addFreeBit(var, sofar);
       seen = andExpr(seen, sofar);
       continue;
     }
     *this = before;
-    fails = orExpr(fails, failByParts(*side, begins));
+    BoolExpr* failed = failByParts(*side, begins, true);
+    if (obligations_.size() != before.obligations_.size()) {
+      throw Parts::Owes{};
+    }
+    fails = orExpr(fails, reported(failed));
   }
-  monitor_.push_back({begunVar, orExpr(BoolExpr::Var(begunVar), begins)});
+  addFreeBit(begunVar, orExpr(BoolExpr::Var(begunVar), begins));
+  // Read in every step of the model.
+  markBitClock(constTrue());
   obligations_.push_back(
       {begins, fails, seen == constTrue() ? nullptr : notExpr(seen)});
+  markBitClock(clock_);
   return constFalse();
 }
 

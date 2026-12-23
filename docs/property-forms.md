@@ -1045,10 +1045,11 @@ sequence of ticks without end (Y. Zhang, F. Mallet, M. Zhang and Z. Liu,
 "Specification and Verification of Multi-Clock Systems Using a Temporal
 Logic with Clock Constraints", Formal Aspects of Computing, 2024,
 definition 2.1). On a clock that may stop, a strong part is violated by a wait
-that never ends, which no step shows: such a property is `unsupported`
-([what is not followed](#what-is-not-followed)). The first tick counts too:
-`a |-> @(posedge c iff en) strong(b)` is `unsupported`, and with a weak `b`
-a trace where `c` never ticks with `en` again is not a failure.
+that never ends, which no step shows: one attempt is followed
+([An attempt that waits for ever](#an-attempt-that-waits-for-ever)), and the
+failure is a loop. The first tick counts too:
+`a |-> @(posedge c iff en) strong(b)` fails on a trace where `c` never ticks
+with `en` again, and with a weak `b` that trace is not a failure.
 
 The registers of such a monitor move in every step, and a failure is reported
 in the step that shows it, which need not be a tick of the property clock.
@@ -1061,16 +1062,18 @@ For example, with `a` set by `go` on `c1` and kept, and with `b <= a` and
 | `a \|-> (@(posedge c2) ##[1:2] b) ##1 @(posedge c1) a` | proved |
 | `a \|-> (@(posedge c2) ##[0:1] t) ##1 @(posedge c1) a` | failed |
 | `go \|=> (a or @(posedge c2) b)` | proved |
-| `a \|-> (!t s_until @(posedge c2) b)` | unsupported |
-| `a \|-> (!b s_until @(posedge c2) t)` | unsupported |
-| `go \|-> (a[->1] #-# @(posedge c2) ##2 t)` | unsupported |
+| `a \|-> (!t s_until @(posedge c2) b)` | proved |
+| `a \|-> (!b s_until @(posedge c2) t)` | failed |
+| `go \|-> (a[->1] #-# @(posedge c2) ##2 t)` | proved |
 | `a \|-> not (@(posedge c2) b ##1 !b)` | proved |
 | `a \|-> ((@(posedge c2) b ##1 t) iff (@(posedge c2) b))` | proved |
 
 In the second row `t` is still 0 at the first two ticks of `c2`. The fourth,
 fifth and sixth rows can be violated by waiting for ever: a strong `until`,
-and `#-#` after a sequence that can wait without a bound
-([what is not followed](#what-is-not-followed)).
+and `#-#` after a sequence that can wait without a bound. One attempt is
+followed for them
+([An attempt that waits for ever](#an-attempt-that-waits-for-ever)). In the
+fifth row `b` is set one tick of `c2` before `t` is.
 
 **What the standard does not allow** stays `unsupported`, and the reason says
 so (IEEE 1800, 16.13.1):
@@ -1092,9 +1095,7 @@ so (IEEE 1800, 16.13.1):
 
 Not taken: the functions on the next tick of the global clock in a design
 with several clocks, on the falling edge or in a property that is not on the
-global clock; a property that an attempt can violate by waiting for ever,
-also when the wait is for a clock that may stop
-([What is not followed](#what-is-not-followed)); and a design with
+global clock; and a design with
 latches: a latch is read by clock phase, which the model of several clocks
 does not give yet.
 
@@ -1371,7 +1372,7 @@ goes into that check as it is. In every other form (the strong `until`
 forms, a range `[M:$]`, a sequence under `s_eventually`, a strong sequence,
 `s_eventually always`) the assumption is read in one property with each
 checked obligation, as [one attempt](#one-attempt-in-an-assumption-and-in-a-cover)
-says. That takes the one clock of the design, without a condition on it. A
+says, at the ticks of the clock of the assumption. A
 liveness assumption that reads `triggered` is `unsupported`.
 
 The assumption `assume property (s_eventually go)` makes `go` come again and
@@ -1905,6 +1906,17 @@ loop, also when a single step would be enough to show it. The automaton is
 used as it is built: no two parts are joined, and whether a part must be left
 follows from its operator alone.
 
+**Clocks.** On a clock that may stop, and with parts on several clocks, the
+registers of this monitor move in every step of the model, and each part
+moves only at the ticks of its own clock. The standard gives a clock its
+meaning that way: the property is rewritten into one without a clock, where
+each part first waits for a tick of its clock (IEEE 1800-2017, Annex F.5.1).
+A part that waits for a tick stays open. A weak part may stay there for
+ever. A strong part, and a part under `not`, must be left. For example,
+`@(posedge clk iff go) launch |-> s_eventually (run ##1 !run)` fails on a
+trace where no `go` comes after the launch: no later step is read, and the
+match cannot begin in the step of the launch.
+
 ### One attempt in an assumption and in a cover
 
 **In an assumption.** A liveness assumption outside the two forms that the
@@ -1921,6 +1933,12 @@ loop with a `go` at the end of every run. Each checked obligation gets its
 own property. An assumption that takes more registers than one attempt is
 followed with is left out of that check, and a failure then says so.
 
+An assumption on a clock begins an attempt at each tick of that clock, in a
+design with several clocks and on a clock with a condition too. For example,
+`assume property (@(posedge clk iff !run) go |=> s_eventually !go)` reads
+the steps without a run only: after a launch, some later step without a run
+has no `go`. With it `s_eventually (!run ##1 !run)` is proved as well.
+
 **In a cover.** A property that can hold by lasting for ever, such as
 `always p` or a weak `until`, is hit by a trace without an end. A free
 variable picks the step where one attempt begins, and the attempt is then
@@ -1931,27 +1949,23 @@ example, `cover property (always (launch |=> run))` is covered by a loop
 with a launch, and `cover property (always (launch |=> !run))` is
 unreachable: it holds only where no launch comes, and such an attempt is
 vacuous. A property that is not a safety property, such as
-`(always p) or (s_eventually q)`, has its negation followed as above.
+`(always p) or (s_eventually q)`, has its negation followed as above. On a
+clock that may stop, the attempt goes on at the ticks of that clock, and
+when the clock stops for good what is left of it holds if it is weak.
 
 ### What is not followed
 
-One attempt is followed on one clock that never stops. In these uses the
-property is `unsupported`, and the reason names the form. The strong forms
-of [class 5](#class-5-strong-forms) have their own obligation and are
-checked as that class says.
+In these uses the property is `unsupported`, and the reason names the form.
+The strong forms of [class 5](#class-5-strong-forms) have their own
+obligation and are checked as that class says.
 
-- In an `assume` in a design with several clocks, or on a clock with a
-  condition: the liveness assumptions are then the two forms that the
-  [statements](#statements) name.
+- In an `assume` that reads the end point of a sequence.
 - Where telling the vacuity of a proof would take a cover of a property
   that can hold by lasting for ever, the proof is reported without it.
-- On a clock that may stop ([Clock and disable](#clock-and-disable)), and on
-  the falling edge of a clock that only properties read.
-- With a part on another clock ([Several clocks](#several-clocks)): any
-  strong form without a bound, and a strong part or a part under `not` that
-  waits for a clock that may stop.
-- Under `accept_on` or `reject_on` in a design with several clocks. The
-  `sync_` forms are followed there.
+- On the falling edge of a clock that only properties read.
+- In a cover of a property with a part on another clock that is not a
+  sequence, and in a cover that is not vacuous only when one more tick of a
+  clock that may stop comes ([Vacuity](#vacuity)).
 - In a [recursive property](#recursive-properties).
 
 A property of this class that no attempt can violate by waiting for ever is
@@ -1988,7 +2002,7 @@ part waits for the ticks of its own clock.
 | `(always !run) or (s_eventually run)` | proved | 4 |
 | `launch \|-> s_eventually (run until go)` | proved | 4 |
 | `s_eventually (go until run)` | failed at cycle 2 | 4 |
-| `@(posedge clk iff go) (always !run) or (s_eventually run)` | unsupported | |
+| `@(posedge clk iff go) (always !run) or (s_eventually run)` | proved | 4 |
 
 A `go` in the last step of a run starts nothing: the step after it has no run
 and may have no `go`, which fails the second row and the sixth. Four steps
@@ -2012,7 +2026,7 @@ fail where no `go` comes after the launch. `not (launch ##[1:$] (t ==
 [forms that take a sequence](#forms-that-take-a-sequence) explain.
 `run until go` holds in the step of the launch, where `go` is 1, and
 `go until run` fails where neither comes. The last row is on a clock that may
-stop ([What is not followed](#what-is-not-followed)).
+stop: it reads `run` in the steps with `go` only.
 
 ## Limits
 

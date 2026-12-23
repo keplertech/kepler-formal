@@ -79,16 +79,15 @@ open-source projects is described in
 | Sequences on the left of `\|->` or `\|=>` | Boolean, `##N`, `##[M:N]`, `##[M:$]`, `[*N]`, `[*M:N]`, `[*M:$]`, also on a sequence and with a count of zero, `[->N]`, `[->M:N]`, `[->M:$]`, `[=N]`, `[=M:N]`, `[=M:$]`, `or`, `throughout`, `intersect`, `and`, `within`, `first_match`. |
 | Sequences on the right | Boolean, `##N`, `[*N]`, and one final delay window `##[M:N] expr`. Any sequence of the row above whose matches have an upper bound on their length, with windows and repetition ranges in any place. Also inside `strong(...)` or `weak(...)`. Without such a bound, in either form: delays, `[*M:$]`, `[->N]`, `[=N]`, `or`, `throughout`, `intersect`, `and`, `within` and `first_match` in any place, as in `expr[->1] ##1 expr`. |
 | Properties | Boolean, `seq \|-> prop`, `seq \|=> prop`, `seq #-# prop`, `seq #=# prop`, `not`, `and`, `or`, `implies` and `iff` of any properties, `if`/`else`, `case`, `nexttime` and `s_nexttime`, also with `[N]`, `always`, `always [M:N]`, `always [M:$]`, `s_always [M:N]`, `eventually [M:N]` and `s_eventually [M:N]`, weak `until` and `until_with`, `weak(seq)`, `accept_on`, `reject_on`, `sync_accept_on` and `sync_reject_on`. Named `property` and `sequence` declarations with arguments, also a property that names itself, at once or through others ([recursive properties](property-forms.md#recursive-properties)). |
-| Liveness | In an `assert`: `s_eventually` and `s_eventually [M:$]`, `strong(seq)`, `s_until` and `s_until_with`, on any operand, and every other property that an attempt can violate by waiting for ever: `not` of a weak form that can wait, a strong form without a bound under `reject_on`, on a side of `iff` or of an `or` of two properties, or after `#-#` or `#=#`. Outside the [strong forms that are read operator by operator](property-forms.md#class-5-strong-forms), such a property is `unsupported` on a clock that may stop, with a part on another clock, in a recursive property, and under `accept_on` or `reject_on` in a design with several clocks. In an `assume`: the same forms, on the one clock of the design and without a condition on that clock; with several clocks or a condition on the clock, the forms `s_eventually expr` and `expr \|-> s_eventually expr`. |
+| Liveness | In an `assert`: `s_eventually` and `s_eventually [M:$]`, `strong(seq)`, `s_until` and `s_until_with`, on any operand, and every other property that an attempt can violate by waiting for ever: `not` of a weak form that can wait, a strong form without a bound under `reject_on`, on a side of `iff` or of an `or` of two properties, or after `#-#` or `#=#`. Such a property is also checked on a clock that may stop, with parts on other clocks, and under `accept_on` or `reject_on` in a design with several clocks. Outside the [strong forms that are read operator by operator](property-forms.md#class-5-strong-forms), it is `unsupported` in a recursive property. In an `assume`: the same forms, on any of these clocks. |
 | Local variables | A variable of a named sequence or property, with or without a start value, assigned on a match of a sequence by `=`, a compound assignment, `++` or `--`, as a whole or in part, and read in the sequences and properties after it; a `local input` argument of a property or a sequence, and a `local inout` or `local output` argument of a sequence. A variable that is read at a distance from its assignment that is not fixed takes one copy of the property for each of its values, and the copies of one property are at most 4096. |
 | Covers | Sequences, and any supported property: a hit is an attempt that holds and is not vacuous. A property that can hold by lasting for ever, such as `always p`, is covered by a trace that ends in a loop, on which one attempt begins and never fails. |
 
-Not supported yet: the liveness kind that the table leaves out, the other
-liveness forms in an `assume` with several clocks or with a condition on the
-clock (a strong sequence, a strong `until` form, `s_eventually always`,
-`s_eventually` on a sequence or with a range), a liveness assumption that
-reads the end point of a sequence, a liveness form on the falling edge of a
-clock that only properties read, the
+Not supported yet: the liveness kind that the table leaves out, a liveness
+assumption that reads the end point of a sequence, a liveness form on the
+falling edge of a clock that only properties read, a cover of a property
+with a part on another clock that is not a sequence, a cover that is not
+vacuous only when one more tick of a clock that may stop comes, the
 [local variables that are not followed](property-forms.md#local-variables),
 a cover of a recursive property and the other
 [limits of recursive properties](property-forms.md#recursive-properties),
@@ -253,7 +252,7 @@ Input trace:
   cycle 4: go[0]=0, hold[0]=1
   cycle 5: go[0]=0, hold[0]=1
 Loop: cycle 5 repeats cycle 1, so cycles 1 to 4 go on forever.
-Property m_two [assume] forms.sv:6: unsupported: a liveness assumption in another form than `s_eventually b` and `a |-> s_eventually b` is supported on the one clock of the design, without a condition on that clock, only
+Property m_end [assume] forms.sv:6: unsupported: a liveness assumption that reads the end point of a sequence is not supported
 ```
 
 | Status | Meaning |
@@ -558,6 +557,13 @@ a_grant: assert property (@(posedge clk) disable iff (rst) req |=> gnt);
    used as it is built: no two parts are joined, and which parts must be
    left follows from their operators alone.
 
+   On a clock that may stop, and with parts on several clocks, this monitor
+   reads every step of the model, and each part moves only at the ticks of
+   its own clock. That is how the standard gives a meaning to a clock: the
+   property is rewritten into one without a clock, in which each part first
+   waits for a tick (IEEE 1800-2017, Annex F.5.1). A weak part that waits
+   for a tick that never comes holds, and a strong part fails.
+
    A cover of a property that can hold by lasting for ever, such as
    `always p`, follows one attempt of the property itself. A free variable
    picks the step where it begins, as the free input that picks one attempt
@@ -641,7 +647,9 @@ a_grant: assert property (@(posedge clk) disable iff (rst) req |=> gnt);
      automaton of its negation accepts the trace (M. Vardi, 1996, as above,
      section 4.2), and that automaton is followed for one attempt as step 6
      says, with its one second set of parts. Each claim gets its own
-     automaton: none is built for an assumption alone.
+     automaton: none is built for an assumption alone. An assumption on a
+     clock begins an attempt at each tick of that clock, also a clock with a
+     condition or one of several clocks (IEEE 1800-2017, Annex F.5.1).
    - A liveness part on the falling edge is checked over the model of
      several clocks, where the clock is a signal and each of its edges ends
      a step. The model of one clock gives an input one value per clock

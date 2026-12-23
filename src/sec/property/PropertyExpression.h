@@ -174,7 +174,8 @@ class PropertyCompiler {
   BoolExpr* failDirect(const PropertyTerm& property, BoolExpr* start);
   // A property as the parts of an attempt that are still open.
   struct Parts;
-  BoolExpr* failByParts(const PropertyTerm& property, BoolExpr* start);
+  BoolExpr* failByParts(const PropertyTerm& property, BoolExpr* start,
+                        bool atTicks = false);
   BoolExpr* failOneAttempt(const PropertyTerm& property, BoolExpr* start);
   BoolExpr* holdOneAttempt(const PropertyTerm& property);
   BoolExpr* failNot(const PropertyTerm& operand, BoolExpr* start);
