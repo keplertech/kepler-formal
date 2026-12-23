@@ -1526,7 +1526,8 @@ module top(input logic clk, input logic rst, input logic a, input logic b,
   tr_falling:          assert property (s_falling.triggered |-> $past(a));  // true: it never ends at a rising edge
   tr_events:           assert property (s_events.triggered |-> $past(a));   // true: the declared reset never rises after the reset window
   tr_both:             assert property (s_both.triggered |-> b);            // true: a match of both ends on a b
-  tr_var:              assert property (s_var.triggered |-> b);             // unsupported
+  tr_var:              assert property (s_var.triggered |-> (b == $past(b))); // true: the value of the match that ends
+  tr_var_bad:          assert property (s_var.triggered |-> b);             // false: b may be low twice
   tr_disable:          assert property (disable iff (s_pair.triggered) a |-> a); // unsupported
   tr_assumed:          assume property (s_pair.triggered |-> s_eventually (a || !a)); // unsupported
 
@@ -6203,9 +6204,11 @@ module top(input logic clk_a, input logic clk_b, input logic rst, input logic go
                                $past(a_q, 1, 1'b1, @(posedge clk_a)) |-> b_q);
   p_rose_ok:  assert property (@(posedge clk_b) disable iff (rst) $rose(a_q, @(posedge clk_a)) |-> ##1 b_q);
   p_rose_bad: assert property (@(posedge clk_b) disable iff (rst) $rose(a_q, @(posedge clk_a)) |-> !b_q);
-  // End points of a sequence on another clock.
-  p_matched_ok:  assert property (@(posedge clk_b) disable iff (rst) s_go.matched |-> ##2 b_q);
-  p_matched_bad: assert property (@(posedge clk_b) disable iff (rst) s_go.matched |-> ##1 b_q);
+  // End points of a sequence on another clock: an end is seen at the first
+  // tick of clk_b after it, where a_q is already set.
+  sequence s_run; @(posedge clk_a) go && !rst; endsequence
+  p_matched_ok:  assert property (@(posedge clk_b) disable iff (rst) s_run.matched |-> ##1 b_q);
+  p_matched_bad: assert property (@(posedge clk_b) disable iff (rst) s_run.matched |-> b_q);
   p_trig_ok:     assert property (@(posedge clk_b) disable iff (rst) s_go.triggered |-> ##2 b_q);
   // Operands on two clocks.
   p_and_ok:      assert property (@(posedge clk_a) disable iff (rst) a_q |-> (a_q and @(posedge clk_b) ##1 b_q));
@@ -6927,6 +6930,7 @@ module top(input logic clk, input logic rst, input logic a, input logic b,
   // Outside the subset.
   property p_chain(x); x |=> p_chain(x); endproperty
   property p_some(x); x and (b[*1:$] #=# p_some(x)); endproperty
+  // A local variable formal argument keeps the value it began with.
   property p_local(local input logic v, x); (x == v) and (1'b1 |=> p_local(v, x)); endproperty
 
   r_always:       assert property (hold |-> p_always(hold));                  // true: hold stays
@@ -7017,7 +7021,8 @@ module top(input logic clk, input logic rst, input logic a, input logic b,
   x_vacuity:      cover property (p_chain(a));
   x_rotate:       assert property (p_rotate(a, b, go));
   x_default:      assert property (go |-> p_default(kept, a));
-  x_local:        assert property (p_local(a, b));
+  r_local:        assert property (go |-> p_local(kept, kept));               // true: kept stays
+  r_local_bad:    assert property (p_local(a, b));                            // false: b is free
 endmodule
 )sv";
 
@@ -7131,13 +7136,17 @@ module top(input logic clk, input logic rst, input logic a, input logic b,
   default clocking cb @(posedge clk); endclocking
   default disable iff (rst);
 
-  x_print:    assert property ((a, $display("a at %0t", $time)) |=> q);
-  x_two:      assert property ((a ##1 b, $display("x"), $error("y")) |-> q);
-  x_function: assert property ((a, note(b)) |=> q);
-  x_task:     assert property ((a, show(b)) |=> q);
-  x_first:    assert property (first_match(a ##[1:2] 1'b1, $display("m")) |-> q);
-  x_repeat:   assert property ((a, $display("r"))[*2] |=> q);
-  x_cover:    cover property ((a, $display("c")) ##1 q);
+  // A system task that only writes a message is passed over.
+  k_print:     assert property ((a, $display("a at %0t", $time)) |=> q);
+  k_print_bad: assert property ((a, $display("a")) |=> !q);
+  k_two:       assert property ((a ##1 b, $display("x"), $error("y")) |-> q);
+  k_first:     assert property (first_match(a ##[1:2] 1'b1, $display("m")) |-> q);
+  k_repeat:    assert property ((a, $display("r"))[*2] |=> q);
+  c_cover:     cover property ((a, $display("c")) ##1 q);
+  // Anything else that is called.
+  x_function:  assert property ((a, note(b)) |=> q);
+  x_task:      assert property ((a, show(b)) |=> q);
+  x_stops:     assert property ((a, $fatal(1, "f")) |=> q);
 endmodule
 )sv";
 
@@ -8548,7 +8557,6 @@ TEST_F(PropertyCheckTests, TemporalFormsAndClockingEvents) {
 TEST_F(PropertyCheckTests, AbortsOpenRepetitionsUntilAndEndPoints) {
   const auto outcomes = check(kMoreForms, resetBy("rst", true, 1));
   const std::map<std::string, std::string> refused = {
-      {"tr_var", "local variables"},
       {"tr_disable", "`triggered` outside the body of the property"},
       {"tr_assumed", "liveness assumption"}};
   const std::map<std::string, PropertyStatus> covers = {{"tr_cover", kCovered},
@@ -8570,7 +8578,7 @@ TEST_F(PropertyCheckTests, AbortsOpenRepetitionsUntilAndEndPoints) {
                                                         {"cv_always", kCovered},
                                                         {"cv_always_never", kUnreachable},
                                                         {"ps_assumed", kAssumed}};
-  EXPECT_EQ(85u, outcomes.size());
+  EXPECT_EQ(86u, outcomes.size());
   for (const auto& [name, outcome] : outcomes) {
     if (const auto reason = refused.find(name); reason != refused.end()) {
       EXPECT_STREQ("unsupported", propertyStatusName(outcome.status)) << name;
@@ -10374,7 +10382,7 @@ void expectByName(const std::map<std::string, Outcome>& outcomes,
 
 TEST_F(PropertyCheckTests, RecursiveProperties) {
   const auto outcomes = check(kRecursiveProperties, resetBy("rst", true, 1));
-  EXPECT_EQ(80u, outcomes.size());
+  EXPECT_EQ(81u, outcomes.size());
   expectByName(
       outcomes,
       {{"x_left", "is under a negation"},
@@ -10383,8 +10391,7 @@ TEST_F(PropertyCheckTests, RecursiveProperties) {
        {"x_some", "waits for one of its steps without a bound"},
        {"x_vacuity", "not vacuous is read through its own name"},
        {"x_rotate", "whose innermost instance has arguments that no instance around it has"},
-       {"x_default", "or that are not given in order"},
-       {"x_local", "local variables"}},
+       {"x_default", "or that are not given in order"}},
       {{"c_always", kCovered},
        {"c_until", kCovered},
        {"c_after", kCovered},
@@ -10406,13 +10413,22 @@ TEST_F(PropertyCheckTests, RecursiveProperties) {
 
 TEST_F(PropertyCheckTests, SubroutineCallsOnAMatch) {
   const auto outcomes = check(kCallsOnAMatch, resetBy("rst", true, 1));
-  EXPECT_EQ(7u, outcomes.size());
-  for (const auto& [name, outcome] : outcomes) {
-    EXPECT_EQ(kUnsupported, outcome.status) << name;
-    EXPECT_NE(std::string::npos,
-              outcome.detail.find("a subroutine call on a match of a sequence"))
-        << name << ": " << outcome.detail;
+  EXPECT_EQ(9u, outcomes.size());
+  const char* reason = "a subroutine call on a match of a sequence, other than a system "
+                       "task that only writes a message";
+  expectByName(outcomes, {{"x_function", reason}, {"x_task", reason}, {"x_stops", reason}},
+               {{"c_cover", kCovered}});
+  // The run names the tasks that it passed over.
+  PropertyCheckStrategy strategy(load(kCallsOnAMatch), makeSvaPropertyTranslator(),
+                                 Config::SolverType::KISSAT, SecEngine::Pdr,
+                                 resetBy("rst", true, 1));
+  std::map<std::string, std::vector<std::string>> calls;
+  for (const auto& property : strategy.run(32).properties) {
+    calls[property.name] = property.callsNotRun;
   }
+  EXPECT_EQ(std::vector<std::string>{"$display"}, calls.at("k_print"));
+  EXPECT_EQ((std::vector<std::string>{"$display", "$error"}), calls.at("k_two"));
+  EXPECT_TRUE(calls.at("x_task").empty());
 }
 
 TEST_F(PropertyCheckTests, ActionBlocksThatWriteAreNamed) {
@@ -11215,8 +11231,8 @@ module top(input logic clk, input logic rst, input logic start, input logic fin,
   c_other:      cover property (s_other);
   c_never:      cover property (s_never);
   n_wide:       assert property (p_wide);
-  n_unbound:    assert property (p_unbound);
-  n_chosen:     assert property (p_chosen);
+  k_unbound_bad: assert property (p_unbound);
+  k_chosen:     assert property (p_chosen);
   n_many:       assert property (p_many);
   n_far:        assert property (p_far);
 endmodule
@@ -11230,29 +11246,374 @@ TEST_F(PropertyCheckTests, LocalVariablesReadAtAnyDistance) {
                 {"n_far", "a local variable read more than 4096 ticks after its assignment"},
                 {"n_wide", "local variable `y` of 16 bits read at a distance from its "
                            "assignment that is not fixed: one copy of the property for each "
-                           "of its values is more than 4096 copies"},
-                {"n_unbound", "a local variable assigned inside a repetition that has no "
-                              "upper bound"},
-                {"n_chosen", "`first_match` around a local variable that is assigned inside "
-                             "it and read at a distance that is not fixed"}},
+                           "of its values is more than 4096 copies"}},
                {{"c_other", kCovered}, {"c_never", kUnreachable}});
 }
 
 const char* kLocalVariableOnTwoClocks = R"sv(
+// held keeps the first value that comes with go.
 module top(input logic clk, input logic clk2, input logic rst, input logic go,
-           input logic [1:0] d, output logic [1:0] q, output logic [1:0] r);
-  always_ff @(posedge clk) q <= d;
-  always_ff @(posedge clk2) r <= q;
-  property p_other; logic [1:0] x; @(posedge clk) (go, x = d) |=> @(posedge clk2) (r == x); endproperty
-  property p_same;  logic [1:0] x; @(posedge clk) (go, x = d) |=> (q == x); endproperty
-  n_other: assert property (disable iff (rst) p_other);
-  k_same:  assert property (disable iff (rst) p_same);
+           input logic [1:0] d, output logic [1:0] q, output logic got,
+           output logic [1:0] held);
+  always_ff @(posedge clk) begin
+    q <= d;
+    if (rst) got <= 1'b0;
+    else if (go && !got) begin got <= 1'b1; held <= d; end
+  end
+  // Assigned under one clock and read under the other: by its value.
+  property p_first;     logic [1:0] x; @(posedge clk) (go && !got, x = d) |=> @(posedge clk2) (held == x); endproperty
+  property p_first_bad; logic [1:0] x; @(posedge clk) (go && !got, x = d) |=> @(posedge clk2) (held != x); endproperty
+  property p_any_bad;   logic [1:0] x; @(posedge clk) (go, x = d) |=> @(posedge clk2) (held == x); endproperty
+  property p_same;      logic [1:0] x; @(posedge clk) (go, x = d) |=> (q == x); endproperty
+  // A sequence on two clocks that is a property by itself.
+  property p_back;      logic [1:0] y; @(posedge clk) got |=> @(posedge clk2) (1'b1, y = held) ##1 @(posedge clk) (held == y); endproperty
+  sequence s_cross;     logic [1:0] x; @(posedge clk) (go && !got, x = d) ##1 @(posedge clk2) (held == x); endsequence
+  k_first:     assert property (disable iff (rst) p_first);
+  k_first_bad: assert property (disable iff (rst) p_first_bad);
+  k_any_bad:   assert property (disable iff (rst) p_any_bad);
+  k_same:      assert property (disable iff (rst) p_same);
+  n_back:      assert property (disable iff (rst) p_back);
+  n_cross:     cover property (disable iff (rst) s_cross);
 endmodule
 )sv";
 
 TEST_F(PropertyCheckTests, LocalVariableOnTwoClocks) {
   const auto outcomes = check(kLocalVariableOnTwoClocks, resetBy("rst", true, 1));
-  EXPECT_EQ(2u, outcomes.size());
-  expectByName(outcomes, {{"n_other", "a local variable assigned under one clock and read "
-                                      "under another"}});
+  EXPECT_EQ(6u, outcomes.size());
+  const char* alone = "a sequence on several clocks that is a property by itself, with a "
+                      "local variable that tells its matches apart";
+  expectByName(outcomes, {{"n_back", alone}, {"n_cross", alone}});
+}
+
+const char* kFirstMatchAroundALocalVariable = R"sv(
+// A job is taken with a label and ends after at most three more cycles.
+module top(input logic clk, input logic rst, input logic start, input logic fin,
+           input logic [1:0] tag,
+           output logic busy, output logic [1:0] id, output logic done);
+  logic [1:0] n;
+  wire take = !busy && start;
+  assign done = busy && (fin || n == 2'd3);
+  always_ff @(posedge clk) begin
+    if (rst) begin busy <= 1'b0; n <= 2'd0; end
+    else begin
+      if (take) begin busy <= 1'b1; id <= tag; n <= 2'd0; end
+      else if (done) busy <= 1'b0;
+      else if (busy) n <= n + 2'd1;
+    end
+  end
+  default clocking cb @(posedge clk); endclocking
+  default disable iff (rst);
+
+  // With the first match the label is the one of the job that ends.
+  property p_chosen;     logic [1:0] x; first_match((take, x = tag) ##[1:$] done) |-> (id == x); endproperty
+  property p_chosen_bad; logic [1:0] x; first_match((take, x = tag) ##[1:$] done) |-> (id != x); endproperty
+  // Without it, a later job ends too.
+  property p_all;        logic [1:0] x; ((take, x = tag) ##[1:$] done) |-> (id == x); endproperty
+  // The same without a local variable: the label is kept by the design.
+  property p_twin;       first_match(take ##[1:$] done) |-> busy; endproperty
+  // The first match is the shortest one whatever the value: the value read
+  // after it is the one of that match.
+  property p_len;        logic [1:0] x; first_match((take, x = tag) ##1 (1'b1)[*0:$] ##1 done) |=> !busy; endproperty
+  property p_two;        logic [1:0] x; first_match(((take, x = tag) or (take && tag == 2'd0, x = 2'd3)) ##[1:$] done) |-> (id == x || (id == 2'd0 && x == 2'd3)); endproperty
+  property p_two_bad;    logic [1:0] x; first_match(((take, x = tag) or (take && tag == 2'd0, x = 2'd3)) ##[1:$] done) |-> (id == x); endproperty
+  sequence s_first;      logic [1:0] x; first_match((take, x = tag) ##[1:$] done) ##0 (id == x && x == 2'd2); endsequence
+  sequence s_first_never; logic [1:0] x; first_match((take, x = tag) ##[1:$] done) ##0 (id != x); endsequence
+  // The value is read inside the first match too.
+  property p_inside;     logic [1:0] x; first_match((take, x = tag) ##[1:$] (done && id == x)) |=> !busy; endproperty
+  property p_inside_other; logic [1:0] x; first_match((take, x = tag) ##[1:$] (done && id != x)) |=> !busy; endproperty
+  k_chosen:     assert property (p_chosen);
+  f_chosen_bad: assert property (p_chosen_bad);
+  f_all_bad:        assert property (p_all);
+  k_twin:       assert property (p_twin);
+  k_len:        assert property (p_len);
+  k_two:        assert property (p_two);
+  f_two_bad:    assert property (p_two_bad);
+  c_first:      cover property (s_first);
+  u_first:      cover property (s_first_never);
+  k_inside:     assert property (p_inside);
+  k_inside_other: assert property (p_inside_other);
+endmodule
+)sv";
+
+TEST_F(PropertyCheckTests, FirstMatchAroundALocalVariable) {
+  const auto outcomes = check(kFirstMatchAroundALocalVariable, resetBy("rst", true, 1));
+  EXPECT_EQ(11u, outcomes.size());
+  expectByName(outcomes, {}, {{"c_first", kCovered}, {"u_first", kUnreachable}});
+}
+
+const char* kLocalVariableInAnOpenRepetition = R"sv(
+// A run of `a` is counted, the last word given with `v` is kept, and a
+// countdown is loaded and stepped.
+module top(input logic clk, input logic rst, input logic a, input logic v,
+           input logic [1:0] d, input logic [15:0] wide, input logic ld,
+           input logic run, input logic [1:0] d2,
+           output logic [2:0] cnt, output logic [1:0] last,
+           output logic [15:0] lastw, output logic [1:0] dc, output logic [1:0] sum);
+  always_ff @(posedge clk) begin
+    if (rst) begin cnt <= 3'd0; sum <= 2'd0; end
+    else begin
+      cnt <= a ? cnt + 3'd1 : 3'd0;
+      sum <= v ? sum + d : 2'd0;
+    end
+    if (v) begin last <= d; lastw <= wide; end
+    if (ld) dc <= d2;
+    else if (run) dc <= dc - 2'd1;
+  end
+  default clocking cb @(posedge clk); endclocking
+  default disable iff (rst);
+
+  // A counter that each round steps.
+  property p_run;      logic [2:0] x; ($rose(a), x = 3'd1) ##1 (a, x++)[*0:$] ##1 !a |-> (cnt == x); endproperty
+  property p_run_bad;  logic [2:0] x; ($rose(a), x = 3'd1) ##1 (a, x++)[*0:$] ##1 !a |-> (cnt == x + 3'd1); endproperty
+  property p_fused;    logic [2:0] x; ($rose(a), x = 3'd0) ##0 (a, x++)[*1:$] ##1 !a |-> (cnt == x); endproperty
+  property p_least;    logic [2:0] x; ($rose(a), x = 3'd1) ##1 (a, x++)[*2:$] ##1 !a |-> (cnt == x); endproperty
+  sequence s_three;    logic [2:0] x; ($rose(a), x = 3'd1) ##1 (a, x++)[*2:$] ##1 (!a && x == 3'd3); endsequence
+  sequence s_ten;      logic [2:0] x; ($rose(a), x = 3'd1) ##1 (a, x++)[*2:$] ##1 (!a && x == 3'd2); endsequence
+  sequence s_never;    logic [2:0] x; ($rose(a), x = 3'd1) ##1 (a, x++)[*0:$] ##1 (!a && cnt != x); endsequence
+  // The last value given is the one that is left.
+  property p_last;     logic [1:0] x; (v, x = d)[*1:$] ##1 !v |-> (last == x); endproperty
+  property p_last_bad; logic [1:0] x; (v, x = d)[*1:$] ##1 !v |-> (last != x); endproperty
+  property p_held;     logic [1:0] x; (v, x = d)[*1:$] ##1 (!v)[*1:$] |-> (last == x); endproperty
+  property p_wide;     logic [15:0] y; (v, y = wide)[*1:$] |=> (lastw == y); endproperty
+  property p_wide_bad; logic [15:0] y; (v, y = wide)[*2:$] |=> (lastw != y); endproperty
+  // A countdown from a value of the design.
+  property p_down;     logic [1:0] x; (ld, x = d2) ##1 (run && !ld, x--)[*0:$] ##1 (!run && !ld) |-> (dc == x); endproperty
+  property p_down_bad; logic [1:0] x; (ld, x = d2) ##1 (run && !ld, x--)[*1:$] ##1 (!run && !ld) |-> (dc == x + 2'd1); endproperty
+  // A round that ends with several values for the values it began with.
+  property p_sum;      logic [1:0] x; (!v, x = 2'd0) ##1 (v, x = x + d)[*1:$] ##1 !v |-> (sum == x); endproperty
+  property p_either;   logic [2:0] x; ($rose(a), x = 3'd1) ##1 ((a, x++) or (v, x--))[*1:$] ##1 !a |-> (cnt == x); endproperty
+  k_run:      assert property (p_run);
+  f_run_bad:  assert property (p_run_bad);
+  k_fused:    assert property (p_fused);
+  k_least:    assert property (p_least);
+  c_three:    cover property (s_three);
+  c_ten:      cover property (s_ten);
+  u_never:    cover property (s_never);
+  k_last:     assert property (p_last);
+  f_last_bad: assert property (p_last_bad);
+  k_held:     assert property (p_held);
+  k_wide:     assert property (p_wide);
+  f_wide_bad: assert property (p_wide_bad);
+  k_down:     assert property (p_down);
+  f_down_bad: assert property (p_down_bad);
+  n_sum:      assert property (p_sum);
+  n_either:   assert property (p_either);
+endmodule
+)sv";
+
+TEST_F(PropertyCheckTests, LocalVariableAssignedInAnOpenRepetition) {
+  const auto outcomes = check(kLocalVariableInAnOpenRepetition, resetBy("rst", true, 1));
+  EXPECT_EQ(16u, outcomes.size());
+  const char* several = "a local variable assigned inside a repetition that has no upper "
+                        "bound, in a round that can end with several values for the values "
+                        "it began with";
+  expectByName(outcomes, {{"n_sum", several}, {"n_either", several}},
+               {{"c_three", kCovered}, {"c_ten", kCovered}, {"u_never", kUnreachable}});
+}
+
+const char* kEndPointsWithALocalVariable = R"sv(
+// A job is taken with a label and ends after at most three more cycles.
+module top(input logic clk, input logic clk2, input logic rst, input logic start,
+           input logic fin, input logic [1:0] tag, input logic v,
+           input logic [15:0] wide, input logic go, input logic [1:0] d,
+           output logic busy, output logic [1:0] id, output logic done,
+           output logic [15:0] lastw, output logic got, output logic [1:0] held);
+  logic [1:0] n;
+  wire take = !busy && start;
+  assign done = busy && (fin || n == 2'd3);
+  always_ff @(posedge clk) begin
+    if (rst) begin busy <= 1'b0; n <= 2'd0; got <= 1'b0; end
+    else begin
+      if (take) begin busy <= 1'b1; id <= tag; n <= 2'd0; end
+      else if (done) busy <= 1'b0;
+      else if (busy) n <= n + 2'd1;
+      if (go && !got) begin got <= 1'b1; held <= d; end
+    end
+    if (v) lastw <= wide;
+  end
+
+  // A sequence with a local variable of its own, whose end is read.
+  sequence s_job;  logic [1:0] x; @(posedge clk) (take && !rst, x = tag) ##1 done[->1] ##0 (id == x); endsequence
+  sequence s_bad;  logic [1:0] x; @(posedge clk) (take && !rst, x = tag) ##1 done[->1] ##0 (id != x); endsequence
+  k_end:      assert property (@(posedge clk) disable iff (rst) done |-> s_job.triggered);
+  f_end_bad:  assert property (@(posedge clk) disable iff (rst) done |-> s_bad.triggered);
+  k_never:    assert property (@(posedge clk) disable iff (rst) !s_bad.triggered);
+  u_bad:      cover property (@(posedge clk) disable iff (rst) s_bad.triggered);
+  c_job:      cover property (@(posedge clk) disable iff (rst) s_job.triggered);
+
+  // A variable given to the sequence leaves its end point with a value.
+  sequence s_take(lv); @(posedge clk) (take && !rst, lv = tag) ##1 done[->1]; endsequence
+  sequence s_two(lv);  @(posedge clk) ((take && !rst, lv = tag) or (take && !rst, lv = ~tag)) ##1 done[->1]; endsequence
+  sequence s_word(lv); @(posedge clk) (v, lv = wide) ##1 !v; endsequence
+  property p_out;      logic [1:0] w; @(posedge clk) s_take(w).triggered |-> (id == w); endproperty
+  property p_out_bad;  logic [1:0] w; @(posedge clk) s_take(w).triggered |-> (id != w); endproperty
+  property p_later;    logic [1:0] w; @(posedge clk) s_take(w).triggered ##1 (!take)[*0:$] ##1 take |-> (id == w); endproperty
+  property p_later_bad; logic [1:0] w; @(posedge clk) s_take(w).triggered ##1 (!take)[*0:$] ##1 take |=> (id == w); endproperty
+  property p_two;      logic [1:0] w; @(posedge clk) s_two(w).triggered |-> (id == w || id == ~w); endproperty
+  property p_two_bad;  logic [1:0] w; @(posedge clk) s_two(w).triggered |-> (id == w); endproperty
+  property p_word;     logic [15:0] y; @(posedge clk) s_word(y).triggered |-> (lastw == y); endproperty
+  property p_word_bad; logic [15:0] y; @(posedge clk) s_word(y).triggered |-> (lastw != y); endproperty
+  // Not the whole Boolean: nothing leaves, any value will do.
+  property p_part;     logic [1:0] w; @(posedge clk) done |-> (1'b1 && s_take(w).triggered); endproperty
+  property p_part_bad; logic [1:0] w; @(posedge clk) done |-> !s_take(w).triggered; endproperty
+  k_out:       assert property (disable iff (rst) p_out);
+  f_out_bad:   assert property (disable iff (rst) p_out_bad);
+  k_later:     assert property (disable iff (rst) p_later);
+  f_later_bad: assert property (disable iff (rst) p_later_bad);
+  k_two:       assert property (disable iff (rst) p_two);
+  f_two_bad:   assert property (disable iff (rst) p_two_bad);
+  k_word:      assert property (disable iff (rst) p_word);
+  f_word_bad:  assert property (disable iff (rst) p_word_bad);
+  k_part:      assert property (disable iff (rst) p_part);
+  f_part_bad:  assert property (disable iff (rst) p_part_bad);
+
+  // The end of a sequence on another clock.
+  sequence s_cap(lv); @(posedge clk) (go && !got && !rst, lv = d); endsequence
+  property p_met;      logic [1:0] w; @(posedge clk2) s_cap(w).matched |-> (held == w); endproperty
+  property p_met_bad;  logic [1:0] w; @(posedge clk2) s_cap(w).matched |-> (held != w); endproperty
+  k_met:       assert property (disable iff (rst) p_met);
+  f_met_bad:   assert property (disable iff (rst) p_met_bad);
+endmodule
+)sv";
+
+TEST_F(PropertyCheckTests, EndPointOfASequenceWithALocalVariable) {
+  const auto outcomes = check(kEndPointsWithALocalVariable, resetBy("rst", true, 1));
+  EXPECT_EQ(17u, outcomes.size());
+  expectByName(outcomes, {}, {{"u_bad", kUnreachable}, {"c_job", kCovered}});
+}
+
+const char* kLocalVariablesInRecursiveProperties = R"sv(
+// A free-running counter, a job of three cycles with a label, and a
+// register pair that adds up.
+module top(input logic clk, input logic rst, input logic start, input logic [1:0] tag,
+           output logic [1:0] cnt, output logic [3:0] c4, output logic busy,
+           output logic [1:0] id, output logic [7:0] fa, output logic first);
+  logic [1:0] left;
+  logic [7:0] fb;
+  wire take = start && !busy && !rst;
+  assign busy = left != 2'd0;
+  always_ff @(posedge clk) begin
+    if (rst) begin
+      cnt <= 2'd0; c4 <= 4'd0; left <= 2'd0; fa <= 8'd0; fb <= 8'd1; first <= 1'b1;
+    end else begin
+      cnt <= cnt + 2'd1; c4 <= c4 + 4'd1; first <= 1'b0;
+      fa <= fb; fb <= fa + fb;
+      if (take) begin left <= 2'd3; id <= tag; end
+      else if (busy) left <= left - 2'd1;
+    end
+  end
+
+  // A local variable formal argument that steps with the design.
+  property p_step(local input logic [1:0] x);
+    (cnt == x) and nexttime p_step(x + 2'd1);
+  endproperty
+  property p_from;     logic [1:0] v; (1'b1, v = cnt) |-> p_step(v); endproperty
+  property p_from_bad; logic [1:0] v; (1'b1, v = cnt) |-> p_step(v + 2'd1); endproperty
+  k_step:     assert property (@(posedge clk) disable iff (rst) p_from);
+  f_step_bad: assert property (@(posedge clk) disable iff (rst) p_from_bad);
+
+  // A count that ends the recursion.
+  property p_down(local input int n);
+    (n > 0) |-> (busy and nexttime p_down(n - 1));
+  endproperty
+  k_down:     assert property (@(posedge clk) disable iff (rst) take |=> p_down(3));
+  f_down_bad: assert property (@(posedge clk) disable iff (rst) take |=> p_down(4));
+  property p_left(local input int n);
+    if (n > 0) (busy and nexttime p_left(n - 1)) else !busy;
+  endproperty
+  k_left:     assert property (@(posedge clk) disable iff (rst) take |=> p_left(3));
+  f_left_bad: assert property (@(posedge clk) disable iff (rst) take |=> p_left(2));
+
+  // Two values that add up.
+  property p_sum(local input int a, b, n, int sig);
+    (n > 0) |-> ((sig == a) and (1'b1 |=> p_sum(b, a + b, n - 1, sig)));
+  endproperty
+  k_sum:     assert property (@(posedge clk) disable iff (rst) first |=> p_sum(1, 1, 12, fa));
+  f_sum_bad: assert property (@(posedge clk) disable iff (rst) first |=> p_sum(1, 1, 14, fa));
+
+  // A local variable of the property around, handed on as it is.
+  property p_keep(f);
+    (id == f) and (busy |=> p_keep(f));
+  endproperty
+  property p_job;     logic [1:0] v; (take, v = tag) |=> p_keep(v); endproperty
+  k_keep:     assert property (@(posedge clk) disable iff (rst) p_job);
+  property p_job_bad; logic [1:0] v; (take, v = tag) |=> p_keep(~v); endproperty
+  f_keep_bad: assert property (@(posedge clk) disable iff (rst) p_job_bad);
+
+  // A local variable of the recursive property itself: a new one each time.
+  property p_each;     logic [1:0] w; (take, w = tag) |=> ((id == w) and nexttime p_each); endproperty
+  property p_each_bad; logic [1:0] w; (take, w = tag) |=> ((id != w) and nexttime p_each_bad); endproperty
+  k_each:     assert property (@(posedge clk) disable iff (rst) p_each);
+  f_each_bad: assert property (@(posedge clk) disable iff (rst) p_each_bad);
+
+  // Two properties that call one another.
+  property p_a(local input logic [1:0] x); (cnt == x) and nexttime p_b(x + 2'd1); endproperty
+  property p_b(local input logic [1:0] y); (cnt == y) and nexttime p_a(y + 2'd1); endproperty
+  property p_ab;     logic [1:0] v; (1'b1, v = cnt) |-> p_a(v); endproperty
+  k_mutual:   assert property (@(posedge clk) disable iff (rst) p_ab);
+  property p_c(local input logic [1:0] x); (cnt == x) and nexttime p_d(x + 2'd1); endproperty
+  property p_d(local input logic [1:0] y); (cnt == y) and nexttime p_c(y); endproperty
+  property p_cd;     logic [1:0] v; (1'b1, v = cnt) |-> p_c(v); endproperty
+  f_mutual_bad: assert property (@(posedge clk) disable iff (rst) p_cd);
+
+  // 16 values come back, 256 do not.
+  property p_wrap(local input logic [3:0] x); (c4 == x) and nexttime p_wrap(x + 4'd1); endproperty
+  k_wrap:      assert property (@(posedge clk) disable iff (rst) first |=> p_wrap(4'd1));
+  f_wrap_bad:  assert property (@(posedge clk) disable iff (rst) first |=> p_wrap(4'd2));
+  property p_far(local input logic [7:0] x); (c4 == x[3:0]) and nexttime p_far(x + 8'd1); endproperty
+  n_far:      assert property (@(posedge clk) disable iff (rst) first |=> p_far(8'd1));
+  // A count taken from the design: one copy for each of its values.
+  property p_len(local input logic [1:0] n);
+    (n > 0) |-> (busy and nexttime p_len(n - 2'd1));
+  endproperty
+  property p_int(local input int n);
+    (n > 0) |-> (busy and nexttime p_int(n - 1));
+  endproperty
+  k_len:      assert property (@(posedge clk) disable iff (rst) take |=> p_len(left));
+  k_len_bad:  assert property (@(posedge clk) disable iff (rst) take |=> nexttime p_len(left + 2'd1));
+  n_int:      assert property (@(posedge clk) disable iff (rst) take |=> p_int(left));
+  // Other arguments that change places.
+  property p_rot(a, b, local input logic x); (a || b || x) and nexttime p_rot(b, a, x); endproperty
+  n_rot:      assert property (@(posedge clk) disable iff (rst) p_rot(busy, !busy, 1'b0));
+endmodule
+)sv";
+
+TEST_F(PropertyCheckTests, LocalVariablesInRecursiveProperties) {
+  const auto outcomes = check(kLocalVariablesInRecursiveProperties, resetBy("rst", true, 1));
+  EXPECT_EQ(21u, outcomes.size());
+  expectByName(outcomes,
+               {{"n_int", "local variable `n` of 32 bits read at a distance from its "
+                          "assignment that is not fixed"},
+                {"n_far", "a recursive property whose local variables do not come back to "
+                          "values they had within 128 instances"},
+                {"n_rot", "local variables in a recursive property whose other arguments are "
+                          "not the same in every instance"}});
+}
+
+const char* kCoverWithALocalVariable = R"sv(
+// A job takes a label of several widths and gives it back when it ends.
+module top(input logic clk, input logic rst, input logic start, input logic fin, input logic [1:0] t2, input logic [2:0] t3, input logic [3:0] t4, input logic [4:0] t5, input logic [5:0] t6, input logic [7:0] t8, input logic [9:0] t10, output logic busy, output logic done);
+  wire take = start && !busy && !rst;
+  assign done = busy && fin;
+  always_ff @(posedge clk) begin
+    if (rst) busy <= 1'b0;
+    else if (take) busy <= 1'b1;
+    else if (done) busy <= 1'b0;
+  end
+  logic [3:0] id4;
+  always_ff @(posedge clk) if (take) id4 <= t4;
+  sequence s_ok4;  logic [3:0] x; (take, x = t4) ##1 (!done)[*0:$] ##1 done && (id4 == x); endsequence
+  sequence s_no4;  logic [3:0] x; (take, x = t4) ##1 (!done)[*0:$] ##1 done && (id4 != x); endsequence
+  c_ok4: cover property (@(posedge clk) disable iff (rst) s_ok4);
+  u_no4: cover property (@(posedge clk) disable iff (rst) s_no4);
+  property p_as4; logic [3:0] x4; (take, x4 = t4) ##1 (!done)[*0:$] ##1 done |-> (id4 == x4); endproperty
+  k_as4: assert property (@(posedge clk) disable iff (rst) p_as4);
+endmodule
+)sv";
+
+// One copy for each of the 16 values, which decide on the four bits.
+TEST_F(PropertyCheckTests, CoverWithALocalVariableReadAtAnyDistance) {
+  const auto outcomes = check(kCoverWithALocalVariable, resetBy("rst", true, 1));
+  EXPECT_EQ(3u, outcomes.size());
+  expectByName(outcomes, {}, {{"c_ok4", kCovered}, {"u_no4", kUnreachable}});
 }

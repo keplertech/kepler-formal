@@ -255,6 +255,8 @@ Bits shiftBy(const Bits& value, size_t distance, bool left, BoolExpr* fill) {
   return shifted;
 }
 
+class Transcriber;
+
 // Compiles the Boolean and packed operands of one assertion into logic over
 // the signals the frontend bound for it. Widths, signs and implicit
 // conversions are the ones slang elaborated; nothing is re-derived here.
@@ -404,6 +406,10 @@ class ExpressionCompiler {
 
   // A Boolean operand is true when its value is not zero.
   BoolExpr* truth(const Expression& expr) { return orReduce(compile(expr)); }
+
+  // The system tasks that come with a match of a sequence of the property
+  // and are not run.
+  std::set<std::string> callsNotRun;
 
   // Why the property is refused when an operator that tells an unknown value
   // from 0 and 1 can read one, and null otherwise: its own operands made one,
@@ -1611,8 +1617,8 @@ class ExpressionCompiler {
     return ticksOf(clocking, endless);
   }
 
-  // 1 at a tick of the property clock when `events` was 1 in a step since
-  // its tick before, this one included.
+  // 1 at a tick of the property clock when `events` was 1 in a step before
+  // it, from its tick before on.
   BoolExpr* sinceLastTick(BoolExpr* events) {
     if (!align_) {
       return events;  // LCOV_EXCL_LINE
@@ -1799,8 +1805,9 @@ class ExpressionCompiler {
       return bit(endpoint(argument));
     }
     if (name == "matched") {
-      // A match that ended since the tick before of the property clock, on
-      // the clock of the sequence (IEEE 1800-2017, 16.13.5).
+      // A match that ended before this tick of the property clock and not
+      // before the last one, on the clock of the sequence (IEEE 1800-2017,
+      // 16.13.5 and Annex F.6.1).
       return bit(sinceLastTick(endpoint(argument)));
     }
     throw Unsupported{"the system function `" + name + "`"};
@@ -2578,6 +2585,14 @@ class ExpressionCompiler {
   // sequence.
   void matchItem(const Expression& item) { effect(item); }
 
+  // The end points of a named sequence, on its clock. `ways` gets the
+  // instance, its body without that clock, and what gives the detector of
+  // a sequence written with `transcriber`.
+  using Detect = std::function<BoolExpr*(const std::string&)>;
+  using Ways = std::function<void(const slang::ast::AssertionInstanceExpression&,
+                                  const AssertionExpr&, const Detect&)>;
+  void endpoints(const Expression& sequence, Transcriber& transcriber, const Ways& ways);
+
   // What a variable holds once it is given `value`.
   Bits valueFor(const slang::ast::ValueSymbol& variable, const Expression& value) {
     return resize(compile(value), variable.getType().getBitWidth(),
@@ -2678,6 +2693,9 @@ std::string wrapRepetition(
 // 2006, section 3), are the places of the sequence with a value of each
 // variable. The copies are bounded as the places of one sequence are.
 constexpr size_t kMaxCopies = 4096;
+// How many instances of a recursive property are written inside one another
+// before the values of its local variables come back.
+constexpr size_t kMaxNested = 128;
 
 const slang::ast::Expression& wholeOf(const slang::ast::Expression& left);
 
@@ -2719,12 +2737,12 @@ class Transcriber {
     size_t write = 0;
     // Its age is not one number here. `lengths` are the windows and
     // repetitions that tell it once they are written for each of their
-    // lengths; `open` is set when it passed one without a bound, and
-    // `refused` when it cannot be read at all.
+    // lengths, and `sides` the `or` that tell it once each side is written
+    // apart; `open` is set when it passed something without a bound.
     bool lost = false;
     std::vector<const void*> lengths;
+    std::vector<const void*> sides;
     bool open = false;
-    const char* refused = nullptr;
   };
 
   // The local variables in reach, in the order they were first assigned.
@@ -2771,6 +2789,22 @@ class Transcriber {
     return property(expr, Locals{});
   }
 
+  bool looking() const { return looking_; }
+
+  // A named sequence whose end is read, from `body` on: the `or` of the
+  // ways it can match, whatever its local variables end with (IEEE
+  // 1800-2017, Annex F.6.1).
+  std::string ended(const slang::ast::AssertionInstanceExpression& instance,
+                    const AssertionExpr& body) {
+    return planned(!instance.localVars.empty() || hasLocals(body), [&] {
+      std::vector<std::string> terms;
+      for (auto& match : instanceOf(instance, Locals{}, &body)) {
+        terms.push_back(std::move(match.term));
+      }
+      return fold("or", std::move(terms));
+    });
+  }
+
   // What `write` writes. With local variables it is first run without
   // compiling anything, to find what each read needs: the windows to write
   // once for each length and the assignments to write once for each value.
@@ -2815,10 +2849,17 @@ class Transcriber {
   // constants readable.
   std::string property(const AssertionExpr& expr, const Locals& locals) {
     if (isSequence(expr)) {
-      // A sequence is the `or` of the ways it can match.
+      // A sequence is the `or` of the ways it can match. Sequences on
+      // several clocks are joined by a concatenation only (16.13.1).
+      const size_t clocks = otherClocks_;
       std::vector<std::string> terms;
       for (auto& match : sequence(expr, locals)) {
         terms.push_back(std::move(match.term));
+      }
+      if (terms.size() > 1 && otherClocks_ != clocks) {
+        throw Unsupported{"a sequence on several clocks that is a property by "
+                          "itself, with a local variable that tells its "
+                          "matches apart"};
       }
       return fold("or", std::move(terms));
     }
@@ -2831,8 +2872,11 @@ class Transcriber {
         if (compiler_.isPropertyClock(clocked.clocking)) {
           return property(clocked.expr, locals);
         }
+        // A local variable is assigned where it is written, whatever the
+        // clock there (Annex F.5.1): under another clock its age is no
+        // number of ticks, so it is read by its value.
         Locals other = locals;
-        lose(other, Loss{nullptr, false, kOtherClock});
+        lose(other, Loss{nullptr, true});
         std::string inner;
         const std::string gate = underClock(clocked.clocking, [&] {
           inner = property(clocked.expr, other);
@@ -2935,6 +2979,14 @@ class Transcriber {
           // with an implication, for one of them with a followed-by.
           std::vector<std::string> terms;
           for (auto& match : sequence(binary.left, locals)) {
+            // A left side that the values of local variables make false
+            // has no match, so nothing is asked of the right side (IEEE
+            // 1800-2017, 16.12.7): a recursive property that counts ends
+            // there.
+            if (implication && match.fixed && !match.guarded &&
+                match.value == constFalse()) {
+              continue;
+            }
             // After an empty match of the left side the right side of the
             // forms with `=` begins in the same tick.
             if (next && !match.empty) {
@@ -2942,6 +2994,9 @@ class Transcriber {
             }
             terms.push_back(std::string("(") + name + " " + match.term + " " +
                             property(binary.right, match.locals) + ")");
+          }
+          if (terms.empty()) {
+            return leaf(looking_ ? nullptr : constTrue());
           }
           return fold(implication ? "and" : "or", std::move(terms));
         }
@@ -2977,6 +3032,20 @@ class Transcriber {
       }
       case AssertionExprKind::Conditional: {
         const auto& conditional = expr.as<slang::ast::ConditionalAssertionExpr>();
+        if (fixedBy(locals, conditional.condition)) {
+          // A condition that the values of local variables decide leaves
+          // one of the two properties (IEEE 1800-2017, 16.12.6).
+          BoolExpr* const chosen = reading(locals, {&conditional.condition}, [&] {
+            return compiler_.truth(conditional.condition);
+          });
+          if (chosen == constTrue()) {
+            return property(conditional.ifExpr, locals);
+          }
+          if (chosen == constFalse()) {
+            return conditional.elseExpr ? property(*conditional.elseExpr, locals)
+                                        : leaf(looking_ ? nullptr : constTrue());
+          }
+        }
         std::string result = "(if " + letter(conditional.condition, locals);
         result += " " + property(conditional.ifExpr, locals);
         if (conditional.elseExpr) {
@@ -3035,55 +3104,93 @@ class Transcriber {
   // met. The body of an instance is written in its place (IEEE 1800-2017,
   // F.4.1), so it is read by the clock in force there: an instance under
   // another clock than the one being written is an instance of its own.
+  //
+  // The local variables that an instance can read tell it apart as well: the
+  // values that its local variable formal arguments begin with, and those of
+  // the variables that its other arguments name. So there is one instance for
+  // each tuple of values (IEEE 1800-2017, Annex F.7; D. Bustan and J.
+  // Havlicek, "Some Complexity Results for SystemVerilog Assertions", CAV
+  // 2006, section 3, where a local variable is taken away by one copy for
+  // each of its values).
   template <typename Write>
   std::string named(const slang::ast::AssertionInstanceExpression& instance,
                     const Locals& locals, const Write& write) {
-    std::vector<Actual> actuals;
     if (instance.isRecursiveProperty) {
-      actuals = actualsOfCall(instance);
-    } else {
-      for (const auto& [formal, actual] : instance.arguments) {
-        (void)formal;
+      return called(instance, locals);
+    }
+    std::vector<Actual> actuals;
+    for (const auto& [formal, actual] : instance.arguments) {
+      if (!formal->isLocalVar()) {
         actuals.push_back(actual);
       }
     }
-    const bool inReach = !locals.values.empty() || !instance.localVars.empty();
-    for (auto open = open_.rbegin(); open != open_.rend(); ++open) {
-      if (&open->instance->symbol != &instance.symbol ||
-          open->clock != compiler_.ticksInForce() ||
-          !std::equal(actuals.begin(), actuals.end(), open->actuals.begin(),
-                      open->actuals.end(), sameActual)) {
+    if (!open_.empty() && open_.back().depth == actuals_) {
+      around_.emplace(&instance, open_.back().instance);
+    }
+    std::vector<std::string> terms;
+    for (auto& start : started(instance, locals, true)) {
+      Seen seen = seenBy(instance, start.locals);
+      const auto guard = [&](std::string term) {
+        return start.guarded ? "(if " + leaf(start.value) + " " + term + ")" : term;
+      };
+      const auto again =
+          std::find_if(open_.rbegin(), open_.rend(), [&](const Open& open) {
+            return &open.instance->symbol == &instance.symbol &&
+                   open.clock == compiler_.ticksInForce() &&
+                   std::equal(actuals.begin(), actuals.end(), open.actuals.begin(),
+                              open.actuals.end(), sameActual) &&
+                   sameSeen(seen, open.seen);
+          });
+      if (again != open_.rend()) {
+        if (!again->number) {
+          again->number = recursions_++;
+        }
+        terms.push_back(guard("(call " + std::to_string(*again->number) + ")"));
         continue;
       }
-      if (inReach) {
-        throw Unsupported{kRecursiveLocals};
+      if (!seen.empty() && open_.size() >= kMaxNested) {
+        // Values that are no constants never come back: they are told
+        // apart by one copy for each value, and the writing begins again.
+        bool marked = false;
+        if (looking_) {
+          open_.push_back({&instance, actuals, actuals_, std::nullopt, nullptr, seen});
+          for (const auto& open : open_) {
+            for (const auto& told : open.seen) {
+              for (const void* site : told.constant ? std::vector<const void*>{} : told.sites) {
+                marked = perValue_.insert(site).second || marked;
+              }
+            }
+          }
+          open_.pop_back();
+        }
+        if (!marked) {
+          throw Unsupported{"a recursive property whose local variables do not "
+                            "come back to values they had within " +
+                            std::to_string(kMaxNested) + " instances"};
+        }
+        changed_ = true;
+        return "(leaf 0)";
       }
-      if (!open->number) {
-        open->number = recursions_++;
+      grown(seen.empty() ? 0 : 1);
+      open_.push_back({&instance, actuals, actuals_, std::nullopt,
+                       compiler_.ticksInForce(), std::move(seen)});
+      // A variable that is declared with a start value has it when the
+      // property begins: one copy of the body for each start that is told
+      // apart.
+      std::vector<std::string> bodies;
+      for (auto& begun : started(instance, start.locals, false)) {
+        std::string body = write(begun.locals);
+        bodies.push_back(begun.guarded ? "(if " + leaf(begun.value) + " " + body + ")"
+                                       : std::move(body));
       }
-      return "(call " + std::to_string(*open->number) + ")";
+      std::string body = fold("and", std::move(bodies));
+      const auto number = open_.back().number;
+      open_.pop_back();
+      terms.push_back(guard(number ? "(recursive " + std::to_string(*number) + " " +
+                                         body + ")"
+                                   : std::move(body)));
     }
-    if (instance.isRecursiveProperty) {
-      throw Unsupported{kOtherArguments};
-    }
-    open_.push_back({&instance, std::move(actuals), actuals_, std::nullopt,
-                     compiler_.ticksInForce()});
-    // A variable with a start value has it when the property begins: one
-    // copy of the body for each start that is told apart.
-    std::vector<std::string> bodies;
-    for (auto& start : started(instance, locals)) {
-      std::string body = write(start.locals);
-      bodies.push_back(start.guarded ? "(if " + start.term + " " + body + ")"
-                                     : std::move(body));
-    }
-    std::string body = fold("and", std::move(bodies));
-    const auto number = open_.back().number;
-    open_.pop_back();
-    if (number && inReach) {
-      throw Unsupported{kRecursiveLocals};
-    }
-    return number ? "(recursive " + std::to_string(*number) + " " + body + ")"
-                  : body;
+    return fold("and", std::move(terms));
   }
 
  private:
@@ -3100,17 +3207,17 @@ class Transcriber {
     bool letter = false;
     BoolExpr* value = nullptr;
     bool guarded = false;
+    // It reads nothing but local variables whose values are constants.
+    bool fixed = false;
   };
   using Matches = std::vector<Match>;
 
   // How the local variables in reach lose their age: after `lengths`, a
   // window or a repetition that tells it once it is written for each of its
-  // lengths, after something that has no bound, or for a reason that no
-  // writing helps.
+  // lengths, or after something that has no bound.
   struct Loss {
     const void* lengths = nullptr;
     bool open = false;
-    const char* refused = nullptr;
   };
 
   // The local variables that an expression names, and whether it names
@@ -3120,13 +3227,13 @@ class Transcriber {
     bool others = false;
   };
 
-  static constexpr const char* kOtherClock =
-      "a local variable assigned under one clock and read under another";
   static constexpr const char* kRecursiveLocals =
-      "local variables in a recursive property";
+      "local variables in a recursive property whose other arguments are not "
+      "the same in every instance";
 
-  static void namedBy(const Expression& expr, Named& named) {
-    expr.visit(slang::ast::makeVisitor(
+  template <typename Node>
+  static void namedBy(const Node& node, Named& named) {
+    auto visitor = slang::ast::makeVisitor(
         [&](auto&, const slang::ast::NamedValueExpression& value) {
           if (value.symbol.kind != SymbolKind::LocalAssertionVar) {
             named.others = true;
@@ -3138,26 +3245,17 @@ class Transcriber {
         [&](auto&, const slang::ast::HierarchicalValueExpression&) {
           named.others = true;
         },
-        [&](auto&, const slang::ast::AssertionInstanceExpression& instance) {
-          // A sequence whose end is read: its local variables are its own.
+        [&](auto&, const slang::ast::AssertionInstanceExpression&) {
+          // A sequence whose end is read: its local variables are its own,
+          // and one that it is given is not read inside before it is
+          // assigned there (IEEE 1800-2017, 16.10).
           named.others = true;
-          Named given;
-          for (const auto& [formal, actual] : instance.arguments) {
-            (void)formal;
-            if (const auto* expr = std::get_if<const Expression*>(&actual);
-                expr != nullptr && *expr != nullptr) {
-              namedBy(**expr, given);
-            }
-          }
-          if (!given.locals.empty()) {
-            throw Unsupported{"`triggered` or `matched` on a sequence that is "
-                              "given a local variable"};
-          }
         },
         [&](auto& visitor, const slang::ast::CallExpression& call) {
           named.others = true;
           visitor.visitDefault(call);
-        }));
+        });
+    node.visit(visitor);
   }
 
   static std::string fold(const char* op, std::vector<std::string> terms) {
@@ -3230,13 +3328,9 @@ class Transcriber {
 
   void lose(Locals& locals, const Loss& loss) const {
     for (auto& [symbol, value] : locals.values) {
-      if (loss.refused != nullptr) {
+      if (!value.constant) {
         value.lost = true;
-        value.refused = value.refused != nullptr ? value.refused : loss.refused;
-      } else if (!value.constant) {
-        value.lost = true;
-        // Inside `first_match` nothing can be written once for each length.
-        if (loss.open || unsplit_ != 0) {
+        if (loss.open) {
           value.open = true;
         } else {
           value.lengths.push_back(loss.lengths);
@@ -3253,6 +3347,13 @@ class Transcriber {
       throw Unsupported{"local variable `" + std::string(variable.name) +
                         "` read where no assignment reaches it"};
     }
+    for (auto& round : rounds_) {
+      for (const auto& [symbol, before] : round.begun->values) {
+        if (before.write == value->write) {
+          round.read.insert(symbol);
+        }
+      }
+    }
     if (!value->lost) {
       if (value->age > static_cast<size_t>(kMaxPastTicks) && !value->constant) {
         throw Unsupported{"a local variable read more than " +
@@ -3261,11 +3362,11 @@ class Transcriber {
       }
       return *value;
     }
-    if (value->refused != nullptr) {
-      throw Unsupported{value->refused};
-    }
     if (!looking_) {
       throw Unsupported{"a local variable whose value is not followed"};  // LCOV_EXCL_LINE
+    }
+    for (const void* node : value->sides) {
+      changed_ = split_.insert(node).second || changed_;
     }
     if (value->open) {
       for (const void* site : value->sites) {
@@ -3292,14 +3393,17 @@ class Transcriber {
       namedBy(*expr, named);
     }
     ExpressionCompiler::Values values;
+    // What reads only constants is known while the reads are looked for too.
+    bool fixed = !named.others && !named.locals.empty();
     for (const auto* variable : named.locals) {
       const LocalValue& value = known(locals, *variable);
-      if (!looking_) {
+      fixed = fixed && value.constant;
+      if (!looking_ || value.constant) {
         values[variable] = compiler_.earlier(value.bits, value.constant ? 0 : value.age);
       }
     }
     decltype(compile()) result{};
-    if (looking_) {
+    if (looking_ && !fixed) {
       return result;
     }
     if (values.empty()) {
@@ -3318,10 +3422,9 @@ class Transcriber {
   template <typename Inner>
   std::string underClock(const slang::ast::TimingControl& clocking,
                          const Inner& inner) {
-    if (looking_) {
-      inner();
-      return "(clock " + leaf(nullptr) + " ";
-    }
+    // Also while the reads are looked for: which clock is in force tells
+    // what a local variable is read by.
+    ++otherClocks_;
     return compiler_.underClock(clocking, [&](BoolExpr* ticks, bool endless) {
       std::string gate =
           std::string(endless ? "(clock " : "(clock_gated ") + leaf(ticks) + " ";
@@ -3340,7 +3443,7 @@ class Transcriber {
         if (compiler_.isPropertyClock(clocked.clocking)) {
           return sequence(clocked.expr, std::move(locals));
         }
-        lose(locals, Loss{nullptr, false, kOtherClock});
+        lose(locals, Loss{nullptr, true});
         Matches matches;
         const std::string gate = underClock(clocked.clocking, [&] {
           matches = sequence(clocked.expr, std::move(locals));
@@ -3349,7 +3452,7 @@ class Transcriber {
           match.term = gate + match.term + ")";
           match.letter = false;
           match.span.reset();
-          lose(match.locals, Loss{nullptr, false, kOtherClock});
+          lose(match.locals, Loss{nullptr, true});
         }
         return matches;
       }
@@ -3358,8 +3461,12 @@ class Transcriber {
         if (simple.expr.kind != ExpressionKind::AssertionInstance) {
           return repeated(simple.repetition, &expr, std::move(locals),
                           [&](Locals inside) {
+                            if (const auto* end = endOfGiven(simple.expr)) {
+                              return endOf(*end, std::move(inside));
+                            }
                             Match match;
                             match.letter = true;
+                            match.fixed = fixedBy(inside, simple.expr);
                             match.value = reading(inside, {&simple.expr}, [&] {
                               return compiler_.truth(simple.expr);
                             });
@@ -3401,19 +3508,28 @@ class Transcriber {
                         });
       }
       case AssertionExprKind::FirstMatch: {
-        // The first match is chosen among all the ways to match: they cannot
-        // be told apart inside it.
+        // The first match is chosen among all the ways to match. A way
+        // that a local variable tells apart is a first match when no shorter
+        // match is there in any way (IEEE 1800-2017, Annex F.5.5): the way
+        // itself, as long as the first match of them all.
         const auto& firstMatch = expr.as<slang::ast::FirstMatchAssertionExpr>();
-        ++unsplit_;
         Matches matches = sequence(firstMatch.seq, std::move(locals));
-        --unsplit_;
-        if (matches.size() != 1) {
-          throw Unsupported{"`first_match` around a local variable that is "
-                            "assigned inside it and read at a distance that is "
-                            "not fixed"};
+        if (matches.size() == 1) {
+          matches.front().term = "(first_match " + matches.front().term + ")";
+        } else {
+          grown(matches.size() * matches.size());
+          std::vector<std::string> ways;
+          for (const auto& match : matches) {
+            ways.push_back(match.term);
+          }
+          const std::string first = " (first_match " + fold("or", std::move(ways)) + "))";
+          for (auto& match : matches) {
+            match.term = "(intersect " + match.term + first;
+          }
         }
-        matches.front().term = "(first_match " + matches.front().term + ")";
-        matches.front().letter = false;
+        for (auto& match : matches) {
+          match.letter = false;
+        }
         return attached(std::move(matches), firstMatch.matchItems);
       }
       case AssertionExprKind::Binary: {
@@ -3496,16 +3612,13 @@ class Transcriber {
                            other->sites.end());
         value.lengths.insert(value.lengths.end(), other->lengths.begin(),
                              other->lengths.end());
+        value.sides.insert(value.sides.end(), other->sides.begin(),
+                           other->sides.end());
         value.open = value.open || other->open;
-        value.refused = value.refused != nullptr ? value.refused : other->refused;
       }
       value.constant = false;
       value.lost = true;
-      if (unsplit_ != 0) {
-        value.open = true;
-      } else {
-        value.lengths.push_back(&expr);
-      }
+      value.sides.push_back(&expr);
     }
     return match;
   }
@@ -3711,8 +3824,7 @@ class Transcriber {
         return {std::move(match)};
       }
       if (!bounded) {
-        throw Unsupported{"a local variable assigned inside a repetition that "
-                          "has no upper bound"};
+        return unbounded(range.min, locals, operand);
       }
       if (!looking_) {
         throw Unsupported{"a local variable whose value is not followed"};  // LCOV_EXCL_LINE
@@ -3748,9 +3860,177 @@ class Transcriber {
     return matches;
   }
 
+  // What tells the starts of two rounds apart: the constants in reach.
+  using Start = std::map<const slang::ast::Symbol*, std::pair<bool, Bits>>;
+  static Start startOf(const Locals& locals) {
+    Start start;
+    for (const auto& [symbol, value] : locals.values) {
+      start[symbol] = {value.constant, value.constant ? value.bits : Bits{}};
+    }
+    return start;
+  }
+
+  static std::string joined(const std::vector<std::string>& rounds, size_t from,
+                            size_t count, size_t tail, const std::string& last = {}) {
+    // The rounds one after the other, from the round `from` on: past the
+    // last one they go on at the round `tail`.
+    std::string elements;
+    for (size_t i = 0; i < count; ++i) {
+      size_t round = from + i;
+      if (round >= rounds.size()) {
+        round = tail + (round - rounds.size()) % (rounds.size() - tail);
+      }
+      elements += std::string(elements.empty() ? " (0 0 " : " (1 1 ") + rounds[round] + ")";
+    }
+    if (!last.empty()) {
+      elements += std::string(elements.empty() ? " (0 0 " : " (1 1 ") + last + ")";
+    }
+    return "(concat" + elements + ")";
+  }
+
+  // `operand[*least:$]` where the operand assigns a local variable. A match
+  // is a chain of rounds, each begun with the values that the round before
+  // left (IEEE 1800-2017, Annex F.5.5): between two rounds a place of the
+  // sequence comes with a value of each variable (Bustan and Havlicek,
+  // section 3). Two chains are written:
+  //  - no round reads what a round before assigned, and every round assigns
+  //    the same variables: any rounds, and then the last one, which leaves
+  //    its values;
+  //  - a round begun with given values ends with one tuple of values: the
+  //    rounds follow each other until the values come back, and a match ends
+  //    after the rounds that lead to a tuple, any number of times around.
+  // A round that can end with several tuples for the values it began with,
+  // where it reads them, is neither.
+  template <typename Operand>
+  Matches unbounded(uint32_t least, const Locals& locals, const Operand& operand) {
+    Matches matches;
+    if (least == 0) {
+      Match none;
+      none.term = "(repeat consecutive 0 0 " + leaf(looking_ ? nullptr : constTrue()) + ")";
+      none.locals = locals;
+      none.empty = true;
+      matches.push_back(std::move(none));
+    }
+    const auto later = [&](const Locals& after) {
+      Locals next = after;
+      lose(next, Loss{nullptr, true});
+      return next;
+    };
+    const Locals begun = later(locals);
+    rounds_.push_back({&begun, {}});
+    Matches ways;
+    try {
+      ways = operand(begun);
+    } catch (...) {
+      rounds_.pop_back();
+      throw;
+    }
+    const std::set<const slang::ast::Symbol*> read = std::move(rounds_.back().read);
+    rounds_.pop_back();
+    const auto assigns = [&](const Match& way, const slang::ast::Symbol& symbol) {
+      const LocalValue* now = way.locals.find(symbol);
+      const LocalValue* was = begun.find(symbol);
+      return now != nullptr && (was == nullptr || was->write != now->write);
+    };
+    std::set<const slang::ast::Symbol*> assigned;
+    bool empties = false;
+    for (const auto& way : ways) {
+      empties = empties || way.empty;
+      for (const auto& [symbol, value] : way.locals.values) {
+        if (assigns(way, *symbol)) {
+          assigned.insert(symbol);
+        }
+      }
+    }
+    bool fresh = !empties;
+    for (const auto* symbol : assigned) {
+      fresh = fresh && read.count(symbol) == 0;
+      for (const auto& way : ways) {
+        fresh = fresh && assigns(way, *symbol);
+      }
+    }
+    const std::string count = std::to_string(least > 1 ? least - 1 : 0);
+    if (fresh) {
+      std::vector<std::string> terms;
+      for (const auto& way : ways) {
+        terms.push_back(way.term);
+      }
+      grown(ways.size() * ways.size());
+      const std::string any =
+          "(repeat consecutive " + count + " $ " + fold("or", std::move(terms)) + ")";
+      for (auto& way : ways) {
+        way.term = "(concat (0 0 " + any + ") (1 1 " + way.term + "))";
+        way.letter = false;
+        way.span.reset();
+        matches.push_back(std::move(way));
+      }
+      return matches;
+    }
+    // One round for each tuple of values, until a tuple comes back.
+    std::vector<Locals> starts{begun};
+    std::map<Start, size_t> index{{startOf(begun), 0}};
+    std::vector<std::string> rounds;
+    size_t tail = 0;
+    for (bool back = false; !back;) {
+      if (ways.size() != 1 || empties) {
+        if (looking_) {
+          // Not settled while the reads are still looked for.
+          for (auto& way : ways) {
+            way.locals = later(way.locals);
+            way.letter = false;
+            way.span.reset();
+            matches.push_back(std::move(way));
+          }
+          return matches;
+        }
+        throw Unsupported{"a local variable assigned inside a repetition that "
+                          "has no upper bound, in a round that can end with "
+                          "several values for the values it began with"};
+      }
+      grown(1);
+      rounds.push_back(ways.front().term);
+      Locals next = later(ways.front().locals);
+      const auto [entry, added] = index.try_emplace(startOf(next), starts.size());
+      if (added) {
+        starts.push_back(std::move(next));
+        ways = operand(starts.back());
+        empties = ways.size() == 1 && ways.front().empty;
+      } else {
+        tail = entry->second;
+        back = true;
+      }
+    }
+    const size_t around = starts.size() - tail;
+    for (size_t at = 0; at < starts.size(); ++at) {
+      // The rounds that lead here, and from the tail on any number of times
+      // around.
+      Match match;
+      match.locals = starts[at];
+      if (at < tail) {
+        if (at < std::max<size_t>(least, 1)) {
+          continue;
+        }
+        grown(at);
+        match.term = joined(rounds, 0, at, tail);
+      } else {
+        const size_t missing = least > at ? least - at : 0;
+        size_t times = (missing + around - 1) / around;
+        if (at == 0) {
+          times = std::max<size_t>(times, 1);
+        }
+        grown(at + around);
+        match.term = joined(rounds, 0, at, tail,
+                            "(repeat consecutive " + std::to_string(times) + " $ " +
+                                joined(rounds, at, around, tail) + ")");
+      }
+      matches.push_back(std::move(match));
+    }
+    return matches;
+  }
+
   // The items that come with a match of a sequence (IEEE 1800-2017, 16.10
   // and 16.11), which a match of no tick does not have. An assignment to a
-  // local variable is followed; a subroutine call is not.
+  // local variable is followed; a subroutine call is not run.
   Matches attached(Matches matches, std::span<const Expression* const> items) {
     for (const auto* item : items) {
       Matches next;
@@ -3772,7 +4052,20 @@ class Transcriber {
       written = &written->as<slang::ast::ConversionExpression>().operand();
     }
     if (written->kind == ExpressionKind::Call) {
-      throw Unsupported{"a subroutine call on a match of a sequence"};
+      // A call that comes with a match is run after it, as an action block
+      // is, and gives nothing back to the property (IEEE 1800-2017, 16.11):
+      // a system task that only writes a message is not run, and the run
+      // says so.
+      const auto& call = written->as<slang::ast::CallExpression>();
+      if (!writesAMessage(call)) {
+        throw Unsupported{"a subroutine call on a match of a sequence, other "
+                          "than a system task that only writes a message"};
+      }
+      if (!looking_) {
+        compiler_.callsNotRun.insert(std::string(call.getSubroutineName()));
+      }
+      out.push_back(std::move(match));
+      return;
     }
     const Expression* target = nullptr;
     Named named;
@@ -3810,6 +4103,35 @@ class Transcriber {
          });
   }
 
+  // A system task that writes a message and nothing else, with arguments
+  // that only read.
+  static bool writesAMessage(const slang::ast::CallExpression& call) {
+    static const std::set<std::string_view> tasks{
+        "$display", "$displayb", "$displayo", "$displayh", "$write",
+        "$writeb",  "$writeo",   "$writeh",   "$strobe",   "$strobeb",
+        "$strobeo", "$strobeh",  "$info",     "$warning",  "$error"};
+    if (!call.isSystemCall() || tasks.count(call.getSubroutineName()) == 0) {
+      return false;
+    }
+    bool reads = true;
+    for (const auto* argument : call.arguments()) {
+      argument->visit(slang::ast::makeVisitor(
+          [&](auto& visitor, const slang::ast::AssignmentExpression& assignment) {
+            reads = false;
+            visitor.visitDefault(assignment);
+          },
+          [&](auto& visitor, const slang::ast::UnaryExpression& unary) {
+            reads = reads && !slang::ast::OpInfo::isLValue(unary.op);
+            visitor.visitDefault(unary);
+          },
+          [&](auto& visitor, const slang::ast::CallExpression& inner) {
+            reads = reads && inner.isSystemCall();
+            visitor.visitDefault(inner);
+          }));
+    }
+    return reads;
+  }
+
   static size_t widthOf(const slang::ast::ValueSymbol& variable) {
     const auto& type = variable.getType();
     if (!type.isIntegral() || type.getBitWidth() == 0 ||
@@ -3832,12 +4154,14 @@ class Transcriber {
     for (const auto* read : named.locals) {
       const LocalValue& value = known(match.locals, *read);
       constant = constant && value.constant;
-      if (!looking_) {
+      if (!looking_ || value.constant) {
         values[read] = compiler_.earlier(value.bits, value.constant ? 0 : value.age);
       }
     }
+    // A constant is known while the reads are looked for too: it tells the
+    // rounds of a repetition apart.
     Bits bits;
-    if (!looking_) {
+    if (!looking_ || constant) {
       bits = compile(values);
     }
     LocalValue given;
@@ -3863,22 +4187,30 @@ class Transcriber {
     given.constant = true;
     for (size_t number = 0; number < count; ++number) {
       Match copy = match;
-      BoolExpr* test = nullptr;
+      // Two values are equal when each of their bits is (IEEE 1800-2017,
+      // 11.4.5): the test is written over the bits, so that what follows
+      // the copies decides on as many conditions as the value has bits, not
+      // on one for each value.
+      BoolExpr* test = looking_ ? nullptr : constTrue();
+      std::vector<std::string> tests;
       given.bits.clear();
-      if (!looking_) {
-        test = constTrue();
-        for (size_t i = 0; i < width; ++i) {
-          const bool one = ((number >> i) & 1) != 0;
-          given.bits.push_back(one ? constTrue() : constFalse());
+      for (size_t i = 0; i < width; ++i) {
+        const bool one = ((number >> i) & 1) != 0;
+        given.bits.push_back(one ? constTrue() : constFalse());
+        if (!looking_) {
           test = andExpr(test, one ? bits[i] : notExpr(bits[i]));
         }
+        const std::string bit = leaf(looking_ ? nullptr : bits[i]);
+        tests.push_back(one ? bit : "(not " + bit + ")");
       }
+      const std::string written = fold("and", std::move(tests));
       given.write = ++writes_;
+      copy.fixed = false;
       if (copy.letter) {
         copy.value = looking_ ? nullptr : andExpr(copy.value, test);
-        copy.term = leaf(copy.value);
+        copy.term = "(and " + copy.term + " " + written + ")";
       } else {
-        copy.term = "(concat (0 0 " + copy.term + ") (0 0 " + leaf(test) + "))";
+        copy.term = "(concat (0 0 " + copy.term + ") (0 0 " + written + "))";
       }
       copy.guarded = true;
       copy.locals.set(variable, given);
@@ -3891,13 +4223,16 @@ class Transcriber {
   // declarations in their order (IEEE 1800-2017, 16.10). One start for each
   // way they are told apart, with the test that tells it.
   Matches started(const slang::ast::AssertionInstanceExpression& instance,
-                  const Locals& locals) {
+                  const Locals& locals, std::optional<bool> only = std::nullopt) {
     Match start;
     start.letter = true;
     start.value = constTrue();
     start.locals = locals;
     Matches starts{std::move(start)};
     for (const bool formals : {true, false}) {
+      if (only && *only != formals) {
+        continue;
+      }
       for (const auto* variable : instance.localVars) {
         if ((variable->formalPort != nullptr) != formals) {
           continue;
@@ -3970,17 +4305,17 @@ class Transcriber {
   // actual arguments. Its local variables end with it, but for what an
   // output argument hands to the variable it is bound to.
   Matches instanceOf(const slang::ast::AssertionInstanceExpression& instance,
-                     Locals locals) {
+                     Locals locals, const AssertionExpr* body = nullptr) {
     // The actual argument of a formal one is written where the instance
     // is, not in the body around it.
     const bool actual = instance.symbol.kind == SymbolKind::AssertionPort;
     actuals_ += actual ? 1 : 0;
     Matches matches;
     for (auto& start : started(instance, locals)) {
-      for (auto& match : sequence(instance.body, start.locals)) {
+      for (auto& match : sequence(body != nullptr ? *body : instance.body, start.locals)) {
         if (start.guarded && match.letter) {
           match.value = looking_ ? nullptr : andExpr(start.value, match.value);
-          match.term = leaf(match.value);
+          match.term = "(and " + start.term + " " + match.term + ")";
         } else if (start.guarded) {
           match.term = "(concat (0 0 " + start.term + ") (0 0 " + match.term + "))";
         }
@@ -4008,7 +4343,109 @@ class Transcriber {
     return matches;
   }
 
+  // `triggered` or `matched`, as a whole Boolean, on a named sequence that
+  // is given a local variable: null for anything else.
+  static const slang::ast::CallExpression* endOfGiven(const Expression& expr) {
+    const Expression* whole = &expr;
+    while (whole->kind == ExpressionKind::Conversion) {
+      whole = &whole->as<slang::ast::ConversionExpression>().operand();
+    }
+    if (whole->kind != ExpressionKind::Call) {
+      return nullptr;
+    }
+    const auto& call = whole->as<slang::ast::CallExpression>();
+    const auto name = call.getSubroutineName();
+    if (!call.isSystemCall() || (name != "triggered" && name != "matched") ||
+        call.arguments().empty() ||
+        call.arguments()[0]->kind != ExpressionKind::AssertionInstance) {
+      return nullptr;
+    }
+    const auto& instance =
+        call.arguments()[0]->as<slang::ast::AssertionInstanceExpression>();
+    for (const auto& [formal, actual] : instance.arguments) {
+      (void)formal;
+      const auto* given = std::get_if<const Expression*>(&actual);
+      const slang::ast::Symbol* symbol =
+          given != nullptr && *given != nullptr ? (*given)->getSymbolReference() : nullptr;
+      if (symbol != nullptr && symbol->kind == SymbolKind::LocalAssertionVar) {
+        return &call;
+      }
+    }
+    return nullptr;
+  }
+
+  // The end point of a named sequence that is given local variables, read
+  // as a whole Boolean: they leave it with the values of the match that
+  // ends (IEEE 1800-2017, 16.10 and Annex F.6.1). Each way the sequence can
+  // match has a detector of its own, and matches that end together with
+  // different values go on apart, as the sides of an `or` do. The values
+  // that were in reach before are not seen inside.
+  Matches endOf(const slang::ast::CallExpression& call, Locals locals) {
+    const bool matched = call.getSubroutineName() == "matched";
+    Matches matches;
+    std::vector<BoolExpr*> around = std::move(leaves);
+    leaves.clear();
+    try {
+      BoolExpr* const clock = compiler_.ticksInForce();
+      compiler_.endpoints(
+          *call.arguments()[0], *this,
+          [&](const slang::ast::AssertionInstanceExpression& instance,
+              const AssertionExpr& body, const ExpressionCompiler::Detect& detect) {
+            // Another clock, or the wait for the next tick of this one,
+            // leaves no number of ticks since an assignment.
+            const bool apart = matched || compiler_.ticksInForce() != clock;
+            for (auto& way : instanceOf(instance, Locals{}, &body)) {
+              if (way.empty) {
+                continue;
+              }
+              Match match;
+              match.letter = true;
+              match.value = detect(way.term);
+              if (matched && !looking_) {
+                match.value = compiler_.sinceLastTick(match.value);
+              }
+              match.locals = locals;
+              if (apart) {
+                lose(way.locals, Loss{nullptr, true});
+              }
+              for (auto& [symbol, value] : way.locals.values) {
+                match.locals.set(*symbol, std::move(value));
+              }
+              match.span = 0;
+              matches.push_back(std::move(match));
+            }
+          });
+    } catch (...) {
+      leaves = std::move(around);
+      throw;
+    }
+    leaves = std::move(around);
+    if (matches.empty()) {
+      Match none;
+      none.letter = true;
+      none.value = looking_ ? nullptr : constFalse();
+      none.locals = std::move(locals);
+      none.span = 0;
+      matches.push_back(std::move(none));
+    }
+    grown(matches.size() - 1);
+    for (auto& match : matches) {
+      match.term = leaf(match.value);
+    }
+    return matches;
+  }
+
   using Actual = slang::ast::AssertionInstanceExpression::ActualArg;
+
+  // What a local variable tells of an instance: the constant it is, or the
+  // assignments that can have given it.
+  struct Told {
+    const slang::ast::Symbol* symbol = nullptr;
+    bool constant = false;
+    Bits bits;
+    std::vector<const void*> sites;
+  };
+  using Seen = std::vector<Told>;
 
   // A named property whose body is being written.
   struct Open {
@@ -4020,7 +4457,143 @@ class Transcriber {
     std::optional<size_t> number;
     // The ticks of the clock in force where it is written.
     BoolExpr* clock = nullptr;
+    // The local variables that it can read where it begins.
+    Seen seen;
   };
+
+  // Whether an expression reads local variables whose values are constants,
+  // and nothing else.
+  static bool fixedBy(const Locals& locals, const Expression& expr) {
+    Named named;
+    namedBy(expr, named);
+    return !named.others && !named.locals.empty() &&
+           std::all_of(named.locals.begin(), named.locals.end(),
+                       [&](const slang::ast::Symbol* variable) {
+                         const LocalValue* value = locals.find(*variable);
+                         return value != nullptr && value->constant;
+                       });
+  }
+
+  // What an instance of a named property can read of the local variables
+  // where it begins: those that its arguments name, and its local variable
+  // formal arguments, which `locals` has with their start values.
+  Seen seenBy(const slang::ast::AssertionInstanceExpression& instance,
+              const Locals& locals) {
+    Named named;
+    for (const auto& [formal, actual] : instance.arguments) {
+      if (!formal->isLocalVar()) {
+        std::visit(
+            [&](const auto* given) {
+              using Given = std::remove_cv_t<std::remove_pointer_t<decltype(given)>>;
+              if constexpr (!std::is_same_v<Given, slang::ast::TimingControl>) {
+                if (given != nullptr) {
+                  namedBy(*given, named);
+                }
+              }
+            },
+            actual);
+      }
+    }
+    Seen seen;
+    const auto tell = [&](const slang::ast::Symbol& as, const slang::ast::Symbol& variable) {
+      const LocalValue* value = locals.find(variable);
+      if (value == nullptr) {
+        return;
+      }
+      if (value->lost) {
+        value = &known(locals, variable);
+      }
+      seen.push_back({&as, value->constant, value->constant ? value->bits : Bits{},
+                      value->sites});
+    };
+    for (const auto* variable : named.locals) {
+      tell(*variable, *variable);
+    }
+    for (const auto* variable : instance.localVars) {
+      if (variable->formalPort != nullptr) {
+        tell(*variable->formalPort, *variable);
+      }
+    }
+    return seen;
+  }
+
+  static bool sameSeen(const Seen& a, const Seen& b) {
+    return std::equal(a.begin(), a.end(), b.begin(), b.end(),
+                      [](const Told& left, const Told& right) {
+                        return left.symbol == right.symbol && left.constant &&
+                               right.constant && left.bits == right.bits;
+                      });
+  }
+
+  // The innermost instance of a recursive property, which comes without a
+  // body. Where no local variable tells the instances apart it is the
+  // instance with its arguments that is being written. Otherwise it is the
+  // instance that this same call made, one level out, begun again: there
+  // the arguments are written over the local variables of the property
+  // around it, which now have the values that the local variables of this
+  // one have at the call.
+  std::string called(const slang::ast::AssertionInstanceExpression& call,
+                     const Locals& locals) {
+    const std::vector<Actual> actuals = actualsOfCall(call);
+    const auto& ports = call.symbol.as<slang::ast::PropertySymbol>().ports;
+    bool told = std::any_of(ports.begin(), ports.end(),
+                            [](const auto* port) { return port->isLocalVar(); });
+    const auto same = [&](const Open& open) {
+      return &open.instance->symbol == &call.symbol &&
+             std::equal(actuals.begin(), actuals.end(), open.actuals.begin(),
+                        open.actuals.end(), sameActual);
+    };
+    for (auto open = open_.rbegin(); open != open_.rend() && !told; ++open) {
+      if (!same(*open) || open->clock != compiler_.ticksInForce()) {
+        continue;
+      }
+      if (!open->seen.empty()) {
+        told = true;
+        break;
+      }
+      if (!open->number) {
+        open->number = recursions_++;
+      }
+      return "(call " + std::to_string(*open->number) + ")";
+    }
+    if (!told) {
+      told = std::any_of(open_.begin(), open_.end(), [&](const Open& open) {
+        return &open.instance->symbol == &call.symbol && !open.seen.empty();
+      });
+    }
+    const auto made = std::find_if(open_.rbegin(), open_.rend(), [&](const Open& open) {
+      return open.instance->syntax == call.syntax && same(open);
+    });
+    if (!told || made == open_.rend()) {
+      throw Unsupported{told ? kRecursiveLocals : kOtherArguments};
+    }
+    const auto& instance = *made->instance;
+    const auto& within = *open_.back().instance;
+    const auto outer = around_.find(&instance);
+    if (outer == around_.end() || outer->second == &within ||
+        &outer->second->symbol != &within.symbol ||
+        outer->second->localVars.size() != within.localVars.size()) {
+      throw Unsupported{kRecursiveLocals};  // LCOV_EXCL_LINE
+    }
+    Locals given = locals;
+    for (size_t i = 0; i < within.localVars.size(); ++i) {
+      const auto& as = *outer->second->localVars[i];
+      if (const LocalValue* value = locals.find(*within.localVars[i])) {
+        given.set(as, LocalValue(*value));
+      } else {
+        given.erase(as);
+      }
+    }
+    for (const auto* own : within.localVars) {
+      given.erase(*own);
+    }
+    for (const auto* own : instance.localVars) {
+      given.erase(*own);
+    }
+    return named(instance, given, [&](const Locals& inside) {
+      return property(instance.body, inside);
+    });
+  }
 
   static constexpr const char* kOtherArguments =
       "a recursive property whose innermost instance has arguments that no "
@@ -4090,6 +4663,11 @@ class Transcriber {
       if (argument->kind != SyntaxKind::OrderedArgument) {
         throw Unsupported{kOtherArguments};
       }
+      if (ports[i]->isLocalVar()) {
+        // It begins with a value of its own in each instance: any
+        // expression may give it (IEEE 1800-2017, 16.12.17, restriction 4).
+        continue;
+      }
       const SyntaxNode* written = argument->as<OrderedArgumentSyntax>().expr;
       // What slang takes for an argument that is a formal one.
       const ExpressionSyntax* plain = nullptr;
@@ -4128,6 +4706,10 @@ class Transcriber {
 
   ExpressionCompiler& compiler_;
   std::vector<Open> open_;
+  // For an instance of a named property, the instance whose body it is
+  // written in.
+  std::map<const slang::ast::AssertionInstanceExpression*,
+           const slang::ast::AssertionInstanceExpression*> around_;
   size_t recursions_ = 0;
   // How many actual arguments are being written.
   size_t actuals_ = 0;
@@ -4139,11 +4721,18 @@ class Transcriber {
   // side, and the assignments to write once for each value.
   std::set<const void*> split_;
   std::set<const void*> perValue_;
-  // The copies and the assignments of this writing so far, and how many
-  // `first_match` the writing is inside.
+  // The copies and the assignments of this writing so far.
   size_t copies_ = 0;
   size_t writes_ = 0;
-  size_t unsplit_ = 0;
+  // The rounds of repetitions being written: the values in reach where each
+  // begins, and the variables whose value from before it is read.
+  struct Round {
+    const Locals* begun = nullptr;
+    std::set<const slang::ast::Symbol*> read;
+  };
+  std::vector<Round> rounds_;
+  // How many parts under another clock were written.
+  size_t otherClocks_ = 0;
 };
 
 // seq.triggered: 1 in a step where a match of the sequence ends, whenever it
@@ -4151,6 +4740,18 @@ class Transcriber {
 // every tick of the property clock on, as a sequence in the conditional mode
 // of M. Boule and Z. Zilic, ASP-DAC 2007 (definition 2).
 BoolExpr* ExpressionCompiler::endpoint(const Expression& sequence) {
+  Transcriber transcriber(*this);
+  BoolExpr* value = nullptr;
+  endpoints(sequence, transcriber,
+            [&](const slang::ast::AssertionInstanceExpression& instance,
+                const AssertionExpr& body, const Detect& detect) {
+              value = detect(transcriber.ended(instance, body));
+            });
+  return value;
+}
+
+void ExpressionCompiler::endpoints(const Expression& sequence, Transcriber& transcriber,
+                                   const Ways& ways) {
   if (disabling_) {
     // A disable condition does not take the clock of the property, so the
     // sequence is followed on its own clocking event, in every step as in
@@ -4165,11 +4766,11 @@ BoolExpr* ExpressionCompiler::endpoint(const Expression& sequence) {
     disabling_ = false;
     ownClock_ = true;
     event_ = tick_ ? nullptr : disableClock_;
-    BoolExpr* value = endpoint(sequence);
+    endpoints(sequence, transcriber, ways);
     event_ = nullptr;
     ownClock_ = false;
     disabling_ = true;
-    return value;
+    return;
   }
   if (event_ == nullptr && !ownClock_) {
     // A clock does not take the clock of the property.
@@ -4179,47 +4780,45 @@ BoolExpr* ExpressionCompiler::endpoint(const Expression& sequence) {
     throw Unsupported{"`triggered` on something else than a named sequence"};  // LCOV_EXCL_LINE
   }
   const auto& instance = sequence.as<slang::ast::AssertionInstanceExpression>();
-  if (!instance.localVars.empty() || Transcriber::hasLocals(instance.body)) {
-    throw Unsupported{"`triggered` on a sequence that has local variables"};
-  }
+  // The detector of what is written, under the ticks it is followed on.
+  const auto detect = [&](const std::string& gate, const std::string& written) {
+    if (transcriber.looking()) {
+      return static_cast<BoolExpr*>(nullptr);
+    }
+    std::string problem = "no detector is available";
+    BoolExpr* value = endpoint_ ? endpoint_(gate.empty() ? written : gate + written + ")",
+                                            transcriber.leaves, problem)
+                                : nullptr;
+    if (value == nullptr) {
+      throw Unsupported{"`triggered` on a sequence that cannot be followed: " +
+                        problem};
+    }
+    return value;
+  };
   const AssertionExpr* body = &instance.body;
   if (body->kind == AssertionExprKind::Clocking) {
     const auto& clocked = body->as<slang::ast::ClockingAssertionExpr>();
     if (!isPropertyClock(clocked.clocking)) {
       // The sequence is followed on its own clock.
-      return underClock(clocked.clocking, [&](BoolExpr* ticks, bool endless) {
-        Transcriber transcriber(*this);
-        const std::string gate = transcriber.leaf(ticks);
-        const std::string expression =
-            std::string(endless ? "(clock_edge " : "(clock_iff ") + gate + " " +
-            transcriber.transcribe(clocked.expr) + ")";
-        std::string problem = "no detector is available";
-        BoolExpr* value =
-            endpoint_ ? endpoint_(expression, transcriber.leaves, problem)
-                      : nullptr;
-        if (value == nullptr) {
-          throw Unsupported{"`triggered` on a sequence that cannot be "
-                            "followed: " + problem};
-        }
-        return value;
+      underClock(clocked.clocking, [&](BoolExpr* ticks, bool endless) {
+        ways(instance, clocked.expr, [&](const std::string& written) {
+          return detect(std::string(endless ? "(clock_edge " : "(clock_iff ") +
+                            transcriber.leaf(ticks) + " ",
+                        written);
+        });
+        return 0;
       });
+      return;
     }
     body = &clocked.expr;
   }
-  Transcriber transcriber(*this);
-  std::string expression = transcriber.transcribe(*body);
-  if (gate_ != constTrue()) {
-    expression = std::string(tick_ ? "(clock_edge " : "(clock_iff ") +
-                 transcriber.leaf(gate_) + " " + expression + ")";
-  }
-  std::string problem = "no detector is available";
-  BoolExpr* value =
-      endpoint_ ? endpoint_(expression, transcriber.leaves, problem) : nullptr;
-  if (value == nullptr) {
-    throw Unsupported{"`triggered` on a sequence that cannot be followed: " +
-                      problem};
-  }
-  return value;
+  ways(instance, *body, [&](const std::string& written) {
+    return detect(gate_ != constTrue()
+                      ? std::string(tick_ ? "(clock_edge " : "(clock_iff ") +
+                            transcriber.leaf(gate_) + " "
+                      : std::string(),
+                  written);
+  });
 }
 
 // Finds a statement of a procedural block, with the statements around it
@@ -5138,6 +5737,7 @@ TranslatedProperty translate(const PropertyTranslationRequest& request) {
       throw Unsupported{problem};
     }
     result.actionWrites = actionWrites(*assertion);
+    result.callsNotRun.assign(compiler.callsNotRun.begin(), compiler.callsNotRun.end());
   } catch (const Unsupported& unsupported) {
     result = TranslatedProperty{};
     result.unsupportedReason = unsupported.reason;

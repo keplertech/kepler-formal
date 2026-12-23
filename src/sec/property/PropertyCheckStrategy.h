@@ -68,6 +68,8 @@ struct PropertyResult {
   // The variables that the action block of the statement writes. The block
   // is not run, so they keep the values the rest of the design gives them.
   std::vector<std::string> actionWrites;
+  // The system tasks that come with a match of a sequence and are not run.
+  std::vector<std::string> callsNotRun;
 };
 
 struct PropertyCheckResult {
@@ -145,6 +147,8 @@ struct TranslatedProperty {
   bool severalClocks = false;
   // The variables that the action block of the statement writes.
   std::vector<std::string> actionWrites;
+  // The system tasks that come with a match of a sequence and are not run.
+  std::vector<std::string> callsNotRun;
 };
 
 // A frontend captures a property without giving it a meaning. The translator

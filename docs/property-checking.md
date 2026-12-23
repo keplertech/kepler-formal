@@ -80,7 +80,7 @@ open-source projects is described in
 | Sequences on the right | Boolean, `##N`, `[*N]`, and one final delay window `##[M:N] expr`. Any sequence of the row above whose matches have an upper bound on their length, with windows and repetition ranges in any place. Also inside `strong(...)` or `weak(...)`. Without such a bound, in either form: delays, `[*M:$]`, `[->N]`, `[=N]`, `or`, `throughout`, `intersect`, `and`, `within` and `first_match` in any place, as in `expr[->1] ##1 expr`. |
 | Properties | Boolean, `seq \|-> prop`, `seq \|=> prop`, `seq #-# prop`, `seq #=# prop`, `not`, `and`, `or`, `implies` and `iff` of any properties, `if`/`else`, `case`, `nexttime` and `s_nexttime`, also with `[N]`, `always`, `always [M:N]`, `always [M:$]`, `s_always [M:N]`, `eventually [M:N]` and `s_eventually [M:N]`, weak `until` and `until_with`, `weak(seq)`, `accept_on`, `reject_on`, `sync_accept_on` and `sync_reject_on`. Named `property` and `sequence` declarations with arguments, also a property that names itself, at once or through others ([recursive properties](property-forms.md#recursive-properties)). |
 | Liveness | In an `assert`: `s_eventually` and `s_eventually [M:$]`, `strong(seq)`, `s_until` and `s_until_with`, on any operand, and every other property that an attempt can violate by waiting for ever: `not` of a weak form that can wait, a strong form without a bound under `reject_on`, on a side of `iff` or of an `or` of two properties, or after `#-#` or `#=#`. Such a property is also checked on a clock that may stop, with parts on other clocks, and under `accept_on` or `reject_on` in a design with several clocks. Outside the [strong forms that are read operator by operator](property-forms.md#class-5-strong-forms), it is `unsupported` in a recursive property. In an `assume`: the same forms, on any of these clocks. |
-| Local variables | A variable of a named sequence or property, with or without a start value, assigned on a match of a sequence by `=`, a compound assignment, `++` or `--`, as a whole or in part, and read in the sequences and properties after it; a `local input` argument of a property or a sequence, and a `local inout` or `local output` argument of a sequence. A variable that is read at a distance from its assignment that is not fixed takes one copy of the property for each of its values, and the copies of one property are at most 4096. |
+| Local variables | A variable of a named sequence or property, with or without a start value, assigned on a match of a sequence by `=`, a compound assignment, `++` or `--`, as a whole or in part, and read in the sequences and properties after it; a `local input` argument of a property or a sequence, and a `local inout` or `local output` argument of a sequence. A variable that is read at a distance from its assignment that is not fixed takes one copy of the property for each of its values, and the copies of one property are at most 4096. Also followed: an assignment in a repetition without an upper bound, `first_match` around an assignment, a variable assigned under one clock and read under another, `triggered` and `matched` on a sequence with local variables, and local variables in a recursive property. |
 | Covers | Sequences, and any supported property: a hit is an attempt that holds and is not vacuous. A property that can hold by lasting for ever, such as `always p`, is covered by a trace that ends in a loop, on which one attempt begins and never fails. |
 
 Not supported yet: the liveness kind that the table leaves out, a liveness
@@ -92,10 +92,11 @@ clocks, the
 [local variables that are not followed](property-forms.md#local-variables),
 the
 [limits of recursive properties](property-forms.md#recursive-properties),
-a subroutine call on a match of a sequence, an
+a subroutine call on a match of a sequence other than a system task that
+only writes a message, an
 `assume` or a `restrict` on a free variable of a checker,
 and in expressions:
-`triggered` on a sequence that has a local variable or is given one, `triggered` in a disable
+`triggered` in a disable
 condition on a sequence without a clocking event of its own, `triggered` in
 the condition of a clock or in an immediate assertion, a pattern that names a
 variable or a member of a tagged union, a streaming concatenation, a system

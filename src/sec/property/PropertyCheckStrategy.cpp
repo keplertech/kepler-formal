@@ -1772,18 +1772,20 @@ PropertyCheckResult PropertyCheckStrategy::check(
       readsEndpoint = true;
       return detector.signal;
     };
+    // An end point is kept until the first tick after it (IEEE 1800-2017,
+    // Annex F.6.1): a tick in the step where the match ends does not see it.
     request.align = [&](BoolExpr* events, BoolExpr* ticks) -> BoolExpr* {
-      if (events == constFalse() || ticks == constTrue()) {
-        return andExpr(events, ticks);
+      if (events == constFalse()) {
+        return constFalse();
       }
       MonitorState waiting = newState(
           "__kepler_property_state_" + std::to_string(syntheticStateCount) +
               "[0]",
           nullptr);
-      BoolExpr* pending = orExpr(events, BoolExpr::Var(waiting.var));
-      waiting.next = andExpr(pending, notExpr(ticks));
+      BoolExpr* kept = BoolExpr::Var(waiting.var);
+      waiting.next = orExpr(events, andExpr(kept, notExpr(ticks)));
       property.history.push_back(std::move(waiting));
-      return andExpr(ticks, pending);
+      return andExpr(ticks, kept);
     };
     // A value at the next tick (IEEE 1800-2017, 16.9.4): in a model whose
     // steps are the ticks of the property clock, read one step late, it is
@@ -1885,6 +1887,7 @@ PropertyCheckResult PropertyCheckStrategy::check(
       continue;
     }
     property.result.actionWrites = translated.actionWrites;
+    property.result.callsNotRun = translated.callsNotRun;
 
     PropertyTerm term;
     try {

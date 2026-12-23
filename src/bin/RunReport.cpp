@@ -175,6 +175,14 @@ bool reportPropertyRun(const SEC::PropertyCheckResult& result,
     SPDLOG_WARN("An action block writes `{}`. Action blocks are not run: it "
                 "keeps the value that the rest of the design gives it.", name);
   }
+  std::set<std::string> callsNotRun;
+  for (const auto& property : result.properties) {
+    callsNotRun.insert(property.callsNotRun.begin(), property.callsNotRun.end());
+  }
+  for (const auto& name : callsNotRun) {
+    SPDLOG_WARN("`{}` comes with a match of a sequence. It is not run: it "
+                "gives nothing back to the property.", name);
+  }
   if (result.properties.empty()) {
     SPDLOG_WARN("No assert, assume or cover statement was found.");
     run.status = RunStatus::Unsupported;

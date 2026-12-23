@@ -702,8 +702,8 @@ launch on: in cycle 2, where `t` is 2, and in cycle 3, where it is 3.
 | `not (p1 or p2)`, for sequences `p1` and `p2` with a strength written | Same as `not p1 and not p2`. | The monitors of both. Either one fails it. |
 | `eventually [M:N] b` | Same as the sequence `##[M:N] b` as a property: `b` is 1 in one of the steps `M` to `N` after the `start` step. | The monitor of that window. It fails at the deadline, when `b` was 0 in every step of the window. |
 | `eventually [M:N] s`, for a sequence `s` whose matches all have one length | A match of `s` begins in one of the steps `M` to `N` after the `start` step. | One chain of registers follows the matches of `s` that are under way, whichever step they began in. A second chain follows the attempt for as long as a match begun in its range is possible. It fails in the first step, from the end of the range on, where none is left. |
-| `s.triggered`, for a named sequence `s` | A Boolean: 1 in a step where a match of `s` ends, whichever step it began in. | The match detector of `s`, started in every step. A clocking event written in `s` must be the one of the property. |
-| `(s, f(x))`, `(s, $display(...))`: a subroutine call on a match of `s` | The sequence `s`. The call runs when `s` matches and gives nothing back to the property (IEEE 1800, 16.11). | Not supported, whatever is called: the property is `unsupported`. An assignment to a local variable in that place is followed: see [Local variables](#local-variables). |
+| `s.triggered`, for a named sequence `s` | A Boolean: 1 in a step where a match of `s` ends, whichever step it began in. | The match detector of `s`, started in every step. A clocking event written in `s` must be the one of the property. A sequence with [local variables](#local-variables) has one detector for each way they tell its matches apart. |
+| `(s, f(x))`, `(s, $display(...))`: a subroutine call on a match of `s` | The sequence `s`. The call runs when `s` matches and gives nothing back to the property (IEEE 1800, 16.11). | A system task that only writes a message (`$display`, `$write`, `$strobe`, `$info`, `$warning`, `$error`, with arguments that change nothing) is passed over, as an action block is: the run names it in a warning. With any other call the property is `unsupported`. An assignment to a local variable in that place is followed: see [Local variables](#local-variables). |
 
 A sequence can wait without a bound when it has an open delay `##[M:$]`, a
 goto or nonconsecutive repetition, or an open repetition `[*M:$]` before
@@ -975,8 +975,10 @@ A property may also change clock inside itself, as in
 the ticks of its own clock. After `|=>` or `##1` the next part begins at the
 first tick of its clock strictly after the step where the part before ended,
 after `|->` or `##0` at the first tick at or after it. `s.matched` reads, at a
-tick of the property, the end of a match of `s` on another clock since the
-tick before. Of two clocks in a row, the second one counts.
+tick of the property, the end of a match of `s` on another clock before that
+tick and not before the tick before it (IEEE 1800-2017, Annex F.6.1): an end
+in the step of a tick is seen at the next one. Of two clocks in a row, the
+second one counts.
 
 An attempt begins at each tick of the one clock that the first parts of the
 property are on, its leading clock (IEEE 1800-2017, 16.16.1). That must be
@@ -1239,6 +1241,59 @@ is.
 In the second row the run ends before `t` can be 5, in the fifth one `t` is 0
 when the run ends, and in the seventh one no other run has to come.
 
+**Assigned in a repetition without an upper bound.** After
+`(v, x = d)[*1:$]` the variable has the value of the last round. Where it is
+read a fixed number of steps after that round, the read is the expression
+that many steps earlier, as above: no copy is made, whatever the width.
+Otherwise the last round is written apart from the rounds before it, with
+one copy for each of its values.
+
+In `(a, x++)[*0:$]` a round begins with the value that the round before left
+(IEEE 1800-2017, Annex F.5.5). The rounds are then written one value after
+the other, from the value at the start, until a value comes back: from
+there the rounds go around. A match that ends after some rounds is the copy
+with the value of its last round (D. Bustan and J. Havlicek, CAV 2006,
+section 3). With
+
+```systemverilog
+property counted;
+  logic [2:0] x;
+  ($rose(a), x = 3'd1) ##1 (a, x++)[*0:$] ##1 !a |-> (cnt == x);
+endproperty
+```
+
+the assertion `counted` is eight properties, one for each value that `x` can
+have when `a` falls. The rounds that are written count as copies: a counter
+of 5 bits that starts from a constant fits in the 4096 copies, and one that
+is loaded from the design fits with 3 bits.
+
+**`first_match` around an assignment.** The first match is the shortest one,
+whatever the values (IEEE 1800-2017, Annex F.5.5). Each way to match, with
+its value, is kept where it is as long as the first match of all the ways:
+with a 2-bit `x`, `first_match((take, x = tag) ##[1:$] done)` is four
+sequences, `(take && tag == k) ##[1:$] done` for each `k`, each one
+`intersect` the first match of `take ##[1:$] done`.
+
+**Assigned under one clock, read under another.** A variable is assigned
+where it is written, whatever the clock there (IEEE 1800-2017, Annex F.5.1).
+Under the other clock no number of ticks tells where that was, so the read
+is by value, with one copy for each value:
+`@(posedge clk) (go, x = d) |=> @(posedge clk2) (held == x)`.
+
+**The end point of a sequence.** `s.triggered` and `s.matched` on a sequence
+that has local variables follow each way they tell its matches apart. A
+variable that the property gives to the sequence, as in
+`s(v).triggered ##1 (q == v)`, leaves the end point with the value of the
+match that ends there, when `triggered` or `matched` is a whole Boolean of
+its sequence and not under a negation or inside a larger expression (IEEE
+1800-2017, 16.10, 16.13.5 and Annex F.6.1). There is then one detector for
+each way the sequence can match, and what follows goes on with the value of
+that way. Matches that end together with different values go on apart, as
+the sides of an `or` do.
+
+**In a recursive property.** See
+[Recursive properties](#recursive-properties).
+
 What is followed:
 
 - a variable with a start value, which it takes when the attempt of its
@@ -1254,26 +1309,30 @@ What is followed:
 - a `local input` argument of a property or sequence, a `local inout` or
   `local output` argument of a sequence, and a variable given to an argument
   that is not local;
+- a system task that only writes a message, next to an assignment: it is
+  passed over;
 - `assert`, `assume` and `cover`.
 
 What is not, each `unsupported` with its reason:
 
 - a variable read at a distance that is not fixed when its values are more
   than 4096: a variable of 13 bits or more;
-- an assignment inside a repetition without an upper bound, such as
-  `(a, x++)[*1:$]`;
-- `first_match` around an assignment whose variable is read at a distance
-  that is not fixed: the first match is chosen among the matches of all
-  values;
-- a variable assigned under one clock and read under another;
-- `triggered` or `matched` on a sequence that has a local variable or is
-  given one;
-- a local variable in reach of a
-  [recursive property](#recursive-properties);
-- a cover of a property that is not a sequence, such as an implication,
-  with more copies than
-  [class 7](#class-7-operators-with-a-property-on-each-side) takes Booleans
-  in one step: a variable of 3 bits fits, one of 4 bits does not.
+- a repetition without an upper bound whose rounds, written one value after
+  the other, are more than the 4096 copies: an `int` counter;
+- a round of such a repetition that can end with several values for the
+  values it began with, as `(v, x = x + d)[*1:$]`, where the new value
+  reads the old one and the design, or `((a, x++) or (v, x--))[*1:$]`;
+- a sequence on several clocks that is a property by itself, alone or on
+  the right of an implication, with a local variable that tells its matches
+  apart, as
+  `@(posedge clk2) (1'b1, y = q) ##1 @(posedge clk) (q == y)`: its copies
+  would be joined by `or`, and sequences on different clocks are joined by
+  `##0` and `##1` only (IEEE 1800-2017, 16.13.1).
+
+The test that a value is the one of a copy is written over the bits of the
+value (IEEE 1800-2017, 11.4.5). A cover, or `first_match`, then decides on
+as many conditions as the variable has bits, not on one for each value: a
+cover of an implication with a variable of 6 bits is found in about a minute.
 
 The copies are checked together, so the work grows with their number. An
 assertion without a liveness form is proved in seconds with 256 copies. With
@@ -1395,8 +1454,32 @@ These are `unsupported`, with the reason:
   name leaves out an argument that has a default value, when the arguments
   change from one round to the next, and one that changes its clock over
   more than two rounds;
-- a recursive property with a local variable in reach: one that it declares,
-  one that it takes as an argument, or one of a property around it.
+- a recursive property with local variables whose other arguments are not
+  the same in every instance, as arguments that change places;
+- a recursive property whose local variables do not come back to values
+  they had within 128 instances inside one another, as an 8-bit count that
+  never ends.
+
+A recursive property can have [local variables](#local-variables). One that
+it declares is new in each instance. The others tell the instances apart:
+the values that its `local input` arguments begin with, and the values of
+the variables of the property around it that its other arguments name. So
+there is one instance for each tuple of those values (IEEE 1800-2017, Annex
+F.7; D. Bustan and J. Havlicek, CAV 2006, section 3), written inside one
+another until a tuple comes back or the property ends. A condition that the
+values decide is decided where the instance is written (IEEE 1800-2017,
+16.12.6 and 16.12.7), which ends a property that counts:
+
+```systemverilog
+property stays_for(local input int n);
+  (n > 0) |-> (busy and nexttime stays_for(n - 1));
+endproperty
+```
+
+`take |=> stays_for(3)` is `busy` in the three steps after `take`. An
+argument that is no constant, as a count taken from a signal, takes one copy
+for each of its values, as above: its `local input` argument has to be
+narrow.
 
 ### Statements
 
@@ -2131,7 +2214,8 @@ for one operator: `a |-> ##4096 b ##4096 c` is accepted.
 | A match of a sequence that is followed by length: `intersect`, `and`, `within`, `first_match`, and a choice of matches on the right of an implication, when their matches have an upper bound on their length | 128 steps from the first step of a match to its last, both counted: `first_match(a ##[1:127] b)` is followed by length. On the right of an implication, the steps in front of the first choice are not counted. Longer matches are followed through places. The registers that carry the signals of these matches from step to step: 16384 for one property. |
 | A sequence that is followed through places | 4096 places and 16384 edges. 10 Booleans in the edges that leave one set of places. On the right of an implication, 1024 sets of places, each with one register. In `first_match`, 1024 sets of places. |
 | A property of [class 7](#class-7-operators-with-a-property-on-each-side) | 1024 alternatives. 10 Booleans in one step, the clocks among them when parts are on several clocks. A range `[M:N]` of `eventually`, `s_eventually`, `always` or `s_always`: `N - M` is at most 4096. For [an attempt that waits for ever](#an-attempt-that-waits-for-ever): 1024 open parts and 1024 free variables. |
-| The copies of a property for its [local variables](#local-variables) | 4096, for all the variables of the property together. |
+| The copies of a property for its [local variables](#local-variables) | 4096, for all the variables of the property together. The rounds of a repetition without an upper bound that are written one value after the other, and the instances of a recursive property that local variables tell apart, count as copies. |
+| The instances of a [recursive property](#recursive-properties) that local variables tell apart, inside one another | 128. |
 | The steps between an assignment to a local variable and a read at a fixed distance | 4096. |
 | A value | 4096 bits. |
 | One `*`, `/`, `%` or `**` | 524288 one-bit adders. A multiplier takes its width for each bit of its right operand that is not a constant 0: two signals of 724 bits fit. A divider takes three for each bit of its quotient and each bit of its rest, which has one more bit than its operands: 417 bits fit. A power takes one multiplier for each bit of its exponent that is not a constant 0, and one more for each bit above the lowest. |
