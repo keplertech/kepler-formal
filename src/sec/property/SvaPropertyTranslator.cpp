@@ -2551,6 +2551,48 @@ class ExpressionCompiler {
   }
 
  public:
+  // The local variables of a sequence or property (IEEE 1800-2017, 16.10)
+  // are read and written as the variables of a function call are: `run`
+  // compiles with `values` as the ones in reach, and what it wrote is left
+  // in `values`.
+  using Values = std::unordered_map<const slang::ast::Symbol*, Bits>;
+  template <typename Run>
+  void withLocals(Values& values, const Run& run) {
+    Call locals;
+    locals.values = std::move(values);
+    calls_.push_back(&locals);
+    try {
+      run();
+    } catch (...) {
+      calls_.pop_back();
+      throw;
+    }
+    calls_.pop_back();
+    values = std::move(locals.values);
+  }
+
+  // An assignment or a step of a variable that comes with a match of a
+  // sequence.
+  void matchItem(const Expression& item) { effect(item); }
+
+  // What a variable holds once it is given `value`.
+  Bits valueFor(const slang::ast::ValueSymbol& variable, const Expression& value) {
+    return resize(compile(value), variable.getType().getBitWidth(),
+                  value.type->isSigned());
+  }
+
+  // The value that `bits` had `ticks` ticks of the property clock earlier,
+  // on the registers of `$past`. A constant needs none.
+  Bits earlier(Bits bits, size_t ticks) {
+    for (auto& bit : bits) {
+      for (size_t tick = 0;
+           tick < ticks && bit != constTrue() && bit != constFalse(); ++tick) {
+        bit = previous(bit);
+      }
+    }
+    return bits;
+  }
+
   bool isPropertyClock(const slang::ast::TimingControl& given) {
     const auto& clocking = resolved(given);
     if (event_ == nullptr ||
@@ -2626,17 +2668,93 @@ std::string wrapRepetition(
          " " + operand + ")";
 }
 
+// How many copies of a property its local variables may take. A variable
+// that is read at a distance from its assignment that is not one number
+// takes one copy for each of its values: the states of D. Bustan and
+// J. Havlicek, "Some Complexity Results for SystemVerilog Assertions" (CAV
+// 2006, section 3), are the places of the sequence with a value of each
+// variable. The copies are bounded as the places of one sequence are.
+constexpr size_t kMaxCopies = 4096;
+
+const slang::ast::Expression& wholeOf(const slang::ast::Expression& left);
+
 // Writes the temporal structure of a property as the prefix expression
 // PropertyCompiler reads, compiling each Boolean operand into one leaf.
+//
+// A local variable (IEEE 1800-2017, 16.10, and Annex F.5.4 to F.5.6) is
+// followed here, in one of two ways that is chosen for each read:
+//  - read a fixed number of ticks after its assignment, it is the assigned
+//    expression that many ticks earlier, on the registers of `$past`: the
+//    pipeline of J. Long and A. Seawright, "Synthesizing SVA Local Variables
+//    for Formal Verification" (DAC 2007, section 4.1.1), which the attempts
+//    share. A window or a repetition with bounds on the way is written once
+//    for each of its lengths first (16.9.2);
+//  - read at another distance, the property is written once for each value
+//    of the variable: the assignment is the test that the expression has
+//    that value, and the read is that value (Bustan and Havlicek, section
+//    3). A value passes `nexttime`, `until` and what is made of them
+//    unchanged: the semantics of R. Armoni, D. Fisman and N. Jin, "SVA and
+//    PSL Local Variables - A Practical Approach" (CAV 2013, definition 4).
+// No property is refused for its form: only the number of copies is bounded.
 class Transcriber {
  public:
   explicit Transcriber(ExpressionCompiler& compiler) : compiler_(compiler) {}
 
   std::vector<BoolExpr*> leaves;
 
-  std::string leaf(const Expression& expr) { return leaf(compiler_.truth(expr)); }
+  // A local variable where the writing is.
+  struct LocalValue {
+    // The value it was given, which is empty while the reads are looked for,
+    // and how many ticks of the property clock ago.
+    Bits bits;
+    size_t age = 0;
+    // The same in every tick: nothing has to be remembered.
+    bool constant = false;
+    // The assignments that can have given it, and the one of this writing
+    // that did.
+    std::vector<const void*> sites;
+    size_t write = 0;
+    // Its age is not one number here. `lengths` are the windows and
+    // repetitions that tell it once they are written for each of their
+    // lengths; `open` is set when it passed one without a bound, and
+    // `refused` when it cannot be read at all.
+    bool lost = false;
+    std::vector<const void*> lengths;
+    bool open = false;
+    const char* refused = nullptr;
+  };
+
+  // The local variables in reach, in the order they were first assigned.
+  struct Locals {
+    std::vector<std::pair<const slang::ast::Symbol*, LocalValue>> values;
+
+    const LocalValue* find(const slang::ast::Symbol& variable) const {
+      for (const auto& [symbol, value] : values) {
+        if (symbol == &variable) {
+          return &value;
+        }
+      }
+      return nullptr;
+    }
+    void set(const slang::ast::Symbol& variable, LocalValue given) {
+      for (auto& [symbol, value] : values) {
+        if (symbol == &variable) {
+          value = std::move(given);
+          return;
+        }
+      }
+      values.emplace_back(&variable, std::move(given));
+    }
+    void erase(const slang::ast::Symbol& variable) {
+      std::erase_if(values,
+                    [&](const auto& entry) { return entry.first == &variable; });
+    }
+  };
 
   std::string leaf(BoolExpr* value) {
+    if (looking_) {
+      return "(leaf 0)";
+    }
     const auto found = std::find(leaves.begin(), leaves.end(), value);
     const auto index = static_cast<size_t>(found - leaves.begin());
     if (found == leaves.end()) {
@@ -2645,7 +2763,62 @@ class Transcriber {
     return "(leaf " + std::to_string(index) + ")";
   }
 
+  // A sequence or a property with no local variable in reach.
   std::string transcribe(const AssertionExpr& expr) {
+    return property(expr, Locals{});
+  }
+
+  // What `write` writes. With local variables it is first run without
+  // compiling anything, to find what each read needs: the windows to write
+  // once for each length and the assignments to write once for each value.
+  template <typename Write>
+  std::string planned(bool locals, const Write& write) {
+    looking_ = locals;
+    while (looking_) {
+      changed_ = false;
+      copies_ = writes_ = recursions_ = 0;
+      (void)write();
+      looking_ = changed_;
+    }
+    copies_ = writes_ = recursions_ = 0;
+    return write();
+  }
+
+  // Whether an assertion expression has a local variable or an item that
+  // comes with a match of a sequence.
+  static bool hasLocals(const AssertionExpr& expr) {
+    bool found = false;
+    auto visitor = slang::ast::makeVisitor(
+        [&](auto& visitor, const slang::ast::AssertionInstanceExpression& instance) {
+          found = found || !instance.localVars.empty();
+          visitor.visitDefault(instance);
+        },
+        [&](auto& visitor, const slang::ast::SequenceWithMatchExpr& matched) {
+          found = found || !matched.matchItems.empty();
+          visitor.visitDefault(matched);
+        },
+        [&](auto& visitor, const slang::ast::FirstMatchAssertionExpr& first) {
+          found = found || !first.matchItems.empty();
+          visitor.visitDefault(first);
+        });
+    expr.visit(visitor);
+    return found;
+  }
+
+  // A property, with the local variables in reach where it begins. They
+  // pass every property operator unchanged (IEEE 1800-2017, Annex F.5.6):
+  // an operator that moves on by a fixed number of ticks makes them that
+  // much older, and one that moves on by any number leaves only the
+  // constants readable.
+  std::string property(const AssertionExpr& expr, const Locals& locals) {
+    if (isSequence(expr)) {
+      // A sequence is the `or` of the ways it can match.
+      std::vector<std::string> terms;
+      for (auto& match : sequence(expr, locals)) {
+        terms.push_back(std::move(match.term));
+      }
+      return fold("or", std::move(terms));
+    }
     switch (expr.kind) {
       case AssertionExprKind::Clocking: {
         // Another clocking event inside the property: what it clocks starts
@@ -2653,103 +2826,131 @@ class Transcriber {
         // (IEEE 1800-2017, 16.13).
         const auto& clocked = expr.as<slang::ast::ClockingAssertionExpr>();
         if (compiler_.isPropertyClock(clocked.clocking)) {
-          return transcribe(clocked.expr);
+          return property(clocked.expr, locals);
         }
-        return compiler_.underClock(
-            clocked.clocking, [&](BoolExpr* ticks, bool endless) {
-              const std::string gate = leaf(ticks);
-              return std::string(endless ? "(clock " : "(clock_gated ") +
-                     gate + " " + transcribe(clocked.expr) + ")";
-            });
+        Locals other = locals;
+        lose(other, Loss{nullptr, false, kOtherClock});
+        std::string inner;
+        const std::string gate = underClock(clocked.clocking, [&] {
+          inner = property(clocked.expr, other);
+        });
+        return gate + inner + ")";
       }
       case AssertionExprKind::DisableIff:
         throw Unsupported{"a nested disable iff"};
       case AssertionExprKind::Simple: {
+        // A named property: slang already substituted the actual arguments,
+        // so its body is transcribed in place.
         const auto& simple = expr.as<slang::ast::SimpleAssertionExpr>();
-        if (simple.expr.kind != ExpressionKind::AssertionInstance) {
-          return wrapRepetition(simple.repetition, leaf(simple.expr));
-        }
-        // A named sequence or property: slang already substituted the actual
-        // arguments, so its body is transcribed in place.
         const auto& instance =
             simple.expr.as<slang::ast::AssertionInstanceExpression>();
         if (instance.symbol.kind == SymbolKind::Property) {
-          return wrapRepetition(simple.repetition, named(instance, [&] {
-            return transcribe(instance.body);
-          }));
-        }
-        if (!instance.localVars.empty()) {
-          throw Unsupported{"local variables in sequences and properties"};
+          return wrapRepetition(
+              simple.repetition, named(instance, locals, [&](const Locals& inside) {
+                return property(instance.body, inside);
+              }));
         }
         // The actual argument of a formal one is written where the instance
         // is, not in the body around it.
         const bool actual = instance.symbol.kind == SymbolKind::AssertionPort;
         actuals_ += actual ? 1 : 0;
-        std::string body = transcribe(instance.body);
+        std::string body = property(instance.body, locals);
         actuals_ -= actual ? 1 : 0;
         return wrapRepetition(simple.repetition, std::move(body));
       }
-      case AssertionExprKind::SequenceConcat: {
-        std::string result = "(concat";
-        for (const auto& element :
-             expr.as<slang::ast::SequenceConcatExpr>().elements) {
-          const std::string sequence = transcribe(*element.sequence);
-          result += " (" + formatRange(element.delay) + " " + sequence + ")";
-        }
-        return result + ")";
-      }
-      case AssertionExprKind::SequenceWithMatch: {
-        const auto& withMatch = expr.as<slang::ast::SequenceWithMatchExpr>();
-        noMatchItems(withMatch.matchItems);
-        return wrapRepetition(withMatch.repetition, transcribe(withMatch.expr));
-      }
       case AssertionExprKind::Unary: {
         const auto& unary = expr.as<slang::ast::UnaryAssertionExpr>();
+        using Operator = slang::ast::UnaryAssertionOperator;
         const char* name = "not";
         switch (unary.op) {
-          case slang::ast::UnaryAssertionOperator::Not: name = "not"; break;
-          case slang::ast::UnaryAssertionOperator::NextTime: name = "nexttime"; break;
-          case slang::ast::UnaryAssertionOperator::SNextTime: name = "s_nexttime"; break;
-          case slang::ast::UnaryAssertionOperator::Always: name = "always"; break;
-          case slang::ast::UnaryAssertionOperator::SAlways: name = "s_always"; break;
-          case slang::ast::UnaryAssertionOperator::Eventually: name = "eventually"; break;
-          case slang::ast::UnaryAssertionOperator::SEventually: name = "s_eventually"; break;
+          case Operator::Not: name = "not"; break;
+          case Operator::NextTime: name = "nexttime"; break;
+          case Operator::SNextTime: name = "s_nexttime"; break;
+          case Operator::Always: name = "always"; break;
+          case Operator::SAlways: name = "s_always"; break;
+          case Operator::Eventually: name = "eventually"; break;
+          case Operator::SEventually: name = "s_eventually"; break;
+        }
+        Locals inside = locals;
+        if (unary.op == Operator::NextTime || unary.op == Operator::SNextTime) {
+          age(inside, unary.range ? unary.range->min : 1);
+        } else if (unary.op != Operator::Not) {
+          const bool bounded = unary.range && unary.range->max;
+          if (bounded && split_.count(&expr) != 0) {
+            // With bounds it is the operand at each tick of the range
+            // (IEEE 1800-2017, 16.12.11 and 16.12.13).
+            const bool strong =
+                unary.op == Operator::SAlways || unary.op == Operator::SEventually;
+            const bool all =
+                unary.op == Operator::Always || unary.op == Operator::SAlways;
+            std::vector<std::string> terms;
+            for (uint32_t tick = unary.range->min; tick <= *unary.range->max;
+                 ++tick) {
+              Locals then = locals;
+              age(then, tick);
+              terms.push_back(std::string(strong ? "(s_nexttime " : "(nexttime ") +
+                              std::to_string(tick) + " " + std::to_string(tick) +
+                              " " + property(unary.expr, then) + ")");
+            }
+            grown(terms.size() - 1);
+            return fold(all ? "and" : "or", std::move(terms));
+          }
+          lose(inside, bounded ? Loss{&expr} : Loss{nullptr, true});
         }
         std::string result = std::string("(") + name;
         if (unary.range) {
           result += " " + formatRange(*unary.range);
         }
-        return result + " " + transcribe(unary.expr) + ")";
+        return result + " " + property(unary.expr, inside) + ")";
       }
       case AssertionExprKind::Binary: {
         const auto& binary = expr.as<slang::ast::BinaryAssertionExpr>();
+        using Operator = slang::ast::BinaryAssertionOperator;
         const char* name = "and";
         switch (binary.op) {
-          case slang::ast::BinaryAssertionOperator::And: name = "and"; break;
-          case slang::ast::BinaryAssertionOperator::Or: name = "or"; break;
-          case slang::ast::BinaryAssertionOperator::Intersect: name = "intersect"; break;
-          case slang::ast::BinaryAssertionOperator::Throughout: name = "throughout"; break;
-          case slang::ast::BinaryAssertionOperator::Within: name = "within"; break;
-          case slang::ast::BinaryAssertionOperator::Iff: name = "iff"; break;
-          case slang::ast::BinaryAssertionOperator::Until: name = "until"; break;
-          case slang::ast::BinaryAssertionOperator::SUntil: name = "s_until"; break;
-          case slang::ast::BinaryAssertionOperator::UntilWith: name = "until_with"; break;
-          case slang::ast::BinaryAssertionOperator::SUntilWith: name = "s_until_with"; break;
-          case slang::ast::BinaryAssertionOperator::Implies: name = "property_implies"; break;
-          case slang::ast::BinaryAssertionOperator::OverlappedImplication: name = "implies"; break;
-          case slang::ast::BinaryAssertionOperator::NonOverlappedImplication: name = "implies_next"; break;
-          case slang::ast::BinaryAssertionOperator::OverlappedFollowedBy: name = "followed_by"; break;
-          case slang::ast::BinaryAssertionOperator::NonOverlappedFollowedBy: name = "followed_by_next"; break;
+          case Operator::And: name = "and"; break;
+          case Operator::Or: name = "or"; break;
+          case Operator::Iff: name = "iff"; break;
+          case Operator::Until: name = "until"; break;
+          case Operator::SUntil: name = "s_until"; break;
+          case Operator::UntilWith: name = "until_with"; break;
+          case Operator::SUntilWith: name = "s_until_with"; break;
+          case Operator::Implies: name = "property_implies"; break;
+          case Operator::OverlappedImplication: name = "implies"; break;
+          case Operator::NonOverlappedImplication: name = "implies_next"; break;
+          case Operator::OverlappedFollowedBy: name = "followed_by"; break;
+          case Operator::NonOverlappedFollowedBy: name = "followed_by_next"; break;
+          default: break;  // LCOV_EXCL_LINE
+        }
+        const bool implication = binary.op == Operator::OverlappedImplication ||
+                                 binary.op == Operator::NonOverlappedImplication;
+        const bool next = binary.op == Operator::NonOverlappedImplication ||
+                          binary.op == Operator::NonOverlappedFollowedBy;
+        if (implication || next || binary.op == Operator::OverlappedFollowedBy) {
+          // The right side begins where a match of the left side ends, with
+          // the local variables of that match (Annex F.5.6): for every match
+          // with an implication, for one of them with a followed-by.
+          std::vector<std::string> terms;
+          for (auto& match : sequence(binary.left, locals)) {
+            // After an empty match of the left side the right side of the
+            // forms with `=` begins in the same tick.
+            if (next && !match.empty) {
+              age(match.locals, 1);
+            }
+            terms.push_back(std::string("(") + name + " " + match.term + " " +
+                            property(binary.right, match.locals) + ")");
+          }
+          return fold(implication ? "and" : "or", std::move(terms));
+        }
+        Locals inside = locals;
+        if (binary.op != Operator::And && binary.op != Operator::Or &&
+            binary.op != Operator::Iff && binary.op != Operator::Implies) {
+          lose(inside, Loss{nullptr, true});
         }
         // Leaves are numbered in source order: left before right.
-        const std::string left = transcribe(binary.left);
-        const std::string right = transcribe(binary.right);
+        const std::string left = property(binary.left, inside);
+        const std::string right = property(binary.right, inside);
         return std::string("(") + name + " " + left + " " + right + ")";
-      }
-      case AssertionExprKind::FirstMatch: {
-        const auto& firstMatch = expr.as<slang::ast::FirstMatchAssertionExpr>();
-        noMatchItems(firstMatch.matchItems);
-        return "(first_match " + transcribe(firstMatch.seq) + ")";
       }
       case AssertionExprKind::StrongWeak: {
         const auto& strongWeak = expr.as<slang::ast::StrongWeakAssertionExpr>();
@@ -2757,7 +2958,7 @@ class Transcriber {
                                    slang::ast::StrongWeakAssertionExpr::Strong
                                ? "(strong "
                                : "(weak ") +
-               transcribe(strongWeak.expr) + ")";
+               property(strongWeak.expr, locals) + ")";
       }
       case AssertionExprKind::Abort: {
         const auto& abort = expr.as<slang::ast::AbortAssertionExpr>();
@@ -2765,15 +2966,18 @@ class Transcriber {
         name += abort.action == slang::ast::AbortAssertionExpr::Accept
                     ? "accept_on"
                     : "reject_on";
-        const std::string condition = leaf(abort.condition);
-        return "(" + name + " " + condition + " " + transcribe(abort.expr) + ")";
+        // The condition is read in every tick of what it is around.
+        Locals all = locals;
+        lose(all, Loss{nullptr, true});
+        const std::string condition = letter(abort.condition, all);
+        return "(" + name + " " + condition + " " + property(abort.expr, locals) + ")";
       }
       case AssertionExprKind::Conditional: {
         const auto& conditional = expr.as<slang::ast::ConditionalAssertionExpr>();
-        std::string result = "(if " + leaf(conditional.condition);
-        result += " " + transcribe(conditional.ifExpr);
+        std::string result = "(if " + letter(conditional.condition, locals);
+        result += " " + property(conditional.ifExpr, locals);
         if (conditional.elseExpr) {
-          result += " " + transcribe(*conditional.elseExpr);
+          result += " " + property(*conditional.elseExpr, locals);
         }
         return result + ")";
       }
@@ -2801,43 +3005,34 @@ class Transcriber {
         for (const auto& group : selection.items) {
           BoolExpr* selected = constFalse();
           for (const auto* item : group.expressions) {
-            selected = orExpr(selected, compiler_.equalAt(selection.expr, *item,
-                                                          width, isSigned));
+            selected = orExpr(selected, reading(locals, {&selection.expr, item}, [&] {
+              return compiler_.equalAt(selection.expr, *item, width, isSigned);
+            }));
           }
-          result += "(if " + leaf(selected) + " " + transcribe(*group.body) + " ";
+          result += "(if " + leaf(selected) + " " + property(*group.body, locals) + " ";
         }
         if (selection.defaultCase != nullptr) {
-          result += transcribe(*selection.defaultCase);
+          result += property(*selection.defaultCase, locals);
         }
         return result + std::string(selection.items.size(), ')');
       }
-      case AssertionExprKind::Invalid:
+      default:
         break;
     }
     throw Unsupported{"an invalid property expression"};  // LCOV_EXCL_LINE
   }
 
-  // What comes with a match of a sequence (IEEE 1800-2017, 16.11): a
-  // subroutine call, which runs when the sequence matches, or an assignment
-  // to a local variable. Neither is supported.
-  void noMatchItems(std::span<const Expression* const> items) {
-    for (const auto* item : items) {
-      throw Unsupported{item->kind == ExpressionKind::Call
-                            ? "a subroutine call on a match of a sequence"
-                            : "local variable assignments in sequences"};
-    }
-  }
-
-  // A named property, whose body `write` gives. A property that
-  // instantiates itself, at once or through others, comes from slang with
-  // two copies of its body and then a call that has none (IEEE 1800-2017,
-  // 16.12.17). An instance with the arguments of one whose body is being
-  // written is that one again: it is written `(call n)`, and that one
-  // `(recursive n body)`. No copy is made for a call, so the instances are
-  // as many as the tuples of arguments that are met.
+  // A named property, whose body `write` gives for the local variables in
+  // reach inside it. A property that instantiates itself, at once or through
+  // others, comes from slang with two copies of its body and then a call
+  // that has none (IEEE 1800-2017, 16.12.17). An instance with the arguments
+  // of one whose body is being written is that one again: it is written
+  // `(call n)`, and that one `(recursive n body)`. No copy is made for a
+  // call, so the instances are as many as the tuples of arguments that are
+  // met.
   template <typename Write>
   std::string named(const slang::ast::AssertionInstanceExpression& instance,
-                    Write&& write) {
+                    const Locals& locals, const Write& write) {
     std::vector<Actual> actuals;
     if (instance.isRecursiveProperty) {
       actuals = actualsOfCall(instance);
@@ -2847,11 +3042,15 @@ class Transcriber {
         actuals.push_back(actual);
       }
     }
+    const bool inReach = !locals.values.empty() || !instance.localVars.empty();
     for (auto open = open_.rbegin(); open != open_.rend(); ++open) {
       if (&open->instance->symbol != &instance.symbol ||
           !std::equal(actuals.begin(), actuals.end(), open->actuals.begin(),
                       open->actuals.end(), sameActual)) {
         continue;
+      }
+      if (inReach) {
+        throw Unsupported{kRecursiveLocals};
       }
       if (!open->number) {
         open->number = recursions_++;
@@ -2861,18 +3060,947 @@ class Transcriber {
     if (instance.isRecursiveProperty) {
       throw Unsupported{kOtherArguments};
     }
-    if (!instance.localVars.empty()) {
-      throw Unsupported{"local variables in sequences and properties"};
-    }
     open_.push_back({&instance, std::move(actuals), actuals_, std::nullopt});
-    std::string body = write();
+    // A variable with a start value has it when the property begins: one
+    // copy of the body for each start that is told apart.
+    std::vector<std::string> bodies;
+    for (auto& start : started(instance, locals)) {
+      std::string body = write(start.locals);
+      bodies.push_back(start.guarded ? "(if " + start.term + " " + body + ")"
+                                     : std::move(body));
+    }
+    std::string body = fold("and", std::move(bodies));
     const auto number = open_.back().number;
     open_.pop_back();
+    if (number && inReach) {
+      throw Unsupported{kRecursiveLocals};
+    }
     return number ? "(recursive " + std::to_string(*number) + " " + body + ")"
                   : body;
   }
 
  private:
+  // One way a sequence can match: how it is written, the local variables as
+  // of its last tick, or as of the tick where it begins when it matches no
+  // tick at all, and how many ticks its last tick is after its first when
+  // that is one number.
+  struct Match {
+    std::string term;
+    Locals locals;
+    bool empty = false;
+    std::optional<size_t> span;
+    // A single Boolean, which a test can join, and whether one did.
+    bool letter = false;
+    BoolExpr* value = nullptr;
+    bool guarded = false;
+  };
+  using Matches = std::vector<Match>;
+
+  // How the local variables in reach lose their age: after `lengths`, a
+  // window or a repetition that tells it once it is written for each of its
+  // lengths, after something that has no bound, or for a reason that no
+  // writing helps.
+  struct Loss {
+    const void* lengths = nullptr;
+    bool open = false;
+    const char* refused = nullptr;
+  };
+
+  // The local variables that an expression names, and whether it names
+  // anything else that can change from one tick to the next.
+  struct Named {
+    std::vector<const slang::ast::Symbol*> locals;
+    bool others = false;
+  };
+
+  static constexpr const char* kOtherClock =
+      "a local variable assigned under one clock and read under another";
+  static constexpr const char* kRecursiveLocals =
+      "local variables in a recursive property";
+
+  static void namedBy(const Expression& expr, Named& named) {
+    expr.visit(slang::ast::makeVisitor(
+        [&](auto&, const slang::ast::NamedValueExpression& value) {
+          if (value.symbol.kind != SymbolKind::LocalAssertionVar) {
+            named.others = true;
+          } else if (std::find(named.locals.begin(), named.locals.end(),
+                               &value.symbol) == named.locals.end()) {
+            named.locals.push_back(&value.symbol);
+          }
+        },
+        [&](auto&, const slang::ast::HierarchicalValueExpression&) {
+          named.others = true;
+        },
+        [&](auto&, const slang::ast::AssertionInstanceExpression& instance) {
+          // A sequence whose end is read: its local variables are its own.
+          named.others = true;
+          Named given;
+          for (const auto& [formal, actual] : instance.arguments) {
+            (void)formal;
+            if (const auto* expr = std::get_if<const Expression*>(&actual);
+                expr != nullptr && *expr != nullptr) {
+              namedBy(**expr, given);
+            }
+          }
+          if (!given.locals.empty()) {
+            throw Unsupported{"`triggered` or `matched` on a sequence that is "
+                              "given a local variable"};
+          }
+        },
+        [&](auto& visitor, const slang::ast::CallExpression& call) {
+          named.others = true;
+          visitor.visitDefault(call);
+        }));
+  }
+
+  static std::string fold(const char* op, std::vector<std::string> terms) {
+    // In pairs, so that the depth grows with the logarithm of the count.
+    while (terms.size() > 1) {
+      std::vector<std::string> pairs;
+      for (size_t i = 0; i + 1 < terms.size(); i += 2) {
+        pairs.push_back(std::string("(") + op + " " + terms[i] + " " +
+                        terms[i + 1] + ")");
+      }
+      if (terms.size() % 2 != 0) {
+        pairs.push_back(std::move(terms.back()));
+      }
+      terms = std::move(pairs);
+    }
+    return std::move(terms.front());
+  }
+
+  static bool isSequence(const AssertionExpr& expr) {
+    switch (expr.kind) {
+      case AssertionExprKind::Simple: {
+        const auto& simple = expr.as<slang::ast::SimpleAssertionExpr>();
+        if (simple.expr.kind != ExpressionKind::AssertionInstance) {
+          return true;
+        }
+        const auto& instance =
+            simple.expr.as<slang::ast::AssertionInstanceExpression>();
+        return instance.symbol.kind != SymbolKind::Property &&
+               (instance.symbol.kind == SymbolKind::Sequence ||
+                isSequence(instance.body));
+      }
+      case AssertionExprKind::SequenceConcat:
+      case AssertionExprKind::SequenceWithMatch:
+      case AssertionExprKind::FirstMatch:
+        return true;
+      case AssertionExprKind::Clocking:
+        return isSequence(expr.as<slang::ast::ClockingAssertionExpr>().expr);
+      case AssertionExprKind::Binary: {
+        const auto& binary = expr.as<slang::ast::BinaryAssertionExpr>();
+        switch (binary.op) {
+          case slang::ast::BinaryAssertionOperator::Intersect:
+          case slang::ast::BinaryAssertionOperator::Throughout:
+          case slang::ast::BinaryAssertionOperator::Within:
+            return true;
+          case slang::ast::BinaryAssertionOperator::And:
+          case slang::ast::BinaryAssertionOperator::Or:
+            return isSequence(binary.left) && isSequence(binary.right);
+          default:
+            return false;
+        }
+      }
+      default:
+        return false;
+    }
+  }
+
+  void grown(size_t copies) {
+    copies_ += copies;
+    if (copies_ > kMaxCopies) {
+      throw Unsupported{"local variables that take more than " +
+                        std::to_string(kMaxCopies) + " copies of the property"};
+    }
+  }
+
+  static void age(Locals& locals, size_t ticks) {
+    for (auto& [symbol, value] : locals.values) {
+      value.age += ticks;
+    }
+  }
+
+  void lose(Locals& locals, const Loss& loss) const {
+    for (auto& [symbol, value] : locals.values) {
+      if (loss.refused != nullptr) {
+        value.lost = true;
+        value.refused = value.refused != nullptr ? value.refused : loss.refused;
+      } else if (!value.constant) {
+        value.lost = true;
+        // Inside `first_match` nothing can be written once for each length.
+        if (loss.open || unsplit_ != 0) {
+          value.open = true;
+        } else {
+          value.lengths.push_back(loss.lengths);
+        }
+      }
+    }
+  }
+
+  // A local variable that is read. While the reads are looked for, one whose
+  // age is not known tells what makes it known.
+  const LocalValue& known(const Locals& locals, const slang::ast::Symbol& variable) {
+    const LocalValue* value = locals.find(variable);
+    if (value == nullptr) {
+      throw Unsupported{"local variable `" + std::string(variable.name) +
+                        "` read where no assignment reaches it"};
+    }
+    if (!value->lost) {
+      if (value->age > static_cast<size_t>(kMaxPastTicks) && !value->constant) {
+        throw Unsupported{"a local variable read more than " +
+                          std::to_string(kMaxPastTicks) +
+                          " ticks after its assignment"};
+      }
+      return *value;
+    }
+    if (value->refused != nullptr) {
+      throw Unsupported{value->refused};
+    }
+    if (!looking_) {
+      throw Unsupported{"a local variable whose value is not followed"};  // LCOV_EXCL_LINE
+    }
+    if (value->open) {
+      for (const void* site : value->sites) {
+        changed_ = perValue_.insert(site).second || changed_;
+      }
+    } else {
+      for (const void* node : value->lengths) {
+        changed_ = split_.insert(node).second || changed_;
+      }
+    }
+    return *value;
+  }
+
+  // What `compile` gives with the local variables that `exprs` name in
+  // reach.
+  template <typename Compile>
+  auto reading(const Locals& locals, std::initializer_list<const Expression*> exprs,
+               const Compile& compile) -> decltype(compile()) {
+    if (locals.values.empty() && !looking_) {
+      return compile();
+    }
+    Named named;
+    for (const auto* expr : exprs) {
+      namedBy(*expr, named);
+    }
+    ExpressionCompiler::Values values;
+    for (const auto* variable : named.locals) {
+      const LocalValue& value = known(locals, *variable);
+      if (!looking_) {
+        values[variable] = compiler_.earlier(value.bits, value.constant ? 0 : value.age);
+      }
+    }
+    decltype(compile()) result{};
+    if (looking_) {
+      return result;
+    }
+    if (values.empty()) {
+      return compile();
+    }
+    compiler_.withLocals(values, [&] { result = compile(); });
+    return result;
+  }
+
+  std::string letter(const Expression& expr, const Locals& locals) {
+    return leaf(reading(locals, {&expr}, [&] { return compiler_.truth(expr); }));
+  }
+
+  // What `inner` writes is under another clocking event: the text that
+  // opens it.
+  template <typename Inner>
+  std::string underClock(const slang::ast::TimingControl& clocking,
+                         const Inner& inner) {
+    if (looking_) {
+      inner();
+      return "(clock " + leaf(nullptr) + " ";
+    }
+    return compiler_.underClock(clocking, [&](BoolExpr* ticks, bool endless) {
+      std::string gate =
+          std::string(endless ? "(clock " : "(clock_gated ") + leaf(ticks) + " ";
+      inner();
+      return gate;
+    });
+  }
+
+  // The ways a sequence can match, with the local variables in reach at its
+  // first tick. There is one, unless a local variable has to be told apart:
+  // by the length of a window, by the side of an `or`, or by its value.
+  Matches sequence(const AssertionExpr& expr, Locals locals) {
+    switch (expr.kind) {
+      case AssertionExprKind::Clocking: {
+        const auto& clocked = expr.as<slang::ast::ClockingAssertionExpr>();
+        if (compiler_.isPropertyClock(clocked.clocking)) {
+          return sequence(clocked.expr, std::move(locals));
+        }
+        lose(locals, Loss{nullptr, false, kOtherClock});
+        Matches matches;
+        const std::string gate = underClock(clocked.clocking, [&] {
+          matches = sequence(clocked.expr, std::move(locals));
+        });
+        for (auto& match : matches) {
+          match.term = gate + match.term + ")";
+          match.letter = false;
+          match.span.reset();
+          lose(match.locals, Loss{nullptr, false, kOtherClock});
+        }
+        return matches;
+      }
+      case AssertionExprKind::Simple: {
+        const auto& simple = expr.as<slang::ast::SimpleAssertionExpr>();
+        if (simple.expr.kind != ExpressionKind::AssertionInstance) {
+          return repeated(simple.repetition, &expr, std::move(locals),
+                          [&](Locals inside) {
+                            Match match;
+                            match.letter = true;
+                            match.value = reading(inside, {&simple.expr}, [&] {
+                              return compiler_.truth(simple.expr);
+                            });
+                            match.term = leaf(match.value);
+                            match.locals = std::move(inside);
+                            match.span = 0;
+                            return Matches{std::move(match)};
+                          });
+        }
+        // A named sequence: slang already substituted the actual arguments,
+        // so its body is transcribed in place.
+        const auto& instance =
+            simple.expr.as<slang::ast::AssertionInstanceExpression>();
+        return repeated(simple.repetition, &expr, std::move(locals),
+                        [&](Locals inside) {
+                          return instanceOf(instance, std::move(inside));
+                        });
+      }
+      case AssertionExprKind::SequenceConcat: {
+        std::vector<Written> written(1);
+        written.front().locals = std::move(locals);
+        bool first = true;
+        for (const auto& element :
+             expr.as<slang::ast::SequenceConcatExpr>().elements) {
+          written = then(std::move(written), element.delay, &element, first,
+                         [&](Locals inside) {
+                           return sequence(*element.sequence, std::move(inside));
+                         });
+          first = false;
+        }
+        return concatenated(std::move(written));
+      }
+      case AssertionExprKind::SequenceWithMatch: {
+        const auto& withMatch = expr.as<slang::ast::SequenceWithMatchExpr>();
+        return repeated(withMatch.repetition, &expr, std::move(locals),
+                        [&](Locals inside) {
+                          return attached(sequence(withMatch.expr, std::move(inside)),
+                                          withMatch.matchItems);
+                        });
+      }
+      case AssertionExprKind::FirstMatch: {
+        // The first match is chosen among all the ways to match: they cannot
+        // be told apart inside it.
+        const auto& firstMatch = expr.as<slang::ast::FirstMatchAssertionExpr>();
+        ++unsplit_;
+        Matches matches = sequence(firstMatch.seq, std::move(locals));
+        --unsplit_;
+        if (matches.size() != 1) {
+          throw Unsupported{"`first_match` around a local variable that is "
+                            "assigned inside it and read at a distance that is "
+                            "not fixed"};
+        }
+        matches.front().term = "(first_match " + matches.front().term + ")";
+        matches.front().letter = false;
+        return attached(std::move(matches), firstMatch.matchItems);
+      }
+      case AssertionExprKind::Binary: {
+        const auto& binary = expr.as<slang::ast::BinaryAssertionExpr>();
+        using Operator = slang::ast::BinaryAssertionOperator;
+        if (binary.op == Operator::Or) {
+          // Each side goes on with its own local variables (16.10).
+          Matches left = sequence(binary.left, locals);
+          Matches right = sequence(binary.right, std::move(locals));
+          if (left.size() == 1 && right.size() == 1 && split_.count(&expr) == 0) {
+            return {either(expr, left.front(), right.front())};
+          }
+          grown(1);
+          left.insert(left.end(), std::make_move_iterator(right.begin()),
+                      std::make_move_iterator(right.end()));
+          return left;
+        }
+        if (binary.op == Operator::Throughout) {
+          // The Boolean is read in every tick of the sequence.
+          Locals all = locals;
+          lose(all, Loss{nullptr, true});
+          const std::string held = sequence(binary.left, std::move(all)).front().term;
+          Matches matches = sequence(binary.right, std::move(locals));
+          for (auto& match : matches) {
+            match.term = "(throughout " + held + " " + match.term + ")";
+            match.letter = false;
+          }
+          return matches;
+        }
+        // Both sides begin together, each with the local variables in reach.
+        Locals inner = locals;
+        if (binary.op == Operator::Within) {
+          // The left side begins at any tick of the right one.
+          lose(inner, Loss{nullptr, true});
+        }
+        const Matches left = sequence(binary.left, std::move(inner));
+        const Matches right = sequence(binary.right, locals);
+        grown((left.size() - 1) * (right.size() - 1));
+        Matches matches;
+        for (const auto& one : left) {
+          for (const auto& other : right) {
+            matches.push_back(both(binary.op, locals, one, other));
+          }
+        }
+        return matches;
+      }
+      default:
+        break;
+    }
+    throw Unsupported{"an invalid property expression"};  // LCOV_EXCL_LINE
+  }
+
+  // `left or right` written as one sequence: a local variable is in reach
+  // after it when both sides leave it the same.
+  Match either(const AssertionExpr& expr, const Match& left, const Match& right) {
+    Match match;
+    match.term = "(or " + left.term + " " + right.term + ")";
+    match.empty = left.empty && right.empty;
+    const bool together = left.empty == right.empty;
+    if (together && left.span == right.span) {
+      match.span = left.span;
+    }
+    match.locals = left.locals;
+    for (const auto& [symbol, value] : right.locals.values) {
+      if (left.locals.find(*symbol) == nullptr) {
+        match.locals.set(*symbol, value);
+      }
+    }
+    for (auto& [symbol, value] : match.locals.values) {
+      const LocalValue* one = left.locals.find(*symbol);
+      const LocalValue* other = right.locals.find(*symbol);
+      if (one != nullptr && other != nullptr && !one->lost && !other->lost &&
+          one->write == other->write &&
+          (one->constant || (together && one->age == other->age))) {
+        continue;
+      }
+      // Told apart once each side is written with what follows it.
+      if (one != nullptr && other != nullptr) {
+        value.sites.insert(value.sites.end(), other->sites.begin(),
+                           other->sites.end());
+        value.lengths.insert(value.lengths.end(), other->lengths.begin(),
+                             other->lengths.end());
+        value.open = value.open || other->open;
+        value.refused = value.refused != nullptr ? value.refused : other->refused;
+      }
+      value.constant = false;
+      value.lost = true;
+      if (unsplit_ != 0) {
+        value.open = true;
+      } else {
+        value.lengths.push_back(&expr);
+      }
+    }
+    return match;
+  }
+
+  // `left and right`, `left intersect right` or `left within right`. A local
+  // variable that one side assigns is in reach after it, and one that both
+  // assign is not (16.10).
+  Match both(slang::ast::BinaryAssertionOperator op, const Locals& before,
+             const Match& left, const Match& right) {
+    using Operator = slang::ast::BinaryAssertionOperator;
+    Match match;
+    match.term = std::string(op == Operator::And         ? "(and "
+                             : op == Operator::Intersect ? "(intersect "
+                                                         : "(within ") +
+                 left.term + " " + right.term + ")";
+    match.empty = (op == Operator::Within || left.empty) && right.empty;
+    // The last tick of the whole: the later one of the two with `and`, the
+    // one of both with `intersect`, the one of the right side with `within`.
+    const bool ends = !left.empty && !right.empty && left.span && right.span;
+    if (op == Operator::Within) {
+      match.span = right.span;
+    } else if (op == Operator::Intersect) {
+      match.span = left.span ? left.span : right.span;
+    } else if (ends) {
+      match.span = std::max(*left.span, *right.span);
+    }
+    const auto assigned = [&](const Match& side, const slang::ast::Symbol& symbol) {
+      const LocalValue* now = side.locals.find(symbol);
+      const LocalValue* was = before.find(symbol);
+      return now != nullptr && (was == nullptr || was->write != now->write);
+    };
+    // The value that a side leaves, as of the last tick of the whole where
+    // that side tells it.
+    const auto take = [&](const Match& side, const slang::ast::Symbol& symbol) {
+      Locals one;
+      one.set(symbol, LocalValue(*side.locals.find(symbol)));
+      if (op == Operator::And && ends) {
+        age(one, *match.span - *side.span);
+      } else if (op == Operator::And || (op == Operator::Within && &side == &left)) {
+        lose(one, Loss{nullptr, true});
+      }
+      match.locals.set(symbol, std::move(one.values.front().second));
+    };
+    for (const Match* side : {&left, &right}) {
+      for (const auto& [symbol, value] : side->locals.values) {
+        if (match.locals.find(*symbol) != nullptr) {
+          continue;
+        }
+        const bool inLeft = assigned(left, *symbol);
+        const bool inRight = assigned(right, *symbol);
+        if (inLeft != inRight) {
+          take(inLeft ? left : right, *symbol);
+        } else if (!inLeft) {
+          // Assigned before: as old as the whole is long.
+          const LocalValue* one = left.locals.find(*symbol);
+          const LocalValue* other = right.locals.find(*symbol);
+          bool fromLeft = op != Operator::Within;
+          if (op == Operator::Intersect) {
+            fromLeft = one != nullptr && !one->lost;
+          } else if (op == Operator::And && ends) {
+            fromLeft = *left.span >= *right.span;
+          }
+          take((fromLeft && one != nullptr) || other == nullptr ? left : right,
+               *symbol);
+        }
+      }
+    }
+    return match;
+  }
+
+  // A concatenation as far as it is written: its elements, the local
+  // variables as of its last tick, whether it has one, and how many ticks
+  // after the tick where it begins the local variables are valued.
+  struct Written {
+    std::string elements;
+    Locals locals;
+    bool consumed = false;
+    std::optional<size_t> at = 0;
+  };
+
+  Matches concatenated(std::vector<Written> written) {
+    Matches matches;
+    for (auto& one : written) {
+      Match match;
+      match.term = "(concat" + one.elements + ")";
+      match.locals = std::move(one.locals);
+      match.empty = !one.consumed;
+      if (one.consumed) {
+        match.span = one.at;
+      }
+      matches.push_back(std::move(match));
+    }
+    return matches;
+  }
+
+  // The next element of a concatenation, `delay` after what is written.
+  // `R1 ##n R2` is `R1 ##1 1[*n-1] ##1 R2`, and a delay before the first
+  // element is that many ticks before it (IEEE 1800-2017, 16.7 and Annex
+  // F.4.1): the first tick of the element is `n` ticks after the last one
+  // written, and `n - 1` ticks after the tick where the concatenation
+  // begins when nothing is written yet. An element that matches no tick
+  // leaves one tick less than the delay.
+  template <typename Operand>
+  std::vector<Written> then(std::vector<Written> so,
+                            const slang::ast::SequenceRange& delay,
+                            const void* node, bool first, const Operand& operand) {
+    const bool window = !delay.max || *delay.max != delay.min;
+    // A window with bounds is written once for each of its delays where a
+    // local variable is read after it (16.9.2).
+    const bool each = window && delay.max && split_.count(node) != 0;
+    const bool known = !window || each;
+    const Loss loss = delay.max ? Loss{node} : Loss{nullptr, true};
+    if (each) {
+      grown(so.size() * size_t{*delay.max - delay.min});
+    }
+    std::vector<Written> result;
+    for (auto& written : so) {
+      for (uint32_t ticks = delay.min; ticks <= (each ? *delay.max : delay.min);
+           ++ticks) {
+        const int64_t reach = int64_t{ticks} + (first ? 1 : 0) -
+                              (written.consumed ? 0 : 1);
+        const auto shift = static_cast<size_t>(std::max<int64_t>(reach, 0));
+        Locals entered = written.locals;
+        if (known) {
+          age(entered, shift);
+        } else {
+          lose(entered, loss);
+        }
+        const std::string head =
+            written.elements + " (" +
+            (each ? std::to_string(ticks) + " " + std::to_string(ticks)
+                  : formatRange(delay)) +
+            " ";
+        for (auto& match : operand(std::move(entered))) {
+          Written next;
+          next.elements = head + match.term + ")";
+          if (!match.empty) {
+            next.locals = std::move(match.locals);
+            next.consumed = true;
+            if (known && written.at && match.span) {
+              next.at = *written.at + shift + *match.span;
+            } else {
+              next.at.reset();
+            }
+          } else {
+            next.locals = written.locals;
+            next.consumed = written.consumed;
+            next.at = written.at;
+            if (!known) {
+              lose(next.locals, loss);
+              next.consumed = true;
+              next.at.reset();
+            } else if (reach >= 1) {
+              age(next.locals, static_cast<size_t>(reach - 1));
+              next.consumed = true;
+              if (next.at) {
+                next.at = *next.at + static_cast<size_t>(reach - 1);
+              }
+            }
+          }
+          result.push_back(std::move(next));
+        }
+      }
+    }
+    return result;
+  }
+
+  // A sequence with its repetition. Where its operand assigns a local
+  // variable, or reads one that is not a constant, a consecutive repetition
+  // with bounds is written once for each number of turns, each turn after
+  // the one before.
+  template <typename Operand>
+  Matches repeated(const std::optional<slang::ast::SequenceRepetition>& repetition,
+                   const void* node, Locals locals, const Operand& operand) {
+    if (!repetition) {
+      return operand(std::move(locals));
+    }
+    const auto& range = repetition->range;
+    const bool bounded =
+        repetition->kind == slang::ast::SequenceRepetition::Consecutive &&
+        range.max.has_value();
+    const bool fixed = bounded && *range.max == range.min;
+    const Loss loss = bounded ? Loss{node} : Loss{nullptr, true};
+    if (!bounded || split_.count(node) == 0) {
+      Locals inside = locals;
+      if (!fixed || range.min != 1) {
+        lose(inside, loss);
+      }
+      const size_t before = writes_;
+      Matches turn = operand(std::move(inside));
+      if (turn.size() == 1 && writes_ == before) {
+        Match match;
+        match.term = wrapRepetition(repetition, turn.front().term);
+        match.locals = std::move(locals);
+        if (fixed && (range.min == 0 || turn.front().empty)) {
+          match.empty = true;
+        } else if (fixed && turn.front().span) {
+          match.span = range.min * (*turn.front().span + 1) - 1;
+          age(match.locals, *match.span);
+        } else {
+          lose(match.locals, loss);
+        }
+        return {std::move(match)};
+      }
+      if (!bounded) {
+        throw Unsupported{"a local variable assigned inside a repetition that "
+                          "has no upper bound"};
+      }
+      if (!looking_) {
+        throw Unsupported{"a local variable whose value is not followed"};  // LCOV_EXCL_LINE
+      }
+      split_.insert(node);
+      changed_ = true;
+    }
+    Matches matches;
+    for (uint32_t turns = range.min; turns <= *range.max; ++turns) {
+      if (turns == 0) {
+        Match none;
+        none.term = "(repeat consecutive 0 0 " + leaf(looking_ ? nullptr : constTrue()) + ")";
+        none.locals = locals;
+        none.empty = true;
+        matches.push_back(std::move(none));
+        continue;
+      }
+      std::vector<Written> written(1);
+      written.front().locals = locals;
+      for (uint32_t turn = 0; turn < turns; ++turn) {
+        slang::ast::SequenceRange gap;
+        gap.min = turn == 0 ? 0 : 1;
+        gap.max = gap.min;
+        written = then(std::move(written), gap, nullptr, turn == 0, operand);
+      }
+      for (auto& match : concatenated(std::move(written))) {
+        matches.push_back(std::move(match));
+      }
+    }
+    if (range.min != *range.max) {
+      grown(*range.max - range.min);
+    }
+    return matches;
+  }
+
+  // The items that come with a match of a sequence (IEEE 1800-2017, 16.10
+  // and 16.11), which a match of no tick does not have. An assignment to a
+  // local variable is followed; a subroutine call is not.
+  Matches attached(Matches matches, std::span<const Expression* const> items) {
+    for (const auto* item : items) {
+      Matches next;
+      for (auto& match : matches) {
+        if (match.empty) {
+          next.push_back(std::move(match));
+        } else {
+          assign(*item, std::move(match), next);
+        }
+      }
+      matches = std::move(next);
+    }
+    return matches;
+  }
+
+  void assign(const Expression& item, Match match, Matches& out) {
+    const Expression* written = &item;
+    while (written->kind == ExpressionKind::Conversion) {
+      written = &written->as<slang::ast::ConversionExpression>().operand();
+    }
+    if (written->kind == ExpressionKind::Call) {
+      throw Unsupported{"a subroutine call on a match of a sequence"};
+    }
+    const Expression* target = nullptr;
+    Named named;
+    // A compound assignment and a step read the variable they write.
+    bool reads = true;
+    if (written->kind == ExpressionKind::Assignment) {
+      const auto& assignment = written->as<slang::ast::AssignmentExpression>();
+      target = &assignment.left();
+      reads = assignment.isCompound();
+      namedBy(assignment.right(), named);
+    } else if (written->kind == ExpressionKind::UnaryOp) {
+      target = &written->as<slang::ast::UnaryExpression>().operand();
+    }
+    const Expression* whole = target != nullptr ? &wholeOf(*target) : nullptr;
+    const slang::ast::Symbol* variable =
+        whole != nullptr ? whole->getSymbolReference() : nullptr;
+    if (variable == nullptr || variable->kind != SymbolKind::LocalAssertionVar) {
+      throw Unsupported{"a match item that assigns no local variable"};  // LCOV_EXCL_LINE
+    }
+    const size_t width = widthOf(variable->as<slang::ast::ValueSymbol>());
+    if (target != whole) {
+      // A part of it: the rest is kept.
+      namedBy(*target, named);
+    } else if (reads && std::find(named.locals.begin(), named.locals.end(),
+                                  variable) == named.locals.end()) {
+      named.locals.push_back(variable);
+    }
+    give(*variable, width, &item, named, std::move(match), out,
+         [&](ExpressionCompiler::Values& values) {
+           if (values.find(variable) == values.end()) {
+             values[variable] = Bits(width, nullptr);
+           }
+           compiler_.withLocals(values, [&] { compiler_.matchItem(*written); });
+           return values[variable];
+         });
+  }
+
+  static size_t widthOf(const slang::ast::ValueSymbol& variable) {
+    const auto& type = variable.getType();
+    if (!type.isIntegral() || type.getBitWidth() == 0 ||
+        type.getBitWidth() > kMaxWidth) {
+      throw Unsupported{"a local variable that is not a packed value"};
+    }
+    return type.getBitWidth();
+  }
+
+  // Gives `variable` the value that `compile` returns, at the last tick of
+  // `match`. Where a read needs its value at a distance that is not fixed,
+  // the match is written once for each value, with the test that the value
+  // given is that one.
+  template <typename Compile>
+  void give(const slang::ast::Symbol& variable, size_t width, const void* site,
+            const Named& named, Match match, Matches& out, const Compile& compile) {
+    ExpressionCompiler::Values values;
+    // What names only constants is one.
+    bool constant = !named.others;
+    for (const auto* read : named.locals) {
+      const LocalValue& value = known(match.locals, *read);
+      constant = constant && value.constant;
+      if (!looking_) {
+        values[read] = compiler_.earlier(value.bits, value.constant ? 0 : value.age);
+      }
+    }
+    Bits bits;
+    if (!looking_) {
+      bits = compile(values);
+    }
+    LocalValue given;
+    given.sites = {site};
+    if (constant || perValue_.count(site) == 0) {
+      given.bits = std::move(bits);
+      given.constant = constant;
+      given.write = ++writes_;
+      match.locals.set(variable, std::move(given));
+      out.push_back(std::move(match));
+      return;
+    }
+    if (width >= 8 * sizeof(size_t) - 1 || (size_t{1} << width) > kMaxCopies) {
+      throw Unsupported{"local variable `" + std::string(variable.name) + "` of " +
+                        std::to_string(width) +
+                        " bits read at a distance from its assignment that is "
+                        "not fixed: one copy of the property for each of its "
+                        "values is more than " + std::to_string(kMaxCopies) +
+                        " copies"};
+    }
+    const size_t count = size_t{1} << width;
+    grown(count - 1);
+    given.constant = true;
+    for (size_t number = 0; number < count; ++number) {
+      Match copy = match;
+      BoolExpr* test = nullptr;
+      given.bits.clear();
+      if (!looking_) {
+        test = constTrue();
+        for (size_t i = 0; i < width; ++i) {
+          const bool one = ((number >> i) & 1) != 0;
+          given.bits.push_back(one ? constTrue() : constFalse());
+          test = andExpr(test, one ? bits[i] : notExpr(bits[i]));
+        }
+      }
+      given.write = ++writes_;
+      if (copy.letter) {
+        copy.value = looking_ ? nullptr : andExpr(copy.value, test);
+        copy.term = leaf(copy.value);
+      } else {
+        copy.term = "(concat (0 0 " + copy.term + ") (0 0 " + leaf(test) + "))";
+      }
+      copy.guarded = true;
+      copy.locals.set(variable, given);
+      out.push_back(std::move(copy));
+    }
+  }
+
+  // Where a named sequence or property begins: its local variables that
+  // start with a value have it, the formal arguments first and then the
+  // declarations in their order (IEEE 1800-2017, 16.10). One start for each
+  // way they are told apart, with the test that tells it.
+  Matches started(const slang::ast::AssertionInstanceExpression& instance,
+                  const Locals& locals) {
+    Match start;
+    start.letter = true;
+    start.value = constTrue();
+    start.locals = locals;
+    Matches starts{std::move(start)};
+    for (const bool formals : {true, false}) {
+      for (const auto* variable : instance.localVars) {
+        if ((variable->formalPort != nullptr) != formals) {
+          continue;
+        }
+        const Expression* given = variable->getInitializer();
+        if (formals) {
+          const Expression* actual = actualOf(instance, *variable->formalPort);
+          const auto direction = variable->formalPort->direction;
+          given = direction == slang::ast::ArgumentDirection::In ? actual : nullptr;
+          if (direction == slang::ast::ArgumentDirection::InOut) {
+            // It begins as the variable it is bound to.
+            const slang::ast::Symbol& bound = boundTo(actual);
+            for (auto& one : starts) {
+              if (const LocalValue* value = one.locals.find(bound)) {
+                one.locals.set(*variable, LocalValue(*value));
+              }
+            }
+          }
+        }
+        if (given == nullptr) {
+          continue;
+        }
+        const size_t width = widthOf(*variable);
+        Named named;
+        namedBy(*given, named);
+        Matches next;
+        for (auto& one : starts) {
+          give(*variable, width, variable, named, std::move(one), next,
+               [&](ExpressionCompiler::Values& values) {
+                 Bits bits;
+                 const auto compile = [&] {
+                   bits = compiler_.valueFor(*variable, *given);
+                 };
+                 if (values.empty()) {
+                   compile();
+                 } else {
+                   compiler_.withLocals(values, compile);
+                 }
+                 return bits;
+               });
+        }
+        starts = std::move(next);
+      }
+    }
+    return starts;
+  }
+
+  static const Expression* actualOf(
+      const slang::ast::AssertionInstanceExpression& instance,
+      const slang::ast::AssertionPortSymbol& port) {
+    for (const auto& [formal, actual] : instance.arguments) {
+      if (formal == &port) {
+        const auto* expr = std::get_if<const Expression*>(&actual);
+        return expr != nullptr ? *expr : nullptr;
+      }
+    }
+    return nullptr;  // LCOV_EXCL_LINE
+  }
+
+  static const slang::ast::Symbol& boundTo(const Expression* actual) {
+    const slang::ast::Symbol* symbol =
+        actual != nullptr ? actual->getSymbolReference() : nullptr;
+    if (symbol == nullptr || symbol->kind != SymbolKind::LocalAssertionVar) {
+      throw Unsupported{"a local variable argument bound to no variable"};  // LCOV_EXCL_LINE
+    }
+    return *symbol;
+  }
+
+  // A named sequence, written in place: slang already substituted the
+  // actual arguments. Its local variables end with it, but for what an
+  // output argument hands to the variable it is bound to.
+  Matches instanceOf(const slang::ast::AssertionInstanceExpression& instance,
+                     Locals locals) {
+    // The actual argument of a formal one is written where the instance
+    // is, not in the body around it.
+    const bool actual = instance.symbol.kind == SymbolKind::AssertionPort;
+    actuals_ += actual ? 1 : 0;
+    Matches matches;
+    for (auto& start : started(instance, locals)) {
+      for (auto& match : sequence(instance.body, start.locals)) {
+        if (start.guarded && match.letter) {
+          match.value = looking_ ? nullptr : andExpr(start.value, match.value);
+          match.term = leaf(match.value);
+        } else if (start.guarded) {
+          match.term = "(concat (0 0 " + start.term + ") (0 0 " + match.term + "))";
+        }
+        for (const auto* variable : instance.localVars) {
+          if (variable->formalPort != nullptr &&
+              (variable->formalPort->direction == slang::ast::ArgumentDirection::Out ||
+               variable->formalPort->direction ==
+                   slang::ast::ArgumentDirection::InOut)) {
+            const slang::ast::Symbol& bound =
+                boundTo(actualOf(instance, *variable->formalPort));
+            if (const LocalValue* value = match.locals.find(*variable)) {
+              match.locals.set(bound, LocalValue(*value));
+            } else {
+              match.locals.erase(bound);
+            }
+          }
+        }
+        for (const auto* variable : instance.localVars) {
+          match.locals.erase(*variable);
+        }
+        matches.push_back(std::move(match));
+      }
+    }
+    actuals_ -= actual ? 1 : 0;
+    return matches;
+  }
+
   using Actual = slang::ast::AssertionInstanceExpression::ActualArg;
 
   // A named property whose body is being written.
@@ -2993,6 +4121,19 @@ class Transcriber {
   size_t recursions_ = 0;
   // How many actual arguments are being written.
   size_t actuals_ = 0;
+  // Set while the reads of the local variables are looked for, and whether
+  // that found something new to write apart.
+  bool looking_ = false;
+  bool changed_ = false;
+  // The windows, repetitions and `or` to write once for each length or
+  // side, and the assignments to write once for each value.
+  std::set<const void*> split_;
+  std::set<const void*> perValue_;
+  // The copies and the assignments of this writing so far, and how many
+  // `first_match` the writing is inside.
+  size_t copies_ = 0;
+  size_t writes_ = 0;
+  size_t unsplit_ = 0;
 };
 
 // seq.triggered: 1 in a step where a match of the sequence ends, whenever it
@@ -3028,8 +4169,8 @@ BoolExpr* ExpressionCompiler::endpoint(const Expression& sequence) {
     throw Unsupported{"`triggered` on something else than a named sequence"};  // LCOV_EXCL_LINE
   }
   const auto& instance = sequence.as<slang::ast::AssertionInstanceExpression>();
-  if (!instance.localVars.empty()) {
-    throw Unsupported{"local variables in sequences and properties"};
+  if (!instance.localVars.empty() || Transcriber::hasLocals(instance.body)) {
+    throw Unsupported{"`triggered` on a sequence that has local variables"};
   }
   const AssertionExpr* body = &instance.body;
   if (body->kind == AssertionExprKind::Clocking) {
@@ -3851,9 +4992,6 @@ TranslatedProperty translate(const PropertyTranslationRequest& request) {
         if (named.isRecursiveProperty) {
           break;
         }
-        if (!named.localVars.empty()) {
-          throw Unsupported{"local variables in sequences and properties"};
-        }
         peeled.push_back(&named);
         body = &named.body;
       } else {
@@ -3963,12 +5101,19 @@ TranslatedProperty translate(const PropertyTranslationRequest& request) {
     Transcriber transcriber(compiler);
     // The named properties peeled above are around the body: one of them
     // can be the instance that a recursive property calls.
-    std::function<std::string(size_t)> written = [&](size_t at) {
-      return at == peeled.size()
-                 ? transcriber.transcribe(*body)
-                 : transcriber.named(*peeled[at], [&] { return written(at + 1); });
-    };
-    result.expression = written(0);
+    using Locals = Transcriber::Locals;
+    std::function<std::string(size_t, const Locals&)> written =
+        [&](size_t at, const Locals& locals) {
+          return at == peeled.size()
+                     ? transcriber.property(*body, locals)
+                     : transcriber.named(*peeled[at], locals,
+                                         [&](const Locals& inside) {
+                                           return written(at + 1, inside);
+                                         });
+        };
+    result.expression =
+        transcriber.planned(Transcriber::hasLocals(assertion->propertySpec),
+                            [&] { return written(0, Locals{}); });
     if (enable != constTrue()) {
       result.expression = "(implies " + transcriber.leaf(enable) + " " +
                           result.expression + ")";

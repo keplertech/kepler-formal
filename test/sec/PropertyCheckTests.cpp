@@ -1107,8 +1107,8 @@ module top(input logic clk, input logic rst, input logic kick, input logic [1:0]
   // Outside the supported subset, each for its own reason.
   u_named_seq:  assert property (fire |=> two_high ##1 !p);            // true now: a sequence as an element is supported
   u_group:      assert property (fire |=> (p ##1 p)[*1] ##1 !p);       // true now
-  u_local:      assert property (with_local(fire));
-  u_seq_local:  assert property (fire |-> kept);
+  u_local:      assert property (with_local(fire));                      // true now: local variables are followed
+  u_seq_local:  assert property (fire |-> kept);                         // true now
   u_recursive:  assert property (again(p));                              // false now: it is `always p`, and p is low after reset
   u_or:         assert property ((fire |=> p) or (fire |=> !p));         // true now: a property on each side
   u_intersect:  assert property ((fire ##2 p) intersect (fire ##1 p ##1 p) |-> p); // true now: the operator is supported
@@ -7844,9 +7844,7 @@ endmodule
 TEST_F(PropertyCheckTests, TemporalFormsAndClockingEvents) {
   const auto outcomes = check(kTemporalForms, resetBy("rst", true, 1));
   EXPECT_EQ(41u, outcomes.size());
-  expectProvedExcept(outcomes, {{"u_local", "local variables"},
-                                {"u_seq_local", "local variables"},
-                                {"u_reject_live", "liveness part"}},
+  expectProvedExcept(outcomes, {{"u_reject_live", "liveness part"}},
                      {"t_case_bad", "t_nonconsec_bad", "t_any_edge_bad", "t_or_events_bad",
                       "t_wide_clock_bad", "t_gated_bad", "t_iff_strong_bad", "u_follow",
                       "u_follow_n", "u_recursive"});
@@ -10131,4 +10129,257 @@ TEST_F(PropertyCheckTests, ConcurrentAssertionInABlockWithASecondEdge) {
                {{"x_both", "a concurrent assertion that its block also reaches when another "
                            "edge than its clock wakes it"},
                 {"x_const", "a `const'` cast in a concurrent assertion of a block"}});
+}
+
+// A value goes through three registers, with a mark beside it.
+const char* kLocalVariablesInAPipeline = R"sv(
+module top(input logic clk, input logic rst, input logic go, input logic [3:0] d,
+           input logic [3:0] e, output logic [3:0] out, output logic ov);
+  logic [3:0] s1, s2;
+  logic v1, v2;
+  always_ff @(posedge clk) begin
+    s1 <= d; s2 <= s1; out <= s2;
+    if (rst) begin v1 <= 1'b0; v2 <= 1'b0; ov <= 1'b0; end
+    else begin v1 <= go; v2 <= v1; ov <= v2; end
+  end
+
+  default clocking cb @(posedge clk); endclocking
+  default disable iff (rst);
+
+  // Read a fixed number of ticks after the assignment.
+  property p_fixed;      logic [3:0] x; (go, x = d) |-> ##3 (ov && out == x); endproperty
+  property p_fixed_bad;  logic [3:0] x; (go, x = d) |-> ##2 (out == x); endproperty
+  property p_sum;        logic [3:0] x; (go, x = d + 4'd1) |-> ##3 (out + 4'd1 == x); endproperty
+  property p_two;        logic [3:0] x, y; (go, x = d) ##1 (1'b1, y = d) |-> ##2 (out == x) ##1 (out == y); endproperty
+  property p_next;       logic [3:0] x; (go, x = d) |-> nexttime [3] (out == x); endproperty
+  property p_not;        logic [3:0] x; not ((go, x = d) ##3 (out != x)); endproperty
+  property p_after;      logic [3:0] x; go |-> ((1'b1, x = d) #-# ##3 (out == x)); endproperty
+  property p_if;         logic [3:0] x; (go, x = d) |-> if (x == 4'd0) ##3 (out == 4'd0) else ##3 (out != 4'd0); endproperty
+  property p_case;       logic [3:0] x; (go, x = d) |-> case (x) 4'd1: ##3 (out == 4'd1); default: ##3 (out != 4'd1); endcase; endproperty
+  // Assigned again: a step, a compound assignment, a part, the variable itself.
+  property p_step;       logic [3:0] x; (go, x = d) ##1 (1'b1, x++) |-> ##2 (out + 4'd1 == x); endproperty
+  property p_masked;     logic [3:0] x; (go, x = d) ##1 (1'b1, x &= 4'b0011) |-> ##2 ((out & 4'b0011) == x); endproperty
+  property p_bit;        logic [3:0] x; (go, x = d) ##1 (1'b1, x[0] = 1'b0) |-> ##2 ((out & 4'b1110) == x); endproperty
+  property p_pair;       logic [3:0] x; (go, x = d) |=> (1'b1, x = x + d) |-> ##3 (out + $past(out) == x); endproperty
+  // A window or a repetition with bounds on the way: once for each length.
+  property p_window;     logic [3:0] x; (go, x = d) |-> ##[3:4] (out == x); endproperty
+  property p_window_bad; logic [3:0] x; (go, x = d) |-> ##[1:2] (out == x); endproperty
+  property p_wait;       logic [3:0] x; (go, x = d) ##[3:4] 1'b1 |-> (out == x) || ($past(out) == x); endproperty
+  property p_wait_bad;   logic [3:0] x; (go, x = d) ##[3:4] 1'b1 |-> (out == x); endproperty
+  property p_turns;      logic [3:0] x; (1'b1, x = d)[*1:3] |-> ##1 ($past(d) == x); endproperty
+  property p_turns_bad;  logic [3:0] x; (1'b1, x = d)[*2] |-> ##1 (d == x); endproperty
+  property p_held;       logic [3:0] x; (go, x = d) ##1 (x == $past(d))[*2] |-> ##2 (out == x); endproperty
+  property p_none;       logic [3:0] x; (go, x = d) ##1 (out != x)[*0:2] ##1 1'b1 |-> ##[0:2] (out == x); endproperty
+  property p_range;      logic [3:0] x; (go, x = d) |-> eventually [2:3] (out == x); endproperty
+  property p_range_bad;  logic [3:0] x; (go, x = d) |-> always [3:4] (out == x); endproperty
+  property p_first;      logic [3:0] x; first_match((go, x = d) ##1 1'b1) |-> ##2 (out == x); endproperty
+  // Two sides, each with its own variables.
+  property p_both;
+    logic [3:0] x, y;
+    ((go, x = d) ##1 1'b1) intersect (1'b1 ##1 (1'b1, y = d)) |-> ##2 (out == x) ##1 (out == y);
+  endproperty
+  property p_later;
+    logic [3:0] x, y;
+    ((go, x = d) ##1 1'b1) and (1'b1 ##2 (1'b1, y = d)) |-> ##1 (out == x) ##2 (out == y);
+  endproperty
+  property p_either;
+    logic [3:0] x;
+    (((go, x = d) ##1 1'b1) or (go ##1 (1'b1, x = d))) |-> (##2 (out == x)) or (##3 (out == x));
+  endproperty
+  property p_either_bad;
+    logic [3:0] x;
+    (((go, x = d) ##1 1'b1) or (go ##1 (1'b1, x = d))) |-> ##2 (out == x);
+  endproperty
+  property p_inside;
+    logic [3:0] x;
+    (1'b1 ##1 (1'b1, x = d)) within (go ##3 1'b1) |-> (x == $past(d, 2)) || (x == $past(d)) || (x == d);
+  endproperty
+  property p_while;      logic [3:0] x; (go, x = d) ##1 ((e == x) throughout (1'b1 ##2 1'b1)) |-> (out == e); endproperty
+  // A start value, and arguments.
+  property p_start;      logic [3:0] x = d; go |-> ##3 (out == x); endproperty
+  property p_given(local input logic [3:0] x); go |-> ##3 (out == x); endproperty
+  sequence s_hands(local output logic [3:0] y); (go, y = d); endsequence
+  property p_handed;     logic [3:0] x; s_hands(x) |-> ##3 (out == x); endproperty
+  sequence s_more(local inout logic [3:0] y); (1'b1, y++); endsequence
+  property p_more;       logic [3:0] x; (go, x = d) ##1 s_more(x) |-> ##2 (out + 4'd1 == x); endproperty
+  sequence s_same(logic [3:0] v); ##3 (out == v); endsequence
+  property p_passed;     logic [3:0] x; (go, x = d) |-> s_same(x); endproperty
+  sequence s_kept;       logic [3:0] x; (go, x = d) ##3 (out == x); endsequence
+  property p_told;       logic [3:0] x; (go, x = d) |-> ##1 (e == x); endproperty
+  // Not in reach where it is read (IEEE 1800-2017, 16.10): assigned on one
+  // side of an `or`, or on both sides of an `intersect`.
+  property p_one_side;   logic [3:0] x; ((go, x = d) or (go && e[0])) |-> ##3 (out == x); endproperty
+  property p_two_sides;
+    logic [3:0] x;
+    ((go, x = d) ##1 1'b1) intersect (1'b1 ##1 (1'b1, x = d)) |-> ##2 (out == x);
+  endproperty
+
+  l_fixed:      assert property (p_fixed);
+  l_fixed_bad:  assert property (p_fixed_bad);
+  l_sum:        assert property (p_sum);
+  l_two:        assert property (p_two);
+  l_next:       assert property (p_next);
+  l_not:        assert property (p_not);
+  l_after:      assert property (p_after);
+  l_if:         assert property (p_if);
+  l_case:       assert property (p_case);
+  l_step:       assert property (p_step);
+  l_masked:     assert property (p_masked);
+  l_bit:        assert property (p_bit);
+  l_pair:       assert property (p_pair);
+  l_window:     assert property (p_window);
+  l_window_bad: assert property (p_window_bad);
+  l_wait:       assert property (p_wait);
+  l_wait_bad:   assert property (p_wait_bad);
+  l_turns:      assert property (p_turns);
+  l_turns_bad:  assert property (p_turns_bad);
+  l_held:       assert property (p_held);
+  l_none:       assert property (p_none);
+  l_range:      assert property (p_range);
+  l_range_bad:  assert property (p_range_bad);
+  l_first:      assert property (p_first);
+  l_both:       assert property (p_both);
+  l_later:      assert property (p_later);
+  l_either:     assert property (p_either);
+  l_either_bad: assert property (p_either_bad);
+  l_inside:     assert property (p_inside);
+  l_while:      assert property (p_while);
+  l_start:      assert property (p_start);
+  l_given:      assert property (p_given(d));
+  l_handed:     assert property (p_handed);
+  l_more:       assert property (p_more);
+  l_passed:     assert property (p_passed);
+  l_kept:       assert property (go |-> s_kept);
+  m_told:       assume property (p_told);
+  l_told:       assert property (go |=> e == $past(d));
+  c_seen:       cover property (s_kept ##0 (out == 4'd5));
+  n_one_side:   assert property (p_one_side);
+  n_two_sides:  assert property (p_two_sides);
+endmodule
+)sv";
+
+TEST_F(PropertyCheckTests, LocalVariablesReadAtAFixedDistance) {
+  const auto outcomes = check(kLocalVariablesInAPipeline, resetBy("rst", true, 1));
+  EXPECT_EQ(41u, outcomes.size());
+  expectByName(outcomes,
+               {{"n_one_side", "local variable `x` read where no assignment reaches it"},
+                {"n_two_sides", "local variable `x` read where no assignment reaches it"}},
+               {{"c_seen", kCovered}});
+}
+
+// A job is taken with a label and ends after at most three more cycles.
+const char* kLocalVariablesOfAJob = R"sv(
+module top(input logic clk, input logic rst, input logic start, input logic fin,
+           input logic [1:0] tag, input logic [15:0] wide,
+           output logic busy, output logic [1:0] id, output logic done);
+  logic [1:0] n;
+  logic got;
+  logic [1:0] first;
+  logic [15:0] kept;
+  wire take = !busy && start;
+  assign done = busy && (fin || n == 2'd3);
+  always_ff @(posedge clk) begin
+    if (rst) begin busy <= 1'b0; n <= 2'd0; got <= 1'b0; end
+    else begin
+      if (take) begin busy <= 1'b1; id <= tag; kept <= wide; n <= 2'd0; end
+      else if (done) busy <= 1'b0;
+      else if (busy) n <= n + 2'd1;
+      if (take && !got) begin got <= 1'b1; first <= tag; end
+    end
+  end
+
+  default clocking cb @(posedge clk); endclocking
+  default disable iff (rst);
+
+  // Read when the job ends, any number of ticks after the assignment: one
+  // copy of the property for each label.
+  property p_goto;       logic [1:0] x; (take, x = tag) |=> done[->1] ##0 (id == x); endproperty
+  property p_goto_bad;   logic [1:0] x; (take, x = tag) |=> done[->1] ##0 (id != x); endproperty
+  property p_until;      logic [1:0] x; (take, x = tag) |=> (id == x) until_with done; endproperty
+  property p_until_bad;  logic [1:0] x; (take, x = tag) |=> (id == x + 2'd1) until_with done; endproperty
+  property p_always;     logic [1:0] x; (take && !got, x = tag) |=> always (first == x); endproperty
+  property p_always_bad; logic [1:0] x; (take, x = tag) |=> always (first == x); endproperty
+  property p_live;       logic [1:0] x; (take, x = tag) |=> s_eventually (done && id == x); endproperty
+  property p_live_bad;   logic [1:0] x; (take, x = tag) |=> s_eventually (done && id != x); endproperty
+  property p_strong;     logic [1:0] x; (take, x = tag) |=> strong(##[0:$] (done && id == x)); endproperty
+  property p_through;    logic [1:0] x; (take, x = tag) |=> (id == x) throughout done[->1]; endproperty
+  property p_open;       logic [1:0] x; (take, x = tag) ##1 done[->1] |-> (id == x); endproperty
+  property p_open_bad;   logic [1:0] x; (take, x = tag) ##[1:$] done |-> (id == x); endproperty
+  property p_begin;      logic [1:0] x = tag; take |=> done[->1] ##0 (id == x); endproperty
+  property p_begin_bad;  logic [1:0] x = tag; take |=> done[->1] ##0 (id == ~x); endproperty
+  property p_moved;      logic [1:0] x; (take, x = tag) ##1 (1'b1, x++) |-> done[->1] ##0 (id + 2'd1 == x); endproperty
+  sequence s_job;        logic [1:0] x; (take, x = tag) ##1 done[->1] ##0 (id == x); endsequence
+  sequence s_other;      logic [1:0] x; (take, x = tag) ##1 done[->1] ##0 (id == x && x == 2'd2); endsequence
+  sequence s_never;      logic [1:0] x; (take, x = tag) ##1 done[->1] ##0 (id != x); endsequence
+  // The copies are bounded, a repetition without a bound cannot be written
+  // once for each number of turns, and the first match is chosen among all
+  // the values.
+  property p_wide;       logic [15:0] y; (take, y = wide) |=> done[->1] ##0 (kept == y); endproperty
+  property p_unbound;    logic [1:0] x; (start, x = tag)[*1:$] ##1 done |-> (id == x); endproperty
+  property p_chosen;     logic [1:0] x; first_match((take, x = tag) ##[1:$] done) |-> (id == x); endproperty
+  property p_many;
+    logic [6:0] x, y;
+    (take, x = wide[6:0], y = wide[13:7]) |=> done[->1] ##0 (kept[6:0] == x && kept[13:7] == y);
+  endproperty
+  property p_far;        logic [1:0] x; (take, x = tag) |-> ##2049 1'b1 ##2048 (id == x); endproperty
+
+  v_goto:       assert property (p_goto);
+  v_goto_bad:   assert property (p_goto_bad);
+  v_until:      assert property (p_until);
+  v_until_bad:  assert property (p_until_bad);
+  v_always:     assert property (p_always);
+  v_always_bad: assert property (p_always_bad);
+  v_live:       assert property (p_live);
+  v_live_bad:   assert property (p_live_bad);
+  v_strong:     assert property (p_strong);
+  v_through:    assert property (p_through);
+  v_open:       assert property (p_open);
+  v_open_bad:   assert property (p_open_bad);
+  v_begin:      assert property (p_begin);
+  v_begin_bad:  assert property (p_begin_bad);
+  v_moved:      assert property (p_moved);
+  v_named:      assert property (take |-> s_job);
+  c_other:      cover property (s_other);
+  c_never:      cover property (s_never);
+  n_wide:       assert property (p_wide);
+  n_unbound:    assert property (p_unbound);
+  n_chosen:     assert property (p_chosen);
+  n_many:       assert property (p_many);
+  n_far:        assert property (p_far);
+endmodule
+)sv";
+
+TEST_F(PropertyCheckTests, LocalVariablesReadAtAnyDistance) {
+  const auto outcomes = check(kLocalVariablesOfAJob, resetBy("rst", true, 1));
+  EXPECT_EQ(23u, outcomes.size());
+  expectByName(outcomes,
+               {{"n_many", "local variables that take more than 4096 copies of the property"},
+                {"n_far", "a local variable read more than 4096 ticks after its assignment"},
+                {"n_wide", "local variable `y` of 16 bits read at a distance from its "
+                           "assignment that is not fixed: one copy of the property for each "
+                           "of its values is more than 4096 copies"},
+                {"n_unbound", "a local variable assigned inside a repetition that has no "
+                              "upper bound"},
+                {"n_chosen", "`first_match` around a local variable that is assigned inside "
+                             "it and read at a distance that is not fixed"}},
+               {{"c_other", kCovered}, {"c_never", kUnreachable}});
+}
+
+const char* kLocalVariableOnTwoClocks = R"sv(
+module top(input logic clk, input logic clk2, input logic rst, input logic go,
+           input logic [1:0] d, output logic [1:0] q, output logic [1:0] r);
+  always_ff @(posedge clk) q <= d;
+  always_ff @(posedge clk2) r <= q;
+  property p_other; logic [1:0] x; @(posedge clk) (go, x = d) |=> @(posedge clk2) (r == x); endproperty
+  property p_same;  logic [1:0] x; @(posedge clk) (go, x = d) |=> (q == x); endproperty
+  n_other: assert property (disable iff (rst) p_other);
+  k_same:  assert property (disable iff (rst) p_same);
+endmodule
+)sv";
+
+TEST_F(PropertyCheckTests, LocalVariableOnTwoClocks) {
+  const auto outcomes = check(kLocalVariableOnTwoClocks, resetBy("rst", true, 1));
+  EXPECT_EQ(2u, outcomes.size());
+  expectByName(outcomes, {{"n_other", "a local variable assigned under one clock and read "
+                                      "under another"}});
 }

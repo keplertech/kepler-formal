@@ -703,7 +703,7 @@ launch on: in cycle 2, where `t` is 2, and in cycle 3, where it is 3.
 | `eventually [M:N] b` | Same as the sequence `##[M:N] b` as a property: `b` is 1 in one of the steps `M` to `N` after the `start` step. | The monitor of that window. It fails at the deadline, when `b` was 0 in every step of the window. |
 | `eventually [M:N] s`, for a sequence `s` whose matches all have one length | A match of `s` begins in one of the steps `M` to `N` after the `start` step. | One chain of registers follows the matches of `s` that are under way, whichever step they began in. A second chain follows the attempt for as long as a match begun in its range is possible. It fails in the first step, from the end of the range on, where none is left. |
 | `s.triggered`, for a named sequence `s` | A Boolean: 1 in a step where a match of `s` ends, whichever step it began in. | The match detector of `s`, started in every step. A clocking event written in `s` must be the one of the property. |
-| `(s, f(x))`, `(s, $display(...))`: a subroutine call on a match of `s` | The sequence `s`. The call runs when `s` matches and gives nothing back to the property (IEEE 1800, 16.11). | Not supported, whatever is called: the property is `unsupported`. An assignment to a local variable in that place is not supported either. |
+| `(s, f(x))`, `(s, $display(...))`: a subroutine call on a match of `s` | The sequence `s`. The call runs when `s` matches and gives nothing back to the property (IEEE 1800, 16.11). | Not supported, whatever is called: the property is `unsupported`. An assignment to a local variable in that place is followed: see [Local variables](#local-variables). |
 
 A sequence can wait without a bound when it has an open delay `##[M:$]`, a
 goto or nonconsecutive repetition, or an open repetition `[*M:$]` before
@@ -1160,6 +1160,115 @@ assertion and in another `let`, and it can come from a package. With
 | `starts(go) \|=> run` | proved |
 | `starts(go) \|=> starts(go)` | failed at cycle 1 |
 
+### Local variables
+
+A local variable of a named sequence or property keeps a value from one step
+of an attempt for a later one (IEEE 1800, 16.10). It is assigned on a match
+of a sequence, as in `(a, x = e)`, and each attempt has its own copy. The
+monitor keeps no copy for each attempt. The property is written without the
+variable, in one of two ways, chosen for each place where the variable is
+read.
+
+**Read a fixed number of steps after the assignment.** The read is the
+assigned expression that many steps earlier, on the history registers of
+`$past`, which all attempts share (J. Long and A. Seawright, "Synthesizing
+SVA Local Variables for Formal Verification", DAC 2007, section 4.1.1). With
+
+```systemverilog
+property two_later;
+  logic [2:0] x;
+  (run && t < 3'd3, x = t) |-> ##2 (t == x + 3'd2);
+endproperty
+```
+
+the assertion `two_later` is checked as
+`run && t < 3'd3 |-> ##2 (t == $past(t, 2) + 3'd2)`.
+
+A window `##[M:N]`, a repetition `[*M:N]` or a range of `always` or
+`eventually` between the assignment and the read is written once for each of
+its lengths first (IEEE 1800, 16.9.2), so that each copy has one distance:
+`(a, x = e) ##[1:2] b |-> p(x)` is `(a, x = e) ##1 b |-> p(x)` and
+`(a, x = e) ##2 b |-> p(x)`. The two sides of an `or` that leave different
+values are written apart in the same way.
+
+**Read at any other distance.** After an open window `##[M:$]`, after a goto
+or nonconsecutive repetition, and under `always`, `until`, `s_eventually`,
+`throughout` or `within`, no number of steps tells where the value was
+assigned. The property is then written once for each value of the variable.
+In the copy for the value `k`, the assignment is the test that the
+expression equals `k`, and each read is `k` (D. Bustan and J. Havlicek, "Some
+Complexity Results for SystemVerilog Assertions", CAV 2006, section 3; the
+value passes the operators above unchanged, as in R. Armoni, D. Fisman and
+N. Jin, "SVA and PSL Local Variables - A Practical Approach", CAV 2013,
+definition 4). With
+
+```systemverilog
+property back;
+  logic [2:0] x;
+  (launch, x = t) |=> (!run)[->1] ##0 (t == x);
+endproperty
+```
+
+the assertion `back` is the eight properties
+`launch && t == k |=> (!run)[->1] ##0 (t == k)`, for `k` from 0 to 7. An
+assertion holds when all of them hold, and a cover is hit when one of them
+is.
+
+| Assertion | Result |
+| --- | --- |
+| `(run && t < 3'd3, x = t) \|-> ##2 (t == x + 3'd2)` | proved |
+| `(run, x = t) \|-> ##2 (t == x + 3'd2)` | failed at cycle 5 |
+| `(run && t < 3'd3, x = t) ##[1:2] 1'b1 \|-> (t > x)` | proved |
+| `(launch, x = t) \|=> (!run)[->1] ##0 (t == x)` | proved |
+| `(run, x = t) \|=> (!run)[->1] ##0 (t == x)` | failed at cycle 5 |
+| `(launch, x = t) \|=> s_eventually (t == x)` | proved |
+| `(run, x = t) \|=> s_eventually (t == x)` | failed at cycle 7 |
+| `cover property ((run, x = t) ##1 (!run)[->1] ##0 (x == 3'd4))` | covered at cycle 5 |
+
+In the second row the run ends before `t` can be 5, in the fifth one `t` is 0
+when the run ends, and in the seventh one no other run has to come.
+
+What is followed:
+
+- a variable with a start value, which it takes when the attempt of its
+  sequence or property begins;
+- an assignment with `=`, a compound assignment such as `x += e`, and `x++`
+  or `x--`, to the whole variable or to a part of it;
+- several variables, and a variable assigned from another one;
+- an assignment inside a repetition with bounds, which is written once for
+  each number of turns;
+- the sides of `or`, `and` and `intersect`: after `or` a variable is in reach
+  when both sides assign it, and after `and` or `intersect` when one side
+  does (IEEE 1800, 16.10);
+- a `local input` argument of a property or sequence, a `local inout` or
+  `local output` argument of a sequence, and a variable given to an argument
+  that is not local;
+- `assert`, `assume` and `cover`.
+
+What is not, each `unsupported` with its reason:
+
+- a variable read at a distance that is not fixed when its values are more
+  than 4096: a variable of 13 bits or more;
+- an assignment inside a repetition without an upper bound, such as
+  `(a, x++)[*1:$]`;
+- `first_match` around an assignment whose variable is read at a distance
+  that is not fixed: the first match is chosen among the matches of all
+  values;
+- a variable assigned under one clock and read under another;
+- `triggered` or `matched` on a sequence that has a local variable or is
+  given one;
+- a local variable in reach of a
+  [recursive property](#recursive-properties);
+- a cover of a property that is not a sequence, such as an implication,
+  with more copies than
+  [class 7](#class-7-operators-with-a-property-on-each-side) takes Booleans
+  in one step: a variable of 3 bits fits, one of 4 bits does not.
+
+The copies are checked together, so the work grows with their number. An
+assertion without a liveness form is proved in seconds with 256 copies. With
+a liveness form the work grows much faster: 8 copies are proved in seconds,
+16 may not finish.
+
 ### Recursive properties
 
 A property can name itself in its body, at once or through other properties
@@ -1215,7 +1324,8 @@ These are `unsupported`, with the reason:
   after two rounds, such as three arguments that rotate, and one whose
   innermost name leaves out an argument that has a default value, when the
   arguments change from one round to the next;
-- a local variable as an argument, like every local variable.
+- a recursive property with a local variable in reach: one that it declares,
+  one that it takes as an argument, or one of a property around it.
 
 ### Statements
 
@@ -1842,6 +1952,8 @@ for one operator: `a |-> ##4096 b ##4096 c` is accepted.
 | A match of a sequence that is followed by length: `intersect`, `and`, `within`, `first_match`, and a choice of matches on the right of an implication, when their matches have an upper bound on their length | 128 steps from the first step of a match to its last, both counted: `first_match(a ##[1:127] b)` is followed by length. On the right of an implication, the steps in front of the first choice are not counted. Longer matches are followed through places. The registers that carry the signals of these matches from step to step: 16384 for one property. |
 | A sequence that is followed through places | 4096 places and 16384 edges. 10 Booleans in the edges that leave one set of places. On the right of an implication, 1024 sets of places, each with one register. In `first_match`, 1024 sets of places. |
 | A property of [class 7](#class-7-operators-with-a-property-on-each-side) | 1024 alternatives. 10 Booleans in one step, the clocks among them when parts are on several clocks. A range `[M:N]` of `eventually`, `s_eventually`, `always` or `s_always`: `N - M` is at most 4096. |
+| The copies of a property for its [local variables](#local-variables) | 4096, for all the variables of the property together. |
+| The steps between an assignment to a local variable and a read at a fixed distance | 4096. |
 | A value | 4096 bits. |
 | One `*`, `/`, `%` or `**` | 524288 one-bit adders. A multiplier takes its width for each bit of its right operand that is not a constant 0: two signals of 724 bits fit. A divider takes three for each bit of its quotient and each bit of its rest, which has one more bit than its operands: 417 bits fit. A power takes one multiplier for each bit of its exponent that is not a constant 0, and one more for each bit above the lowest. |
 | A loop in a function | 4096 turns. |

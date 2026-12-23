@@ -186,8 +186,8 @@ Each failed assertion gets a waveform, a testbench and a `debug.sh` that
 replays it in [Verilator](https://verilator.org), in `kepler_formal_results/`
 (from Python, in the folder `output_dir` names).
 
-Not supported yet: more than one clock, unknown (`x`) values, local
-variables, some liveness forms. Details are in
+Not supported yet: more than one clock, unknown (`x`) values, some liveness
+forms. Details are in
 [docs/property-checking.md](docs/property-checking.md) and
 [docs/property-forms.md](docs/property-forms.md).
 
