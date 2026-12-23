@@ -32,7 +32,7 @@
     {"name": "prim_esc_receiver", "options": ["--sec-reset-cycles", "2", "--sec-reset-port", "rst_ni=0", "--sec-engine", "k_induction"]},
     "prim_esc_sender",
     {"name": "prim_fifo_async", "options": ["--sec-reset-cycles", "2", "--sec-reset-port", "rst_wr_ni=0", "--sec-reset-port", "rst_rd_ni=0"]},
-    {"name": "prim_fifo_async_sram_adapter", "options": ["--sec-reset-cycles", "2", "--sec-reset-port", "rst_wr_ni=0", "--sec-reset-port", "rst_rd_ni=0"]},
+    {"name": "prim_fifo_async_sram_adapter", "options": ["--sec-reset-cycles", "2", "--sec-reset-port", "rst_wr_ni=0", "--sec-reset-port", "rst_rd_ni=0", "-k", "100"]},
     "prim_fifo_sync",
     "prim_fifo_sync_redundant",
     "prim_gate_gen",
