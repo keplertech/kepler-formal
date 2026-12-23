@@ -38,26 +38,8 @@ libraries, in one of two forms or both together:
 
 | Library | Use it for | YAML | `load_design()` |
 | --- | --- | --- | --- |
-| Liberty (`.lib`, also gzipped) | Standard cells and memories | `liberty` under `design0` and `design1` | `liberty=["cells.lib"]` |
-| [Python primitives](docs/python-primitives.md) (`.py`) | Cells without a Liberty model, such as FPGA primitives or cells with a parameterized truth table | `py_tech_files` | `primitives=["cells.py"]` |
-
-A Python primitive file gives the ports and the logic of each cell with the
-Naja API. The same file works in YAML and in `load_design()`:
-
-```python
-# cells.py
-import naja
-
-def constructPrimitives(lib):
-    inv = naja.SNLDesign.createPrimitive(lib, "INV")
-    naja.SNLScalarTerm.create(inv, naja.SNLTerm.Direction.Input, "I")
-    naja.SNLScalarTerm.create(inv, naja.SNLTerm.Direction.Output, "O")
-    inv.setTruthTable(0b01)
-```
-
-`primitives` also takes the built-in sets `"xilinx"` and `"yosys"`. A complete
-library is in the [Xilinx example](examples/xilinx); more runs are in
-[examples](examples).
+| Liberty (`.lib`, also gzipped) | Standard cells and memories | `liberty: [cells.lib]` under `design0` and `design1` | `liberty=["cells.lib"]` |
+| [Python primitives](docs/python-primitives.md) (`.py`) | Custom technology libraries can be defined through our Python API. See the example for [Xilinx FPGA primitives](examples/xilinx). | `py_tech_files: [xilinx.py]` | `primitives=["xilinx.py"]`, or a built-in set: `"xilinx"`, `"yosys"` |
 
 ## Install
 
