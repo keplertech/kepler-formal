@@ -102,7 +102,10 @@ class PropertyCompiler {
   PropertyCompiler(std::vector<BoolExpr*> leaves, VarAllocator allocateVar);
 
   // Violation detector for assert, assume and restrict.
-  CompiledProperty compileViolation(const PropertyTerm& property);
+  // `joined`: the property is put together from properties that were read
+  // one by one before, so a negation in it is not one that the user wrote.
+  CompiledProperty compileViolation(const PropertyTerm& property,
+                                    bool joined = false);
   // Match detector for cover.
   CompiledProperty compileCover(const PropertyTerm& property);
   // Detector of an attempt of the property that is not vacuous. Not supported
@@ -243,7 +246,7 @@ class PropertyCompiler {
   };
   BoolExpr* resolveRecursions(BoolExpr* signal);
 
-  const PropertyTerm& begin(const PropertyTerm& property);
+  const PropertyTerm& begin(const PropertyTerm& property, bool joined = false);
   bool mayStop() const;
   void strongBegins(BoolExpr* start) const;
   void leadingClocks(const PropertyTerm& term, BoolExpr* around,

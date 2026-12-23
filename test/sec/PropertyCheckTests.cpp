@@ -374,6 +374,32 @@ void expectSameViolations(const std::string& form, const std::string& expansion)
   }
 }
 
+// The same for one attempt, which begins in the one step where leaf 3 is 1:
+// the two forms fail in the same step, or both do not fail. A monitor that
+// follows each attempt apart from the others is silent once the attempt has
+// failed, and one whose attempts share their bits may signal again.
+void expectSameFailure(const std::string& form, const std::string& expansion) {
+  unsigned seed = 13579u;
+  for (int round = 0; round < 200; ++round) {
+    std::vector<std::string> waves(5, std::string(14, '1'));
+    for (size_t leaf = 0; leaf < 3; ++leaf) {
+      for (auto& value : waves[leaf]) {
+        seed = seed * 1664525u + 1013904223u;
+        value = ((seed >> 16) & 1u) != 0 ? '1' : '0';
+      }
+    }
+    waves[3] = std::string(14, '0');
+    waves[3][static_cast<size_t>(round) % 7] = '1';
+    const auto first = [&](const std::string& term) {
+      const std::string signal = violations(term, waves);
+      return signal.substr(0, std::min(signal.size(), signal.find('1') + 1));
+    };
+    ASSERT_EQ(first(expansion), first(form))
+        << form << " on " << waves[0] << " " << waves[1] << " " << waves[2] << " "
+        << waves[3];
+  }
+}
+
 struct Outcome {
   PropertyStatus status = PropertyStatus::Unsupported;
   size_t bound = 0;
@@ -4902,32 +4928,103 @@ TEST_F(PropertyExpressionTests, RecursiveInstancesBeginTheirBodyAgain) {
             live.obligations.size());
   EXPECT_EQ("0000", simulate(live, {"0100"}));
 
-  // Outside the subset.
+  // Where each attempt is followed apart from the others: a name next to
+  // another property under `or`, on the right of `implies` and of `until`,
+  // after `#-#` of a sequence whose matches have a longest one, and under
+  // `reject_on`.
+  const std::string twice = "(concat (0 0 " + b + ") (1 1 " + b + "))";
+  expectSameFailure(under("(or " + twice + " " + always + ")"),
+                    under("(or " + twice + " (always " + a + "))"));
+  expectSameFailure(under("(property_implies " + twice + " " + always + ")"),
+                    under("(property_implies " + twice + " (always " + a + "))"));
+  expectSameFailure(under("(until " + b + " " + always + ")"),
+                    under("(until " + b + " (always " + a + "))"));
+  expectSameFailure(
+      under("(followed_by (repeat consecutive 1 2 " + c + ") " + always + ")"),
+      under("(followed_by (repeat consecutive 1 2 " + c + ") (always " + a + "))"));
+  expectSameFailure(under("(reject_on " + c + " " + always + ")"),
+                    under("(reject_on " + c + " (always " + a + "))"));
+  expectSameFailure(under("(sync_reject_on " + c + " " + until + ")"),
+                    under("(sync_reject_on " + c + " (until " + a + " " + b + "))"));
+  // A name under an abort operator that is written in the body: under the
+  // same abort again nothing more can end it, as the outermost one takes
+  // precedence (IEEE 1800-2017, 16.12.14).
+  expectSameFailure(
+      under("(recursive 0 (and " + a + " (nexttime (accept_on " + c + " (call 0)))))"),
+      under("(and " + a + " (nexttime (accept_on " + c + " (always " + a + "))))"));
+  expectSameFailure(
+      under("(recursive 0 (and " + a + " (nexttime (reject_on " + c + " (call 0)))))"),
+      under("(and " + a + " (nexttime (reject_on " + c + " (always " + a + "))))"));
+  // A name under another clock than its instance is read by that clock, as
+  // the body written in its place is.
+  expectSameFailure(
+      "(clock_edge " + one + " " +
+          under("(recursive 0 (and " + a + " (nexttime (clock " + c + " (call 0)))))") + ")",
+      "(clock_edge " + one + " " +
+          under("(and " + a + " (nexttime (clock " + c + " (always " + a + "))))") + ")");
+
+  // With a strong operator next to it the property is not safety: an
+  // attempt may stay in the instance for ever, and has to leave what is
+  // strong.
+  const std::string either = "(or " + always + " (s_eventually " + b + "))";
+  const std::string eitherFlat = "(or (always " + a + ") (s_eventually " + b + "))";
+  const auto traces = [](const std::string& wa, const std::string& wb) {
+    return std::vector<std::string>{wa, wb, "000", "000", "111"};
+  };
+  for (const auto& waves : {traces("111", "000"), traces("110", "000"), traces("110", "001"),
+                            traces("011", "000"), traces("000", "010")}) {
+    for (const size_t loop : {size_t{0}, size_t{1}, size_t{2}}) {
+      EXPECT_EQ(failsByWaiting(eitherFlat, waves, loop), failsByWaiting(either, waves, loop))
+          << waves[0] << " " << waves[1] << " from " << loop;
+      // A hit of a cover is an attempt that goes round for ever.
+      EXPECT_EQ(failsByWaiting("(always " + a + ")", waves, loop, true),
+                failsByWaiting(always, waves, loop, true))
+          << waves[0] << " from " << loop;
+      EXPECT_EQ(failsByWaiting("(until " + a + " " + b + ")", waves, loop, true),
+                failsByWaiting(until, waves, loop, true))
+          << waves[0] << " " << waves[1] << " from " << loop;
+    }
+  }
+  EXPECT_TRUE(failsByWaiting(either, traces("110", "000"), 1));
+  EXPECT_FALSE(failsByWaiting(either, traces("111", "000"), 1));
+  EXPECT_FALSE(failsByWaiting(either, traces("110", "001"), 1));
+  EXPECT_TRUE(failsByWaiting(always, traces("111", "000"), 1, true));
+  EXPECT_FALSE(failsByWaiting(always, traces("110", "000"), 1, true));
+
+  // Outside the subset. Under a negation "every unrolling holds" is not the
+  // complement of the instance (IEEE 1800-2017, 16.12.17 and Annex F.7).
+  for (const std::string negated :
+       {"(not " + always + ")", "(property_implies " + always + " " + b + ")",
+        "(iff " + b + " " + always + ")"}) {
+    EXPECT_NE(std::string::npos, unsupportedReason(negated, 5).find("is under a negation"))
+        << negated;
+    EXPECT_NE(std::string::npos,
+              unsupportedReason(negated, 5, true).find("is under a negation"))
+        << negated;
+  }
+  // After a part that has to find one of its steps, without a bound on when.
   EXPECT_NE(std::string::npos,
-            unsupportedReason(always, 5, true).find("cover of a recursive property"));
+            unsupportedReason("(followed_by (repeat consecutive 1 $ " + c + ") " + always + ")", 5)
+                .find("waits for one of its steps without a bound"));
+  EXPECT_NE(std::string::npos,
+            unsupportedReason("(recursive 0 (and " + a + " (followed_by_next (repeat consecutive 1 $ " +
+                                  c + ") (call 0))))", 5)
+                .find("waits for one of its steps without a bound"));
+  // What makes an attempt not vacuous would be read through the name.
+  EXPECT_NE(std::string::npos,
+            unsupportedReason("(recursive 0 (implies_next " + a + " (call 0)))", 5, true)
+                .find("not vacuous is read through its own name"));
   EXPECT_NE(std::string::npos,
             unsupportedReason(under("(recursive 0 (and " + a + " (call 0)))"), 5)
+                .find("without a positive advance in time"));
+  EXPECT_NE(std::string::npos,
+            unsupportedReason(under("(or " + twice + " (recursive 0 (and " + a + " (implies " +
+                                    one + " (call 0)))))"), 5)
                 .find("without a positive advance in time"));
   EXPECT_NE(std::string::npos,
             unsupportedReason(under("(recursive 0 (and " + a + " (recursive 1 (and " + b +
                                     " (call 0)))))"), 5)
                 .find("without a positive advance in time"));
-  EXPECT_NE(std::string::npos, unsupportedReason("(reject_on " + c + " " + always + ")", 5)
-                                   .find("a recursive property under `reject_on`"));
-  EXPECT_NE(std::string::npos,
-            unsupportedReason("(or (concat (0 0 " + b + ") (1 1 " + b + ")) " + always + ")", 5)
-                .find("where each attempt has to be followed apart from the others"));
-  EXPECT_NE(std::string::npos,
-            unsupportedReason("(not " + always + ")", 5)
-                .find("where each attempt has to be followed apart from the others"));
-  EXPECT_NE(std::string::npos,
-            unsupportedReason("(recursive 0 (and " + a + " (nexttime (clock " + c + " (call 0)))))",
-                              5)
-                .find("a recursive property with a part on another clock"));
-  EXPECT_NE(std::string::npos,
-            unsupportedReason("(recursive 0 (and " + a + " (nexttime (accept_on " + c +
-                                  " (call 0)))))", 5)
-                .find("under an abort operator that its instance is not under"));
   EXPECT_NE(std::string::npos, unsupportedReason("(nexttime (call 3))", 5)
                                    .find("call of an instance that is not written"));
   EXPECT_NE(std::string::npos,
@@ -6816,10 +6913,20 @@ module top(input logic clk, input logic rst, input logic a, input logic b,
   property p_while(x); x and (1'b1 |=> (p_while(x) until b)); endproperty
   // A strong operator in the body is owed by every unrolling.
   property p_live(x); (s_eventually x) and (1'b1 |=> p_live(x)); endproperty  // always s_eventually x
-  // Outside the subset.
+  // On another clock, and one that changes its clock in every round.
   property p_falling(x); @(negedge clk) x and (1'b1 |=> p_falling(x)); endproperty
-  property p_abort(x); x and (1'b1 |=> (accept_on (b) p_abort(x))); endproperty
+  property p_hop(x, y);
+    @(posedge clk) x and (1'b1 |=> @(negedge clk) (y and (1'b1 |=> p_hop(x, y))));
+  endproperty
+  // An abort operator in the body, and two properties that name each other
+  // through two of them: of the two the outer one is read first.
+  property p_abort(x, c); x and (1'b1 |=> (accept_on (c) p_abort(x, c))); endproperty
+  property guard1(x, c, d); x and (1'b1 |=> guard2(x, c, d)); endproperty
+  property guard2(x, c, d); accept_on (c) reject_on (d) guard1(x, c, d); endproperty
   property p_either(x); x and (1'b1 |=> (p_either(x) or (b ##1 b))); endproperty
+  // Outside the subset.
+  property p_chain(x); x |=> p_chain(x); endproperty
+  property p_some(x); x and (b[*1:$] #=# p_some(x)); endproperty
   property p_local(local input logic v, x); (x == v) and (1'b1 |=> p_local(v, x)); endproperty
 
   r_always:       assert property (hold |-> p_always(hold));                  // true: hold stays
@@ -6867,15 +6974,96 @@ module top(input logic clk, input logic rst, input logic a, input logic b,
   m_always:       assume property (p_always(!b || a));
   r_assumed:      assert property (b |-> a);                                  // true under m_always
 
-  x_cover:        cover property (p_always(a));
-  x_either:       assert property (go |-> p_either(kept));
-  x_or:           assert property (p_always(a) or (b ##1 b));
-  x_reject:       assert property (reject_on (b) p_always(a));
-  x_abort:        assert property (p_abort(a));
+  // Next to another property: each attempt is followed apart from the others.
+  r_either:       assert property (go |-> p_either(kept));                    // true
+  r_either_bad:   assert property (go |-> p_either(go));                      // false
+  r_or:           assert property ((t == 3'd0) |-> (p_always(t < 3'd4) or (1'b1 ##4 (t == 3'd4)))); // true: by the right side
+  r_or_bad:       assert property ((t == 3'd0) |-> (p_always(t < 3'd4) or (1'b1 ##4 (t == 3'd5)))); // false
+  r_implies:      assert property ((t == 3'd0) |-> ((1'b1 |=> (t == 3'd2)) implies p_always(t != 3'd5))); // true: the left side fails
+  r_implies_bad:  assert property ((t == 3'd0) |-> ((1'b1 |=> (t == 3'd1)) implies p_always(t != 3'd5))); // false: at 5
+  r_right:        assert property ((go && !hold) |-> ((!hold) until p_always(hold))); // true: from the next step on
+  r_right_bad:    assert property ((go && !hold) |-> (hold until p_always(hold)));    // false: neither side at once
+  r_after:        assert property ((go && !hold) |-> ((1'b1 ##1 1'b1) #-# p_always(hold))); // true
+  r_after_some:   assert property ((go && !hold) |-> (1'b1[*1:2] #-# p_always(hold)));    // true: after the longer match
+  r_after_bad:    assert property ((go && !hold) |-> (1'b1 #-# p_always(hold)));          // false: hold is one step later
+  // Under abort operators, around the instance and in the body.
+  r_reject:       assert property (go |-> reject_on (!kept) p_always(kept));  // true
+  r_reject_bad:   assert property ((t == 3'd0) |-> reject_on (t == 3'd3) p_always(1'b1));      // false: at 3
+  r_sync_bad:     assert property ((t == 3'd0) |-> sync_reject_on (t == 3'd3) p_always(1'b1)); // false: at 3
+  r_abort:        assert property ((t == 3'd0) |-> p_abort(t < 3'd5, t == 3'd5)); // true: accepted at 5
+  r_abort_bad:    assert property ((t == 3'd0) |-> p_abort(t < 3'd4, t == 3'd5)); // false: at 4
+  r_guard:        assert property ((t == 3'd0) |-> guard2(t < 3'd5, t == 3'd5, 1'b0));      // true
+  r_guard_first:  assert property ((t == 3'd0) |-> guard2(t < 3'd5, t == 3'd5, t == 3'd5)); // true: accept_on is the outer one
+  r_guard_bad:    assert property ((t == 3'd0) |-> guard2(1'b1, 1'b0, t == 3'd3));          // false: rejected at 3
+  // Next to a strong operator: the instance may last for ever, what is
+  // strong has to come.
+  r_stays:        assert property (p_always(!hold) or s_eventually hold);     // true
+  r_stays_bad:    assert property (p_always(hold) or s_eventually go);        // false: go may never come
+  // With a part on another clock.
+  r_two_clocks:   assert property (@(posedge clk) go |=> p_falling(kept));    // true
+  r_two_clocks_bad: assert property (@(posedge clk) go |=> p_falling(a));     // false
+  r_hop:          assert property (go |-> p_hop(kept, kept));                 // true
+  r_hop_bad:      assert property (go |-> p_hop(kept, a));                    // false: a at a falling edge
+  // A hit is an attempt that holds: here by lasting for ever.
+  c_always:       cover property (p_always(a));
+  c_until:        cover property (p_until(a, b));
+  c_after:        cover property (go |=> p_always(hold));
+  c_none:         cover property ((t == 3'd0) and p_always(t != 3'd5));
+
+  x_left:         assert property (p_always(a) implies b);
+  x_iff:          assert property (p_always(a) iff b);
+  x_open:         assert property (b[*1:$] #-# p_always(a));
+  x_some:         assert property (p_some(a));
+  x_vacuity:      cover property (p_chain(a));
   x_rotate:       assert property (p_rotate(a, b, go));
   x_default:      assert property (go |-> p_default(kept, a));
-  x_two_clocks:   assert property (@(posedge clk) go |=> p_falling(a));
   x_local:        assert property (p_local(a, b));
+endmodule
+)sv";
+
+const char* kRecursiveAssumption = R"sv(
+// A recursive property with a strong operator in its body, as an
+// assumption: it is read with each liveness claim, like any other liveness
+// assumption that is not in one of the two plain forms.
+module top(input logic clk, input logic rst, input logic a, input logic c,
+           output logic seen);
+  always_ff @(posedge clk) begin
+    if (rst) seen <= 1'b0;
+    else seen <= seen | c;
+  end
+
+  default clocking cb @(posedge clk); endclocking
+  default disable iff (rst);
+
+  // always (x or s_eventually y)
+  property p_comes(x, y); (x or s_eventually y) and (1'b1 |=> p_comes(x, y)); endproperty
+
+  m_comes:     assume property (p_comes(a, c));
+  r_comes:     assert property ((!a) |-> s_eventually c);       // true under m_comes
+  r_seen:      assert property (s_eventually (a || seen || c)); // true under m_comes
+  r_other_bad: assert property (s_eventually a);                // false: c in every step keeps m_comes
+endmodule
+)sv";
+
+const char* kRecursiveAfterATick = R"sv(
+// A recursive property after `#=#` on a clock that stops. The step that
+// `#=#` asks for is a tick of that clock, as it is in the property written
+// without the name: both are written below.
+module top(input logic clk, input logic rst);
+  logic [2:0] n;
+  always_ff @(posedge clk) n <= rst ? 3'd0 : (n == 3'd7 ? n : n + 3'd1);
+  wire slow = n[0];  // rises four times, then stays 1
+
+  default disable iff (rst);
+
+  property p_always(x); x and (1'b1 |=> p_always(x)); endproperty  // always x
+
+  r_tick:       assert property (@(posedge clk) (n < 3'd2) |=> @(posedge slow) (1'b1 #=# p_always(1'b1)));  // true: slow ticks again
+  r_stops_bad:  assert property (@(posedge clk) 1'b1 |=> @(posedge slow) (1'b1 #=# p_always(1'b1)));        // false: after the last tick
+  f_stops_bad:  assert property (@(posedge clk) 1'b1 |=> @(posedge slow) (1'b1 #=# always 1'b1));
+  r_either:     assert property (@(posedge clk) (n < 3'd2) |=> @(posedge slow) (p_always(1'b0) or (1'b1 #=# p_always(1'b1))));
+  r_either_bad: assert property (@(posedge clk) 1'b1 |=> @(posedge slow) (p_always(1'b0) or (1'b1 #=# p_always(1'b1))));
+  f_either_bad: assert property (@(posedge clk) 1'b1 |=> @(posedge slow) ((always 1'b0) or (1'b1 #=# always 1'b1)));
 endmodule
 )sv";
 
@@ -10186,20 +10374,34 @@ void expectByName(const std::map<std::string, Outcome>& outcomes,
 
 TEST_F(PropertyCheckTests, RecursiveProperties) {
   const auto outcomes = check(kRecursiveProperties, resetBy("rst", true, 1));
-  EXPECT_EQ(52u, outcomes.size());
+  EXPECT_EQ(80u, outcomes.size());
   expectByName(
       outcomes,
-      {{"x_cover", "cover of a recursive property is not supported"},
-       {"x_either", "where each attempt has to be followed apart from the others"},
-       {"x_or", "where each attempt has to be followed apart from the others"},
-       {"x_reject", "a recursive property under `reject_on`"},
-       {"x_abort", "under an abort operator that its instance is not under"},
+      {{"x_left", "is under a negation"},
+       {"x_iff", "is under a negation"},
+       {"x_open", "waits for one of its steps without a bound"},
+       {"x_some", "waits for one of its steps without a bound"},
+       {"x_vacuity", "not vacuous is read through its own name"},
        {"x_rotate", "whose innermost instance has arguments that no instance around it has"},
        {"x_default", "or that are not given in order"},
-       {"x_two_clocks", "a recursive property with a part on another clock"},
-       {"x_local", "local variables"}});
+       {"x_local", "local variables"}},
+      {{"c_always", kCovered},
+       {"c_until", kCovered},
+       {"c_after", kCovered},
+       {"c_none", kUnreachable}});
   // What never comes is shown by a loop without it.
   EXPECT_NE(std::string::npos, outcomes.at("r_live_bad").detail.find("Loop: cycle "));
+  EXPECT_NE(std::string::npos, outcomes.at("r_stays_bad").detail.find("Loop: cycle "));
+
+  const auto assumed = check(kRecursiveAssumption, resetBy("rst", true, 1));
+  EXPECT_EQ(4u, assumed.size());
+  expectByName(assumed, {});
+  EXPECT_EQ(std::string::npos, assumed.at("r_other_bad").detail.find("could not be read"))
+      << assumed.at("r_other_bad").detail;
+
+  const auto ticks = check(kRecursiveAfterATick, resetBy("rst", true, 1));
+  EXPECT_EQ(6u, ticks.size());
+  expectByName(ticks, {});
 }
 
 TEST_F(PropertyCheckTests, SubroutineCallsOnAMatch) {

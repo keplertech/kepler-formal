@@ -1321,20 +1321,80 @@ a property that breaks one of these rules as an error.
 | `launch \|=> holds_until(run, t == 3'd4)` | proved | 2 |
 | `launch \|=> holds_until(run, t == 3'd6)` | failed at cycle 5 | 2 |
 
+Some uses need each attempt to be followed apart from the others: a
+recursive property next to another property under `or`, on the right side of
+`implies` or of `until`, after `#-#` or `#=#`, under `reject_on` or
+`sync_reject_on`, with an abort operator in its body, or with a part on
+another clock. There the monitor follows the open parts of the property, as
+[class 7](#class-7-operators-with-a-property-on-each-side) does, and the
+instance is one more place where an attempt can be: an attempt that reaches
+the name is at the start of the body again. For example, in
+`launch |=> (stays(run) or (1'b1 ##4 !run))` an attempt is in `stays` and in
+the sequence at once: `stays(run)` fails in the step where the run ends, and
+the sequence matches in that step.
+
+An attempt may go round an instance for ever: that is how `stays(!run)`
+holds when no `go` comes. In the negation of the property it is the other
+way round, the attempt has to leave the instance. So a recursive property
+next to a strong operator, as in `stays(!run) or s_eventually launch`, is
+followed for one attempt like every property that a step cannot show to be
+violated
+([One attempt in an assumption and in a cover](#one-attempt-in-an-assumption-and-in-a-cover)
+tells how). The same holds for an assumption, and for a `cover`: a hit is an
+attempt that holds, so `cover property (stays(!run))` is hit by a loop
+without a `go`, and `cover property (stays(run))` is unreachable, as every
+run ends.
+
+An abort operator in the body comes again in every round:
+
+```systemverilog
+property kept(x, stop);
+  x and (1'b1 |=> accept_on (stop) kept(x, stop));
+endproperty
+```
+
+Of two abort operators one inside the other, the outer one is read first
+(IEEE 1800-2017, 16.12.14). So the one that comes again never ends anything
+that the first one has not ended, and after the first round the name is the
+same instance: `kept(x, stop)` means `x`, and from the next step on
+`accept_on (stop) always x`.
+
+A name is read by the clock in force where it is written, as its body put in
+its place would be. A property that changes its clock in every round is made
+of one instance for each clock. The step of `|=>` and of `#=#` before a name
+is a tick of the clock in force when the body has no clock of its own, and
+follows the rule for a part on another clock when it has one.
+
+| Assertion | Result | Registers |
+| --- | --- | --- |
+| `launch \|=> (stays(run) or (1'b1 ##4 !run))` | proved | 10 |
+| `launch \|=> (stays(run) or (1'b1 ##3 !run))` | failed at cycle 5 | 8 |
+| `!run \|-> (stays(!run) or s_eventually launch)` | proved | 4 |
+| `launch \|=> kept(run, t == 3'd0)` | proved | 3 |
+| `launch \|=> kept(run, t == 3'd7)` | failed at cycle 5 | 3 |
+
 These are `unsupported`, with the reason:
 
-- a `cover` of a recursive property;
-- a recursive property under `reject_on` or `sync_reject_on`, and a name
-  under an abort operator that is written inside the body;
-- a recursive property under an operator that needs one monitor for the whole
-  property ([class 7](#class-7-operators-with-a-property-on-each-side)), such
-  as `or` with a property on each side: each attempt would need its own copy
-  of the instance;
-- a recursive property with a part on another clock;
+- a recursive property on the left side of `implies` or on a side of `iff`:
+  it is under a negation there, which the standard does not allow for a
+  recursive property, and "every unrolling holds" does not say what the
+  negation means;
+- a recursive property after `#-#` or `#=#` of a sequence whose matches have
+  no upper bound on their length, around the instance or in its body: the
+  property then has to find one of its steps without a bound on when, and
+  what every unrolling says is no longer the largest solution;
+- where each attempt is followed apart from the others, a recursive property
+  that has `#-#` or `#=#` in its body before its name, on a clock that may
+  stop: every round would have to find a tick of that clock;
+- a `cover` of a recursive property, when what makes an attempt not vacuous
+  is read through the name itself, as in
+  `property p(x); x |=> p(x); endproperty`: the standard gives no rule for
+  it. A proof of such an assertion is reported without its vacuity;
 - a property that passes its arguments on in an order that never comes back
-  after two rounds, such as three arguments that rotate, and one whose
-  innermost name leaves out an argument that has a default value, when the
-  arguments change from one round to the next;
+  after two rounds, such as three arguments that rotate, one whose innermost
+  name leaves out an argument that has a default value, when the arguments
+  change from one round to the next, and one that changes its clock over
+  more than two rounds;
 - a recursive property with a local variable in reach: one that it declares,
   one that it takes as an argument, or one of a property around it.
 
@@ -1995,7 +2055,6 @@ obligation and are checked as that class says.
 - On the falling edge of the design clock, in a property that is read one
   step late for another of its clocks
   ([Several clocks](#several-clocks)).
-- In a [recursive property](#recursive-properties).
 
 A property of this class that no attempt can violate by waiting for ever is
 followed with a part on another clock too

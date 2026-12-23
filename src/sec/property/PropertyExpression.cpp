@@ -293,6 +293,38 @@ bool containsRecursion(const PropertyTerm& term) {
          std::any_of(term.items.begin(), term.items.end(), containsRecursion);
 }
 
+// Whether a recursive property is written under a negation: `p implies q`
+// is `not p or q`, and `p iff q` is made of two of those (IEEE 1800-2017,
+// Annex F, derived forms). A property with recursive instances holds when
+// every unrolling of it holds (Annex F.7), which under a negation is not the
+// complement of what the instance says.
+bool recursionUnderNegation(const PropertyTerm& term) {
+  if ((isOp(term, "not", 2) || isOp(term, "iff", 3)) &&
+      containsRecursion(term)) {
+    return true;
+  }
+  if (isOp(term, "property_implies", 3) && containsRecursion(term.items[1])) {
+    return true;
+  }
+  return std::any_of(term.items.begin(), term.items.end(),
+                     recursionUnderNegation);
+}
+
+// Whether the term holds a name whose instance is not written in it.
+bool namesOutside(const PropertyTerm& term, std::vector<std::string> inside) {
+  if (isOp(term, "call", 2)) {
+    return std::find(inside.begin(), inside.end(), term.items[1].atom) ==
+           inside.end();
+  }
+  if (isOp(term, "recursive", 3)) {
+    inside.push_back(term.items[1].atom);
+  }
+  return std::any_of(term.items.begin(), term.items.end(),
+                     [&](const PropertyTerm& item) {
+                       return namesOutside(item, inside);
+                     });
+}
+
 // A repetition of a part on another clock repeats the part on that clock
 // (IEEE 1800-2017, Annex F, rewrite rules for clocks: a clock applies to every
 // operand of a repetition).
@@ -311,9 +343,25 @@ PropertyTerm atom(const std::string& text) {
   return term;
 }
 
-const char* const kRecursiveApart =
-    "a recursive property in a place where each attempt has to be followed "
-    "apart from the others is not supported: ";
+const char* const kRecursiveNegated =
+    "a recursive property under `not`, on the left side of `implies` or on a "
+    "side of `iff` is under a negation, which the standard does not allow "
+    "(IEEE 1800-2017, 16.12.17, restriction 1)";
+const char* const kRecursiveAfterAWait =
+    "a recursive property after a part that waits for one of its steps "
+    "without a bound, such as `#-#` or `#=#` of a sequence whose matches have "
+    "no upper bound on their length, or one that has `#-#` or `#=#` on a "
+    "clock that may stop in its body before its name, is not supported";
+const char* const kRecursiveUnderAbort =
+    "a call of a recursive property under an abort operator that its instance "
+    "is not under is not supported here";
+const char* const kRecursiveVacuity =
+    "what makes an attempt of a recursive property not vacuous is read "
+    "through its own name, for which the standard gives no rule (IEEE "
+    "1800-2017, 16.14.8)";
+const char* const kRecursiveAtOnce =
+    "a recursive property whose instance comes without a positive advance in "
+    "time";
 const char* const kRecursiveClocks =
     "a recursive property with a part on another clock is not supported";
 const char* const kOwesAsAWhole =
@@ -2940,9 +2988,11 @@ BoolExpr* PropertyCompiler::failDirect(const PropertyTerm& property,
   if (op == "recursive" || op == "call") {
     // An instance of a recursive property (IEEE 1800-2017, 16.12.17) holds
     // when every unrolling of it holds, with `true` for the innermost
-    // instance: the greatest solution of its equation (Vardi and Wolper,
-    // "Reasoning about Infinite Computations", 1994, for a looping automaton
-    // as an operator). So the body is compiled once and begins again in
+    // instance (Annex F.7): the greatest solution of its equation, whose
+    // automaton has the moves of the body and may go round for ever
+    // (Preugschat and Wilke, "Backward deterministic and weak alternating
+    // omega-automata", 2017, section 3.2; Parts::readLoops says where the
+    // two readings are one). So the body is compiled once and begins again in
     // every step where an attempt reaches a call of the instance, as the
     // operand of `always` does in the step after each of its steps. An
     // attempt begun in a step asks the same whoever began it, so the
@@ -2965,6 +3015,12 @@ BoolExpr* PropertyCompiler::failDirect(const PropertyTerm& property,
     }
     const Around around{guard_, conditions_, notAborted_};
     if (op == "call") {
+      if (instance.defined && around != instance.around) {
+        // The body is compiled for the aborts around the instance. Read
+        // through the open parts, the name under another abort is an
+        // instance of its own.
+        throw Unsupported{kRecursiveUnderAbort};
+      }
       instance.calls.emplace_back(start, around);
       return constFalse();
     }
@@ -3381,7 +3437,9 @@ struct PropertyCompiler::Parts {
   struct Undecided {
     size_t leaf = 0;
   };
-  enum class Kind { Boolean, Sequence, And, Or, If, Match, Loop, Range, Until, Abort };
+  enum class Kind {
+    Boolean, Sequence, And, Or, If, Match, Loop, Range, Until, Abort, Instance
+  };
   struct Node {
     Kind kind = Kind::Boolean;
     // The Boolean, or the condition of `if` and of an abort.
@@ -3408,6 +3466,30 @@ struct PropertyCompiler::Parts {
     const PropertyTerm* clock = nullptr;
     bool stops = false;
   };
+  // An instance of a recursive property is a node whose `left` is its body,
+  // and a name inside the body is that node again: the moves of a formula
+  // with a fixed point are those of its body, and the moves of the variable
+  // are those of the formula that binds it (Preugschat and Wilke, "Backward
+  // deterministic and weak alternating omega-automata", 2017, section 3.2,
+  // rules 38 and 39). `strong` tells an instance under a negation. One
+  // instance is built for each way the builder reads what is around it.
+  struct Site {
+    size_t number = 0;
+    bool negated = false;
+    BoolExpr* ticks = nullptr;
+    bool stops = false;
+    BoolExpr* begun = nullptr;
+    std::vector<size_t> scopes;
+    bool operator<(const Site& other) const {
+      return std::tie(number, negated, ticks, stops, begun, scopes) <
+             std::tie(other.number, other.negated, other.ticks, other.stops,
+                      other.begun, other.scopes);
+    }
+  };
+  // On which loop through a name a node is: none, the loop of a property,
+  // which an attempt may go round for ever, or the loop of a negation, which
+  // it must leave.
+  enum class Loop { None, Stays, Leaves };
   // A sequence, with the sets of places that an attempt of it has been at.
   struct Machine {
     Automaton automaton;
@@ -3426,6 +3508,12 @@ struct PropertyCompiler::Parts {
   PropertyCompiler& compiler;
   std::vector<Node> nodes;
   std::vector<Machine> machines;
+  std::map<Site, size_t> instances;
+  std::map<size_t, const PropertyTerm*> bodies;
+  std::vector<Loop> loops;
+  // The instances that are being read in the step, and in a walk.
+  std::vector<size_t> beginning;
+  mutable std::vector<size_t> walked;
   // An open part: a node, and where it is. For a sequence the set of places,
   // for a range the step it is at.
   std::vector<std::pair<size_t, size_t>> parts;
@@ -3584,6 +3672,24 @@ struct PropertyCompiler::Parts {
     return machines.size() - 1;
   }
 
+  // Whether the term names a recursive property with a clock in its body.
+  bool namesAClock(const PropertyTerm& term, std::vector<size_t> seen) const {
+    if (isOp(term, "call", 2)) {
+      const auto number = parseCount(term.items[1]);
+      const auto body = number ? bodies.find(*number) : bodies.end();
+      if (body == bodies.end() ||
+          std::find(seen.begin(), seen.end(), *number) != seen.end()) {
+        return false;
+      }
+      seen.push_back(*number);
+      return containsClock(*body->second) || namesAClock(*body->second, seen);
+    }
+    return std::any_of(term.items.begin(), term.items.end(),
+                       [&](const PropertyTerm& item) {
+                         return namesAClock(item, seen);
+                       });
+  }
+
   // Whether a strength is written in the term, through `and` and `or`.
   static bool hasStrength(const PropertyTerm& term) {
     if (isOp(term, "or", 3) || isOp(term, "and", 3)) {
@@ -3646,6 +3752,60 @@ struct PropertyCompiler::Parts {
     if (op == "not" && items.size() == 2) {
       return build(items[1], !negate, scopes);
     }
+    if ((op == "recursive" && items.size() == 3) ||
+        (op == "call" && items.size() == 2)) {
+      const auto number = parseCount(items[1]);
+      if (!number) {
+        malformed(op);
+      }
+      if (op == "recursive") {
+        bodies.insert_or_assign(*number, &items[2]);
+      }
+      const auto body = bodies.find(*number);
+      if (body == bodies.end()) {
+        // The instance is written around the term that is read here.
+        throw NotRead{};
+      }
+      // Of two nested aborts the outermost one takes precedence (IEEE
+      // 1800-2017, 16.12.14), so an abort that is written again under itself
+      // never ends anything: the condition that it adds to the steps under
+      // it is there already (Eisner and others, "Reasoning with Temporal
+      // Logic on Truncated Paths", CAV 2003, section 4). The name under it
+      // is the same instance.
+      Site around{*number,
+                  negate,
+                  clock != nullptr ? clockTicks.at(clock) : nullptr,
+                  stops,
+                  begun,
+                  {}};
+      for (const size_t scope : scopes) {
+        const Node& abort = nodes[scope];
+        if (std::none_of(around.scopes.begin(), around.scopes.end(),
+                         [&](size_t outer) {
+                           const Node& other = nodes[outer];
+                           return other.term == abort.term &&
+                                  other.all == abort.all &&
+                                  other.anyStep == abort.anyStep &&
+                                  other.clock == abort.clock;
+                         })) {
+          around.scopes.push_back(scope);
+        }
+      }
+      const auto [entry, added] = instances.try_emplace(around, nodes.size());
+      if (!added) {
+        return entry->second;
+      }
+      if (instances.size() > kMaxSets) {
+        tooLarge();
+      }
+      node.kind = Kind::Instance;
+      node.strong = negate;
+      node.scopes = around.scopes;
+      const size_t self = add(std::move(node));
+      const size_t inner = build(*body->second, negate, around.scopes);
+      nodes[self].left = inner;
+      return self;
+    }
     // Two sequences without a strength written are one sequence, and a
     // sequence written bare is weak in an assertion (IEEE 1800-2017,
     // 16.12.2).
@@ -3684,9 +3844,11 @@ struct PropertyCompiler::Parts {
         items.size() == 3 && isSequence(items[1])) {
       node.kind = Kind::Match;
       node.all = implication != negate;
+      // The name of a recursive property stands for its body (IEEE
+      // 1800-2017, Annex F.7), so a clock that is written there counts.
       node.machine = addMachine(
           items[1], op == "implies_next" || op == "followed_by_next",
-          !containsClock(term));
+          !containsClock(term) && !namesAClock(term, {}));
       BoolExpr* outer = begun;
       begun = nullptr;
       node.left = build(items[2], negate, scopes);
@@ -3860,6 +4022,20 @@ struct PropertyCompiler::Parts {
         return settles(node.left);
       case Kind::Until:
         return node.strong && settles(node.left) && settles(node.right);
+      case Kind::Instance: {
+        // A property that names itself can hold by going round for ever. Its
+        // negation has to leave the loop, which a step shows.
+        if (!node.strong) {
+          return false;
+        }
+        if (std::find(walked.begin(), walked.end(), index) != walked.end()) {
+          return true;
+        }
+        walked.push_back(index);
+        const bool result = settles(node.left);
+        walked.pop_back();
+        return result;
+      }
     }
     return false;
   }
@@ -3870,6 +4046,14 @@ struct PropertyCompiler::Parts {
   // reads (Landweber, "Decision Problems for omega-Automata", 1969; Manna
   // and Pnueli, "A Hierarchy of Temporal Properties", 1990).
   void check(size_t index) const {
+    std::vector<bool> seen(nodes.size(), false);
+    check(index, seen);
+  }
+  void check(size_t index, std::vector<bool>& seen) const {
+    if (seen[index]) {
+      return;
+    }
+    seen[index] = true;
     const Node& node = nodes[index];
     const bool someStep =
         (node.kind == Kind::Loop && !node.all) ||
@@ -3890,7 +4074,7 @@ struct PropertyCompiler::Parts {
     }
     for (const size_t child : {node.left, node.right}) {
       if (child != kNoBound) {
-        check(child);
+        check(child, seen);
       }
     }
   }
@@ -3935,8 +4119,81 @@ struct PropertyCompiler::Parts {
         return node.stops && !node.all;
       case Kind::Range:
         return node.stops && node.strong;
+      // The negation of a property that names itself has to leave the loop.
+      case Kind::Instance:
+        return node.strong;
       default:
         return false;
+    }
+  }
+  // Whether an attempt may be at the part for ever. A part on a loop through
+  // a name is of the kind of that loop, whatever its operator: the states on
+  // a cycle with a greatest fixed point are recurring, those on a cycle with
+  // a least one are not (Preugschat and Wilke, section 3.2).
+  bool mayStay(size_t index) const {
+    if (index < loops.size() && loops[index] != Loop::None) {
+      return loops[index] == Loop::Stays;
+    }
+    return holdsAtEnd(index);
+  }
+
+  // Reads which parts are on a loop through a name. The construction asks
+  // for definitions without alternation: a part that waits without a bound
+  // on such a loop is of the kind of the loop, one that may wait for ever
+  // in a property and one that must end in a negation (Preugschat and Wilke,
+  // section 3.2). Otherwise the property is refused.
+  void readLoops() {
+    loops.assign(nodes.size(), Loop::None);
+    if (instances.empty()) {
+      return;
+    }
+    std::vector<std::vector<size_t>> under(nodes.size());
+    std::vector<std::vector<size_t>> over(nodes.size());
+    for (size_t index = 0; index < nodes.size(); ++index) {
+      for (const size_t child : {nodes[index].left, nodes[index].right}) {
+        if (child != kNoBound) {
+          under[index].push_back(child);
+          over[child].push_back(index);
+        }
+      }
+    }
+    const auto reached = [&](size_t from,
+                             const std::vector<std::vector<size_t>>& edges) {
+      std::vector<bool> seen(nodes.size(), false);
+      std::vector<size_t> open = edges[from];
+      while (!open.empty()) {
+        const size_t index = open.back();
+        open.pop_back();
+        if (!seen[index]) {
+          seen[index] = true;
+          open.insert(open.end(), edges[index].begin(), edges[index].end());
+        }
+      }
+      return seen;
+    };
+    for (size_t index = 0; index < nodes.size(); ++index) {
+      const Node& node = nodes[index];
+      if (node.kind != Kind::Instance) {
+        continue;
+      }
+      const std::vector<bool> below = reached(index, under);
+      const std::vector<bool> above = reached(index, over);
+      for (size_t other = 0; other < nodes.size(); ++other) {
+        if (below[other] && above[other]) {
+          loops[other] = node.strong ? Loop::Leaves : Loop::Stays;
+        }
+      }
+    }
+    for (size_t index = 0; index < nodes.size(); ++index) {
+      const Node& node = nodes[index];
+      const bool unbounded =
+          node.kind == Kind::Loop || node.kind == Kind::Until ||
+          (node.kind == Kind::Match && machines[node.machine].open) ||
+          ((node.kind == Kind::If || node.kind == Kind::Range) && node.stops);
+      if (unbounded && loops[index] != Loop::None &&
+          holdsAtEnd(index) != (loops[index] == Loop::Stays)) {
+        throw Unsupported{kRecursiveAfterAWait};
+      }
     }
   }
 
@@ -3998,6 +4255,17 @@ struct PropertyCompiler::Parts {
           return child(node.left) && (child(node.right) || !node.strong);
         }
         return child(node.right) || (!node.strong && child(node.left));
+      case Kind::Instance: {
+        // On one letter the name has one value: the greatest solution of
+        // the body for a property, the least one for a negation.
+        if (std::find(walked.begin(), walked.end(), index) != walked.end()) {
+          return !node.strong;
+        }
+        walked.push_back(index);
+        const bool result = child(node.left);
+        walked.pop_back();
+        return result;
+      }
     }
     return false;
   }
@@ -4200,6 +4468,22 @@ struct PropertyCompiler::Parts {
           return constant(onLetter(node.left, node.all));
         }
         return begin(node.left);
+      case Kind::Instance: {
+        // The body begins. A name comes after a step in time (IEEE
+        // 1800-2017, 16.12.17, restriction 3), so the instance is not met
+        // again while its first step is read.
+        if (std::find(beginning.begin(), beginning.end(), index) !=
+            beginning.end()) {
+          throw Unsupported{kRecursiveAtOnce};
+        }
+        struct Reading {
+          std::vector<size_t>& list;
+          ~Reading() { list.pop_back(); }
+        };
+        beginning.push_back(index);
+        const Reading reading{beginning};
+        return begin(node.left);
+      }
     }
     return constant(false);
   }
@@ -4327,6 +4611,7 @@ BoolExpr* PropertyCompiler::failByParts(const PropertyTerm& property,
     start = here(start);
   }
   const size_t root = all.build(property, false, {});
+  all.readLoops();
   all.check(root);
   // A property with no strong operator without a bound is a safety property
   // (Sistla, "Safety, Liveness and Fairness in Temporal Logic", 1994; restated
@@ -4522,7 +4807,9 @@ BoolExpr* PropertyCompiler::failByParts(const PropertyTerm& property,
 // anything.
 //
 // The automaton is used as it is built: no two parts are joined into one,
-// and whether a part must be left follows from its operator alone.
+// and whether a part must be left is settled when it is built, by its
+// operator alone, or for a part on a loop through the name of a recursive
+// property by that property (Parts::mayStay).
 //
 // A property with a part on another clock, on a clock that may stop, or
 // with an abort that is seen between the ticks, is followed from the step
@@ -4563,6 +4850,7 @@ BoolExpr* PropertyCompiler::failOneAttempt(const PropertyTerm& property,
     }
     everyStep = true;
   }
+  read->readLoops();
   Parts& all = *read;
   // With `everyStep` a bit moves in every step of the model, and an attempt
   // is at a part in the steps where its bit is 1.
@@ -4613,7 +4901,7 @@ BoolExpr* PropertyCompiler::failOneAttempt(const PropertyTerm& property,
   BoolExpr* owing = constFalse();
   for (size_t part = 0; part < count; ++part) {
     atVar[part] = allocateVar_();
-    if (!all.holdsAtEnd(all.parts[part].first)) {
+    if (!all.mayStay(all.parts[part].first)) {
       owedVar[part] = allocateVar_();
       owing = orExpr(owing, BoolExpr::Var(owedVar[part]));
     }
@@ -4701,19 +4989,16 @@ BoolExpr* PropertyCompiler::failProperty(const PropertyTerm& property,
   const std::vector<BoolExpr*> noted =
       waiting_ != nullptr ? *waiting_ : std::vector<BoolExpr*>{};
   try {
+    if (containsRecursion(property) && containsClock(property)) {
+      // Read through its open parts, where the instance and every part count
+      // the ticks of their own clock.
+      throw Unsupported{kRecursiveClocks};
+    }
     return failDirect(property, start);
   } catch (const Unsupported& direct) {
     *this = before;
     if (waiting_ != nullptr) {
       *waiting_ = noted;
-    }
-    if (containsRecursion(property)) {
-      // The open parts of an attempt would have to carry the instance, each
-      // attempt apart from the others.
-      if (direct.reason.find("recursive property") != std::string::npos) {
-        throw direct;
-      }
-      throw Unsupported{kRecursiveApart + direct.reason};
     }
     try {
       return failByParts(property, start);
@@ -4749,7 +5034,8 @@ BoolExpr* PropertyCompiler::failProperty(const PropertyTerm& property,
 
 // Clears what the last compilation left and reads the gate of the property
 // clock, when the property has one: (clock_iff gate property).
-const PropertyTerm& PropertyCompiler::begin(const PropertyTerm& property) {
+const PropertyTerm& PropertyCompiler::begin(const PropertyTerm& property,
+                                            bool joined) {
   monitor_.clear();
   history_.clear();
   obligations_.clear();
@@ -4796,6 +5082,44 @@ const PropertyTerm& PropertyCompiler::begin(const PropertyTerm& property) {
   if (abortsFirstMatchInProduct(*body)) {
     throw Unsupported{"an abort operator around `first_match` inside "
                       "`intersect` or `within` is not supported"};
+  }
+  if (!joined && recursionUnderNegation(*body)) {
+    throw Unsupported{kRecursiveNegated};
+  }
+  // A property with recursive instances holds when every unrolling of it
+  // holds (IEEE 1800-2017, Annex F.7). That is what its instances say, each
+  // one the greatest solution of its definition, where the operators around
+  // a name keep the limit of a falling chain of sets: the greatest fixed
+  // point of such an operator is the limit of its finite unrollings (Kura,
+  // Unno and Tsukada, "Supermartingales for Unique Fixed Points: A Unified
+  // Approach to Lower Bound Verification", arXiv 2504.04132, section 2.1,
+  // the dual of Kleene's theorem). A step in time, `and` and `or` keep that
+  // limit (Cirstea, "Linear-time logics - a coalgebraic perspective", 2024,
+  // section 2.7). `always` and the weak `until` are recursive properties of
+  // those three (IEEE 1800-2017, 16.12.17), `|->` asks for its right side
+  // after every match of its left one (Annex F.5.3.1), and an abort adds a
+  // condition to the steps under it (Eisner, Fisman, Havlicek, Lustig,
+  // McIsaac and Van Campenhout, "Reasoning with Temporal Logic on Truncated
+  // Paths", CAV 2003, section 4; 16.12.17 has aborts in a recursive
+  // property). An operator that has to find one of its steps, without a
+  // bound on when, does not keep it.
+  const auto searches = [&](const auto& self, const PropertyTerm& term) -> bool {
+    const auto& op = term.op();
+    if ((op == "followed_by" || op == "followed_by_next") &&
+        term.items.size() == 3 && isSequence(term.items[1]) &&
+        containsRecursion(term.items[2]) &&
+        !longestMatch(withoutClocks(term.items[1]))) {
+      return true;
+    }
+    if ((op == "s_eventually" || op == "s_until" || op == "s_until_with") &&
+        containsRecursion(term)) {
+      return true;
+    }
+    return std::any_of(term.items.begin(), term.items.end(),
+                       [&](const PropertyTerm& item) { return self(self, item); });
+  };
+  if (containsRecursion(*body) && searches(searches, *body)) {
+    throw Unsupported{kRecursiveAfterAWait};
   }
   if (containsClock(*body)) {
     if (repeatsAcrossClocks(*body)) {
@@ -4956,9 +5280,7 @@ BoolExpr* PropertyCompiler::resolveRecursions(BoolExpr* signal) {
       // An abort ends the attempts under it. The body was compiled for the
       // aborts around the place where the instance is written.
       if (around != instance.around) {
-        throw Unsupported{"a call of a recursive property under an abort "
-                          "operator that its instance is not under is not "
-                          "supported"};
+        throw Unsupported{kRecursiveUnderAbort};  // LCOV_EXCL_LINE
       }
       calls = orExpr(calls, token);
     }
@@ -5072,12 +5394,10 @@ CompiledProperty PropertyCompiler::finish(BoolExpr* signal) {
   return result;
 }
 
-CompiledProperty PropertyCompiler::compileViolation(const PropertyTerm& property) {
+CompiledProperty PropertyCompiler::compileViolation(const PropertyTerm& property,
+                                                    bool joined) {
   try {
-    const PropertyTerm& body = begin(property);
-    if (containsClock(body) && containsRecursion(body)) {
-      throw Unsupported{kRecursiveClocks};
-    }
+    const PropertyTerm& body = begin(property, joined);
     return finish(failProperty(body, tick_));
   } catch (const Unsupported& unsupported) {
     CompiledProperty result;
@@ -5119,6 +5439,21 @@ std::optional<PropertyTerm> PropertyCompiler::notVacuous(
     }
     return term;
   };
+  if (op == "call" && items.size() == 2) {
+    // Read where its instance is.
+    return property;
+  }
+  if (op == "recursive" && items.size() == 3) {
+    // An attempt of an instance of a property is not vacuous when the
+    // attempt of its body is not (IEEE 1800-2017, 16.14.8). For a name
+    // inside its own body that rule has no base, so the instance is read
+    // where the body is decided without the name.
+    auto body = notVacuous(items[2], ticks, begun);
+    if (body && namesOutside(*body, {})) {
+      throw Unsupported{kRecursiveVacuity};
+    }
+    return body;
+  }
   const bool abort = op == "accept_on" || op == "reject_on" ||
                      op == "sync_accept_on" || op == "sync_reject_on";
   if (!begun && op != "not" && op != "and" && op != "or" && op != "iff" &&
@@ -5150,9 +5485,10 @@ std::optional<PropertyTerm> PropertyCompiler::notVacuous(
   const auto eventAfter =
       [&](const PropertyTerm& side) -> std::optional<PropertyTerm> {
     const PropertyTerm* clock = nullptr;
-    for (const PropertyTerm* part = &side; isClockNode(*part);
+    for (const PropertyTerm* part = &side;
+         isClockNode(*part) || isOp(*part, "recursive", 3);
          part = &part->items[2]) {
-      clock = part;
+      clock = isClockNode(*part) ? part : clock;
     }
     if (clock != nullptr) {
       if (clock->op() != "clock_gated") {
@@ -5360,7 +5696,8 @@ PropertyTerm PropertyCompiler::strongInCover(const PropertyTerm& property) const
              op == "sync_reject_on") {
     first = 2;
   } else if (op == "nexttime" || op == "s_nexttime" || op == "always" ||
-             op == "s_always" || op == "eventually" || op == "s_eventually") {
+             op == "s_always" || op == "eventually" || op == "s_eventually" ||
+             op == "recursive") {
     first = items.size() - 1;
   }
   PropertyTerm result = property;
@@ -5553,11 +5890,6 @@ CompiledProperty PropertyCompiler::compileNotVacuous(const PropertyTerm& propert
 CompiledProperty PropertyCompiler::compileCover(const PropertyTerm& property) {
   try {
     const PropertyTerm& body = begin(property);
-    // A hit would be an attempt that holds whatever comes next, and an
-    // instance that begins itself again is never done.
-    if (containsRecursion(body)) {
-      throw Unsupported{"cover of a recursive property is not supported"};
-    }
     // A cover counts matches of a sequence. An implication also holds when
     // its left side never matches, which a cover must not report as a hit.
     const bool implication =

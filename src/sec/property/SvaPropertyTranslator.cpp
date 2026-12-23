@@ -1593,6 +1593,9 @@ class ExpressionCompiler {
     return result;
   }
 
+  // The ticks of the clocking event that is in force.
+  BoolExpr* ticksInForce() const { return gate_; }
+
   // The ticks of a clocking event given to a sampled value function, or null
   // when it is the clock of the property.
   BoolExpr* argumentTicks(const Expression& argument) {
@@ -3029,7 +3032,9 @@ class Transcriber {
   // of one whose body is being written is that one again: it is written
   // `(call n)`, and that one `(recursive n body)`. No copy is made for a
   // call, so the instances are as many as the tuples of arguments that are
-  // met.
+  // met. The body of an instance is written in its place (IEEE 1800-2017,
+  // F.4.1), so it is read by the clock in force there: an instance under
+  // another clock than the one being written is an instance of its own.
   template <typename Write>
   std::string named(const slang::ast::AssertionInstanceExpression& instance,
                     const Locals& locals, const Write& write) {
@@ -3045,6 +3050,7 @@ class Transcriber {
     const bool inReach = !locals.values.empty() || !instance.localVars.empty();
     for (auto open = open_.rbegin(); open != open_.rend(); ++open) {
       if (&open->instance->symbol != &instance.symbol ||
+          open->clock != compiler_.ticksInForce() ||
           !std::equal(actuals.begin(), actuals.end(), open->actuals.begin(),
                       open->actuals.end(), sameActual)) {
         continue;
@@ -3060,7 +3066,8 @@ class Transcriber {
     if (instance.isRecursiveProperty) {
       throw Unsupported{kOtherArguments};
     }
-    open_.push_back({&instance, std::move(actuals), actuals_, std::nullopt});
+    open_.push_back({&instance, std::move(actuals), actuals_, std::nullopt,
+                     compiler_.ticksInForce()});
     // A variable with a start value has it when the property begins: one
     // copy of the body for each start that is told apart.
     std::vector<std::string> bodies;
@@ -4011,11 +4018,14 @@ class Transcriber {
     size_t depth = 0;
     // Its number as a recursive instance, once it is called.
     std::optional<size_t> number;
+    // The ticks of the clock in force where it is written.
+    BoolExpr* clock = nullptr;
   };
 
   static constexpr const char* kOtherArguments =
       "a recursive property whose innermost instance has arguments that no "
-      "instance around it has, or that are not given in order";
+      "instance around it has, or that are not given in order, or is under a "
+      "clock that no instance around it is under";
 
   static bool sameActual(const Actual& a, const Actual& b) {
     return std::visit(

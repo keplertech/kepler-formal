@@ -2676,7 +2676,7 @@ PropertyCheckResult PropertyCheckStrategy::check(
                                {std::move(*assumed), std::move(*claim)})});
     const CompiledProperty compiled =
         PropertyCompiler(leaves, [&nextVar]() { return nextVar++; })
-            .compileViolation(whole);
+            .compileViolation(whole, true);
     if (!compiled.supported()) {
       joined.problem = compiled.unsupportedReason;
       return joined;

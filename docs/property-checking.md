@@ -90,7 +90,7 @@ which is not a clock of the model, a cover that is not vacuous only when
 one more tick of a clock that may stop comes before parts on several
 clocks, the
 [local variables that are not followed](property-forms.md#local-variables),
-a cover of a recursive property and the other
+the
 [limits of recursive properties](property-forms.md#recursive-properties),
 a subroutine call on a match of a sequence, an
 `assume` or a `restrict` on a free variable of a checker,
@@ -576,14 +576,32 @@ a_grant: assert property (@(posedge clk) disable iff (rst) req |=> gnt);
    never fails, found as step 8 says. When the property is not a safety
    property, its negation is followed for one attempt, as for an assertion.
 
-   A property that names itself holds when every unrolling of it holds:
-   the largest solution of its own definition, the reading of an automaton
-   that accepts by never getting stuck (M. Vardi and P. Wolper, "Reasoning
-   about Infinite Computations", 1994). Its body becomes one monitor for
-   each tuple of arguments that the unrolling meets. A step in which an
-   attempt reaches the name is fed back to the start of that monitor, the
-   way `always` begins its operand again in every step. The attempts share
-   the registers of the body.
+   A property that names itself holds when every unrolling of it holds
+   (IEEE 1800-2017, Annex F.7). That is the largest solution of its own
+   definition, as long as no part on the way to the name has to find one of
+   its steps without a bound on when: the largest fixed point of an
+   operator that keeps the limit of a falling chain of sets is the limit of
+   its finite unrollings (S. Kura, H. Unno and T. Tsukada, "Supermartingales
+   for Unique Fixed Points: A Unified Approach to Lower Bound Verification",
+   arXiv 2504.04132, section 2.1). A step in time, `and` and `or` keep that
+   limit (C. Cirstea, "Linear-time logics - a coalgebraic perspective",
+   2024, section 2.7). `always` and the weak `until` are recursive
+   properties of those three (IEEE 1800-2017, 16.12.17), `|->` asks for its
+   right side after every match of its left one (Annex F.5.3.1), and an
+   abort adds a condition to the steps under it (C. Eisner and others,
+   "Reasoning with Temporal Logic on Truncated Paths", CAV 2003, section 4).
+   Its body becomes one monitor for each tuple of arguments that the
+   unrolling meets. A step in which an attempt reaches the name is fed
+   back to the start of that monitor, the way `always` begins its operand
+   again in every step. The attempts share the registers of the body.
+
+   Where each attempt is followed apart from the others, the name is a place
+   of the automaton like any other part: an attempt that reaches it is at
+   the start of the body again. It may go round for ever in the property,
+   and it has to leave in the negation of the property (S. Preugschat and
+   T. Wilke, "Backward deterministic and weak alternating omega-automata",
+   2017, section 3.2, for the automaton of a definition by a largest or a
+   smallest solution).
 
    In the example, the monitor has one register, which remembers that `req`
    was 1 at the previous step. Its output is 1 when this register is 1 and
