@@ -15,7 +15,7 @@ The [Naja interchange format](https://github.com/najaeda/naja-if) is meant for
 designs edited with [najaeda](https://pypi.org/project/najaeda/): its stable
 indices let a run check only the edited scopes.
 
-For technology library, the tools supports Liberty while custom cells can be described in Python:
+For technology library, the tool supports the Liberty format while custom cells can be described in Python:
 [docs/python-primitives.md](docs/python-primitives.md) and the
 [Xilinx example](examples/xilinx). 
 
