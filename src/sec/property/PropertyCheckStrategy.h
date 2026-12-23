@@ -181,6 +181,7 @@ class PropertyCheckStrategy {
   // The vacuity check of a proved assertion is an extra: PDR gives each of
   // its searches at most `queries` solver queries, and a search that uses
   // them up leaves the vacuity not decided. 0 sets no limit.
+  static constexpr size_t kDefaultVacuityQueryLimit = 100000;
   void setVacuityQueryLimit(size_t queries) { vacuityQueryLimit_ = queries; }
 
   PropertyCheckResult run(size_t maxK) const;
@@ -210,7 +211,7 @@ class PropertyCheckStrategy {
   SecResetSpec resetSpec_;
   bool waveforms_ = false;
   size_t inductionSteps_ = 0;
-  size_t vacuityQueryLimit_ = 100000;
+  size_t vacuityQueryLimit_ = kDefaultVacuityQueryLimit;
 };
 
 }  // namespace KEPLER_FORMAL::SEC

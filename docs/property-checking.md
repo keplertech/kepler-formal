@@ -27,6 +27,7 @@ kepler-formal -sv -v fpv \
 | `-k <n>`, `--max-k <n>` | `32` | Proof and search bound of the engine. |
 | `--sec-engine <engine>` | `pdr` | `pdr`, `k_induction` or `imc`. |
 | `--induction-steps <n>` | `0` | With `pdr`, each check first tries induction over at most `n` steps, and no more than the bound. |
+| `--vacuity-query-limit <n>` | `100000` | With `pdr`, the count of solver queries that each search of the vacuity check of a proved assertion gets. `0` sets no limit. |
 | `--sec-reset-cycles <n>` | none | Number of cycles the reset ports are held active, at most 4096. |
 | `--sec-reset-port <name=0\|1>` | none | A reset input and the value that puts the design in reset: `rst_n=0` for an active-low reset, `rst=1` for an active-high one. The port has this value in the reset cycles and the other value afterwards. Repeatable. |
 | `--output-dir <dir>` | `kepler_formal_results` | Folder that receives the files of the run. See [Files of a run](#files-of-a-run). |
@@ -48,7 +49,8 @@ sec_reset:
       active_value: 0
 ```
 
-There `max_k`, `sec_engine` and `output_dir` stand for their flags; `--top`,
+There `max_k`, `sec_engine`, `vacuity_query_limit` and `output_dir` stand for
+their flags; `--top`,
 `-f` and `--cex-vcd-dir` have no key yet, and other keys are refused. From
 Python the same check is `check_properties()` on a design loaded by NajaEDA;
 see [Python API](python-api.md#check-properties).
@@ -274,9 +276,10 @@ that nothing was asked of the right side. An implication or an `if` further
 inside a property is checked in the same way; there the result ends with
 `vacuously: no attempt meets the conditions inside the property`. The summary counts these proofs:
 `3 proved (1 vacuously)`. When the engine cannot tell within its bound, the
-result says `vacuity not decided`. So does it when `pdr` uses up the fixed
-count of solver queries that this extra check gets: the check then ends, and
-the assertion stays `proved`.
+result says `vacuity not decided`. So does it when `pdr` uses up the count
+of solver queries that this extra check gets, 100000 unless
+`--vacuity-query-limit` gives another: the check then ends, and the assertion
+stays `proved`.
 
 A proved assertion whose `disable iff` condition holds in every step was never
 checked either: its result ends with `vacuously: the property is always

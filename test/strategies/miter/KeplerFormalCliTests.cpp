@@ -8723,6 +8723,48 @@ TEST_F(KeplerFormalCliTests, PropertyCheckFromConfig) {
   }
 }
 
+// The limit on the vacuity check, from the command line and from a config.
+TEST_F(KeplerFormalCliTests, PropertyCheckTakesTheVacuityQueryLimit) {
+  // The counter stops at 2: a_never is proved, and its left side never
+  // matches.
+  const std::string design =
+      propertyCounter("  a_never: assert property (n == 2'd3 |-> up);\n");
+  const auto told = [&](const std::vector<std::string>& limit) {
+    auto options = kCounterReset;
+    options.insert(options.end(), limit.begin(), limit.end());
+    testing::internal::CaptureStdout();
+    const auto run = runPropertyCheck(design, options);
+    const std::string output = testing::internal::GetCapturedStdout();
+    EXPECT_EQ(run.exitCode, kSecProvedExitCode);
+    return logLineContaining(output, "Property a_never ");
+  };
+  for (const std::vector<std::string>& enough :
+       {std::vector<std::string>{},
+        std::vector<std::string>{"--vacuity-query-limit", "0"},
+        std::vector<std::string>{"--vacuity-query-limit", "1000"}}) {
+    const std::string line = told(enough);
+    EXPECT_NE(line.find("vacuously"), std::string::npos) << line;
+  }
+  const std::string stopped = told({"--vacuity-query-limit", "1"});
+  EXPECT_NE(stopped.find(": proved (k = "), std::string::npos) << stopped;
+  EXPECT_NE(stopped.find("vacuity not decided"), std::string::npos) << stopped;
+
+  testing::internal::CaptureStdout();
+  const auto run = runPropertyConfig(
+      design,
+      "verification: fpv\n"
+      "design:\n  format: systemverilog\n  files:\n    - top.sv\n"
+      "sec_reset:\n  cycles: 1\n  ports:\n    - name: rst\n"
+      "      active_value: 1\n"
+      "vacuity_query_limit: 1\n");
+  const std::string output = testing::internal::GetCapturedStdout();
+  EXPECT_EQ(run.exitCode, kSecProvedExitCode);
+  EXPECT_NE(logLineContaining(output, "Property a_never ")
+                .find("vacuity not decided"),
+            std::string::npos)
+      << output;
+}
+
 TEST_F(KeplerFormalCliTests, PropertyCheckReportsEveryVerdict) {
   testing::internal::CaptureStdout();
   const auto run = runPropertyCheck(
@@ -9450,6 +9492,9 @@ TEST_F(KeplerFormalCliTests, PropertyCheckRejectsUnusableCommandLines) {
       {{"top.sv", "--induction-steps", "few"}, "Invalid --induction-steps"},
       {{"top.sv", "--sec-engine", "imc", "--induction-steps", "2"},
        "--induction-steps goes with --sec-engine pdr"},
+      {{"top.sv", "--vacuity-query-limit", "few"},
+       "Invalid --vacuity-query-limit"},
+      {{"top.sv", "--vacuity-query-limit"}, "Invalid --vacuity-query-limit"},
       {{"top.sv", "--sec-reset-cycles", "few"}, "Invalid --sec-reset-cycles"},
       {{"top.sv", "--sec-reset-port", "rst"}, "Invalid --sec-reset-port"},
       {{"top.sv", "--sec-reset-cycles", "1"}, "Invalid reset specification"},
