@@ -56,6 +56,9 @@ struct CompiledProperty {
   // Empty for a safety property. No finite trace violates an obligation, so
   // `signal` does not cover it: the caller checks it on infinite traces.
   std::vector<PropertyObligation> obligations;
+  // Variables that are free in every step: the caller makes each one an
+  // input of the model.
+  std::vector<size_t> choices;
   // Non-empty when the property is outside the supported subset; signal and
   // monitor are then meaningless.
   std::string unsupportedReason;
@@ -87,7 +90,9 @@ struct CompiledProperty {
 // as a whole, through the parts of an attempt that are still open.
 // `(recursive n body)` is an instance of a recursive property and
 // `(call n)` a later use of that instance: the attempts that reach a call
-// begin the body again.
+// begin the body again. An assertion that an attempt can violate by waiting
+// for ever, in a form the obligations above do not cover, is followed for
+// one attempt, chosen by a free variable.
 // Everything else is reported through unsupportedReason, never approximated.
 class PropertyCompiler {
  public:
@@ -169,6 +174,7 @@ class PropertyCompiler {
   // A property as the parts of an attempt that are still open.
   struct Parts;
   BoolExpr* failByParts(const PropertyTerm& property, BoolExpr* start);
+  BoolExpr* failOneAttempt(const PropertyTerm& property, BoolExpr* start);
   BoolExpr* failNot(const PropertyTerm& operand, BoolExpr* start);
   bool matchesOnTop(const PropertyTerm& sequence);
   bool failsOnBottom(const PropertyTerm& property);
@@ -254,6 +260,10 @@ class PropertyCompiler {
   // the signal and the clock of the part that reads it.
   std::map<std::pair<BoolExpr*, BoolExpr*>, size_t> history_;
   std::vector<PropertyObligation> obligations_;
+  // The variables that are free in every step.
+  std::vector<size_t> choices_;
+  // What is compiled is a hit of a property: the failure of its negation.
+  bool hit_ = false;
   // 1 in a step where the property clock ticks: every step without a gate.
   BoolExpr* tick_ = BoolExpr::createTrue();
   // The ticks are those of a clock that never stops.

@@ -79,7 +79,7 @@ open-source projects is described in
 | Sequences on the left of `\|->` or `\|=>` | Boolean, `##N`, `##[M:N]`, `##[M:$]`, `[*N]`, `[*M:N]`, `[*M:$]`, also on a sequence and with a count of zero, `[->N]`, `[->M:N]`, `[->M:$]`, `[=N]`, `[=M:N]`, `[=M:$]`, `or`, `throughout`, `intersect`, `and`, `within`, `first_match`. |
 | Sequences on the right | Boolean, `##N`, `[*N]`, and one final delay window `##[M:N] expr`. Any sequence of the row above whose matches have an upper bound on their length, with windows and repetition ranges in any place. Also inside `strong(...)` or `weak(...)`. Without such a bound, in either form: delays, `[*M:$]`, `[->N]`, `[=N]`, `or`, `throughout`, `intersect`, `and`, `within` and `first_match` in any place, as in `expr[->1] ##1 expr`. |
 | Properties | Boolean, `seq \|-> prop`, `seq \|=> prop`, `seq #-# prop`, `seq #=# prop`, `not`, `and`, `or`, `implies` and `iff` of any properties, `if`/`else`, `case`, `nexttime` and `s_nexttime`, also with `[N]`, `always`, `always [M:N]`, `always [M:$]`, `s_always [M:N]`, `eventually [M:N]` and `s_eventually [M:N]`, weak `until` and `until_with`, `weak(seq)`, `accept_on`, `reject_on`, `sync_accept_on` and `sync_reject_on`. Named `property` and `sequence` declarations with arguments, also a property that names itself, at once or through others ([recursive properties](property-forms.md#recursive-properties)). |
-| Liveness | `s_eventually` and `s_eventually [M:$]` on a Boolean, on a sequence whose matches all have one length or on `always` of a Boolean, `strong(seq)` of a sequence that ends in `##[M:$] expr` or whose matches have an upper bound on their length, `s_until` and `s_until_with` with a Boolean on the right, in an `assert`: alone, on the right of an implication, under `always`, `nexttime`, `and`, `if` or `accept_on`, and beside a Boolean under `or`. Any other property that an attempt can violate by waiting for ever is `unsupported`: `not` of a weak form that can wait, a strong form without a bound under `reject_on`, on a side of `iff` or of an `or` of two properties, after `#-#` or `#=#`, or in a property with several clocks. In an `assume`, the forms `s_eventually expr` and `expr \|-> s_eventually expr`. |
+| Liveness | In an `assert`: `s_eventually` and `s_eventually [M:$]`, `strong(seq)`, `s_until` and `s_until_with`, on any operand, and every other property that an attempt can violate by waiting for ever: `not` of a weak form that can wait, a strong form without a bound under `reject_on`, on a side of `iff` or of an `or` of two properties, or after `#-#` or `#=#`. Outside the [strong forms that are read operator by operator](property-forms.md#class-5-strong-forms), such a property is `unsupported` on a clock that may stop, with a part on another clock, in a recursive property, and under `accept_on` or `reject_on` in a design with several clocks. In an `assume`, the forms `s_eventually expr` and `expr \|-> s_eventually expr`. |
 | Local variables | A variable of a named sequence or property, with or without a start value, assigned on a match of a sequence by `=`, a compound assignment, `++` or `--`, as a whole or in part, and read in the sequences and properties after it; a `local input` argument of a property or a sequence, and a `local inout` or `local output` argument of a sequence. A variable that is read at a distance from its assignment that is not fixed takes one copy of the property for each of its values, and the copies of one property are at most 4096. |
 | Covers | Sequences, and any supported property: a hit is an attempt that holds and is not vacuous. A property that can hold by lasting for ever, such as `always p`, is `unsupported` in a cover. |
 
@@ -248,7 +248,7 @@ Input trace:
   cycle 4: go[0]=0, hold[0]=1
   cycle 5: go[0]=0, hold[0]=1
 Loop: cycle 5 repeats cycle 1, so cycles 1 to 4 go on forever.
-Property l_vary [assert] forms.sv:8: unsupported: s_eventually is supported on a Boolean operand, a sequence of fixed length or `always` of a Boolean only
+Property m_next [assume] forms.sv:5: unsupported: a liveness assumption is supported in the forms `s_eventually b` and `a |-> s_eventually b` only
 ```
 
 | Status | Meaning |
@@ -530,10 +530,28 @@ a_grant: assert property (@(posedge clk) disable iff (rst) req |=> gnt);
    bound is a safety property, and that is all of its monitor (A. P. Sistla,
    "Safety, Liveness and Fairness in Temporal Logic", 1994; restated by
    S. Zhu, L. Tabajara, J. Li, G. Pu and M. Vardi, "A Symbolic Approach to
-   Safety LTL Synthesis", 2017, theorem 2). A property that an attempt can
-   also violate by waiting for ever is not followed this way: it is reported
-   as `unsupported`, unless it is one of the strong forms that are read
-   operator by operator.
+   Safety LTL Synthesis", 2017, theorem 2).
+
+   A property that an attempt can also violate by waiting for ever is not
+   followed this way, unless it is one of the strong forms that are read
+   operator by operator. For it the automaton of the negated property is
+   followed for one attempt, with free variables in place of the registers
+   that all attempts share. One variable picks the step where the attempt
+   begins. Others pick the part to follow where the automaton says "one
+   of"; where it says "all of", every part is followed (M. Vardi, 1996, as
+   above, theorem 22, for the automaton of a formula and of its negation).
+   A trace violates the property when the parts can be followed for ever
+   and each part that must be left is left again and again. That is told
+   with a second set of parts, those that must still be left: when none
+   remains in it, it takes them again from the parts that are being followed
+   (S. Miyano and T. Hayashi, "Alternating Finite Automata on ω-Words",
+   1984, theorem 5.1; for properties with sequences, D. Bustan, D. Fisman
+   and J. Havlicek, 2005, as above, proposition 2.1 and section 3). The
+   monitor gives one obligation, checked as step 8 says: its trigger is the
+   beginning of the attempt, its target is a part that fails, and it is
+   also met when the second set keeps a part for good. The automaton is
+   used as it is built: no two parts are joined, and which parts must be
+   left follows from their operators alone. It is not used in an `assume`.
 
    A property that names itself holds when every unrolling of it holds:
    the largest solution of its own definition, the reading of an automaton

@@ -5942,7 +5942,8 @@ void markMemoryCellsAsSkipped(const ExtractContext& ctx,
 // is a run of the model. The clock input carries that variable, so both
 // designs see the same edges. A flip-flop is a multiplexer that takes its
 // next value when its clock's variable is 1 and otherwise keeps its value
-// (Ganai and Gupta, ASP-DAC 2007, section III.A). An asynchronous clear or
+// (Ganai and Gupta, "Efficient BMC for Multi-Clock Systems with Clocked
+// Specifications", ASP-DAC 2007, section III.A). An asynchronous clear or
 // preset acts in every step and a synchronous one only with an edge, as the
 // cell defines them. A memory cell is written the same way at an edge of its
 // write clock. Used only when a cone reads two clock domains and every

@@ -66,6 +66,7 @@ CompiledProperty compile(const std::string& expression, size_t leafCount,
 
 // Runs a compiled monitor on leaf waveforms such as {"1100", "0110"}: one
 // string per leaf, one character per step. Returns the signal of every step.
+// The free variables of the monitor are 0.
 std::string simulate(const CompiledProperty& compiled,
                      const std::vector<std::string>& waves) {
   std::unordered_map<size_t, bool> state;
@@ -78,6 +79,9 @@ std::string simulate(const CompiledProperty& compiled,
     auto env = state;
     for (size_t leaf = 0; leaf < waves.size(); ++leaf) {
       env[kLeafVarBase + leaf] = waves[leaf][step] == '1';
+    }
+    for (const size_t choice : compiled.choices) {
+      env[choice] = false;
     }
     signal += compiled.signal->evaluate(env) ? '1' : '0';
     std::unordered_map<size_t, bool> next;
@@ -99,6 +103,112 @@ std::string violations(const std::string& expression,
 std::string unsupportedReason(const std::string& expression, size_t leafCount,
                               bool cover = false) {
   return compile(expression, leafCount, cover).unsupportedReason;
+}
+
+// Whether the liveness part of a property is violated on the trace that the
+// leaf waveforms give when the steps from `loop` on repeat for ever: for
+// some values of the free variables of its monitor, an obligation is
+// triggered in a step and then never met.
+bool failsByWaiting(const std::string& expression,
+                    const std::vector<std::string>& waves, size_t loop) {
+  const auto compiled = compile(expression, waves.size());
+  EXPECT_TRUE(compiled.supported()) << compiled.unsupportedReason;
+  if (!compiled.supported()) {
+    return false;
+  }
+  const size_t steps = waves.front().size();
+  const size_t bits = compiled.monitor.size();
+  // A step of the trace and the monitor bits before it.
+  using Node = std::pair<size_t, std::vector<bool>>;
+  struct Edge {
+    Node to;
+    bool triggers = false;
+    bool met = false;
+    bool stays = false;
+  };
+  const auto edgesOf = [&](const Node& node, const PropertyObligation& obligation) {
+    std::vector<Edge> edges;
+    for (size_t chosen = 0; chosen < (size_t{1} << compiled.choices.size()); ++chosen) {
+      std::unordered_map<size_t, bool> env;
+      for (size_t bit = 0; bit < bits; ++bit) {
+        env[compiled.monitor[bit].var] = node.second[bit];
+      }
+      for (size_t leaf = 0; leaf < waves.size(); ++leaf) {
+        env[kLeafVarBase + leaf] = waves[leaf][node.first] == '1';
+      }
+      for (size_t choice = 0; choice < compiled.choices.size(); ++choice) {
+        env[compiled.choices[choice]] = ((chosen >> choice) & 1) != 0;
+      }
+      Edge edge;
+      edge.to.first = node.first + 1 == steps ? loop : node.first + 1;
+      for (const auto& bit : compiled.monitor) {
+        edge.to.second.push_back(bit.next->evaluate(env));
+      }
+      edge.triggers = obligation.trigger->evaluate(env);
+      edge.met = obligation.target->evaluate(env);
+      edge.stays = obligation.stay != nullptr && obligation.stay->evaluate(env);
+      edges.push_back(std::move(edge));
+    }
+    return edges;
+  };
+  for (const auto& obligation : compiled.obligations) {
+    // The nodes that the trace reaches, and those where the obligation is
+    // triggered and not met yet.
+    std::set<Node> reached{{0, std::vector<bool>(bits, false)}};
+    std::vector<Node> todo(reached.begin(), reached.end());
+    std::set<Node> owing;
+    std::vector<Node> owingTodo;
+    while (!todo.empty()) {
+      const Node node = todo.back();
+      todo.pop_back();
+      for (const auto& edge : edgesOf(node, obligation)) {
+        if (edge.triggers && !edge.met && owing.insert(edge.to).second) {
+          owingTodo.push_back(edge.to);
+        }
+        if (reached.insert(edge.to).second) {
+          todo.push_back(edge.to);
+        }
+      }
+    }
+    std::map<Node, std::vector<Edge>> unmet;
+    while (!owingTodo.empty()) {
+      const Node node = owingTodo.back();
+      owingTodo.pop_back();
+      for (const auto& edge : edgesOf(node, obligation)) {
+        if (edge.met) {
+          continue;
+        }
+        unmet[node].push_back(edge);
+        if (owing.insert(edge.to).second) {
+          owingTodo.push_back(edge.to);
+        }
+      }
+    }
+    // Left unmet for ever: a round through such nodes with a step where what
+    // may stay instead does not.
+    for (const auto& [from, edges] : unmet) {
+      for (const auto& edge : edges) {
+        if (edge.stays) {
+          continue;
+        }
+        std::set<Node> seen{edge.to};
+        std::vector<Node> round{edge.to};
+        while (!round.empty()) {
+          const Node node = round.back();
+          round.pop_back();
+          if (node == from) {
+            return true;
+          }
+          for (const auto& next : unmet[node]) {
+            if (seen.insert(next.to).second) {
+              round.push_back(next.to);
+            }
+          }
+        }
+      }
+    }
+  }
+  return false;
 }
 
 // Reference for `a |-> eventually [low:high] s`: every attempt fails in the
@@ -508,7 +618,7 @@ module top(input logic clk, input logic rst, input logic a, output logic q);
   m_next:  assume property (a |=> s_eventually !a);        // liveness assumption behind a delay
   m_from:  assume property (s_eventually [2:$] !a);        // the same delay, written as a range
   l_seq:   assert property (a |-> s_eventually (q ##1 q)); // false: q need not hold twice in a row
-  l_vary:  assert property (a |-> s_eventually (q ##[1:2] q)); // unsupported: the same with a choice of matches
+  l_vary:  assert property (a |-> s_eventually (q ##[1:2] q)); // false too: the same with a choice of matches
   m_until: assume property (a |-> q s_until !a);           // liveness assumption with a monitor
   l_q:     assert property (a |=> s_eventually q);         // true
 endmodule
@@ -1121,7 +1231,7 @@ module top(input logic clk, input logic rst, input logic kick, input logic [1:0]
   u_first:      assert property (first_match(fire ##[1:2] p) |-> p);   // true now
   u_accept:     assert property (accept_on (rst) fire |=> p);          // true now: the abort operators are supported
   u_reject:     assert property (sync_reject_on (rst) fire |=> p);     // true now
-  u_reject_live: assert property (reject_on (rst) fire |=> s_eventually !p); // unsupported: liveness under an abort
+  u_reject_live: assert property (reject_on (rst) fire |=> s_eventually !p); // true now: liveness under an abort
   // Clocking events other than one edge of the design clock.
   t_same_clock: assert property (fire |=> @(posedge clk) p);       // true: the clock of the property, written again
   u_iff_clock:  assert property (@(posedge clk iff kick) n != 2'd3);   // true now: such a clock is supported
@@ -1210,8 +1320,8 @@ module top(input logic clk, input logic rst, input logic a, input logic b,
   // An accepted attempt owes nothing more.
   ab_live:             assert property (accept_on (t == 3'd4) s_eventually (a && b));                  // true
   ab_live_bad:         assert property (accept_on (a) s_eventually (a && b));                          // false: a may stay low
-  ab_reject_live:      assert property (reject_on (t == 3'd7 && !done) s_eventually done);             // unsupported: liveness under an abort
-  ab_reject_live_bad:  assert property (reject_on (b) s_eventually q);                                 // unsupported: liveness under an abort
+  ab_reject_live:      assert property (reject_on (t == 3'd7 && !done) s_eventually done);             // true: done comes first
+  ab_reject_live_bad:  assert property (reject_on (b) s_eventually q);                                 // false: b may come first, and q need not come
   ab_reject_open_bad:  assert property (a |-> reject_on (b) (##[1:$] q));                              // false: a b may come with the a
   ab_reject_seq_bad:   assert property (a |-> reject_on (b) eventually [1:3] (a ##1 q));               // false: a b may come with the a
 
@@ -1223,7 +1333,7 @@ module top(input logic clk, input logic rst, input logic a, input logic b,
   rp_goto_a:           assert property ((first ##0 a[->2:$]) |-> a);            // true: a match ends on an a
   rp_nonconsec:        assert property ((first ##0 a[=2:$]) |-> (n >= 2'd1));   // true
   rp_nonconsec_bad:    assert property ((first ##0 a[=2:$]) |-> a);             // false: the match lasts after the second a
-  rp_not_bad:          assert property (not (first ##1 a[->1:$]));              // unsupported: a match stays possible for ever
+  rp_not_bad:          assert property (not (first ##1 a[->1:$]));              // false: a match comes or stays possible for ever
 
   // until with a property or a sequence on its left: it is due in every
   // step before the right side holds, here while t is 2 to 5.
@@ -1258,15 +1368,15 @@ module top(input logic clk, input logic rst, input logic a, input logic b,
   pl_not_bad:          assert property (not (a |=> !q));                            // false: it holds where a is low
   pl_follow:           assert property ((t == 3'd1) |-> ((t == 3'd1) #=# (t == 3'd2))); // true
   pl_follow_bad:       assert property (a #-# q);                                   // false
-  pl_mixed:            assert property ((always !done) or (s_eventually done));     // unsupported: a strong form beside a property
-  pl_mixed_bad:        assert property ((always !done) or (s_eventually (a && b))); // unsupported: can be violated by waiting for ever
-  pl_not_always:       assert property (not (always (t != 3'd0)));                  // unsupported: can be violated by waiting for ever
-  pl_not_always_bad:   assert property (not (always a));                            // unsupported: can be violated by waiting for ever
-  pl_ev_seq:           assert property (s_eventually ((t == 3'd1) ##[1:2] (t == 3'd3))); // unsupported: a choice of matches
-  pl_ev_seq_bad:       assert property (s_eventually (a ##[1:2] b));                // unsupported: a choice of matches
+  pl_mixed:            assert property ((always !done) or (s_eventually done));     // true: one side or the other
+  pl_mixed_bad:        assert property ((always !done) or (s_eventually (a && b))); // false: after done, a and b need not come
+  pl_not_always:       assert property (not (always (t != 3'd0)));                  // true: the counter wraps
+  pl_not_always_bad:   assert property (not (always a));                            // false: a may stay
+  pl_ev_seq:           assert property (s_eventually ((t == 3'd1) ##[1:2] (t == 3'd3))); // true, with a choice of matches
+  pl_ev_seq_bad:       assert property (s_eventually (a ##[1:2] b));                // false
   pl_strong:           assert property ((t == 3'd1) |-> strong(##[1:$] (t == 3'd0))); // true
   pl_strong_bad:       assert property ((t == 3'd1) |-> strong(##[1:$] (a && b)));  // false
-  pl_wait:             assert property (s_eventually (a until b));                  // unsupported
+  pl_wait_bad:         assert property (s_eventually (a until b));                  // false: neither a nor b need come
   ps_assumed:          assume property (s_eventually always (a || !a));             // unsupported
 
   // The end point of a named sequence: 1 in the step where a match ends.
@@ -1304,6 +1414,56 @@ module top(input logic clk, input logic rst, input logic a, input logic b,
   // Met by a trace without an end only: a loop is the witness.
   cv_always:           cover property (always (a |=> q));        // unsupported: holds by waiting for ever
   cv_always_never:     cover property (always (a |=> !q));       // unsupported: holds by waiting for ever
+endmodule
+)sv";
+
+const char* kOneAttempt = R"sv(
+// t counts 0 to 7 and wraps. x and y are free. met sets with the first x and
+// stays.
+module top(input logic clk, input logic rst, input logic x, input logic y,
+           output logic [2:0] t, output logic met);
+  always_ff @(posedge clk) begin
+    if (rst) begin
+      t <= 3'd0;
+      met <= 1'b0;
+    end else begin
+      t <= t + 3'd1;
+      if (x) met <= 1'b1;
+    end
+  end
+
+  default clocking cb @(posedge clk); endclocking
+  default disable iff (rst);
+
+  // A strong form on each side of `or`, and beside a weak one.
+  o_either:        assert property (x |-> (s_eventually y) or (s_eventually (t == 3'd0)));       // true: the counter wraps
+  o_either_bad:    assert property (x |-> (s_eventually y) or (s_eventually (t == 3'd0 && y)));  // false: y need not come
+  o_settles:       assert property ((always !x) or (s_eventually always met));                  // true
+  o_settles_bad:   assert property ((always !x) or (s_eventually always y));                    // false: y need not stay
+  o_iff_bad:       assert property ((s_eventually x) iff (s_eventually y));                     // false: one may come alone
+  // What holds by lasting for ever, under `s_eventually`.
+  o_until:         assert property (s_eventually ((t != 3'd7) until (t == 3'd0)));              // true
+  o_until_bad:     assert property (s_eventually (x until y));                                  // false: neither need come
+  // A sequence without an upper bound on its matches, strong and under `not`.
+  o_open:          assert property (x |-> strong(##[1:$] (t == 3'd2) ##1 (t == 3'd3)));         // true
+  o_open_bad:      assert property (x |-> strong(##[1:$] (t == 3'd2) ##1 y));                   // false
+  o_not:           assert property (not ((t != 3'd0)[*1:$] ##1 1'b0));                          // true: the counter wraps
+  o_not_bad:       assert property (not (y[*1:$] ##1 1'b0));                                    // false: y may stay for ever
+  o_right:         assert property (x |-> 1'b1 s_until ((t == 3'd6) ##1 (t == 3'd7)));          // true
+  o_right_bad:     assert property (x |-> 1'b1 s_until ((t == 3'd6) ##1 y));                    // false
+  // An abort ends the attempt before its wait does.
+  o_accept:        assert property (accept_on (t == 3'd5) (x |-> s_eventually (x until y)));    // true
+  o_accept_bad:    assert property (accept_on (y) (x |-> s_eventually (x until y)));            // false
+  o_reject_bad:    assert property (reject_on (x) ((always !y) or (s_eventually y)));           // false: x may come
+  o_disabled:      assert property (disable iff (t == 3'd7) ((always !y) or (s_eventually (x && y)))); // true: disabled before it is decided
+  o_disabled_bad:  assert property (disable iff (met) ((always !y) or (s_eventually (x && y)))); // false: without an x
+
+  // Refused: in an assumption, in a cover of what holds by lasting for
+  // ever, on a clock that may stop and on the falling edge.
+  r_assumed:       assume property ((always !y) or (s_eventually x));
+  r_cover:         cover property ((always !y) or (s_eventually x));
+  r_gated:         assert property (@(posedge clk iff x) ((always !y) or (s_eventually y)));
+  r_falling:       assert property (@(negedge clk) ((always !y) or (s_eventually y)));
 endmodule
 )sv";
 
@@ -1414,8 +1574,8 @@ module top(input logic clk, input logic rst, input logic go, input logic far,
 
   // The strong form of such a right side asks for a match, in an `or` too.
   // A long one needs few monitor bits.
-  u_strong_open: assert property (launch |-> strong(##[1:$] run ##1 !run));                         // unsupported: no upper bound on the matches
-  u_or_strong_bad: assert property (launch |-> strong(##[1:$] (t == 3'd5)) or strong(##[1:$] (t == 3'd6))); // unsupported: no upper bound on the matches
+  u_strong_open: assert property (launch |-> strong(##[1:$] run ##1 !run));                         // true now: the run ends
+  u_or_strong_bad: assert property (launch |-> strong(##[1:$] (t == 3'd5)) or strong(##[1:$] (t == 3'd6))); // false now: the counter stops at 4
   u_long:        assert property (launch |-> ##[1:100] run ##[1:100] !run);
 endmodule
 )sv";
@@ -1622,7 +1782,8 @@ module top(input logic clk, input logic rst, input logic go, input logic far,
   v_until_live: assert property ((launch |=> run) until_with (t == 3'd7));
   v_abort:     assert property (accept_on (run) (run |=> far));       // the abort comes with every match
   v_abort_live: assert property (accept_on (far) (launch |=> run));
-  // Whether the left side holds takes a trace without an end: refused.
+  // Whether the left side holds takes a trace without an end: proved, and
+  // nothing is told about its conditions.
   v_open:      assert property ((always (t <= 3'd4)) implies (launch |=> run));
 endmodule
 )sv";
@@ -2314,9 +2475,14 @@ TEST_F(PropertyExpressionTests, StrongEventuallyBecomesAnObligation) {
   EXPECT_EQ(BoolExpr::Var(compiled.monitor[1].var), compiled.obligations[0].trigger);
   EXPECT_EQ(BoolExpr::Var(kLeafVarBase + 1), compiled.obligations[0].target);
 
-  // A sequence with a choice of matches under it is refused.
+  // A sequence with a choice of matches under it is followed for one
+  // attempt: s_eventually (a ##[1:2] b) fails on a loop without a match.
+  const char* choice = "(s_eventually (concat (0 0 (leaf 0)) (1 2 (leaf 1))))";
+  EXPECT_FALSE(failsByWaiting(choice, {"1000", "0010"}, 0));
+  EXPECT_TRUE(failsByWaiting(choice, {"1000", "0001"}, 0));
+  // On a clock that may stop it is refused.
   EXPECT_NE(std::string::npos,
-            unsupportedReason("(s_eventually (concat (0 0 (leaf 0)) (1 2 (leaf 1))))", 2)
+            unsupportedReason(std::string("(clock_iff (leaf 2) ") + choice + ")", 3)
                 .find("can violate by waiting for ever"));
   // In a cover it is a hit on the step that shows the operand, and nothing
   // is owed.
@@ -2389,17 +2555,27 @@ TEST_F(PropertyExpressionTests, EventuallyOnASequenceOfFixedLength) {
   EXPECT_EQ("00000", violations(repeated, {"10000", "00110"}));
   EXPECT_EQ("00100", violations(repeated, {"10000", "00011"}));
 
-  // Matches of more than one length are refused under it.
+  // With matches of more than one length under it, one attempt is followed.
+  // On a clock that may stop that is refused.
   for (const char* operand :
        {"(concat (0 0 (leaf 0)) (1 2 (leaf 1)))", "(repeat consecutive 1 2 (leaf 0))"}) {
+    const std::string term = std::string("(s_eventually ") + operand + ")";
+    EXPECT_EQ("", unsupportedReason(term, 2)) << operand;
     EXPECT_NE(std::string::npos,
-              unsupportedReason(std::string("(s_eventually ") + operand + ")", 2)
-                  .find("fixed length"))
+              unsupportedReason("(clock_iff (leaf 2) " + term + ")", 3).find("fixed length"))
         << operand;
   }
-  // A weak sequence that may wait for ever holds by waiting.
+  // s_eventually a[*1:2] is s_eventually a.
+  const char* once = "(s_eventually (repeat consecutive 1 2 (leaf 0)))";
+  EXPECT_FALSE(failsByWaiting(once, {"0100", "0000"}, 0));
+  EXPECT_TRUE(failsByWaiting(once, {"1000", "0000"}, 1));
+  // A weak sequence that may wait for ever holds by waiting, so nothing
+  // violates s_eventually a[->1].
+  const char* waits = "(s_eventually (repeat goto 1 1 (leaf 0)))";
+  EXPECT_FALSE(failsByWaiting(waits, {"0000", "0000"}, 0));
+  EXPECT_FALSE(failsByWaiting(waits, {"0100", "0000"}, 2));
   EXPECT_NE(std::string::npos,
-            unsupportedReason("(s_eventually (repeat goto 1 1 (leaf 0)))", 2)
+            unsupportedReason(std::string("(clock_iff (leaf 2) ") + waits + ")", 3)
                 .find("can hold by waiting for ever"));
   EXPECT_NE(std::string::npos,
             unsupportedReason("(s_eventually (concat x))", 2).find(": concat element"));
@@ -2527,18 +2703,54 @@ TEST_F(PropertyExpressionTests, OperatorsWithAPropertyOnEachSide) {
   EXPECT_EQ("00010", violations(stays, {"10000", "01101"}));
   EXPECT_EQ("00000", violations(stays, {"10000", "00111"}));
 
-  // What an attempt can violate by waiting for ever is refused in these
-  // forms.
-  for (const char* term :
-       {"(not (always (leaf 0)))", "(or (always (leaf 0)) (s_eventually (leaf 1)))",
-        "(reject_on (leaf 0) (s_eventually (leaf 1)))",
-        "(implies (leaf 0) (strong (concat (1 $ (leaf 1)) (1 1 (leaf 0)))))",
-        "(not (repeat goto 1 $ (leaf 0)))",
-        "(implies (leaf 0) (s_until (leaf 0) (concat (1 1 (leaf 1)))))"}) {
+  // What an attempt can violate by waiting for ever is followed for one
+  // attempt, on a trace whose last steps repeat for ever.
+  // not (always a): fails when a stays from some step on.
+  const char* drops = "(not (always (leaf 0)))";
+  EXPECT_TRUE(failsByWaiting(drops, {"0111", "0000"}, 1));
+  EXPECT_FALSE(failsByWaiting(drops, {"1101", "0000"}, 0));
+  // (always a) or (s_eventually b): fails when a drops and b never comes.
+  const char* mixed = "(or (always (leaf 0)) (s_eventually (leaf 1)))";
+  EXPECT_TRUE(failsByWaiting(mixed, {"1101", "0000"}, 0));
+  EXPECT_FALSE(failsByWaiting(mixed, {"1111", "0000"}, 0));
+  EXPECT_FALSE(failsByWaiting(mixed, {"1101", "0010"}, 0));
+  // reject_on (a) s_eventually b: fails when b never comes, and when a comes
+  // before b does, or with it.
+  const char* rejected = "(reject_on (leaf 0) (s_eventually (leaf 1)))";
+  EXPECT_FALSE(failsByWaiting(rejected, {"0000", "0010"}, 0));
+  EXPECT_TRUE(failsByWaiting(rejected, {"0000", "0000"}, 0));
+  EXPECT_TRUE(failsByWaiting(rejected, {"0100", "1111"}, 0));
+  // a |-> strong(##[1:$] b ##1 a)
+  const char* open = "(implies (leaf 0) (strong (concat (1 $ (leaf 1)) (1 1 (leaf 0)))))";
+  EXPECT_TRUE(failsByWaiting(open, {"1000", "0000"}, 0));
+  EXPECT_FALSE(failsByWaiting(open, {"1001", "0010"}, 0));
+  // not a[->1:$]: the weak sequence holds at a match and while it waits, so
+  // every trace fails its negation.
+  EXPECT_TRUE(failsByWaiting("(not (repeat goto 1 $ (leaf 0)))", {"0000", "0000"}, 0));
+  EXPECT_TRUE(failsByWaiting("(not (repeat goto 1 $ (leaf 0)))", {"0100", "0000"}, 0));
+  // a |-> a s_until (##1 b): a is due until the step before b.
+  const char* right = "(implies (leaf 0) (s_until (leaf 0) (concat (1 1 (leaf 1)))))";
+  EXPECT_FALSE(failsByWaiting(right, {"1000", "0100"}, 0));
+  EXPECT_TRUE(failsByWaiting(right, {"1000", "0001"}, 0));
+  // Its monitor reports nothing in a step and leaves variables free.
+  auto followed = compile(mixed, 2);
+  ASSERT_TRUE(followed.supported()) << followed.unsupportedReason;
+  EXPECT_EQ("0000", simulate(followed, {"1101", "0000"}));
+  EXPECT_FALSE(followed.choices.empty());
+  ASSERT_EQ(1u, followed.obligations.size());
+  // Nothing of the negation of this one has to be left, so nothing may stay.
+  EXPECT_EQ(nullptr, compile(drops, 2).obligations[0].stay);
+  EXPECT_NE(nullptr, followed.obligations[0].stay);
+  // On a clock that may stop these forms are refused, and so is a hit of a
+  // property that holds by lasting for ever.
+  for (const char* term : {drops, mixed, rejected, open, right}) {
     EXPECT_NE(std::string::npos,
-              unsupportedReason(term, 2).find("can violate by waiting for ever"))
+              unsupportedReason(std::string("(clock_iff (leaf 2) ") + term + ")", 3)
+                  .find("can violate by waiting for ever"))
         << term;
   }
+  EXPECT_NE(std::string::npos, unsupportedReason("(always (leaf 0))", 2, true)
+                                   .find("can violate by waiting for ever"));
 
   // `and` of two sequences is a sequence: a side that also matches on no
   // step at all asks nothing of the other one. With two such sides, a match
@@ -2550,11 +2762,27 @@ TEST_F(PropertyExpressionTests, OperatorsWithAPropertyOnEachSide) {
                                  "(repeat consecutive 0 1 (leaf 0))))",
                                  {"101100", "011101", "101011"}));
 
-  // Under `s_eventually`, a property that holds by waiting is refused.
-  for (const char* term :
-       {"(s_eventually (until (leaf 0) (leaf 1)))", "(s_eventually (and (leaf 0) (always (leaf 1))))",
-        "(s_until (leaf 0) (always (leaf 1)))"}) {
-    EXPECT_NE(std::string::npos, unsupportedReason(term, 2).find("can hold by waiting for ever"))
+  // Under `s_eventually`, a property that holds by waiting is followed for
+  // one attempt too.
+  // s_eventually (a until b)
+  const char* until_ = "(s_eventually (until (leaf 0) (leaf 1)))";
+  EXPECT_TRUE(failsByWaiting(until_, {"0000", "0000"}, 0));
+  EXPECT_TRUE(failsByWaiting(until_, {"0100", "0000"}, 0));
+  EXPECT_FALSE(failsByWaiting(until_, {"1111", "0000"}, 0));
+  // s_eventually (a and always b)
+  const char* settles = "(s_eventually (and (leaf 0) (always (leaf 1))))";
+  EXPECT_FALSE(failsByWaiting(settles, {"0100", "1111"}, 0));
+  EXPECT_TRUE(failsByWaiting(settles, {"0100", "1110"}, 0));
+  EXPECT_TRUE(failsByWaiting(settles, {"0000", "1111"}, 0));
+  // a s_until (always b)
+  const char* lasts = "(s_until (leaf 0) (always (leaf 1)))";
+  EXPECT_TRUE(failsByWaiting(lasts, {"1111", "0000"}, 0));
+  EXPECT_FALSE(failsByWaiting(lasts, {"1100", "0011"}, 2));
+  EXPECT_TRUE(failsByWaiting(lasts, {"1000", "0011"}, 2));
+  for (const char* term : {until_, settles, lasts}) {
+    EXPECT_NE(std::string::npos,
+              unsupportedReason(std::string("(clock_iff (leaf 2) ") + term + ")", 3)
+                  .find("can hold by waiting for ever"))
         << term;
   }
 }
@@ -2975,11 +3203,15 @@ TEST_F(PropertyExpressionTests, NegatedStrongSequenceAndStrongOr) {
   EXPECT_EQ("0010001", violations("(not (weak (concat (0 0 (leaf 0)) (1 2 (leaf 1)))))",
                                   {"0100010", "0010001"}));
   // Plain `not` of a product that may wait for ever: the end of a match
-  // fails it, and so does waiting for ever, which is refused.
+  // fails it, and so does waiting for ever.
+  const char* product = "(not (intersect (concat (0 0 (leaf 0)) (1 $ (leaf 1))) "
+                        "(repeat consecutive 1 $ (leaf 2))))";
+  EXPECT_FALSE(failsByWaiting(product, {"0000", "0000", "0000"}, 0));
+  EXPECT_TRUE(failsByWaiting(product, {"1000", "0000", "1111"}, 0));
+  EXPECT_TRUE(failsByWaiting(product, {"1000", "0010", "1110"}, 0));
+  EXPECT_FALSE(failsByWaiting(product, {"1000", "0010", "1100"}, 0));
   EXPECT_NE(std::string::npos,
-            unsupportedReason("(not (intersect (concat (0 0 (leaf 0)) (1 $ (leaf 1))) "
-                              "(repeat consecutive 1 $ (leaf 2))))",
-                              3)
+            unsupportedReason(std::string("(clock_iff (leaf 3) ") + product + ")", 4)
                 .find("can violate by waiting for ever"));
 }
 
@@ -3306,21 +3538,28 @@ TEST_F(PropertyExpressionTests, ConsequentsWithoutAnUpperBound) {
 
 TEST_F(PropertyExpressionTests, ReportsWhatItCannotCompile) {
   // A sequence on the left side of until is supported. One on the right of
-  // a strong until is refused.
+  // a strong until is followed for one attempt, and refused on a clock that
+  // may stop.
   EXPECT_EQ("", unsupportedReason("(implies (leaf 0) (s_until (concat (1 1 (leaf 1))) (leaf 0)))", 2));
+  EXPECT_EQ("", unsupportedReason("(implies (leaf 0) (s_until (leaf 0) (concat (1 1 (leaf 1)))))", 2));
   EXPECT_NE(std::string::npos,
-            unsupportedReason("(implies (leaf 0) (s_until (leaf 0) (concat (1 1 (leaf 1)))))", 2)
+            unsupportedReason("(clock_iff (leaf 2) (implies (leaf 0) "
+                              "(s_until (leaf 0) (concat (1 1 (leaf 1))))))",
+                              3)
                 .find("until is supported with a Boolean right side only"));
   // A choice of matches on the right is followed with or without an upper
   // bound on the length of the matches. The strong form without such a
-  // bound is refused.
+  // bound is followed for one attempt, and refused on a clock that may stop.
   EXPECT_EQ("", unsupportedReason(
                     "(implies (leaf 0) (concat (1 2 (leaf 1)) (1 1 (leaf 0))))", 2));
   EXPECT_EQ("", unsupportedReason(
                     "(implies (leaf 0) (concat (1 $ (leaf 1)) (1 1 (leaf 0))))", 2));
+  EXPECT_EQ("", unsupportedReason(
+                    "(implies (leaf 0) (strong (concat (1 $ (leaf 1)) (1 1 (leaf 0)))))", 2));
   EXPECT_NE(std::string::npos,
-            unsupportedReason(
-                "(implies (leaf 0) (strong (concat (1 $ (leaf 1)) (1 1 (leaf 0)))))", 2)
+            unsupportedReason("(clock_iff (leaf 2) (implies (leaf 0) "
+                              "(strong (concat (1 $ (leaf 1)) (1 1 (leaf 0))))))",
+                              3)
                 .find("upper bound on their length"));
   // The steps in front of the choice do not count for the limit of 128.
   EXPECT_EQ("", unsupportedReason("(implies (leaf 0) (concat (0 0 (leaf 1)) (200 200 (leaf 0)) "
@@ -3363,17 +3602,24 @@ TEST_F(PropertyExpressionTests, ReportsWhatItCannotCompile) {
                     "(or " + strongStep + " (concat (0 0 (leaf 1)) (1 1 (leaf 0))))", 3));
   EXPECT_EQ("", unsupportedReason(
                     "(or " + strongStep + " (concat (0 0 (leaf 1)) (1 $ (leaf 0))))", 3));
+  // A strong side without a bound: strong(b ##[1:$] a) or (a ##1 b) fails
+  // in no step, and on a loop where neither side matches.
+  const std::string openSide = "(or (strong (concat (0 0 (leaf 1)) (1 $ (leaf 0)))) "
+                               "(concat (0 0 (leaf 0)) (1 1 (leaf 1))))";
+  EXPECT_EQ("0000", violations(openSide, {"0000", "0000", "0000"}));
+  EXPECT_TRUE(failsByWaiting(openSide, {"0000", "0000", "0000"}, 0));
+  EXPECT_FALSE(failsByWaiting(openSide, {"1010", "0101", "0000"}, 0));
   EXPECT_NE(std::string::npos,
-            unsupportedReason("(or (strong (concat (0 0 (leaf 1)) (1 $ (leaf 0)))) "
-                              "(concat (0 0 (leaf 0)) (1 1 (leaf 1))))",
-                              3)
+            unsupportedReason("(clock_iff (leaf 2) " + openSide + ")", 3)
                 .find("can violate by waiting for ever"));
   // The same through a nested `or`.
+  const std::string nested = "(or (or (strong (concat (0 0 (leaf 1)) (1 $ (leaf 0)))) "
+                             "(strong (concat (0 0 (leaf 1)) (1 $ (leaf 2))))) "
+                             "(concat (0 0 (leaf 0)) (1 1 (leaf 1))))";
+  EXPECT_TRUE(failsByWaiting(nested, {"0000", "0000", "0000"}, 0));
+  EXPECT_FALSE(failsByWaiting(nested, {"0000", "1111", "0010"}, 0));
   EXPECT_NE(std::string::npos,
-            unsupportedReason("(or (or (strong (concat (0 0 (leaf 1)) (1 $ (leaf 0)))) "
-                              "(strong (concat (0 0 (leaf 1)) (1 $ (leaf 2))))) "
-                              "(concat (0 0 (leaf 0)) (1 1 (leaf 1))))",
-                              3)
+            unsupportedReason("(clock_iff (leaf 3) " + nested + ")", 4)
                 .find("can violate by waiting for ever"));
   // A strong side with a bound, on a clock that may stop.
   EXPECT_EQ("", unsupportedReason(
@@ -3526,8 +3772,10 @@ TEST_F(PropertyExpressionTests, RefusesMalformedAndUnsupportedTerms) {
       // Abort operators.
       {"(accept_on (leaf 0))", ": accept_on"},
       {"(accept_on (concat (1 1 (leaf 0))) (leaf 1))", ": abort condition"},
-      // s_eventually on always of other than a Boolean.
-      {"(s_eventually (always (concat (1 1 (leaf 0)))))", "can hold by waiting for ever"},
+      // s_eventually on always of other than a Boolean, on a clock that may
+      // stop.
+      {"(clock_iff (leaf 1) (s_eventually (always (concat (1 1 (leaf 0))))))",
+       "can hold by waiting for ever"},
       // The gate belongs to the whole property.
       {"(implies (leaf 0) (clock_iff (leaf 1) (leaf 0)))", "`clock_iff`"},
       {"(clock_iff (concat (1 1 (leaf 0))) (leaf 1))", "`clock_iff`"},
@@ -3558,7 +3806,7 @@ TEST_F(PropertyExpressionTests, RefusesMalformedAndUnsupportedTerms) {
   }
   // The strong form of a choice of matches without an upper bound on their
   // length, `not` of such a sequence and a liveness part under `reject_on`
-  // are refused.
+  // are followed for one attempt, and refused on a clock that may stop.
   for (const char* term :
        {"(implies (leaf 0) (strong (repeat goto 1 1 (leaf 1))))",
         "(implies (leaf 0) (strong (repeat consecutive 1 $ (concat (0 0 (leaf 1)) (1 1 (leaf 0))))))",
@@ -3568,10 +3816,16 @@ TEST_F(PropertyExpressionTests, RefusesMalformedAndUnsupportedTerms) {
         "(not (concat (0 0 (leaf 0)) (1 1 (repeat nonconsecutive 1 $ (leaf 1)))))",
         "(reject_on (leaf 0) (s_eventually (leaf 1)))",
         "(reject_on (leaf 0) (implies (leaf 1) (s_until (leaf 1) (leaf 0))))"}) {
+    EXPECT_EQ("", unsupportedReason(term, 2)) << term;
     EXPECT_NE(std::string::npos,
-              unsupportedReason(term, 2).find("can violate by waiting for ever"))
+              unsupportedReason(std::string("(clock_iff (leaf 2) ") + term + ")", 3)
+                  .find("can violate by waiting for ever"))
         << term;
   }
+  // s_eventually always (##1 a): from some step on a holds for good.
+  const char* forGood = "(s_eventually (always (concat (1 1 (leaf 0)))))";
+  EXPECT_FALSE(failsByWaiting(forGood, {"0011", "0000"}, 2));
+  EXPECT_TRUE(failsByWaiting(forGood, {"0110", "0000"}, 0));
 }
 
 TEST_F(PropertyExpressionTests, AbortOperators) {
@@ -6978,7 +7232,7 @@ TEST_F(PropertyCheckTests, LivenessFormsOutsideTheSubset) {
   expectStatuses(outcomes, {{"m_next", kUnsupported},
                             {"m_from", kUnsupported},
                             {"l_seq", kFailed},
-                            {"l_vary", kUnsupported},
+                            {"l_vary", kFailed},
                             {"m_until", kUnsupported},
                             {"l_q", kProved}});
   // An assumed obligation that needs a monitor register is refused.
@@ -6988,8 +7242,8 @@ TEST_F(PropertyCheckTests, LivenessFormsOutsideTheSubset) {
   }
   // A sequence is an operand; its failure is a loop without a match of it.
   EXPECT_NE(std::string::npos, outcomes.at("l_seq").detail.find("Loop: cycle "));
-  // With a choice of matches it is refused.
-  EXPECT_NE(std::string::npos, outcomes.at("l_vary").detail.find("fixed length"));
+  // With a choice of matches too.
+  EXPECT_NE(std::string::npos, outcomes.at("l_vary").detail.find("Loop: cycle "));
 }
 
 TEST_F(PropertyCheckTests, StrongAndRangedForms) {
@@ -7844,7 +8098,7 @@ endmodule
 TEST_F(PropertyCheckTests, TemporalFormsAndClockingEvents) {
   const auto outcomes = check(kTemporalForms, resetBy("rst", true, 1));
   EXPECT_EQ(41u, outcomes.size());
-  expectProvedExcept(outcomes, {{"u_reject_live", "liveness part"}},
+  expectProvedExcept(outcomes, {},
                      {"t_case_bad", "t_nonconsec_bad", "t_any_edge_bad", "t_or_events_bad",
                       "t_wide_clock_bad", "t_gated_bad", "t_iff_strong_bad", "u_follow",
                       "u_follow_n", "u_recursive"});
@@ -7853,16 +8107,6 @@ TEST_F(PropertyCheckTests, TemporalFormsAndClockingEvents) {
 TEST_F(PropertyCheckTests, AbortsOpenRepetitionsUntilAndEndPoints) {
   const auto outcomes = check(kMoreForms, resetBy("rst", true, 1));
   const std::map<std::string, std::string> refused = {
-      {"pl_wait", "can hold by waiting for ever"},
-      {"ab_reject_live", "liveness part"},
-      {"ab_reject_live_bad", "liveness part"},
-      {"rp_not_bad", "can violate by waiting for ever"},
-      {"pl_mixed", "can violate by waiting for ever"},
-      {"pl_mixed_bad", "can violate by waiting for ever"},
-      {"pl_not_always", "can violate by waiting for ever"},
-      {"pl_not_always_bad", "can violate by waiting for ever"},
-      {"pl_ev_seq", "fixed length"},
-      {"pl_ev_seq_bad", "fixed length"},
       {"cv_until", "can violate by waiting for ever"},
       {"cv_until_with", "can violate by waiting for ever"},
       {"cv_always", "can violate by waiting for ever"},
@@ -7911,6 +8155,45 @@ TEST_F(PropertyCheckTests, AbortsOpenRepetitionsUntilAndEndPoints) {
   for (const char* name : {"ps_bad", "ps_q_bad", "ab_live_bad", "un_strong_bad"}) {
     EXPECT_NE(std::string::npos, outcomes.at(name).detail.find("Loop: cycle ")) << name;
   }
+  // So is what one attempt violates by waiting for ever, and the variables
+  // that its monitor leaves free are not printed.
+  for (const char* name : {"pl_wait_bad", "ab_reject_live_bad", "rp_not_bad", "pl_mixed_bad",
+                           "pl_not_always_bad", "pl_ev_seq_bad"}) {
+    EXPECT_NE(std::string::npos, outcomes.at(name).detail.find("Loop: cycle ")) << name;
+    EXPECT_EQ(std::string::npos, outcomes.at(name).detail.find("__kepler_")) << name;
+  }
+}
+
+// What one attempt violates by waiting for ever, in forms that are not
+// followed step by step: the failure is a loop, and the refused uses keep
+// their reasons.
+TEST_F(PropertyCheckTests, OneAttemptThatWaitsForEver) {
+  const auto outcomes = check(kOneAttempt, resetBy("rst", true, 1));
+  const std::map<std::string, std::string> refused = {
+      {"r_assumed", "liveness assumption"},
+      {"r_cover", "can violate by waiting for ever"},
+      {"r_gated", "can violate by waiting for ever"},
+      {"r_falling", "falling clock edge"}};
+  EXPECT_EQ(22u, outcomes.size());
+  for (const auto& [name, outcome] : outcomes) {
+    if (const auto reason = refused.find(name); reason != refused.end()) {
+      EXPECT_STREQ("unsupported", propertyStatusName(outcome.status)) << name;
+      EXPECT_NE(std::string::npos, outcome.detail.find(reason->second))
+          << name << ": " << outcome.detail;
+      continue;
+    }
+    // The name says which assertions fail.
+    const bool bad = name.size() > 4 && name.compare(name.size() - 4, 4, "_bad") == 0;
+    EXPECT_STREQ(bad ? "failed" : "proved", propertyStatusName(outcome.status))
+        << name << ": " << outcome.detail;
+    if (bad) {
+      EXPECT_NE(std::string::npos, outcome.detail.find("Loop: cycle ")) << name;
+      EXPECT_EQ(std::string::npos, outcome.detail.find("__kepler_")) << name;
+    }
+  }
+  for (const auto& [name, reason] : refused) {
+    EXPECT_EQ(1u, outcomes.count(name)) << name;
+  }
 }
 
 // The sequence operators that are followed by the length of a match: on both
@@ -7918,9 +8201,7 @@ TEST_F(PropertyCheckTests, AbortsOpenRepetitionsUntilAndEndPoints) {
 TEST_F(PropertyCheckTests, SequenceOperatorsOnBothSides) {
   const auto outcomes = check(kSequenceOperators, resetBy("rst", true, 1));
   const std::map<std::string, std::string> refused = {
-      {"u_long", "is supported when at most 1024 monitor bits follow"},
-      {"u_strong_open", "upper bound on their length"},
-      {"u_or_strong_bad", "can violate by waiting for ever"}};
+      {"u_long", "is supported when at most 1024 monitor bits follow"}};
   const std::map<std::string, PropertyStatus> covers = {{"c_four", kCovered},
                                                         {"c_never", kUnreachable},
                                                         {"c_again", kCovered}};
@@ -8266,7 +8547,7 @@ TEST_F(PropertyCheckTests, VacuityOfProvedImplications) {
                             {"v_until_live", kProved},
                             {"v_abort", kProved},
                             {"v_abort_live", kProved},
-                            {"v_open", kUnsupported}});
+                            {"v_open", kProved}});
   // Proved for the one reason that the left side never matches.
   for (const char* name : {"v_never", "v_seq", "v_const", "v_assumed", "v_wait", "v_gate"}) {
     EXPECT_EQ(std::optional<bool>(true), outcomes.at(name).vacuous) << name;

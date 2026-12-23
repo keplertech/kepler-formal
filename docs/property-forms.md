@@ -20,7 +20,7 @@ and its monitors reuse theirs.
 | [4. Sequences](#class-4-sequences) | Delays `##N`, repetitions `[*N]`, `[->N]`, `[=N]`, also of a sequence and with a count of zero, `throughout`, `or`, `intersect`, `and`, `within`, `first_match`. Then the forms that take a sequence: an implication with a sequence on its left, `not`, `eventually [M:N]`, `triggered`. | Atoms, and the delay register of class 2. |
 | [5. Strong forms](#class-5-strong-forms) | `s_nexttime`, `s_always`, `s_until`, `strong(s)`, and `s_eventually` with a range, on a sequence or on `always`. | A weak form of classes 2 to 4, and the obligation of `s_eventually`. |
 | [6. Operators around a property](#class-6-operators-around-a-property) | The clock, of any form and also several in one property, `disable iff`, `accept_on`, `reject_on`, named declarations, the statements `assert`, `assume`, `cover`, also as immediate assertions, and the vacuity of a proof. | Any property of the classes before. |
-| [7. Operators with a property on each side](#class-7-operators-with-a-property-on-each-side) | `or`, `implies` and `iff` of two properties, `not` of a property, `#-#` and `#=#`, `until` with a property on its right, `eventually [M:N]` on a property: where no attempt can be violated by waiting for ever. | Any property of the classes before. One monitor follows the whole property. |
+| [7. Operators with a property on each side](#class-7-operators-with-a-property-on-each-side) | `or`, `implies` and `iff` of two properties, `not` of a property, `#-#` and `#=#`, `until` with a property on its right, `eventually [M:N]` on a property. Where an attempt can be violated by waiting for ever, one attempt is followed with an obligation. | Any property of the classes before. One monitor follows the whole property. |
 
 ## Steps, attempts and meanings
 
@@ -696,7 +696,7 @@ launch on: in cycle 2, where `t` is 2, and in cycle 3, where it is 3.
 | Form | Meaning | Monitor |
 | --- | --- | --- |
 | `s \|-> p`, `s \|=> p` | For every match of `s` that begins in the `start` step, `p` holds from the last step of that match with `\|->`, and from the step after it with `\|=>`. `s \|=> p` is the same as `s ##1 1'b1 \|-> p`. | The forms of classes 2 and 3, unchanged: the match of the detector of `s` is the `start` of `p`. |
-| `not s` | `s` does not hold as a property from the `start` step. For a sequence that cannot wait without a bound, that is: no match of `s` begins in the `start` step. For one that can, it also asks that from some step on no match is possible any more. | The match detector of `s`. A match is the failure. For a sequence that can wait without a bound the form is `unsupported` ([what is not followed](#what-is-not-followed)). |
+| `not s` | `s` does not hold as a property from the `start` step. For a sequence that cannot wait without a bound, that is: no match of `s` begins in the `start` step. For one that can, it also asks that from some step on no match is possible any more. | The match detector of `s`. A match is the failure. For a sequence that can wait without a bound, one attempt is followed with an obligation ([an attempt that waits for ever](#an-attempt-that-waits-for-ever)). |
 | `not strong(s)` | No match of `s` begins in the `start` step, however long it waits. | The match detector of `s`. A match is the failure. |
 | `not weak(s)` | Same as `not s`. | The same. |
 | `not (p1 or p2)`, for sequences `p1` and `p2` with a strength written | Same as `not p1 and not p2`. | The monitors of both. Either one fails it. |
@@ -710,7 +710,8 @@ goto or nonconsecutive repetition, or an open repetition `[*M:$]` before
 another element. A match can then stay possible for ever and never come. By
 the standard, `s` holds as a weak property in that case, so `not s` fails: on
 a match, and where a match stays possible for ever. The second way shows in
-no step, and `not s` of such a sequence is `unsupported`. `not strong(s)`
+no step: it is found as a loop
+([an attempt that waits for ever](#an-attempt-that-waits-for-ever)). `not strong(s)`
 fails only when a match comes: it is the form to write for "no match ever
 comes". With `first_match` inside `intersect` or `within`, a match that comes
 after the weak form has failed is not a failure of `not s`.
@@ -762,13 +763,13 @@ on a sequence and on `always`.
 | `s_nexttime p`, `s_nexttime [N] p` | Same as `nexttime p` and `nexttime [N] p`. The strong form adds that the later step exists, and every step exists. | The registers of `nexttime`. |
 | `s_always [M:N] p` | Same as `always [M:N] p`. The strong form adds that every step of the range exists. | The registers of `always [M:N]`. |
 | `s_eventually [M:N] b`, `s_eventually [M:N] s` | Same as `eventually [M:N]` on `b` or on `s`. The two forms differ only on a trace that ends inside the range. | The monitor of `eventually [M:N]`. |
-| `weak(s)`, `strong(s)` | `weak(s)` is `s` as a property. `strong(s)` adds that the match comes. That is the same as `s`, unless `s` can wait without a bound. | The monitor of `s` as a property. For a sequence that ends in an open window `##[M:$] b`, an obligation: its trigger is the attempt, delayed to the first step of the window, and its target is `b`. For another sequence that can wait without a bound, `strong(s)` is `unsupported` ([what is not followed](#what-is-not-followed)). |
-| `strong(s1) or strong(s2)`, `weak(s1) or weak(s2)`, a strong side with a weak one | The `or` of two properties: one of the two holds. Written without a strength, `s1 or s2` is the sequence `or`. | The monitor of [class 7](#class-7-operators-with-a-property-on-each-side), which takes no strong side that can wait without a bound: with one, the property is `unsupported`. With a Boolean on one side, the other side is checked where the Boolean is 0. |
+| `weak(s)`, `strong(s)` | `weak(s)` is `s` as a property. `strong(s)` adds that the match comes. That is the same as `s`, unless `s` can wait without a bound. | The monitor of `s` as a property. For a sequence that ends in an open window `##[M:$] b`, an obligation: its trigger is the attempt, delayed to the first step of the window, and its target is `b`. For another sequence that can wait without a bound, one attempt of `strong(s)` is followed with an obligation ([an attempt that waits for ever](#an-attempt-that-waits-for-ever)). |
+| `strong(s1) or strong(s2)`, `weak(s1) or weak(s2)`, a strong side with a weak one | The `or` of two properties: one of the two holds. Written without a strength, `s1 or s2` is the sequence `or`. | The monitor of [class 7](#class-7-operators-with-a-property-on-each-side), which follows one attempt with an obligation when a strong side can wait without a bound ([an attempt that waits for ever](#an-attempt-that-waits-for-ever)). With a Boolean on one side, the other side is checked where the Boolean is 0. |
 | `b1 s_until b2` | Same as `(b1 until b2) and s_eventually b2`. | The monitor of `until` checks `b1`. The obligation adds that `b2` comes: its trigger is `start` and its target is `b2`. |
 | `b1 s_until_with b2` | Same as `(b1 until_with b2) and s_eventually b2`. | The monitor of `until_with`, and the same obligation. |
 | `p s_until b`, `p s_until_with b`, where `p` is not a Boolean | The weak form of class 3, and `b` comes. | The monitor of the weak form, and the same obligation. |
 | `s_eventually [M:$] b` | Same as `s_nexttime [M] s_eventually b`: `b` is 1 in a step that is `M` steps or more after the `start` step. | The trigger is `start`, delayed by `M` registers. The target is `b`. |
-| `s_eventually s`, `s_eventually [M:$] s`, for a sequence `s` whose matches all have one length | A match of `s` begins in the `start` step or in a later one. With a range, it begins `M` steps or more after the `start` step. | The target is the match of `s`, detected with `start` at 1 in every step. The trigger is `start`, delayed by `M` and by the length of `s`: a match counts only if it began at the `start` step or later. A sequence with a choice of matches is `unsupported` here ([what is not followed](#what-is-not-followed)). |
+| `s_eventually s`, `s_eventually [M:$] s`, for a sequence `s` whose matches all have one length | A match of `s` begins in the `start` step or in a later one. With a range, it begins `M` steps or more after the `start` step. | The target is the match of `s`, detected with `start` at 1 in every step. The trigger is `start`, delayed by `M` and by the length of `s`: a match counts only if it began at the `start` step or later. With a sequence that has a choice of matches, one attempt is followed ([an attempt that waits for ever](#an-attempt-that-waits-for-ever)). |
 | `s_eventually always b`, `s_eventually [M:$] always b` | From some step on, `b` is 1 in every step. A range changes nothing: such a step can always be taken later. | The trigger is `start`, delayed by `M` registers. No step is a target: the obligation is met when `b` stays at 1 from some step on. In the second part of the check, unmet then means that `b` is 0 again and again. |
 
 Where the wait has a bound, the strong form has the result and the registers
@@ -1038,7 +1039,11 @@ Operator", 2003):
 A wait is weak or strong as its operator is. A weak part that waits for a
 clock that never ticks again holds. A strong part fails then, and so does a
 part under `not`. The clock of a register never stops, so a wait for it asks
-nothing more. On a clock that may stop, a strong part is violated by a wait
+nothing more: in the model of a system that runs without end, a clock is a
+sequence of ticks without end (Y. Zhang, F. Mallet, M. Zhang and Z. Liu,
+"Specification and Verification of Multi-Clock Systems Using a Temporal
+Logic with Clock Constraints", Formal Aspects of Computing, 2024,
+definition 2.1). On a clock that may stop, a strong part is violated by a wait
 that never ends, which no step shows: such a property is `unsupported`
 ([what is not followed](#what-is-not-followed)). The first tick counts too:
 `a |-> @(posedge c iff en) strong(b)` is `unsupported`, and with a weak `b`
@@ -1793,9 +1798,10 @@ each operator has its piece, and the failure of one piece is the failure of
 the whole. The forms of this class do not work that way. `p1 or p2` fails
 only when both sides have failed, which may be in different steps. `not p`
 fails where `p` succeeds. For these forms one monitor follows what an attempt
-still asks, as a whole. It reports the violations that a step shows. A
-property that an attempt can also violate by waiting for ever is not followed
-this way ([What is not followed](#what-is-not-followed)).
+still asks, as a whole. It reports the violations that a step shows. Where
+an attempt can also be violated by waiting for ever, one attempt is followed
+instead, and its violation is a loop
+([An attempt that waits for ever](#an-attempt-that-waits-for-ever)).
 
 | Form | Meaning |
 | --- | --- |
@@ -1840,7 +1846,7 @@ The monitor is built in five steps.
    weak `until`, a weak sequence that can wait. A property with no part that
    owes is a safety property: every failure of it shows in a step, and the
    registers above are its whole monitor. A property with a part that owes
-   is not followed.
+   is followed as the next section says.
 
 For example, `(a |=> b) or (nexttime c)`. After a `start` step where `a` is 1,
 the attempt has one alternative with two parts: `b` in this step, or `c` in
@@ -1851,44 +1857,76 @@ On a clock that may stop ([Clock and disable](#clock-and-disable)), an
 alternative that would be a failure if the trace ended there also asks for a
 tick, as the strong forms of class 5 do.
 
+### An attempt that waits for ever
+
+A violation by waiting for ever shows in no step. The registers above cannot
+tell it either: they are shared, so "some attempt owes for ever" looks the
+same as "attempts owe again and again, each for a while". For a property with
+a part that owes, the monitor follows one attempt alone, and the proof looks
+for that attempt.
+
+1. **The violation is followed.** The property is negated, and negation goes
+   inward as before. An attempt of the negated property holds when its open
+   parts can go on for ever in the right way. That is the violation of the
+   property itself.
+2. **One attempt.** A free variable of the model picks the step where the
+   followed attempt begins, once in a trace. Each open part has a register:
+   it is 1 when the followed attempt is at that part.
+3. **A choice is free.** Where the attempt goes on by any one of several
+   parts, free variables pick that part. Where it goes on by all of them,
+   all their registers are set. A part that fails ends the try: this choice
+   of attempt and of parts shows no violation.
+4. **What must be left.** A part of the negated property must be left when
+   staying on it for ever is not a way to hold: a strong sequence,
+   `s_eventually`, a strong `until`. Each such part has a second register.
+   The parts that must be left are followed as a group until none of them is
+   open any more. The group is then filled again with the parts of that kind
+   that the attempt is at.
+5. **The obligation.** The trigger is the beginning of the followed attempt.
+   The target is the end of the try. The obligation is also met when the
+   group stays filled from some step on: some part is then never left. So
+   the property is violated on a trace where the attempt begins, the try
+   never ends, and the group is emptied again and again. The second part of
+   the check finds such a trace as a loop.
+
+For example, `not (always !run)`. The negated property is `always !run`,
+which has one open part and nothing that must be left. The assertion fails on
+a trace where an attempt begins and `run` stays at 0 for ever. In
+`launch |-> s_eventually (run ##[1:2] !run)` the negated property asks, from
+a launch on, that no match begins in any step: every match under way must
+fail, and none of them can stay open for ever.
+
+The free variables are not inputs of the design, and a trace does not list
+them. This monitor reports nothing in a step: its failure always comes with a
+loop, also when a single step would be enough to show it. The automaton is
+used as it is built: no two parts are joined, and whether a part must be left
+follows from its operator alone.
+
 ### What is not followed
 
-A violation by waiting for ever shows in no step. To find it, the monitor
-would have to tell "some attempt owes for ever" from "attempts owe again and
-again, each for a while". This monitor does not: a property with a part
-that owes is `unsupported`, and the reason names the form. The
-strong forms of [class 5](#class-5-strong-forms) have their own obligation
-and are checked as that class says. What is left out:
+One attempt is followed for an assertion on the rising edge of one clock
+that never stops. In these uses the property is `unsupported`, and the reason
+names the form. The strong forms of [class 5](#class-5-strong-forms) have
+their own obligation and are checked as that class says.
 
-- `not` of `always`, of a weak `until`, or of a sequence that can wait
-  without a bound; `not strong(s)` is supported;
-- `strong(s)` of a sequence that can wait without a bound and does not end
-  in an open window `##[M:$] b`;
-- `s_eventually` without an upper bound on a sequence with a choice of
-  matches, or on a property that is not an operand of class 5;
-- a strong `until` with a right side that is not a Boolean;
-- a strong form without a bound on a side of `or` whose other side is not a
-  Boolean, on a side of `iff`, under `reject_on` or `sync_reject_on`, and
-  after `#-#` or `#=#`; `#-#` and `#=#` of a sequence that can wait without a
-  bound; `(always p1) implies p2`, whose left side is negated;
-- a cover of a property that can hold by lasting for ever: `always p`, a
-  weak `until`, `weak(s)` of a sequence that can wait without a bound;
-- with a part on another clock ([Several clocks](#several-clocks)): any
+- In an `assume`: the liveness assumptions are the two forms that the
+  [statements](#statements) name.
+- In a cover, a property that can hold by lasting for ever: `always p`, a
+  weak `until`, `weak(s)` of a sequence that can wait without a bound. Where
+  telling the vacuity of a proof would take such a cover, the proof is
+  reported without it.
+- On a clock that may stop ([Clock and disable](#clock-and-disable)), and on
+  the falling edge.
+- With a part on another clock ([Several clocks](#several-clocks)): any
   strong form without a bound, and a strong part or a part under `not` that
   waits for a clock that may stop.
+- Under `accept_on` or `reject_on` in a design with several clocks. The
+  `sync_` forms are followed there.
+- In a [recursive property](#recursive-properties).
 
-One more kind is left out. "From some step on, `p` holds for good" cannot be
-told by a monitor of this kind when `p` itself can hold by waiting for ever.
-No circuit that only reads the trace can raise a flag again and again exactly
-on the traces where it is true (L. Landweber, "Decision Problems for
-ω-Automata", 1969; for temporal formulas, S. Sickert and J. Esparza, "An
-Efficient Normalisation Procedure for Linear Temporal Logic and Very Weak
-Alternating Automata", 2020). `s_eventually always b` for a Boolean `b` is
-the form of [class 5](#class-5-strong-forms), whose obligation is met when
-`b` stays.
-
-With a part on another clock ([Several clocks](#several-clocks)), a property
-of this class is followed the same way, one step of the model at a time: each
+A property of this class that no attempt can violate by waiting for ever is
+followed with a part on another clock too
+([Several clocks](#several-clocks)), one step of the model at a time: each
 part waits for the ticks of its own clock.
 
 ### Examples
@@ -1903,22 +1941,24 @@ part waits for the ticks of its own clock.
 | `(launch \|=> run) iff (go \|=> run)` | failed at cycle 5 | 6 |
 | `launch \|-> not (nexttime [5] run)` | proved | 5 |
 | `launch \|-> not (nexttime [4] run)` | failed at cycle 4 | 4 |
-| `not (always run)` | unsupported | |
-| `not (always !run)` | unsupported | |
+| `not (always run)` | proved | 2 |
+| `not (always !run)` | failed at cycle 2 | 2 |
 | `launch \|-> (##2 run) #-# (t == 3'd2)` | proved | 2 |
-| `launch \|-> (##[1:$] !run) #=# (t <= 3'd1)` | unsupported | |
-| `launch \|-> (##[1:$] !run) #-# go` | unsupported | |
+| `launch \|-> (##[1:$] !run) #=# (t <= 3'd1)` | proved | 6 |
+| `launch \|-> (##[1:$] !run) #-# go` | failed at cycle 7 | 4 |
 | `(t == 3'd0 && !go) \|=> ((t == 3'd0) until (launch ##1 run))` | proved | 4 |
 | `(t == 3'd0 && !go) \|=> ((t == 3'd0) until (launch ##1 !run))` | failed at cycle 3 | 4 |
 | `launch \|-> eventually [4:5] (!run until go)` | proved | 7 |
 | `launch \|-> s_eventually [1:5] always !run` | failed at cycle 6 | 10 |
-| `launch \|-> s_eventually (run ##[1:2] !run)` | unsupported | |
-| `launch \|=> strong(run[*1:$] ##1 !run)` | unsupported | |
-| `launch \|=> strong(run[->5])` | unsupported | |
-| `reject_on (t == 3'd5) (launch \|-> s_eventually !run)` | unsupported | |
-| `not (launch ##[1:$] (t == 3'd5))` | unsupported | |
-| `(always !run) or (s_eventually run)` | unsupported | |
-| `launch \|-> s_eventually (run until go)` | unsupported | |
+| `launch \|-> s_eventually (run ##[1:2] !run)` | proved | 6 |
+| `launch \|=> strong(run[*1:$] ##1 !run)` | proved | 4 |
+| `launch \|=> strong(run[->5])` | failed at cycle 7 | 11 |
+| `reject_on (t == 3'd5) (launch \|-> s_eventually !run)` | proved | 2 |
+| `not (launch ##[1:$] (t == 3'd5))` | failed at cycle 6 | 3 |
+| `(always !run) or (s_eventually run)` | proved | 4 |
+| `launch \|-> s_eventually (run until go)` | proved | 4 |
+| `s_eventually (go until run)` | failed at cycle 2 | 4 |
+| `@(posedge clk iff go) (always !run) or (s_eventually run)` | unsupported | |
 
 A `go` in the last step of a run starts nothing: the step after it has no run
 and may have no `go`, which fails the second row and the sixth. Four steps
@@ -1928,14 +1968,21 @@ Three of them are also the last three steps of a run.
 `s_eventually [1:5] always !run` fails in cycle 6: a launch in cycle 5 starts
 a new run, after the last step of the range.
 
-The rows marked `unsupported` can be violated by waiting for ever
-([What is not followed](#what-is-not-followed)). `not (always run)` asks that
-every run ends, and `not (always !run)` that a run comes.
+The rows with `not` of `always` or of a sequence that can wait, with a
+strong form without a bound under `#-#`, `#=#`, `s_eventually` or
+`reject_on`, with `strong` of a sequence that can wait, and with a strong
+side of `or` can be violated by waiting for ever: one attempt is followed
+([An attempt that waits for ever](#an-attempt-that-waits-for-ever)), and each
+failure is a loop. `not (always run)` asks that every run ends, and
+`not (always !run)` that a run comes: it fails where `go` stays at 0.
 `(##[1:$] !run) #-# go` asks for a `go` in a step without a run, and
-`strong(run[->5])` for a fifth step with `run`. `not (launch ##[1:$] (t ==
-3'd5))` fails where a match stays possible for ever, as the
-[forms that take a sequence](#forms-that-take-a-sequence) explain. In the
-last row `run until go` holds by waiting, here when the run never ends.
+`strong(run[->5])` for a fifth step with `run`, which takes a second run: both
+fail where no `go` comes after the launch. `not (launch ##[1:$] (t ==
+3'd5))` fails with a launch: a match then stays possible for ever, as the
+[forms that take a sequence](#forms-that-take-a-sequence) explain.
+`run until go` holds in the step of the launch, where `go` is 1, and
+`go until run` fails where neither comes. The last row is on a clock that may
+stop ([What is not followed](#what-is-not-followed)).
 
 ## Limits
 
@@ -1951,7 +1998,7 @@ for one operator: `a |-> ##4096 b ##4096 c` is accepted.
 | An open window or range, `[M:$]` | `M` is at most 4096. For `s_eventually [M:$]` on a sequence, so is `M` plus the length of the sequence. |
 | A match of a sequence that is followed by length: `intersect`, `and`, `within`, `first_match`, and a choice of matches on the right of an implication, when their matches have an upper bound on their length | 128 steps from the first step of a match to its last, both counted: `first_match(a ##[1:127] b)` is followed by length. On the right of an implication, the steps in front of the first choice are not counted. Longer matches are followed through places. The registers that carry the signals of these matches from step to step: 16384 for one property. |
 | A sequence that is followed through places | 4096 places and 16384 edges. 10 Booleans in the edges that leave one set of places. On the right of an implication, 1024 sets of places, each with one register. In `first_match`, 1024 sets of places. |
-| A property of [class 7](#class-7-operators-with-a-property-on-each-side) | 1024 alternatives. 10 Booleans in one step, the clocks among them when parts are on several clocks. A range `[M:N]` of `eventually`, `s_eventually`, `always` or `s_always`: `N - M` is at most 4096. |
+| A property of [class 7](#class-7-operators-with-a-property-on-each-side) | 1024 alternatives. 10 Booleans in one step, the clocks among them when parts are on several clocks. A range `[M:N]` of `eventually`, `s_eventually`, `always` or `s_always`: `N - M` is at most 4096. For [an attempt that waits for ever](#an-attempt-that-waits-for-ever): 1024 open parts and 1024 free variables. |
 | The copies of a property for its [local variables](#local-variables) | 4096, for all the variables of the property together. |
 | The steps between an assignment to a local variable and a read at a fixed distance | 4096. |
 | A value | 4096 bits. |

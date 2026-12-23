@@ -1413,15 +1413,15 @@ size_t PropertyCompiler::follow(Automaton& automaton,
 // `intersect`, `and` and `within`: two sequences that read the same steps.
 // Each one gets an automaton of its own, and a state of their product is a
 // pair of states, one of each: a step of the product is a step of both, with
-// what both ask (the product construction of Rabin and Scott, 1959, which
-// Boule and Zilic, ASP-DAC 2007, use for `intersect`). The pair ends a match
-// when both sides end one in the same step. For `and` a side that has ended
-// takes any steps until the other one ends, `(s1 ##1 1[*0:$]) intersect s2`
-// or the same with the sides exchanged; for `within` the first sequence takes
-// any steps in front of it and after it, `(1[*0:$] ##1 s1 ##1 1[*0:$])
-// intersect s2` (IEEE 1800-2017, 16.9.5, 16.9.6 and 16.9.10). The pairs are
-// made as they are reached from the pair of the two starts, and none from
-// which a side cannot end a match.
+// what both ask (the product construction of Rabin and Scott, "Finite Automata
+// and Their Decision Problems", 1959, which Boule and Zilic, ASP-DAC 2007, use
+// for `intersect`). The pair ends a match when both sides end one in the same
+// step. For `and` a side that has ended takes any steps until the other one
+// ends, `(s1 ##1 1[*0:$]) intersect s2` or the same with the sides exchanged;
+// for `within` the first sequence takes any steps in front of it and after it,
+// `(1[*0:$] ##1 s1 ##1 1[*0:$]) intersect s2` (IEEE 1800-2017, 16.9.5, 16.9.6
+// and 16.9.10). The pairs are made as they are reached from the pair of the
+// two starts, and none from which a side cannot end a match.
 size_t PropertyCompiler::followBoth(Automaton& automaton,
                                     const PropertyTerm& sequence,
                                     size_t from,
@@ -1678,13 +1678,14 @@ size_t PropertyCompiler::followFirst(Automaton& automaton,
 
 // 1 in a step where an attempt of the sequence, begun in a step where `start`
 // was 1, matches, for a sequence that is followed through places. The
-// automaton of the sequence is read as it is (McNaughton and Yamada, 1960;
-// Thompson, 1968): one monitor bit for each state that a step enters, set
-// when some attempt is there and shared by every attempt there. Only whether
-// some match ends counts here, so attempts need not be told apart. Under
-// `reject_on` an attempt is under way when the letter that satisfies every
-// Boolean, in every step from here on, completes a match (IEEE 1800-2017,
-// Annex F): the bits of the other states are not counted there.
+// automaton of the sequence is read as it is (McNaughton and Yamada, "Regular
+// Expressions and State Graphs for Automata", 1960; Thompson, "Regular
+// Expression Search Algorithm", 1968): one monitor bit for each state that a
+// step enters, set when some attempt is there and shared by every attempt
+// there. Only whether some match ends counts here, so attempts need not be
+// told apart. Under `reject_on` an attempt is under way when the letter that
+// satisfies every Boolean, in every step from here on, completes a match (IEEE
+// 1800-2017, Annex F): the bits of the other states are not counted there.
 BoolExpr* PropertyCompiler::matchUnbounded(const PropertyTerm& sequence,
                                            BoolExpr* start) {
   Automaton automaton;
@@ -1777,9 +1778,11 @@ BoolExpr* PropertyCompiler::matchUnbounded(const PropertyTerm& sequence,
 // Assertion-Checker Synthesis of SEREs for Hardware Emulation" (ASP-DAC
 // 2007). A weak sequence is violated in the first step after which the
 // letter that satisfies every Boolean, in every step from there on, completes
-// no match (IEEE 1800-2017, Annex F): the attempt fails in the first step
-// that leaves no such state in its set. A state that no match can be
-// completed from, whatever the values to come, is left out. Each set is one
+// no match (IEEE 1800-2017, Annex F; the weak view of a trace that ends, in
+// Eisner, Fisman, Havlicek, Lustig, McIsaac and Van Campenhout, "Reasoning
+// with Temporal Logic on Truncated Paths", CAV 2003): the attempt fails in the
+// first step that leaves no such state in its set. A state that no match can
+// be completed from, whatever the values to come, is left out. Each set is one
 // monitor bit, shared by the attempts that are at it, which have the same
 // future. The sets are made as they are reached; none is merged or reduced.
 BoolExpr* PropertyCompiler::failUnbounded(const PropertyTerm& sequence,
@@ -3254,9 +3257,11 @@ BoolExpr* PropertyCompiler::failDirect(const PropertyTerm& property,
       condition = andExpr(condition, clock_);
     }
     const bool reject = op == "reject_on" || op == "sync_reject_on";
-    // In a step where the condition holds every attempt of the operand that
-    // is under way ends: nothing started earlier is followed further, and
-    // nothing starts or is reported in that step.
+    // In a step where the condition holds every attempt of the operand that is
+    // under way ends: nothing started earlier is followed further, and nothing
+    // starts or is reported in that step (IEEE 1800-2017, 16.12.14; the reset
+    // operators of Armoni, Bustan, Kupferman and Vardi, "Resets vs. Aborts in
+    // Linear Temporal Logic", TACAS 2003).
     BoolExpr* outer = guard_;
     BoolExpr* outerConditions = conditions_;
     BoolExpr* outerNotAborted = notAborted_;
@@ -3336,35 +3341,41 @@ BoolExpr* PropertyCompiler::failDirect(const PropertyTerm& property,
 // A property that the operators above do not read is followed through the
 // parts of an attempt that are still open. Every negation is first moved
 // down to the Booleans and the sequences, each operator taking the place of
-// its dual (IEEE 1800-2017, Annex F): `always` and `s_eventually`, `|->` and
-// `#-#`, the weak and the strong forms of `nexttime` and `until`, `accept_on`
-// and `reject_on`. What is left reads one step of the trace at a time: an
-// open part and a step give the parts that are open after it, joined by
-// `and` and `or`, which is the automaton of the formula with one state for
+// its dual (Esparza, Kretinsky and Sickert, "One Theorem to Rule Them All: A
+// Unified Translation of LTL into omega-Automata", 2018; IEEE 1800-2017, Annex
+// F, for the operators of SystemVerilog): `always` and `s_eventually`, `|->`
+// and `#-#`, the weak and the strong forms of `nexttime` and `until`,
+// `accept_on` and `reject_on`. What is left reads one step of the trace at a
+// time: an open part and a step give the parts that are open after it, joined
+// by `and` and `or`, which is the automaton of the formula with one state for
 // each subformula (Vardi, "An Automata-Theoretic Approach to Linear Temporal
-// Logic", 1996; Bustan, Fisman and Havlicek, "Automata Construction for
-// PSL", 2005). A sequence is one part, at the set of places its matches can
-// be at, as in failUnbounded.
+// Logic", 1996; Bustan, Fisman and Havlicek, "Automata Construction for PSL",
+// 2005). A sequence is one part, at the set of places its matches can be at,
+// as in failUnbounded.
 //
 // What an attempt still asks is kept as an `and` of alternatives, each an
 // `or` of open parts, with no alternative that another one implies. Reading
 // a step turns each alternative into the alternatives after it, which makes
 // the automaton deterministic (Chandra, Kozen and Stockmeyer, "Alternation",
 // 1981; Brzozowski and Leiss, "On Equations for Regular Languages, Finite
-// Automata, and Sequential Networks", 1980). The alternatives are the sets
-// of states of the automaton of the violation, which is the dual one: its
-// complement swaps `and` and `or` (Doyen and Raskin, "Antichains for the
-// Automata-Based Approach to Model-Checking", 2009, section 2), and a set
-// that holds another one is dropped (Sickert and Esparza, "An Efficient
-// Normalisation Procedure for Linear Temporal Logic and Very Weak
-// Alternating Automata", 2020, section 7.1). One monitor bit per alternative
-// then serves every attempt: the attempts that ask the same thing share it.
-// An alternative with no part left is a violation.
+// Automata, and Sequential Networks", 1980; Esparza and Kretinsky, "From LTL
+// to Deterministic Automata: A Safraless Compositional Approach", 2014). The
+// alternatives are the sets of states of the automaton of the violation, which
+// is the dual one: its complement swaps `and` and `or` (Doyen and Raskin,
+// "Antichains for the Automata-Based Approach to Model-Checking", 2009,
+// section 2), and a set that holds another one is dropped (Sickert and
+// Esparza, "An Efficient Normalisation Procedure for Linear Temporal Logic and
+// Very Weak Alternating Automata", 2020, section 7.1). One monitor bit per
+// alternative then serves every attempt: the attempts that ask the same thing
+// share it. An alternative with no part left is a violation.
 struct PropertyCompiler::Parts {
   // The form is not one that this way of following reads.
   struct NotRead {};
-  // An attempt of the property can be violated by waiting for ever.
-  struct Owes {};
+  // An attempt of the property can be violated by waiting for ever. With a
+  // reason: no monitor that serves every attempt reads the property.
+  struct Owes {
+    std::string reason;
+  };
   // The step read so far does not give the Boolean a value: this leaf is
   // needed too.
   struct Undecided {
@@ -3867,7 +3878,7 @@ struct PropertyCompiler::Parts {
         (node.kind == Kind::Match && !node.all && machines[node.machine].open);
     const size_t begun = node.kind == Kind::Until ? node.right : node.left;
     if (someStep && !settles(begun)) {
-      throw Unsupported{
+      throw Owes{
           std::string(
               "a property that can hold by waiting for ever, such as `always`, "
               "a weak `until` or a weak sequence without an upper bound on its "
@@ -4311,6 +4322,18 @@ BoolExpr* PropertyCompiler::failByParts(const PropertyTerm& property,
   }
   const size_t root = all.build(property, false, {});
   all.check(root);
+  // A property with no strong operator without a bound is a safety property
+  // (Sistla, "Safety, Liveness and Fairness in Temporal Logic", 1994; restated
+  // by Zhu, Tabajara, Li, Pu and Vardi, "A Symbolic Approach to Safety LTL
+  // Synthesis", 2017, theorem 2): its attempts fail in a step or not at all.
+  // With such an operator an attempt can also be violated by waiting for ever,
+  // which the alternatives below do not tell: failOneAttempt follows such a
+  // property.
+  for (size_t node = 0; node < all.nodes.size(); ++node) {
+    if (all.waits(node)) {
+      throw Parts::Owes{};
+    }
+  }
 
   // Alternative 0 is the attempt that begins: it asks the property itself.
   using Alternative = Parts::Alternative;
@@ -4376,17 +4399,6 @@ BoolExpr* PropertyCompiler::failByParts(const PropertyTerm& property,
                                               : Moves{});
   }
 
-  // A property with no strong operator without a bound is a safety property
-  // (Sistla, "Safety, Liveness and Fairness in Temporal Logic", 1994): its
-  // attempts fail in a step or not at all. With such an operator an attempt
-  // can also be violated by waiting for ever. Telling that needs rounds over
-  // alternatives that absorb one another, with sequences and aborts inside,
-  // and no published construction covers those.
-  for (size_t node = 0; node < all.nodes.size(); ++node) {
-    if (all.waits(node)) {
-      throw Parts::Owes{};
-    }
-  }
   const size_t count = alternatives.size();
   std::vector<bool> atEnd(count, false);
   for (size_t index = 1; index < count; ++index) {
@@ -4480,9 +4492,154 @@ BoolExpr* PropertyCompiler::failByParts(const PropertyTerm& property,
   return fail;
 }
 
+// A property that an attempt can violate by waiting for ever has no monitor
+// of the kind above, where one set of bits serves every attempt. One attempt
+// is followed instead, on traces without an end.
+//
+// The automaton is the one of the negated property, built by the same rules
+// with the negation moved down: a state is a subformula with its negation,
+// or a sequence at a set of places (Vardi, 1996, theorem 22; Bustan, Fisman
+// and Havlicek, 2005, section 3). The attempt violates the property when
+// that automaton accepts the trace from the step where the attempt begins.
+// It is run one way. A variable that is free in every step picks the step
+// where the attempt begins, and others pick, for each `or` of open parts,
+// the part that is followed, as the variables of the tableau of the liveness
+// check are free (Clarke, Grumberg and Hamaguchi, "Another Look at LTL Model
+// Checking", 1994). Two sets of open parts are kept, with one bit per part
+// (Miyano and Hayashi, "Alternating Finite Automata on omega-Words", 1984,
+// theorem 5.1; Bustan, Fisman and Havlicek, proposition 2.1): the parts that
+// the attempt is at, and those of them that must still be left, which are
+// the parts of the negation that fail when they stay open for ever. When the
+// second set is empty it is filled again from the first one. The automaton
+// accepts when no part fails and the second set is empty again and again:
+// an obligation, for the search of a trace without an end. No step reports
+// anything.
+//
+// The automaton is used as it is built: no two parts are joined into one,
+// and whether a part must be left follows from its operator alone.
+BoolExpr* PropertyCompiler::failOneAttempt(const PropertyTerm& property,
+                                           BoolExpr* start) {
+  // On the clock of the property, which never stops, and outside the
+  // operators that end or hold attempts from around them.
+  if (containsClock(property) || mayStop() || clock_ != tick_ ||
+      guard_ != clock_ || conditions_ != constTrue() || rejecting_ ||
+      waiting_ != nullptr || clockOf(start) != clock_) {
+    throw Parts::NotRead{};
+  }
+  Parts all(*this);
+  const size_t root = all.build(property, true, {});
+  if (all.pauses) {
+    throw Parts::NotRead{};
+  }
+  using Alternative = Parts::Alternative;
+  using Asked = Parts::Asked;
+  // By source, the attempt as it begins and then each open part: in which
+  // step it asks what.
+  std::vector<std::vector<std::pair<BoolExpr*, Asked>>> moves;
+  for (size_t source = 0; source <= all.parts.size(); ++source) {
+    if (all.parts.size() > kMaxSets) {
+      Parts::tooLarge();
+    }
+    std::map<std::pair<Asked, bool>, BoolExpr*> when;
+    all.decide(
+        [&]() { return source == 0 ? all.begin(root) : all.step(source - 1); },
+        constTrue(), 0, when);
+    moves.emplace_back();
+    for (const auto& [key, inStep] : when) {
+      moves.back().emplace_back(inStep, key.first);
+    }
+  }
+  const size_t count = all.parts.size();
+  const auto choice = [&]() {
+    if (choices_.size() == kMaxSets) {
+      Parts::tooLarge();
+    }
+    choices_.push_back(allocateVar_());
+    return BoolExpr::Var(choices_.back());
+  };
+  // One attempt begins, in a step that the first variable picks.
+  const size_t begunVar = allocateVar_();
+  BoolExpr* begins =
+      andExpr(start, andExpr(choice(), notExpr(BoolExpr::Var(begunVar))));
+  std::vector<size_t> atVar(count, 0);
+  std::vector<size_t> owedVar(count, kNoBound);
+  BoolExpr* owing = constFalse();
+  for (size_t part = 0; part < count; ++part) {
+    atVar[part] = allocateVar_();
+    if (!all.holdsAtEnd(all.parts[part].first)) {
+      owedVar[part] = allocateVar_();
+      owing = orExpr(owing, BoolExpr::Var(owedVar[part]));
+    }
+  }
+  // Which part of an `or` of parts is followed: the first one whose variable
+  // is 1, or the last one. Each source picks for itself.
+  std::map<std::pair<size_t, Alternative>, std::vector<BoolExpr*>> followed;
+  const auto follows = [&](size_t source, const Alternative& alternative)
+      -> const std::vector<BoolExpr*>& {
+    const auto [entry, added] = followed.try_emplace({source, alternative});
+    if (added) {
+      BoolExpr* noneBefore = constTrue();
+      for (size_t i = 0; i + 1 < alternative.size(); ++i) {
+        BoolExpr* picked = choice();
+        entry->second.push_back(andExpr(noneBefore, picked));
+        noneBefore = andExpr(noneBefore, notExpr(picked));
+      }
+      entry->second.push_back(noneBefore);
+    }
+    return entry->second;
+  };
+  std::vector<BoolExpr*> nextAt(count, constFalse());
+  std::vector<BoolExpr*> nextOwed(count, constFalse());
+  BoolExpr* fails = constFalse();
+  for (size_t source = 0; source <= count; ++source) {
+    BoolExpr* at = begins;
+    // What the source leads to is owed when the source is, and when nothing
+    // is owed: the second set is then filled again.
+    BoolExpr* owed = constTrue();
+    if (source != 0) {
+      at = state(atVar[source - 1]);
+      owed = notExpr(owing);
+      if (owedVar[source - 1] != kNoBound) {
+        owed = orExpr(owed, BoolExpr::Var(owedVar[source - 1]));
+      }
+    }
+    for (const auto& [inStep, asked] : moves[source]) {
+      BoolExpr* taken = andExpr(at, inStep);
+      for (const auto& alternative : asked) {
+        if (alternative.empty()) {
+          fails = orExpr(fails, taken);
+          continue;
+        }
+        const auto& picks = follows(source, alternative);
+        for (size_t i = 0; i < alternative.size(); ++i) {
+          const size_t part = alternative[i];
+          BoolExpr* reached = andExpr(taken, picks[i]);
+          nextAt[part] = orExpr(nextAt[part], reached);
+          if (owedVar[part] != kNoBound) {
+            nextOwed[part] = orExpr(nextOwed[part], andExpr(reached, owed));
+          }
+        }
+      }
+    }
+  }
+  monitor_.push_back({begunVar, orExpr(BoolExpr::Var(begunVar), begins)});
+  for (size_t part = 0; part < count; ++part) {
+    monitor_.push_back({atVar[part], nextAt[part]});
+    if (owedVar[part] != kNoBound) {
+      monitor_.push_back({owedVar[part], nextOwed[part]});
+    }
+  }
+  // After the step where the attempt begins some part must fail, unless the
+  // second set stays filled for good.
+  obligations_.push_back(
+      {begins, fails, owing == constFalse() ? nullptr : owing});
+  return constFalse();
+}
+
 // 1 in a step where an attempt of `property`, begun in a step where `start`
 // was 1, is found violated. A form that the operators do not read one by
-// one is followed through its open parts.
+// one is followed through its open parts, and one that an attempt can
+// violate by waiting for ever, for one attempt.
 BoolExpr* PropertyCompiler::failProperty(const PropertyTerm& property,
                                          BoolExpr* start) {
   const PropertyCompiler before = *this;
@@ -4507,7 +4664,26 @@ BoolExpr* PropertyCompiler::failProperty(const PropertyTerm& property,
       return failByParts(property, start);
     } catch (const Parts::NotRead&) {
       throw direct;
-    } catch (const Parts::Owes&) {
+    } catch (const Parts::Owes& owes) {
+      const auto restore = [&]() {
+        *this = before;
+        if (waiting_ != nullptr) {
+          *waiting_ = noted;  // LCOV_EXCL_LINE
+        }
+      };
+      restore();
+      // A hit of a property that holds by lasting for ever is not searched
+      // this way.
+      if (!hit_) {
+        try {
+          return failOneAttempt(property, start);
+        } catch (const Parts::NotRead&) {
+          restore();
+        }
+      }
+      if (!owes.reason.empty()) {
+        throw Unsupported{owes.reason};
+      }
       if (direct.reason.rfind(kOwesAsAWhole, 0) == 0) {
         throw direct;
       }
@@ -4522,6 +4698,8 @@ const PropertyTerm& PropertyCompiler::begin(const PropertyTerm& property) {
   monitor_.clear();
   history_.clear();
   obligations_.clear();
+  choices_.clear();
+  hit_ = false;
   rejecting_ = false;
   notUnderWay_.clear();
   aborts_.clear();
@@ -4661,7 +4839,11 @@ BoolExpr* PropertyCompiler::enter(const PropertyTerm& body, BoolExpr* start,
 // A strong operator also asks for every tick it waits for (IEEE 1800-2017,
 // Annex F, rewrite rules for clocks; Eisner, Fisman, Havlicek, McIsaac and
 // Van Campenhout, "The Definition of a Temporal Clock Operator", ICALP
-// 2003). A clock that ticks in every step or never stops asks nothing.
+// 2003). A clock that ticks in every step or never stops asks nothing. A clock
+// of the design never stops: the clock of a system that runs without end is a
+// sequence of ticks without end (Zhang, Mallet, Zhang and Liu, "Specification
+// and Verification of Multi-Clock Systems Using a Temporal Logic with Clock
+// Constraints", Formal Aspects of Computing, 2024, definition 2.1).
 bool PropertyCompiler::mayStop() const {
   return clock_ != constTrue() && !clockEndless_;
 }
@@ -4831,6 +5013,8 @@ CompiledProperty PropertyCompiler::finish(BoolExpr* signal) {
   monitor_.clear();
   result.obligations = std::move(obligations_);
   obligations_.clear();
+  result.choices = std::move(choices_);
+  choices_.clear();
   return result;
 }
 
@@ -5091,6 +5275,7 @@ CompiledProperty PropertyCompiler::finishHit(PropertyTerm property) {
   negated.items.back().isAtom = true;
   negated.items.back().atom = "not";
   negated.items.push_back(std::move(property));
+  hit_ = true;
   return finish(failProperty(negated, tick_));
 }
 

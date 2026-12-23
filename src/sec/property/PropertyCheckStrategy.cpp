@@ -994,10 +994,12 @@ PropertyCheckResult PropertyCheckStrategy::check(
   // Several clocks. One step of the model is then an instant at which any
   // clock may change, and a register takes its next value only in a step
   // that ends with an edge of its own clock: the edge-triggered register of
-  // Melham, Cambridge technical report UCAM-CL-TR-201 (1990), section 3.1.3,
-  // whose clock is a signal like any other, over the global tick of Clarke,
-  // Kroening and Yorav (ICCD 2003), at which each clock may change or not.
-  // With one clock, one step is one cycle of it, as before.
+  // Melham, "Formalizing abstraction mechanisms for hardware verification in
+  // higher order logic", Cambridge technical report UCAM-CL-TR-201 (1990),
+  // section 3.1.3, whose clock is a signal like any other, over the global
+  // tick of Clarke, Kroening and Yorav, "Specifying and Verifying Systems with
+  // Multiple Clocks" (ICCD 2003), at which each clock may change or not. With
+  // one clock, one step is one cycle of it, as before.
   bool severalClocks = severalClocksWanted;
   try {
     ports = BoundarySelection(top_, pairs, 0).getPorts();
@@ -1123,6 +1125,8 @@ PropertyCheckResult PropertyCheckStrategy::check(
     SignalKey key;
     size_t var = 0;
     std::string displayName;
+    // Left out of a printed trace.
+    bool hidden = false;
   };
   std::vector<InitialInput> initialInputs;
   std::unordered_map<SignalKey, bool, SignalKeyHash> initialValues =
@@ -1892,6 +1896,16 @@ PropertyCheckResult PropertyCheckStrategy::check(
                         "conditions)";
       }
     }
+    // What the monitor leaves free in every step is an input of the model.
+    for (const size_t var : compiled.choices) {
+      InitialInput input;
+      input.key = propertyInitialKey(initialInputs.size());
+      input.var = var;
+      input.displayName = "__kepler_property_choice_" +
+                          std::to_string(initialInputs.size()) + "[0]";
+      input.hidden = true;
+      initialInputs.push_back(std::move(input));
+    }
     property.usable = true;
     prepared.push_back(std::move(property));
   }
@@ -1952,6 +1966,9 @@ PropertyCheckResult PropertyCheckStrategy::check(
     base.environmentInputs.push_back(input.key);
     base.inputVarByKey.emplace(input.key, input.var);
     base.displayNameByKey.emplace(input.key, input.displayName);
+    if (input.hidden) {
+      hiddenInputNames.push_back(input.displayName);
+    }
   }
   base.topInputKeys = base.environmentInputs;
   for (const auto& key : model.stateBits) {
@@ -2353,10 +2370,14 @@ PropertyCheckResult PropertyCheckStrategy::check(
           check.bad = andExpr(check.bad, isSeen);
           addState(candidate, seen, false);
         }
-        // Every clock of the design keeps running: on the loop each one is
-        // 1 in some step and 0 in some step, two fairness conditions of the
-        // same loop check (Biere, Artho and Schuppan, 2002). A clock that
-        // only properties read may stop.
+        // Every clock of the design keeps running, as a clock of a system
+        // that runs without end ticks without end (Zhang, Mallet, Zhang and
+        // Liu, "Specification and Verification of Multi-Clock Systems Using
+        // a Temporal Logic with Clock Constraints", Formal Aspects of
+        // Computing, 2024, definition 2.1): on the loop each one is 1 in
+        // some step and 0 in some step, two fairness conditions of the same
+        // loop check (Biere, Artho and Schuppan, 2002). A clock that only
+        // properties read may stop.
         for (size_t i = 0; i < modelClocks.size(); ++i) {
           if (modelClocks[i].free) {
             continue;
