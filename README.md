@@ -15,6 +15,12 @@ The [Naja interchange format](https://github.com/najaeda/naja-if) is meant for
 designs edited with [najaeda](https://pypi.org/project/najaeda/): its stable
 indices let a run check only the edited scopes.
 
+For technology library, the tools supports Liberty while Custom cells can be described in Python:
+[docs/python-primitives.md](docs/python-primitives.md) and the
+[Xilinx example](examples/xilinx). 
+
+For collection of quick bring up tests, please see [examples](examples).
+
 ### Acknowledgement
 
 [<img src="https://nlnet.nl/logo/banner.png" width=100>](https://nlnet.nl/project/Naja)
@@ -190,14 +196,6 @@ Not supported yet: more than one clock, unknown (`x`) values, local
 variables, some liveness forms. Details are in
 [docs/property-checking.md](docs/property-checking.md) and
 [docs/property-forms.md](docs/property-forms.md).
-
-## Options
-
-The older `input_paths` and `liberty_files` form of the designs is in
-[docs/flags-spec.md](docs/flags-spec.md).
-Custom cells can be described in Python:
-[docs/python-primitives.md](docs/python-primitives.md) and the
-[Xilinx example](examples/xilinx). More [examples](examples).
 
 ## License
 
