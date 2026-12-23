@@ -2127,10 +2127,12 @@ PropertyCheckResult PropertyCheckStrategy::check(
 
   // Proves with the selected engine, after induction when asked for PDR,
   // that `bad` is 0 in every step of the model of `cones`. Returns the reason when the
-  // engine gives up.
+  // engine gives up. With `pdrQueries`, a PDR search ends inconclusive after
+  // that many solver queries.
   const auto proveNever = [&](const ConeFinder& cones,
                               BoolExpr* bad, size_t index,
-                              SequentialEquivalenceResult& sec)
+                              SequentialEquivalenceResult& sec,
+                              size_t pdrQueries = 0)
       -> std::optional<std::string> {
     SequentialDesignModel candidate = cones.reduce(bad);
     const SignalKey outputKey = propertyOutputKey(index);
@@ -2172,6 +2174,7 @@ PropertyCheckResult PropertyCheckStrategy::check(
         relationOptions.learnInternalRelations = false;
         relationOptions.binaryRelationRound = false;
         strategy.setInternalRelationOptions(relationOptions);
+        strategy.setPdrQueryLimit(pdrQueries);
         sec = strategy.runExtractedModels(candidate, reference, steps);
         return sec.status != SequentialEquivalenceStatus::Inconclusive;
       };
@@ -2548,7 +2551,8 @@ PropertyCheckResult PropertyCheckStrategy::check(
           return false;
         }
         SequentialEquivalenceResult never;
-        const auto open = proveNever(cones, legal, index, never);
+        const auto open =
+            proveNever(cones, legal, index, never, vacuityQueryLimit_);
         if (!open && never.status == SequentialEquivalenceStatus::Equivalent) {
           return false;
         }

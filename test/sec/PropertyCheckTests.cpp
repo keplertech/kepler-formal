@@ -7636,6 +7636,53 @@ endmodule
             outcomes.at("a_low").detail);
 }
 
+TEST_F(PropertyCheckTests, VacuityCheckStopsAtItsQueryLimit) {
+  // A counter that wraps at 7 and never reaches 15: the assertion is proved,
+  // and PDR needs 8 frames to tell that its left side never matches.
+  const char* text = R"sv(
+module top(input logic clk, input logic rst, output logic [3:0] cnt);
+  always_ff @(posedge clk) begin
+    if (rst) cnt <= 4'd0;
+    else if (cnt == 4'd7) cnt <= 4'd0;
+    else cnt <= cnt + 4'd1;
+  end
+  a_never: assert property (@(posedge clk) disable iff (rst)
+                            cnt == 4'd15 |-> cnt[0]);
+endmodule
+)sv";
+  const auto run = [&](std::optional<size_t> queries) {
+    PropertyCheckStrategy strategy(load(text), makeSvaPropertyTranslator(),
+                                   Config::SolverType::KISSAT, SecEngine::Pdr,
+                                   resetBy("rst", true, 1));
+    if (queries.has_value()) {
+      strategy.setVacuityQueryLimit(*queries);
+    }
+    const auto result = strategy.run(32);
+    EXPECT_TRUE(result.error.empty()) << result.error;
+    EXPECT_EQ(1u, result.properties.size());
+    return result.properties.empty() ? PropertyResult{} : result.properties[0];
+  };
+  // Too few queries for the extra check: the proof stays, without the note.
+  for (const size_t queries : {1u, 16u}) {
+    SCOPED_TRACE(queries);
+    const auto stopped = run(queries);
+    EXPECT_STREQ(propertyStatusName(kProved),
+                 propertyStatusName(stopped.status));
+    EXPECT_FALSE(stopped.vacuous);
+    EXPECT_EQ(0u, stopped.detail.find("vacuity not decided: "))
+        << stopped.detail;
+  }
+  // The limit that is set without asking, and no limit.
+  for (const std::optional<size_t> queries :
+       {std::optional<size_t>(), std::optional<size_t>(0)}) {
+    const auto decided = run(queries);
+    EXPECT_STREQ(propertyStatusName(kProved),
+                 propertyStatusName(decided.status));
+    EXPECT_TRUE(decided.vacuous);
+    EXPECT_EQ("the left side of the implication never matches", decided.detail);
+  }
+}
+
 TEST_F(PropertyCheckTests, CoverThatIsAlwaysDisabledSaysSo) {
   const char* text = R"sv(
 module top(input logic clk, input logic rst_n, output logic [1:0] cnt);

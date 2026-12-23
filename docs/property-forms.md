@@ -1641,7 +1641,7 @@ assumptions:
 | One is. | `proved (k = n)` |
 | None is, and the property is an implication with a sequence on the right. | `proved (k = n), vacuously: the left side of the implication never matches`. For an immediate assertion: `... the assertion is never reached`. |
 | None is, in any other property. | ``proved (k = n), vacuously: no attempt meets the conditions inside the property (left sides of implications, `if` conditions)`` |
-| Not decided within the bound of the engine. | `proved (k = n): vacuity not decided`, with the reason. |
+| Not decided within the bound of the engine, or within the fixed count of solver queries that `pdr` gives this check. | `proved (k = n): vacuity not decided`, with the reason. |
 
 For an implication with a sequence on the right, the second check is a cover
 of the left side, read by the match detector that the implication already

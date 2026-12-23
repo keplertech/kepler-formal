@@ -165,6 +165,9 @@ class SequentialEquivalenceStrategy {
   void setInternalRelationOptions(InternalRelationOptions options) {
     internalRelationOptions_ = options;
   }
+  // Gives a PDR run at most `queries` predecessor queries: a run that uses
+  // them up ends inconclusive. 0 sets no limit.
+  void setPdrQueryLimit(size_t queries) { pdrQueryLimit_ = queries; }
   SequentialEquivalenceResult runExtractedModels(
       const SequentialDesignModel& model0,
       const SequentialDesignModel& model1,
@@ -182,6 +185,7 @@ class SequentialEquivalenceStrategy {
   bool completeCounterexample_ = false;
   bool waveform_ = false;
   InternalRelationOptions internalRelationOptions_;
+  size_t pdrQueryLimit_ = 0;
 };
 
 namespace detail {

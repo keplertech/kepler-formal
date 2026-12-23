@@ -3523,7 +3523,8 @@ SequentialEquivalenceResult runPdrSecEngine(
     // LCOV_DISABLED_STOP
     const OutputCoverageSelection& outputCoverage,
     // LCOV_DISABLED_START
-    const std::vector<ExtractedBoundaryReportEntry>& extractedBoundaryReports) {
+    const std::vector<ExtractedBoundaryReportEntry>& extractedBoundaryReports,
+    size_t queryLimit) {
 // LCOV_DISABLED_STOP
   const std::vector<size_t> dualRailEngineOutputIndices =
       // LCOV_DISABLED_START
@@ -3655,7 +3656,7 @@ SequentialEquivalenceResult runPdrSecEngine(
       const size_t predecessorQueryLimit =
           problem.usesDualRailStateEncoding && outputCount > 1
               ? kDualRailPdrBatchPredecessorQueryLimit
-              : 0;
+              : queryLimit;
       PDREngine pdrEngine(
           exactBatchProblem,
           solverType,
@@ -4019,7 +4020,8 @@ SequentialEquivalenceResult runSelectedSecEngine(
     naja::NL::SNLDesign* top0,
     naja::NL::SNLDesign* top1,
     const OutputCoverageSelection& outputCoverage,
-    const std::vector<ExtractedBoundaryReportEntry>& extractedBoundaryReports) {
+    const std::vector<ExtractedBoundaryReportEntry>& extractedBoundaryReports,
+    size_t pdrQueryLimit) {
   switch (secEngine) {
     case SecEngine::Pdr:
       return runPdrSecEngine(
@@ -4031,7 +4033,8 @@ SequentialEquivalenceResult runSelectedSecEngine(
           top0,
           top1,
           outputCoverage,
-          extractedBoundaryReports);
+          extractedBoundaryReports,
+          pdrQueryLimit);
     case SecEngine::KInduction:
       return runKInductionSecEngine(
           proofProblem,
@@ -4067,7 +4070,8 @@ SequentialEquivalenceResult runSelectedSecEngine(
           top0,
           top1,
           outputCoverage,
-          extractedBoundaryReports);
+          extractedBoundaryReports,
+          pdrQueryLimit);
       // LCOV_EXCL_STOP
   }
 }
@@ -4523,7 +4527,8 @@ SequentialEquivalenceResult SequentialEquivalenceStrategy::runExtractedModels(
       top0_,
       top1_,
       aligned.outputCoverage,
-      extractedBoundaryReports));
+      extractedBoundaryReports,
+      pdrQueryLimit_));
 }
 
 }  // namespace KEPLER_FORMAL::SEC

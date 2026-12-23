@@ -274,7 +274,9 @@ that nothing was asked of the right side. An implication or an `if` further
 inside a property is checked in the same way; there the result ends with
 `vacuously: no attempt meets the conditions inside the property`. The summary counts these proofs:
 `3 proved (1 vacuously)`. When the engine cannot tell within its bound, the
-result says `vacuity not decided`.
+result says `vacuity not decided`. So does it when `pdr` uses up the fixed
+count of solver queries that this extra check gets: the check then ends, and
+the assertion stays `proved`.
 
 A proved assertion whose `disable iff` condition holds in every step was never
 checked either: its result ends with `vacuously: the property is always
