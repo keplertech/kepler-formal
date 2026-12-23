@@ -5545,10 +5545,16 @@ void markMultiClockDomainConesAsSkipped(
 // (Ganai and Gupta, ASP-DAC 2007, section III.A). An asynchronous clear or
 // preset acts in every step and a synchronous one only with an edge, as the
 // cell defines them. A memory cell is written the same way at an edge of its
-// write clock. Used only when a cone reads two clock domains and every
-// flip-flop and memory cell samples the rising edge of a top clock input with
-// no gate on it; otherwise those cones stay skipped. `withoutEdges` receives
-// the model as it was before.
+// write clock. A clock with state on its falling edge is modeled as in
+// Fig. 4 of that section: its input carries the level of the clock in the
+// step and a register holds the level of the step before, the clock delayed
+// by one step, so low then high is the rising edge and high then low the
+// falling one. That register starts low here; the proof is run once for each
+// start level (the article takes one case of the initial phases at a time).
+// Used only when a cone reads two clock domains and every flip-flop and
+// memory cell samples an edge of a top clock input with no gate on it;
+// otherwise those cones stay skipped. `withoutEdges` receives the model as it
+// was before.
 bool applyClockEdgesAsInputs(const RebuiltTransitionArtifacts& artifacts,
                              SequentialDesignModel& model,
                              std::optional<SequentialDesignModel>& withoutEdges) {
@@ -5556,6 +5562,7 @@ bool applyClockEdgesAsInputs(const RebuiltTransitionArtifacts& artifacts,
     return false;
   }
   std::map<SignalKey, size_t, SignalKeyLess> clockVarByDomain;
+  std::set<SignalKey, SignalKeyLess> fallingDomains;
   std::unordered_map<SignalKey, const ClockEvent*, SignalKeyHash> eventByKey;
   std::unordered_map<SignalKey, BoolExpr*, SignalKeyHash> holdByKey;
   for (const auto& key : model.stateBits) {
@@ -5588,9 +5595,11 @@ bool applyClockEdgesAsInputs(const RebuiltTransitionArtifacts& artifacts,
     }
     // A gate on a clock can open between the clock's own edges, which no
     // step of this model shows.
-    if (event == nullptr || event->phase != ClockPhase::Pos ||
-        !clockEventIsUngated(*event)) {
+    if (event == nullptr || !clockEventIsUngated(*event)) {
       return false;
+    }
+    if (event->phase != ClockPhase::Pos) {
+      fallingDomains.insert(event->domain);
     }
     if (!clockVarByDomain.contains(event->domain)) {
       const auto varIt = model.inputVarByKey.find(event->domain);
@@ -5657,9 +5666,32 @@ bool applyClockEdgesAsInputs(const RebuiltTransitionArtifacts& artifacts,
     return false;
   }
   withoutEdges.emplace(model);
+  std::map<SignalKey, BoolExpr*, SignalKeyLess> delayedByDomain;
+  size_t nextVar = getNextSyntheticVarID(model);
+  for (const auto& domain : fallingDomains) {
+    const SignalKey key = SequentialDesignModel::clockLevelStateKey(domain);
+    model.stateBits.push_back(key);
+    model.inputVarByKey.emplace(key, nextVar);
+    model.nextStateExprByStateKey.emplace(
+        key, BoolExpr::Var(clockVarByDomain.at(domain)));
+    model.initialStateValueByKey.emplace(key, false);
+    const auto nameIt = model.displayNameByKey.find(domain);
+    model.displayNameByKey.emplace(
+        key, (nameIt == model.displayNameByKey.end() ? std::string("clock")
+                                                     : nameIt->second) +
+                 "#delayed");
+    model.clockLevelInputs.push_back(domain);
+    delayedByDomain.emplace(domain, BoolExpr::Var(nextVar++));
+  }
   for (const auto& [key, event] : eventByKey) {
     BoolExpr*& next = model.nextStateExprByStateKey.at(key);
     BoolExpr* edge = BoolExpr::Var(clockVarByDomain.at(event->domain));
+    if (const auto delayedIt = delayedByDomain.find(event->domain);
+        delayedIt != delayedByDomain.end()) {
+      edge = event->phase == ClockPhase::Pos
+                 ? BoolExpr::And(edge, BoolExpr::Not(delayedIt->second))
+                 : BoolExpr::And(BoolExpr::Not(edge), delayedIt->second);
+    }
     next = BoolExpr::Or(BoolExpr::And(edge, next),
                         BoolExpr::And(BoolExpr::Not(edge), holdByKey.at(key)));
   }
@@ -6256,10 +6288,12 @@ SequentialDesignModel SequentialDesignModel::extract(
   filterUnsupportedAndUnmappedBoundary(ctx, model);
   substituteTransparentLatches(rebuiltArtifacts, model);
   substituteMemoryReads(model, rebuiltArtifacts.holdExprByKey);
-  composeSameDomainPhaseTransitions(model);
+  // With clock edges as inputs each edge is a step of its own; otherwise a
+  // step is a whole clock period, both edges of a domain composed.
   std::optional<SequentialDesignModel> withoutClockEdges;
   if (!clockEdgesAsInputs ||
       !applyClockEdgesAsInputs(rebuiltArtifacts, model, withoutClockEdges)) {
+    composeSameDomainPhaseTransitions(model);
     markMultiClockDomainConesAsSkipped(rebuiltArtifacts, model);
   }
 
@@ -6268,6 +6302,7 @@ SequentialDesignModel SequentialDesignModel::extract(
   propagateConnectivitySkipsThroughDependencies(model);
   partitionCoveredSignals(model);
   if (withoutClockEdges.has_value()) {
+    composeSameDomainPhaseTransitions(*withoutClockEdges);
     markMultiClockDomainConesAsSkipped(rebuiltArtifacts, *withoutClockEdges);
     propagateConnectivitySkipsThroughDependencies(*withoutClockEdges);
     partitionCoveredSignals(*withoutClockEdges);
@@ -6301,6 +6336,12 @@ SignalKey SequentialDesignModel::boundarySignalKey(const BoundaryPort& port) {
 
 size_t SequentialDesignModel::nextSyntheticVarID() const {
   return getNextSyntheticVarID(*this);
+}
+
+SignalKey SequentialDesignModel::clockLevelStateKey(const SignalKey& clock) {
+  SignalKey key{{uint64_t{1} << 57}, clock.second};
+  key.first.insert(key.first.end(), clock.first.begin(), clock.first.end());
+  return key;
 }
 
 }  // namespace KEPLER_FORMAL::SEC

@@ -83,6 +83,11 @@ struct SequentialDesignModel {  // LCOV_EXCL_LINE
   // Clock inputs read as the edge of their domain in each step, sorted. Empty
   // when every step is an edge of all clocks. See docs/sec-clock-handling.md.
   std::vector<SignalKey> clockEdgeInputs;
+  // Those of them with state on the falling edge, sorted: the input is the
+  // level of the clock in the step, and the state bit clockLevelStateKey()
+  // holds the level of the step before, the clock's level before the first
+  // step as its initial value.
+  std::vector<SignalKey> clockLevelInputs;
   // With clock edges as inputs, the model where every step is an edge of all
   // clocks, for a comparison with a design whose clocks differ.
   std::shared_ptr<const SequentialDesignModel> withoutClockEdges;
@@ -117,6 +122,7 @@ struct SequentialDesignModel {  // LCOV_EXCL_LINE
 
   // First variable ID that no formula of this model uses.
   size_t nextSyntheticVarID() const;
+  static SignalKey clockLevelStateKey(const SignalKey& clock);
 };
 
 }  // namespace KEPLER_FORMAL::SEC

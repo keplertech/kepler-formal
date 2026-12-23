@@ -193,6 +193,25 @@ Example: a register `a` on clock `clk_a` feeds a register `b` on clock
 and `a` keeps its value; in a step where both have an edge, `b` takes the old
 value of `a`.
 
+A clock with a register on its falling edge is modeled with its level
+(section III.A and figure 4 of the same article by Ganai and Gupta):
+
+- The clock input gives the level of the clock in the step, and one added
+  register holds the level of the step before: the clock delayed by one step.
+- A step where the level goes from low to high is the rising edge, and a step
+  where it goes from high to low is the falling edge. Each register takes its
+  next value at its own edge and otherwise keeps its value.
+- The level before the first step is fixed in a proof. As the article takes
+  one case of the initial phases at a time, SEC runs the proof once with the
+  clock low before the first step and once with it high; several such clocks
+  give every combination. The designs are equivalent where every case proves
+  it, and a difference in one case is a difference.
+
+Example: `tck` has register `a` on its rising edge and register `b`, which
+samples `a`, on its falling edge. With `tck` low before the first step and
+then high, high and low in three steps, `a` loads in the first step, nothing
+loads in the second and `b` takes the value of `a` in the third.
+
 Each register keeps its own unknown power-up value, so no power-up relation
 between the designs is assumed. Like the single-clock model, this model has no
 setup and hold times and no metastability: it proves the designs equal under
@@ -206,12 +225,12 @@ acts between the edges of its own clock, so a register with an asynchronous
 clear and one cleared at its next edge are told apart, which the previous
 rule does not do.
 
-The model applies when every flip-flop and every memory samples the rising
-edge of a clock input with no gate on the clock; a state that keeps its value
-in every step needs no clock. A gate can open between two edges of its clock,
-for example when its enable rises while the clock is high, and no step of the
-model shows that edge. The previous rule stays for a design with falling-edge
-state, latches, a gated clock, a clock that is not an input, a clock input
+The model applies when every flip-flop and every memory samples an edge of a
+clock input with no gate on the clock; a state that keeps its value in every
+step needs no clock. A gate can open between two edges of its clock, for
+example when its enable rises while the clock is high, and no step of the
+model shows that edge. The previous rule stays for a design with latches, a
+gated clock, a clock that is not an input, a clock input
 that is also read as data, or a memory with a reset, several write clocks or
 a read through a register. Under that rule an output whose cone spans more
 than one domain is skipped with the `multi-clock-domain` origin. A memory with
@@ -221,14 +240,18 @@ no domain, so a cone that crosses clocks through them is compared as if every
 step were an edge of all clocks.
 
 Both designs are compared with the previous rule when they do not have the
-same clocks with edges of their own, and when a reset is declared: the reset
+same clocks with edges of their own or the same clocks with falling-edge
+registers, and when a reset is declared: the reset
 cycles load a register only at an edge of its clock, and with free clocks a
 register set only by a synchronous reset could stay unknown after them.
 
 In a counterexample, the value of a clock input in a step says whether that
 clock has an edge in it. The waveform and the replay testbench raise the
 clock in the middle of those steps only, and lower it where the next step
-begins.
+begins. For a clock with falling-edge registers the value is the level of the
+clock in the step: the waveform and the replay move that clock in the middle
+of the steps where its level changes, from the start level of the case that
+found the difference.
 
 ## CDC Boundary
 

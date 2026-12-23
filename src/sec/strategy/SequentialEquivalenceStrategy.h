@@ -171,6 +171,13 @@ class SequentialEquivalenceStrategy {
       size_t maxK) const;
 
  private:
+  // The proof on the two models as they are: one case of the start levels of
+  // the clocks.
+  SequentialEquivalenceResult runStartCase(
+      const SequentialDesignModel& model0,
+      const SequentialDesignModel& model1,
+      size_t maxK) const;
+
   naja::NL::SNLDesign* top0_;
   naja::NL::SNLDesign* top1_;
   KEPLER_FORMAL::Config::SolverType solverType_;
