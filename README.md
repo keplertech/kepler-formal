@@ -175,7 +175,7 @@ design.
 verification: fpv
 design:
   format: systemverilog
-  files: [counter.sv]
+  files: [design.sv]
 sec_reset:
   cycles: 1
   ports:
@@ -186,14 +186,14 @@ sec_reset:
 ```python
 from kepler_formal import PropertyCheckOptions, check_properties, load_design
 
-design = load_design("counter.sv", properties=True)
+design = load_design("design.sv", properties=True)
 options = PropertyCheckOptions(sec_reset_cycles=1, sec_reset_ports=[("rst", True)])
 result = check_properties(design, options=options)
 print(result.status, result.reason)
 ```
 
 Command line:
-`kepler-formal -sv -v fpv --sec-reset-cycles 1 --sec-reset-port rst=1 counter.sv`.
+`kepler-formal -sv -v fpv --sec-reset-cycles 1 --sec-reset-port rst=1 design.sv`.
 
 Flags and YAML keys: [docs/property-checking.md](docs/property-checking.md#cli).
 
