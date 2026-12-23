@@ -60,8 +60,8 @@ class Btor2ExportDriverTests : public ::testing::Test {
 
 TEST_F(Btor2ExportDriverTests, DumpOnlyReportsExportedWithoutClaimingProof) {
   KEPLER_FORMAL::RunResult result;
-  ASSERT_EQ(0, run(true, result));
-  EXPECT_EQ(0, result.exitCode);
+  ASSERT_EQ(6, run(true, result));
+  EXPECT_EQ(6, result.exitCode);
   EXPECT_EQ(KEPLER_FORMAL::RunStatus::Exported, result.status);
   EXPECT_STREQ("exported", KEPLER_FORMAL::runStatusName(result.status));
   EXPECT_EQ("sec", result.verification);
@@ -79,7 +79,7 @@ TEST_F(Btor2ExportDriverTests, DumpOnlyReportsExportedWithoutClaimingProof) {
 
 TEST_F(Btor2ExportDriverTests, ExportThenSolveReplacesPreviousExportedResult) {
   KEPLER_FORMAL::RunResult result;
-  ASSERT_EQ(0, run(true, result));
+  ASSERT_EQ(6, run(true, result));
   ASSERT_EQ(KEPLER_FORMAL::RunStatus::Exported, result.status);
   ASSERT_EQ(3, run(false, result));
   EXPECT_EQ(3, result.exitCode);

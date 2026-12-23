@@ -10,7 +10,7 @@ from pathlib import Path
 from kepler_formal import najaeda
 from kepler_formal.najaeda import naja
 import kepler_formal
-from kepler_formal import VerificationOptions, VerificationStatus, verify_designs
+from kepler_formal import VerificationOptions, verify_designs
 
 
 EXAMPLE = Path(__file__).resolve().parent
@@ -67,10 +67,7 @@ def main():
     print(f"Log: {result.log_file}")
     print(f"Designs still available in NajaEDA: {reference.getName()}, {candidate.getName()}")
 
-    # LEC's native exit code is zero even for a difference; use the verdict.
-    if result.status is VerificationStatus.EQUIVALENT:
-        return 0
-    return 1 if result.status is VerificationStatus.DIFFERENT else 2
+    return result.exit_code
 
 
 if __name__ == "__main__":

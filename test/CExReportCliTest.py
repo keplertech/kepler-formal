@@ -93,7 +93,7 @@ class CExReportCliTest(unittest.TestCase):
         self.write_pair("module top(input a, output y); assign y=1'b1; endmodule\n",
                         "module top(input a, output y); assign y=1'b0; endmodule\n")
         self.run_cli("-verilog", "--design1", self.reference, "--design2", self.candidate,
-                     "--cex-report", self.report, expected=0)
+                     "--cex-report", self.report)
         report = self.read_report()
         self.assertEqual(report["engine"], "lec")
         self.assertEqual(report["mismatches"][0]["values"], {"reference": "1", "candidate": "0"})
@@ -103,7 +103,7 @@ class CExReportCliTest(unittest.TestCase):
             "module top(input [3:0] a, output [3:0] y); assign y=a; endmodule\n",
             "module top(input [3:0] a, output [3:0] y); assign y={a[2:0],a[3]}; endmodule\n")
         self.run_cli("-verilog", "--design1", self.reference, "--design2", self.candidate,
-                     "--cex-report", self.report, expected=0)
+                     "--cex-report", self.report)
         report = self.read_report()
         value = int(report["inputs"][0]["values"]["a"], 2)
         rotated = ((value << 1) & 15) | (value >> 3)
@@ -134,7 +134,7 @@ class CExReportCliTest(unittest.TestCase):
         self.report.mkdir()
         run = self.run_cli("-sv", "-v", "sec", "--design1", self.reference,
                            "--design2", self.candidate, "--cex-report", self.report,
-                           expected=1)
+                           expected=4)
         self.assertIn("Cannot write counterexample report", run.stdout)
 
     def test_boundary_points_at_real_pin(self):
@@ -180,7 +180,7 @@ class CExReportCliTest(unittest.TestCase):
         self.write_pair("module top(input a, output y); assign y=1'b1; endmodule\n",
                         "module top(input a, output y); assign y=1'b0; endmodule\n")
         lec = ("-verilog", "--design1", self.reference, "--design2", self.candidate)
-        self.run_cli(*lec, "--export-schematic-trace", "true", expected=0)
+        self.run_cli(*lec, "--export-schematic-trace", "true")
         self.assertEqual(self.read_report(self.folder / "schematic_trace.json")["engine"], "lec")
         # An equivalent run writes none, and a run on scopes cannot write one.
         (self.folder / "schematic_trace.json").unlink()
@@ -191,11 +191,11 @@ class CExReportCliTest(unittest.TestCase):
                             (f"cex_report: {self.report}", "--cex-report")):
             config.write_text(f"format: verilog\nuse_scopes: true\n{key}\n"
                               f"input_paths: [{self.reference}, {self.candidate}]\n")
-            run = self.run_cli("--config", config, expected=1)
+            run = self.run_cli("--config", config, expected=4)
             self.assertIn(option + " requires whole-design verification", run.stdout)
         config.write_text("verification: sec\noutput_dir: []\n")
         self.assertIn("output_dir must be a non-empty directory path",
-                      self.run_cli("--config", config, expected=1).stdout)
+                      self.run_cli("--config", config, expected=4).stdout)
 
     def test_yaml_compact_and_no_file_on_equivalence(self):
         self.write_pair("module top(output y); assign y=1'b1; endmodule\n",
@@ -266,7 +266,7 @@ class CExReportCliTest(unittest.TestCase):
         self.assertFalse(self.report.exists())
 
     def test_missing_path(self):
-        run = self.run_cli("--cex-report", expected=1)
+        run = self.run_cli("--cex-report", expected=4)
         self.assertIn("Missing file path", run.stdout)
 
 

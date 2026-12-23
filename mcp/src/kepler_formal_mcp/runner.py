@@ -282,6 +282,12 @@ def classify_verdict(
             return ResultStatus.CHECK_FAILED, difference
         if exit_code == 0 and equivalent:
             return ResultStatus.PASSED, equivalent
+        # Outputs that LEC could not compare: some (1) or all of them (5).
+        incomplete = _last_matching(
+            lines, r"LEC partially proved equivalence|LEC could not compare"
+        )
+        if exit_code in (1, 5) and incomplete:
+            return ResultStatus.INCONCLUSIVE, incomplete
         return ResultStatus.CRASH, _crash_summary(exit_code, lines)
 
     if exit_code == 0:
@@ -292,7 +298,8 @@ def classify_verdict(
         return ResultStatus.CHECK_FAILED, _last_matching(
             lines, r"SEC found a counterexample|Difference was found"
         ) or "SEC found a counterexample."
-    if exit_code == 2:
+    # 5 is an unsupported design pair, which exited with 2 before.
+    if exit_code in (2, 5):
         return ResultStatus.INCONCLUSIVE, _last_matching(
             lines, r"SEC was inconclusive|SEC cannot run"
         ) or "SEC completed without a proof or counterexample."

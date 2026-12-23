@@ -90,10 +90,9 @@ verification boundaries work for both LEC and SEC without cloning or rewiring
 the designs; the original designs and any caller-owned DNL remain reusable
 after the call.
 
-Use ``result.status`` for the verdict: the historical native ``exit_code`` is
-not mode-independent, and LEC returns zero for both equivalent and different
-designs. Non-equivalence, partial proof, inconclusive, unsupported, and ordinary
-operational-error outcomes are returned as values. Invalid arguments raise
+``result.status`` is the verdict; ``exit_code`` is the code the standalone
+program returns for it. Non-equivalence, partial proof, inconclusive,
+unsupported, and ordinary operational-error outcomes are returned as values. Invalid arguments raise
 ``TypeError`` or ``ValueError``; destroyed designs raise ``ReferenceError``;
 runtime-safety failures and unexpected binding exceptions raise ``RuntimeError``.
 

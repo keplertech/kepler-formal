@@ -53,6 +53,14 @@ bool reportPropertyRun(const SEC::PropertyCheckResult& result,
                        const PropertyRunReportOptions& options,
                        RunResult& run, std::string& error);
 
+// Logs the verdict of an LEC run, with a warning that names the outputs it did
+// not compare, and fills the status, the counts and the exit code of `run`.
+// Without a difference, a skipped output makes the result a partial proof, and
+// a run that compared nothing is unsupported.
+void reportLecRun(bool equivalent, size_t comparedOutputs,
+                  const std::vector<std::string>& skippedOutputs,
+                  RunResult& run);
+
 // What the folder of a SEC run states besides the result itself.
 struct SecRunFolderOptions {
   SEC::SecEngine engine = SEC::SecEngine::Pdr;

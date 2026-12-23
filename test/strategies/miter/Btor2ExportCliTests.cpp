@@ -13,6 +13,7 @@
 
 #include <spdlog/spdlog.h>
 
+#include "KeplerFormalUtils.h"
 #include "BoolExprCache.h"
 #include "Tree2BoolExpr.h"
 
@@ -88,7 +89,7 @@ class Btor2ExportCliTests : public ::testing::Test {
 };
 
 TEST_F(Btor2ExportCliTests, YamlExportsToDefaultPathWithoutRunningProof) {
-  ASSERT_EQ(runConfig("btor2_export: true\ndump_only: true\n"), EXIT_SUCCESS);
+  ASSERT_EQ(runConfig("btor2_export: true\ndump_only: true\n"), kExportedExitCode);
   expectExport("miter.btor2");
   const auto log = read("run.log");
   EXPECT_NE(log.find("SEC BTOR2 exported to miter.btor2; proof not run"),
@@ -109,14 +110,14 @@ TEST_F(Btor2ExportCliTests, YamlCustomPathExportsThenSolves) {
 TEST_F(Btor2ExportCliTests, YamlCompactModeExports) {
   ASSERT_EQ(runConfig("btor2_export: true\n"
                       "btor2_export_path: compact.btor2\n"
-                      "dump_only: true\ncompact_mode: true\n"), EXIT_SUCCESS);
+                      "dump_only: true\ncompact_mode: true\n"), kExportedExitCode);
   expectExport("compact.btor2");
 }
 
 TEST_F(Btor2ExportCliTests, CompactIdenticalInputReuseExports) {
   ASSERT_EQ(run({"-verilog", "-v", "sec", "--compact",
                  "design0.v", "design0.v", "--dump-btor2", "reused.btor2",
-                 "--dump-only"}), EXIT_SUCCESS);
+                 "--dump-only"}), kExportedExitCode);
   expectExport("reused.btor2");
 }
 
@@ -141,55 +142,55 @@ TEST_F(Btor2ExportCliTests, YamlRejectsInvalidTypesAndCombinations) {
   };
   for (const auto& options : invalidOptions) {
     SCOPED_TRACE(options);
-    EXPECT_EQ(runConfig(options), EXIT_FAILURE);
+    EXPECT_EQ(runConfig(options), kErrorExitCode);
   }
   EXPECT_FALSE(std::filesystem::exists(directory_ / "miter.btor2"));
 }
 
 TEST_F(Btor2ExportCliTests, RejectsExportOptionsInLec) {
-  EXPECT_EQ(runConfig("btor2_export: true\n", "lec"), EXIT_FAILURE);
+  EXPECT_EQ(runConfig("btor2_export: true\n", "lec"), kErrorExitCode);
   EXPECT_EQ(run({"-verilog", "design0.v", "design1.v",
-                 "--dump-btor2", "output.btor2"}), EXIT_FAILURE);
+                 "--dump-btor2", "output.btor2"}), kErrorExitCode);
   EXPECT_FALSE(std::filesystem::exists(directory_ / "output.btor2"));
 }
 
 TEST_F(Btor2ExportCliTests, CliExportOptionsBeforeInputFormat) {
   ASSERT_EQ(run({"--dump-only", "--dump-btor2", "before.btor2",
                  "-v", "sec", "-verilog", "design0.v", "design1.v"}),
-            EXIT_SUCCESS);
+            kExportedExitCode);
   expectExport("before.btor2");
 }
 
 TEST_F(Btor2ExportCliTests, CliExportOptionsAfterInputFiles) {
   ASSERT_EQ(run({"-verilog", "design0.v", "design1.v", "-v", "sec",
-                 "--dump-btor2", "after.btor2", "--dump-only"}), EXIT_SUCCESS);
+                 "--dump-btor2", "after.btor2", "--dump-only"}), kExportedExitCode);
   expectExport("after.btor2");
 }
 
 TEST_F(Btor2ExportCliTests, CliExplicitDesignListsAndExportOptions) {
   ASSERT_EQ(run({"-verilog", "-v", "sec", "--design1", "design0.v",
                  "--dump-btor2", "lists.btor2", "--design2", "design1.v",
-                 "--dump-only"}), EXIT_SUCCESS);
+                 "--dump-only"}), kExportedExitCode);
   expectExport("lists.btor2");
 }
 
 TEST_F(Btor2ExportCliTests, CliRejectsMissingPathAndDumpOnlyWithoutExport) {
-  EXPECT_EQ(run({"--dump-btor2"}), EXIT_FAILURE);
+  EXPECT_EQ(run({"--dump-btor2"}), kErrorExitCode);
   EXPECT_EQ(run({"--dump-btor2", "--dump-only", "-verilog", "-v", "sec",
-                 "design0.v", "design1.v"}), EXIT_FAILURE);
+                 "design0.v", "design1.v"}), kErrorExitCode);
   EXPECT_EQ(run({"-verilog", "-v", "sec", "design0.v", "design1.v",
-                 "--dump-btor2"}), EXIT_FAILURE);
+                 "--dump-btor2"}), kErrorExitCode);
   EXPECT_EQ(run({"-verilog", "-v", "sec", "design0.v", "design1.v",
-                 "--dump-btor2", ""}), EXIT_FAILURE);
+                 "--dump-btor2", ""}), kErrorExitCode);
   EXPECT_EQ(run({"-verilog", "-v", "sec", "design0.v", "design1.v",
-                 "--dump-only"}), EXIT_FAILURE);
+                 "--dump-only"}), kErrorExitCode);
 }
 
 TEST_F(Btor2ExportCliTests, ExportWriteFailureDoesNotReportExported) {
   std::filesystem::create_directory(directory_ / "blocked.btor2");
-  EXPECT_NE(runConfig("btor2_export: true\n"
+  EXPECT_EQ(runConfig("btor2_export: true\n"
                       "btor2_export_path: blocked.btor2\n"
-                      "dump_only: true\n"), EXIT_SUCCESS);
+                      "dump_only: true\n"), kErrorExitCode);
   EXPECT_EQ(read("run.log").find("SEC BTOR2 exported to"), std::string::npos);
 }
 

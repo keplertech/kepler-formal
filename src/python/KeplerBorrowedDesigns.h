@@ -79,7 +79,7 @@ struct BorrowedCounterexample {
 // concurrent Naja access (including reads/reset) for the synchronous call. This entry
 // point is serialized and non-reentrant, but does not lock arbitrary Naja APIs.
 // Temporary DNL, ordering IDs, top selections and expression caches are scoped
-// to this call. Engine errors are returned as Error/exitCode=1 with a reason.
+// to this call. Engine errors are returned as Error/exitCode=4 with a reason.
 int verifyBorrowedDesigns(naja::NL::SNLDesign* design0,
                          naja::NL::SNLDesign* design1,
                          const BorrowedDesignOptions& options,

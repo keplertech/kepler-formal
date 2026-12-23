@@ -60,7 +60,16 @@ SNLDesign* makeWire(NLLibrary* library, const std::string& name,
 }
 
 SNLDesign* makeHierarchy(NLLibrary* library, const std::string& name) {
-  auto* model = makeWire(library, name + "_model");
+  // A module that holds a cell: LEC cannot compare through one that is only a
+  // wire from its input to its output.
+  auto* model = SNLDesign::create(library, NLName(name + "_model"));
+  auto* cell = SNLInstance::create(model, NLDB0::getAssign(), NLName("cell"));
+  auto* modelInputNet = SNLScalarNet::create(model, NLName("input"));
+  auto* modelOutputNet = SNLScalarNet::create(model, NLName("output"));
+  SNLScalarTerm::create(model, SNLTerm::Direction::Input, NLName("I"))->setNet(modelInputNet);
+  SNLScalarTerm::create(model, SNLTerm::Direction::Output, NLName("O"))->setNet(modelOutputNet);
+  cell->getInstTerm(NLDB0::getAssignInput())->setNet(modelInputNet);
+  cell->getInstTerm(NLDB0::getAssignOutput())->setNet(modelOutputNet);
   auto* design = SNLDesign::create(library, NLName(name));
   auto* input = SNLScalarTerm::create(design, SNLTerm::Direction::Input, NLName("I"));
   auto* output = SNLScalarTerm::create(design, SNLTerm::Direction::Output, NLName("O"));
@@ -307,17 +316,18 @@ void runTests() {
   RunResult result;
   for (int repeat = 0; repeat < 2; ++repeat) {
     check(verifyBorrowedDesigns(first, second, options, result) == 0 &&
-              result.status == RunStatus::Equivalent,
+              result.status == RunStatus::Equivalent &&
+              result.coveredOutputs == 1 && result.totalOutputs == 1,
           "hierarchical LEC failed: " + result.reason);
     checkState();
     mutableSecond.second->setValue("2'h1");
-    check(verifyBorrowedDesigns(mutableFirst.first, mutableSecond.first, options, result) == 0 &&
+    check(verifyBorrowedDesigns(mutableFirst.first, mutableSecond.first, options, result) == 3 &&
               result.status == RunStatus::Different,
           "different LEC verdict/exit code changed: " + result.reason);
     mutableSecond.second->setValue("2'h2");
     checkState();
   }
-  check(verifyBorrowedDesigns(first, mismatch, options, result) == 1 &&
+  check(verifyBorrowedDesigns(first, mismatch, options, result) == 4 &&
             result.status == RunStatus::Error &&
             result.reason.find("boundary mismatch") != std::string::npos,
         "boundary mismatch did not return a structured error: " + result.reason);
@@ -338,16 +348,14 @@ void runTests() {
               result.status == RunStatus::Equivalent,
           "self comparison with selected boundary failed: " + result.reason);
     checkState();
-    const int differentExit =
-        mode == BorrowedVerificationMode::SEC ? 3 : 0;
     check(verifyBorrowedDesigns(opaqueFirst.design, opaqueSecond.design,
-                                options, result) == differentExit &&
+                                options, result) == 3 &&
               result.status == RunStatus::Different,
           "unequal selected-boundary input was not detected: " +
               result.reason);
     checkState();
     check(verifyBorrowedDesigns(opaqueFirst.design, opaqueConstant.design,
-                                options, result) == differentExit &&
+                                options, result) == 3 &&
               result.status == RunStatus::Different,
           "constant selected-boundary input was not detected: " +
               result.reason);
@@ -356,7 +364,7 @@ void runTests() {
   options.mode = BorrowedVerificationMode::LEC;
   options.setAsBoundary = {{"opaque", "missing"}};
   check(verifyBorrowedDesigns(opaqueFirst.design, opaqueSecond.design,
-                              options, result) == 1 &&
+                              options, result) == 4 &&
             result.status == RunStatus::Error &&
             result.reason.find("does not resolve") != std::string::npos,
         "selected-boundary construction error was not structured: " +
@@ -382,7 +390,7 @@ void runTests() {
   mutableSecond.second->setValue("2'h2");
   checkState();
 
-  check(verifyBorrowedDesigns(zero, otherZero, options, result) == 2 &&
+  check(verifyBorrowedDesigns(zero, otherZero, options, result) == 5 &&
             result.status == RunStatus::Unsupported && !result.reason.empty(),
         "unsupported SEC extraction was not returned as a verdict");
   checkState();
@@ -424,14 +432,14 @@ void runTests() {
   options.dataLatchModel = true;
   options.internalRelationOptions.binaryRelationRound = true;
   options.secReset.cycles = 0;
-  check(verifyBorrowedDesigns(mutableFirst.first, mutableSecond.first, options, result) == 1 &&
+  check(verifyBorrowedDesigns(mutableFirst.first, mutableSecond.first, options, result) == 4 &&
             result.status == RunStatus::Error &&
             result.reason.find("greater than zero") != std::string::npos,
         "reset bootstrap without cycles was not rejected: " + result.reason);
   checkState();
   options.secReset.cycles = 1;
   options.mode = BorrowedVerificationMode::LEC;
-  check(verifyBorrowedDesigns(first, second, options, result) == 1 &&
+  check(verifyBorrowedDesigns(first, second, options, result) == 4 &&
             result.status == RunStatus::Error &&
             result.reason.find("only supported for SEC") != std::string::npos,
         "LEC accepted a reset bootstrap: " + result.reason);
@@ -440,14 +448,14 @@ void runTests() {
   options.secReset = {};
   options.btor2Export.path = "borrowed_native_sec.btor2";
   options.btor2Export.dumpOnly = true;
-  check(verifyBorrowedDesigns(mutableFirst.first, mutableSecond.first, options, result) == 0 &&
+  check(verifyBorrowedDesigns(mutableFirst.first, mutableSecond.first, options, result) == 6 &&
             result.status == RunStatus::Exported &&
             std::filesystem::is_regular_file(options.btor2Export.path),
         "BTOR2 dump-only did not export: " + result.reason);
   checkState();
   std::filesystem::remove(options.btor2Export.path);
   options.btor2Export.path.clear();
-  check(verifyBorrowedDesigns(mutableFirst.first, mutableSecond.first, options, result) == 1 &&
+  check(verifyBorrowedDesigns(mutableFirst.first, mutableSecond.first, options, result) == 4 &&
             result.status == RunStatus::Error &&
             result.reason.find("export path") != std::string::npos,
         "dump-only without a path was not rejected: " + result.reason);
@@ -495,7 +503,7 @@ void runTests() {
     checkState();
     checkLogReleased(options.logFile);
     options.mode = BorrowedVerificationMode::LEC;
-    check(verifyBorrowedDesigns(first, mismatch, options, result) == 1 &&
+    check(verifyBorrowedDesigns(first, mismatch, options, result) == 4 &&
               result.status == RunStatus::Error,
           "boundary error with a caller-owned named logger was lost");
     checkState();
@@ -520,7 +528,7 @@ void runTests() {
   check(universe->getTopDB() == nullptr && universe->getTopDesign() == nullptr &&
             db0->getTopDesign() == nullptr && db1->getTopDesign() == nullptr &&
             !naja::DNL::isCreated(), "absent caller top/DNL was not restored");
-  check(verifyBorrowedDesigns(first, mismatch, options, result) == 1 &&
+  check(verifyBorrowedDesigns(first, mismatch, options, result) == 4 &&
             result.status == RunStatus::Error, "no-top boundary error was lost");
   check(universe->getTopDB() == nullptr && !naja::DNL::isCreated(),
         "exception failed to restore absent top/DNL");

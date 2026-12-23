@@ -976,11 +976,15 @@ TEST_F(KeplerFormalCliTests, SanitizeFileToken) {
   EXPECT_EQ(sanitizeFileToken(""), "scope");
 }
 
-TEST_F(KeplerFormalCliTests, SecResultExitCodesAreStable) {
+TEST_F(KeplerFormalCliTests, ResultExitCodesAreStable) {
   EXPECT_EQ(kSecProvedExitCode, 0);
   EXPECT_EQ(kSecPartiallyProvedExitCode, 1);
   EXPECT_EQ(kSecInconclusiveExitCode, 2);
   EXPECT_EQ(kSecCounterexampleExitCode, 3);
+  EXPECT_EQ(kErrorExitCode, 4);
+  EXPECT_EQ(kUnsupportedExitCode, 5);
+  EXPECT_EQ(kExportedExitCode, 6);
+  EXPECT_EQ(KEPLER_FORMAL::RunResult{}.exitCode, kErrorExitCode);
 }
 
 TEST_F(KeplerFormalCliTests, InProcessRunStatusNamesAreStable) {
@@ -1013,8 +1017,8 @@ TEST_F(KeplerFormalCliTests, InProcessDriverReportsNoResultAndErrors) {
 
   const auto invalid =
       runStructuredWithArgs({"kepler-formal", "--not-a-kepler-option"});
-  EXPECT_EQ(invalid.exitCode, EXIT_FAILURE);
-  EXPECT_EQ(invalid.result.exitCode, EXIT_FAILURE);
+  EXPECT_EQ(invalid.exitCode, kErrorExitCode);
+  EXPECT_EQ(invalid.result.exitCode, kErrorExitCode);
   EXPECT_EQ(invalid.result.status, KEPLER_FORMAL::RunStatus::Error);
   EXPECT_NE(
       invalid.result.reason.find(
@@ -1099,6 +1103,109 @@ TEST_F(KeplerFormalCliTests, LecLogNamesTheSolverProblemAndItsTime) {
   std::filesystem::remove_all(fixture.tmpDir);
 }
 
+TEST_F(KeplerFormalCliTests, LecReportsTheOutputsItDidNotCompare) {
+  NamedLoggerGuard loggerGuard("kepler_formal_main_logger");
+  using KEPLER_FORMAL::RunStatus;
+  const auto top = [](const std::string& ports, const std::string& body) {
+    return "module top(input a, input b, " + ports + ");\n" + body + "endmodule\n";
+  };
+  const std::string yz = "output y, output z";
+  const std::string y = "  AND2 u (.A(a), .B(b), .Y(y));\n";
+  const std::string otherY = "  INV u (.A(a), .Y(y));\n";
+  const std::string z = "  INV v (.A(b), .Y(z));\n";
+  struct Case {
+    std::string name;
+    std::string design0;
+    std::string design1;
+    RunStatus status;
+    int exitCode;
+    size_t compared;
+    std::vector<std::string> skipped;
+  };
+  const std::vector<Case> cases = {
+      {"no driver in both designs", top(yz, y), top(yz, y),
+       RunStatus::PartiallyProved, kSecPartiallyProvedExitCode, 1,
+       {"z: nothing connected to it (design0)"}},
+      {"no driver in one design", top(yz, y + z), top(yz, y),
+       RunStatus::PartiallyProved, kSecPartiallyProvedExitCode, 1,
+       {"z: nothing connected to it (design1)"}},
+      {"loop", top(yz, y + "  AND2 v (.A(b), .B(z), .Y(z));\n"), top(yz, y + z),
+       RunStatus::PartiallyProved, kSecPartiallyProvedExitCode, 1,
+       {"z: a combinational loop (design0)"}},
+      {"two drivers", top(yz, y + z), top(yz, y + z + "  INV w (.A(a), .Y(z));\n"),
+       RunStatus::PartiallyProved, kSecPartiallyProvedExitCode, 1,
+       {"z: a net with several drivers (design1)"}},
+      {"output of one design", top("output y", y), top(yz, y + z),
+       RunStatus::PartiallyProved, kSecPartiallyProvedExitCode, 1,
+       {"z: no such output (design0)"}},
+      {"cell pin open in one design", top("output y", y + "  MACRO m (.A(b));\n"),
+       top("output y", y + "  MACRO m ();\n"),
+       RunStatus::PartiallyProved, kSecPartiallyProvedExitCode, 1,
+       {"m.A: nothing connected to it (design1)"}},
+      // Neither has anything to compare on the macro.
+      {"cell pin open in both designs", top("output y", y + "  MACRO m ();\n"),
+       top("output y", y + "  MACRO m ();\n"),
+       RunStatus::Equivalent, kSecProvedExitCode, 1, {}},
+      {"undriven net on a cell pin", top("output y", y + "  wire n;\n  MACRO m (.A(n));\n"),
+       top("output y", y + "  wire n;\n  MACRO m (.A(n));\n"),
+       RunStatus::PartiallyProved, kSecPartiallyProvedExitCode, 1,
+       {"m.A: a net without a driver (design0)"}},
+      {"cell of one design", top("output y", y),
+       top("output y", y + "  wire n;\n  MACRO m (.A(n));\n"),
+       RunStatus::Equivalent, kSecProvedExitCode, 1, {}},
+      // A difference decides, whatever was skipped.
+      {"difference", top(yz, y), top(yz, otherY),
+       RunStatus::Different, kSecCounterexampleExitCode, 1,
+       {"z: nothing connected to it (design0)"}},
+      {"nothing to compare", top("output z", ""), top("output z", ""),
+       RunStatus::Unsupported, kUnsupportedExitCode, 0,
+       {"z: nothing connected to it (design0)"}},
+  };
+  for (const auto& test : cases) {
+    for (const bool compact : {false, true}) {
+      SCOPED_TRACE(test.name + (compact ? ", compact" : ""));
+      const auto fixture = createDesignFixture("v", test.design0, test.design1);
+      const auto liberty = fixture.tmpDir / "tiny.lib";
+      {
+        std::ofstream out(liberty);
+        out << "library(tiny) {\n"
+               "  cell(AND2) {\n"
+               "    pin(A) { direction : input; }\n"
+               "    pin(B) { direction : input; }\n"
+               "    pin(Y) { direction : output; function : \"(A&B)\"; }\n"
+               "  }\n"
+               "  cell(INV) {\n"
+               "    pin(A) { direction : input; }\n"
+               "    pin(Y) { direction : output; function : \"!A\"; }\n"
+               "  }\n"
+               "  cell(MACRO) {\n"
+               "    pin(A) { direction : input; }\n"
+               "  }\n"
+               "}\n";
+      }
+      const auto cfg = writeTempConfig(
+          "format: verilog\n"
+          "verification: lec\n"
+          "input_paths:\n"
+          "  - " + fixture.design0Path.string() + "\n"
+          "  - " + fixture.design1Path.string() + "\n"
+          "liberty_files:\n"
+          "  - " + liberty.string() + "\n"
+          "compact_mode: " + (compact ? "true" : "false") + "\n"
+          "log_file: " + (fixture.tmpDir / "lec.log").string() + "\n");
+      const auto run = runStructuredWithConfigFile(cfg);
+      EXPECT_EQ(run.exitCode, test.exitCode);
+      EXPECT_EQ(run.result.exitCode, test.exitCode);
+      EXPECT_EQ(run.result.status, test.status);
+      EXPECT_EQ(run.result.coveredOutputs, test.compared);
+      EXPECT_EQ(run.result.totalOutputs, test.compared + test.skipped.size());
+      EXPECT_EQ(run.result.skippedObservedOutputs, test.skipped);
+      std::filesystem::remove(cfg);
+      std::filesystem::remove_all(fixture.tmpDir);
+    }
+  }
+}
+
 TEST_F(KeplerFormalCliTests, InProcessDriverReturnsStructuredLecResults) {
   SolverGuard solverGuard;
   ReportSkippedPOsGuard reportGuard;
@@ -1145,8 +1252,8 @@ TEST_F(KeplerFormalCliTests, InProcessDriverReturnsStructuredLecResults) {
       "  - " + fixture.design1Path.string() + "\n"
       "log_file: " + differentLog.string() + "\n");
   const auto different = runStructuredWithConfigFile(differentCfg);
-  EXPECT_EQ(different.exitCode, EXIT_SUCCESS);
-  EXPECT_EQ(different.result.exitCode, EXIT_SUCCESS);
+  EXPECT_EQ(different.exitCode, kSecCounterexampleExitCode);
+  EXPECT_EQ(different.result.exitCode, kSecCounterexampleExitCode);
   EXPECT_EQ(different.result.status, KEPLER_FORMAL::RunStatus::Different);
   EXPECT_EQ(different.result.logFile, differentLog.string());
   EXPECT_TRUE(std::filesystem::exists(differentLog));
@@ -1161,7 +1268,7 @@ TEST_F(KeplerFormalCliTests, InProcessDriverReturnsStructuredLecResults) {
       "py_tech_files:\n"
       "  - " + (fixture.tmpDir / "primitives.py").string() + "\n");
   const auto pythonTech = runStructuredWithConfigFile(pythonTechCfg);
-  EXPECT_EQ(pythonTech.exitCode, EXIT_FAILURE);
+  EXPECT_EQ(pythonTech.exitCode, kErrorExitCode);
   EXPECT_EQ(pythonTech.result.status, KEPLER_FORMAL::RunStatus::Error);
   EXPECT_NE(pythonTech.result.reason.find("not supported"), std::string::npos);
   EXPECT_EQ(
@@ -1500,7 +1607,7 @@ TEST_F(KeplerFormalCliTests, SvMemoryReadPortLoopIsUnsupported) {
     argv.push_back(arg.data());
   }
   EXPECT_EQ(KeplerFormalMain(static_cast<int>(argv.size()), argv.data()),
-            kSecInconclusiveExitCode);
+            kUnsupportedExitCode);
   std::filesystem::remove_all(tmpDir);
 }
 
@@ -1552,7 +1659,7 @@ TEST_F(KeplerFormalCliTests, DumpCnfFromConfig) {
   int argc = 3;
 
   int rc = KeplerFormalMain(argc, argv);
-  EXPECT_EQ(rc, EXIT_SUCCESS);
+  EXPECT_EQ(rc, kSecCounterexampleExitCode);
   if (!std::filesystem::exists(cnfPath)) {
     GTEST_SKIP() << "CNF dump file was not produced by the in-process run in this build";
   }
@@ -1627,7 +1734,7 @@ TEST_F(KeplerFormalCliTests, ConfigCannotBeCombinedWithCommandLineOptions) {
                    "top",
                    "--verilog_design2_top",
                    "top"}),
-      EXIT_FAILURE);
+      kErrorExitCode);
 
   std::filesystem::remove(cfgPath);
   std::filesystem::remove_all(fixture.tmpDir);
@@ -1644,7 +1751,7 @@ TEST_F(KeplerFormalCliTests, VerilogPreprocessingEnabledParsesDirectiveInput) {
 TEST_F(KeplerFormalCliTests, VerilogPreprocessingDisabledFailsOnDirectiveInput) {
   const auto fixture = createVerilogPreprocessingFixture(false);
   int rc = runWithConfigFile(fixture.cfgPath);
-  EXPECT_EQ(rc, EXIT_FAILURE);
+  EXPECT_EQ(rc, kErrorExitCode);
 
   std::filesystem::remove_all(fixture.tmpDir);
 }
@@ -1652,7 +1759,7 @@ TEST_F(KeplerFormalCliTests, VerilogPreprocessingDisabledFailsOnDirectiveInput) 
 TEST_F(KeplerFormalCliTests, VerilogPreprocessingEnabledDefaultNettypeIsRejected) {
   const auto fixture = createDefaultNettypeDirectiveFixture(true);
   int rc = runWithConfigFile(fixture.cfgPath);
-  EXPECT_EQ(rc, EXIT_FAILURE);
+  EXPECT_EQ(rc, kErrorExitCode);
 
   std::filesystem::remove_all(fixture.tmpDir);
 }
@@ -1660,7 +1767,7 @@ TEST_F(KeplerFormalCliTests, VerilogPreprocessingEnabledDefaultNettypeIsRejected
 TEST_F(KeplerFormalCliTests, VerilogPreprocessingDisabledDefaultNettypeIsRejected) {
   const auto fixture = createDefaultNettypeDirectiveFixture(false);
   int rc = runWithConfigFile(fixture.cfgPath);
-  EXPECT_EQ(rc, EXIT_FAILURE);
+  EXPECT_EQ(rc, kErrorExitCode);
 
   std::filesystem::remove_all(fixture.tmpDir);
 }
@@ -1711,7 +1818,7 @@ TEST_F(KeplerFormalCliTests, CliWithoutVerilogPreprocessingFlagFailsOnDirectiveI
   int argc = 8;
 
   int rc = KeplerFormalMain(argc, argv);
-  EXPECT_EQ(rc, EXIT_FAILURE);
+  EXPECT_EQ(rc, kErrorExitCode);
   std::filesystem::remove_all(fixture.tmpDir);
 }
 
@@ -1834,7 +1941,7 @@ TEST_F(KeplerFormalCliTests, CliSetAsBoundaryExposesDifferentInstanceInputs) {
          "-verilog",
          fixture.design0Path.string(),
          fixture.design1Path.string()});
-    EXPECT_EQ(run.exitCode, EXIT_SUCCESS);
+    EXPECT_EQ(run.exitCode, kSecCounterexampleExitCode);
     EXPECT_EQ(run.result.status, KEPLER_FORMAL::RunStatus::Different);
   }
 
@@ -1844,28 +1951,28 @@ TEST_F(KeplerFormalCliTests, CliSetAsBoundaryExposesDifferentInstanceInputs) {
 TEST_F(KeplerFormalCliTests,
        CliSetAsBoundaryDetectsSignalVersusConstantZero) {
   const auto run = runBoundaryInputComparison("a", "1'b0", false);
-  EXPECT_EQ(run.exitCode, EXIT_SUCCESS);
+  EXPECT_EQ(run.exitCode, kSecCounterexampleExitCode);
   EXPECT_EQ(run.result.status, KEPLER_FORMAL::RunStatus::Different);
 }
 
 TEST_F(KeplerFormalCliTests,
        CliCompactSetAsBoundaryDetectsSignalVersusConstantZero) {
   const auto run = runBoundaryInputComparison("a", "1'b0", true);
-  EXPECT_EQ(run.exitCode, EXIT_SUCCESS);
+  EXPECT_EQ(run.exitCode, kSecCounterexampleExitCode);
   EXPECT_EQ(run.result.status, KEPLER_FORMAL::RunStatus::Different);
 }
 
 TEST_F(KeplerFormalCliTests,
        CliSetAsBoundaryDetectsConstantZeroVersusOne) {
   const auto run = runBoundaryInputComparison("1'b0", "1'b1", false);
-  EXPECT_EQ(run.exitCode, EXIT_SUCCESS);
+  EXPECT_EQ(run.exitCode, kSecCounterexampleExitCode);
   EXPECT_EQ(run.result.status, KEPLER_FORMAL::RunStatus::Different);
 }
 
 TEST_F(KeplerFormalCliTests,
        CliCompactSetAsBoundaryDetectsConstantZeroVersusOne) {
   const auto run = runBoundaryInputComparison("1'b0", "1'b1", true);
-  EXPECT_EQ(run.exitCode, EXIT_SUCCESS);
+  EXPECT_EQ(run.exitCode, kSecCounterexampleExitCode);
   EXPECT_EQ(run.result.status, KEPLER_FORMAL::RunStatus::Different);
 }
 
@@ -1892,7 +1999,7 @@ TEST_F(KeplerFormalCliTests, ConfigSetAsBoundaryAbstractsInstanceOutput) {
        fixture.design0Path.string(),
        fixture.design1Path.string(),
        fixture.libertyPath.string()});
-  EXPECT_EQ(baseline.exitCode, EXIT_SUCCESS);
+  EXPECT_EQ(baseline.exitCode, kSecCounterexampleExitCode);
   EXPECT_EQ(baseline.result.status, KEPLER_FORMAL::RunStatus::Different);
 
   const auto bounded = runStructuredWithConfigFile(cfgPath);
@@ -1965,7 +2072,7 @@ TEST_F(KeplerFormalCliTests, ConfigSetAsBoundarySkipsInputUnconnectedOnBothSides
   EXPECT_EQ(skipped.exitCode, EXIT_SUCCESS);
   EXPECT_EQ(skipped.result.status, KEPLER_FORMAL::RunStatus::Equivalent);
   const auto rejected = runStructuredWithConfigFile(oneSidedPath);
-  EXPECT_EQ(rejected.exitCode, EXIT_FAILURE);
+  EXPECT_EQ(rejected.exitCode, kErrorExitCode);
   EXPECT_EQ(rejected.result.status, KEPLER_FORMAL::RunStatus::Error);
 
   std::filesystem::remove(skippedPath);
@@ -2000,7 +2107,7 @@ TEST_F(KeplerFormalCliTests, CliSetAsBoundaryAcceptsNestedSelfBoundary) {
   const auto nonleaf = runStructuredWithArgs(
       {"kepler-formal", "-verilog", fixture.design0Path.string(),
        fixture.design1Path.string(), "--set-as-boundary", "u_wrap", "u_wrap"});
-  EXPECT_EQ(nonleaf.exitCode, EXIT_FAILURE);
+  EXPECT_EQ(nonleaf.exitCode, kErrorExitCode);
   EXPECT_EQ(nonleaf.result.status, KEPLER_FORMAL::RunStatus::Error);
 
   std::filesystem::remove_all(fixture.tmpDir);
@@ -2040,7 +2147,7 @@ TEST_F(KeplerFormalCliTests, CliSecNestedBoundaryAcrossHdlFormatsAndCompactMode)
             args.emplace_back("--compact");
           }
           const auto run = runStructuredWithArgs(std::move(args));
-          EXPECT_EQ(run.exitCode, nonleaf ? EXIT_FAILURE
+          EXPECT_EQ(run.exitCode, nonleaf ? kErrorExitCode
                         : changedInput ? kSecCounterexampleExitCode : kSecProvedExitCode);
           EXPECT_EQ(run.result.status, nonleaf ? KEPLER_FORMAL::RunStatus::Error
                         : changedInput
@@ -2087,7 +2194,7 @@ TEST_F(KeplerFormalCliTests, CliCompactSetAsBoundaryUsesEachSidePath) {
          "--set-as-boundary",
          "u_left",
          "u_right"});
-    EXPECT_EQ(run.exitCode, EXIT_SUCCESS);
+    EXPECT_EQ(run.exitCode, kSecCounterexampleExitCode);
     EXPECT_EQ(run.result.status, KEPLER_FORMAL::RunStatus::Different);
   }
 
@@ -2221,7 +2328,7 @@ TEST_F(KeplerFormalCliTests, ConfigSetAsBoundaryRejectsInterfaceMismatch) {
       "  - [u, u]\n");
 
   const auto run = runStructuredWithConfigFile(cfgPath);
-  EXPECT_EQ(run.exitCode, EXIT_FAILURE);
+  EXPECT_EQ(run.exitCode, kErrorExitCode);
   EXPECT_EQ(run.result.status, KEPLER_FORMAL::RunStatus::Error);
 
   std::filesystem::remove(cfgPath);
@@ -2232,7 +2339,7 @@ TEST_F(KeplerFormalCliTests, ConfigSetAsBoundaryRequiresPathPairs) {
   const auto cfgPath = writeTempConfig(
       "format: verilog\n"
       "set_as_boundary: [u0, u1]\n");
-  EXPECT_EQ(runWithConfigFile(cfgPath), EXIT_FAILURE);
+  EXPECT_EQ(runWithConfigFile(cfgPath), kErrorExitCode);
   std::filesystem::remove(cfgPath);
 }
 
@@ -2245,7 +2352,7 @@ TEST_F(KeplerFormalCliTests, CliSetAsBoundaryRequiresTwoPaths) {
            "design1.v",
            "--set-as-boundary",
            "u0"}),
-      EXIT_FAILURE);
+      kErrorExitCode);
 }
 
 TEST_F(KeplerFormalCliTests, CliReportSkippedPOsFlagAccepted) {
@@ -2272,7 +2379,7 @@ TEST_F(KeplerFormalCliTests, CliReportSkippedPOsFlagAccepted) {
 TEST_F(KeplerFormalCliTests, ConfigMissingInputPathsFails) {
   const auto cfgPath = writeTempConfig("format: verilog\nlog_level: info\n");
   int rc = runWithConfigFile(cfgPath);
-  EXPECT_EQ(rc, EXIT_FAILURE);
+  EXPECT_EQ(rc, kErrorExitCode);
   std::filesystem::remove(cfgPath);
 }
 
@@ -2297,7 +2404,7 @@ TEST_F(KeplerFormalCliTests, ConfigRootSequenceFallsBackToValidationFailure) {
   const auto cfgPath = writeTempConfig(
       "- format\n"
       "- verilog\n");
-  EXPECT_EQ(runWithConfigFile(cfgPath), EXIT_FAILURE);
+  EXPECT_EQ(runWithConfigFile(cfgPath), kErrorExitCode);
   std::filesystem::remove(cfgPath);
 }
 
@@ -2308,7 +2415,7 @@ TEST_F(KeplerFormalCliTests, ConfigNestedSecondNotSequenceFails) {
       "  - [a.v]\n"
       "  - b.v\n");
   int rc = runWithConfigFile(cfgPath);
-  EXPECT_EQ(rc, EXIT_FAILURE);
+  EXPECT_EQ(rc, kErrorExitCode);
   std::filesystem::remove(cfgPath);
 }
 
@@ -2319,7 +2426,7 @@ TEST_F(KeplerFormalCliTests, ConfigNestedEmptyDesignFails) {
       "  - []\n"
       "  - []\n");
   int rc = runWithConfigFile(cfgPath);
-  EXPECT_EQ(rc, EXIT_FAILURE);
+  EXPECT_EQ(rc, kErrorExitCode);
   std::filesystem::remove(cfgPath);
 }
 
@@ -2328,7 +2435,7 @@ TEST_F(KeplerFormalCliTests, ConfigEmptyInputPathsFails) {
       "format: verilog\n"
       "input_paths: []\n");
   int rc = runWithConfigFile(cfgPath);
-  EXPECT_EQ(rc, EXIT_FAILURE);
+  EXPECT_EQ(rc, kErrorExitCode);
   std::filesystem::remove(cfgPath);
 }
 
@@ -2338,7 +2445,7 @@ TEST_F(KeplerFormalCliTests, ConfigInputPathsNotSequenceFails) {
       "input_paths: foo\n"
       "log_level: info\n");
   int rc = runWithConfigFile(cfgPath);
-  EXPECT_EQ(rc, EXIT_FAILURE);
+  EXPECT_EQ(rc, kErrorExitCode);
   std::filesystem::remove(cfgPath);
 }
 
@@ -2348,7 +2455,7 @@ TEST_F(KeplerFormalCliTests, ConfigUnknownKeyFails) {
       "input_paths: [a.v, b.v]\n"
       "bogus_key: 1\n");
   int rc = runWithConfigFile(cfgPath);
-  EXPECT_EQ(rc, EXIT_FAILURE);
+  EXPECT_EQ(rc, kErrorExitCode);
   std::filesystem::remove(cfgPath);
 }
 
@@ -2358,7 +2465,7 @@ TEST_F(KeplerFormalCliTests, ConfigRemovedInternalStateCorrespondenceKeyFails) {
       "input_paths: [a.v, b.v]\n"
       "sec_internal_state_correspondence: true\n");
   int rc = runWithConfigFile(cfgPath);
-  EXPECT_EQ(rc, EXIT_FAILURE);
+  EXPECT_EQ(rc, kErrorExitCode);
   std::filesystem::remove(cfgPath);
 }
 
@@ -2367,7 +2474,7 @@ TEST_F(KeplerFormalCliTests, ConfigNonScalarKeyFails) {
       "? [a, b]\n"
       ": 1\n");
   int rc = runWithConfigFile(cfgPath);
-  EXPECT_EQ(rc, EXIT_FAILURE);
+  EXPECT_EQ(rc, kErrorExitCode);
   std::filesystem::remove(cfgPath);
 }
 
@@ -2376,7 +2483,7 @@ TEST_F(KeplerFormalCliTests, ConfigUnknownFormatFails) {
       "format: unknown_format\n"
       "input_paths: [a.v, b.v]\n");
   int rc = runWithConfigFile(cfgPath);
-  EXPECT_EQ(rc, EXIT_FAILURE);
+  EXPECT_EQ(rc, kErrorExitCode);
   std::filesystem::remove(cfgPath);
 }
 
@@ -3058,15 +3165,15 @@ TEST_F(KeplerFormalCliTests, ConfigDesignSections) {
   };
   for (const auto& extra : rejected) {
     SCOPED_TRACE(extra);
-    EXPECT_EQ(sec(inverter, extra).exitCode, EXIT_FAILURE);
+    EXPECT_EQ(sec(inverter, extra).exitCode, kErrorExitCode);
   }
   EXPECT_EQ(run(section("design0", "verilog", netlist, liberty)).exitCode,
-            EXIT_FAILURE);
+            kErrorExitCode);
   EXPECT_EQ(run(section("design0", "verilog", netlist, liberty) +
                 section("design1", "verilog", netlist, liberty) +
                 "  top: top\n")
                 .exitCode,
-            EXIT_FAILURE);
+            kErrorExitCode);
   // A section that is not a map, files that are not a list, and a format
   // that is not one of a single design.
   const std::vector<std::string> badDesign0 = {
@@ -3078,7 +3185,7 @@ TEST_F(KeplerFormalCliTests, ConfigDesignSections) {
     SCOPED_TRACE(design0);
     EXPECT_EQ(run(design0 + section("design1", "verilog", netlist, liberty))
                   .exitCode,
-              EXIT_FAILURE);
+              kErrorExitCode);
   }
   std::filesystem::remove_all(tmpDir);
 }
@@ -3309,7 +3416,7 @@ TEST_F(
       CurrentPathGuard currentPathGuard;
       std::filesystem::current_path(runDir);
       testing::internal::CaptureStdout();
-      EXPECT_EQ(runWithConfigFile(cfgPath), EXIT_FAILURE) << mode;
+      EXPECT_EQ(runWithConfigFile(cfgPath), kErrorExitCode) << mode;
       output = testing::internal::GetCapturedStdout();
     }
     ASSERT_TRUE(std::filesystem::exists(logPath)) << mode;
@@ -3501,7 +3608,8 @@ TEST_F(KeplerFormalCliTests, ConfigXilinxVexRiscvGenFullLecExample) {
 
   const char* keplerBin = std::getenv("KEPLER_BIN");
   ASSERT_NE(keplerBin, nullptr);
-  EXPECT_EQ(runWithConfigFile(cfgPath, keplerBin), EXIT_SUCCESS);
+  // The netlist ties 168 pins of block RAMs to 1'bx, a value LEC does not have.
+  EXPECT_EQ(runWithConfigFile(cfgPath, keplerBin), kSecPartiallyProvedExitCode);
   std::filesystem::remove_all(tmpDir);
 }
 
@@ -3785,7 +3893,7 @@ TEST_F(KeplerFormalCliTests, ConfigPythonDesignInputSelectsNamedTop) {
       "  - " + two.string() + "\n"
       "py_tech_files:\n"
       "  - " + primitives.string() + "\n");
-  EXPECT_EQ(runWithConfigFile(ambiguousCfg), EXIT_FAILURE);
+  EXPECT_EQ(runWithConfigFile(ambiguousCfg), kErrorExitCode);
   std::filesystem::remove(ambiguousCfg);
 
   // A top that the script never created is an error, not a silent fallback.
@@ -3798,7 +3906,7 @@ TEST_F(KeplerFormalCliTests, ConfigPythonDesignInputSelectsNamedTop) {
       "python_design1_top: nope\n"
       "py_tech_files:\n"
       "  - " + primitives.string() + "\n");
-  EXPECT_EQ(runWithConfigFile(badCfg), EXIT_FAILURE);
+  EXPECT_EQ(runWithConfigFile(badCfg), kErrorExitCode);
   std::filesystem::remove(badCfg);
 
   // A script without constructLibrary fails to load.
@@ -3812,7 +3920,7 @@ TEST_F(KeplerFormalCliTests, ConfigPythonDesignInputSelectsNamedTop) {
       "  - " + noEntry.string() + "\n"
       "py_tech_files:\n"
       "  - " + primitives.string() + "\n");
-  EXPECT_EQ(runWithConfigFile(noEntryCfg), EXIT_FAILURE);
+  EXPECT_EQ(runWithConfigFile(noEntryCfg), kErrorExitCode);
   std::filesystem::remove(noEntryCfg);
   std::filesystem::remove_all(tmpDir);
 }
@@ -4268,7 +4376,7 @@ TEST_F(KeplerFormalCliTests, SvSingleUnitSharesMacrosAcrossFlistFiles) {
       "--sv_design1_flist", flist.string(), "--sv_design1_top", "top",
       "--sv_design2_flist", flist.string(), "--sv_design2_top", "top"};
   // One unit per file: `REG is unknown in top.sv.
-  EXPECT_EQ(runWithArgs(separateUnits), EXIT_FAILURE);
+  EXPECT_EQ(runWithArgs(separateUnits), kErrorExitCode);
 
   auto singleUnit = separateUnits;
   singleUnit.push_back("--sv_single_unit");
@@ -4296,7 +4404,7 @@ TEST_F(KeplerFormalCliTests, SvSingleUnitSharesMacrosAcrossFlistFiles) {
                    "--design1", verilog.design0Path.string(),
                    "--design2", verilog.design1Path.string(),
                    "--sv_single_unit"}),
-      EXIT_FAILURE);
+      kErrorExitCode);
   std::filesystem::remove_all(verilog.tmpDir);
   std::filesystem::remove_all(tmpDir);
 }
@@ -4312,7 +4420,7 @@ TEST_F(KeplerFormalCliTests, CliPythonTopOptionsRejectedWithOtherFormats) {
                    "--design1", fixture.design0Path.string(),
                    "--design2", fixture.design1Path.string(),
                    "--python_design1_top", "top"}),
-      EXIT_FAILURE);
+      kErrorExitCode);
   std::filesystem::remove_all(fixture.tmpDir);
 }
 
@@ -4703,7 +4811,7 @@ TEST_F(KeplerFormalCliTests, CliVerilogExplicitTopSelectsDummyModules) {
 
   EXPECT_EQ(
       runWithArgs({"kepler-formal", "-verilog", design1.string(), design2.string()}),
-      EXIT_FAILURE);
+      kErrorExitCode);
 
   EXPECT_EQ(
       runWithArgs({"kepler-formal",
@@ -4725,7 +4833,7 @@ TEST_F(KeplerFormalCliTests, CliVerilogExplicitTopSelectsDummyModules) {
                    "design2_top",
                    design1.string(),
                    design2.string()}),
-      EXIT_FAILURE);
+      kErrorExitCode);
 }
 
 TEST_F(KeplerFormalCliTests, ConfigCompactSecVerilogDifferentTopsAreNotReused) {
@@ -4786,7 +4894,7 @@ TEST_F(KeplerFormalCliTests, FirstVerilogDesignWithoutTopFails) {
   int argc = 4;
 
   int rc = KeplerFormalMain(argc, argv);
-  EXPECT_EQ(rc, EXIT_FAILURE);
+  EXPECT_EQ(rc, kErrorExitCode);
   std::filesystem::remove_all(tmpDir);
 }
 
@@ -4820,7 +4928,7 @@ TEST_F(KeplerFormalCliTests, SecondVerilogDesignWithoutTopFails) {
   int argc = 4;
 
   int rc = KeplerFormalMain(argc, argv);
-  EXPECT_EQ(rc, EXIT_FAILURE);
+  EXPECT_EQ(rc, kErrorExitCode);
   std::filesystem::remove_all(tmpDir);
 }
 
@@ -4830,7 +4938,7 @@ TEST_F(KeplerFormalCliTests, ConfigUnknownSolverFails) {
       "input_paths: [a.v, b.v]\n"
       "solver: nope\n");
   int rc = runWithConfigFile(cfgPath);
-  EXPECT_EQ(rc, EXIT_FAILURE);
+  EXPECT_EQ(rc, kErrorExitCode);
   std::filesystem::remove(cfgPath);
 }
 
@@ -4908,7 +5016,7 @@ TEST_F(KeplerFormalCliTests, ConfigCompactModeWritesDifferentSummaryAndWarning) 
       "compact_mode: true\n"
       "log_file: " + logPath.string() + "\n");
 
-  EXPECT_EQ(runWithConfigFile(cfgPath), EXIT_SUCCESS);
+  EXPECT_EQ(runWithConfigFile(cfgPath), kSecCounterexampleExitCode);
   ASSERT_TRUE(std::filesystem::exists(logPath));
   const auto contents = readFileContents(logPath);
   EXPECT_NE(contents.find("Circuits are DIFFERENT"), std::string::npos);
@@ -4948,7 +5056,7 @@ TEST_F(KeplerFormalCliTests, ConfigLogFileAccepted) {
       "input_paths: [a.v, b.v]\n"
       "log_file: " + logPath.string() + "\n");
   int rc = runWithConfigFile(cfgPath);
-  EXPECT_EQ(rc, EXIT_FAILURE);
+  EXPECT_EQ(rc, kErrorExitCode);
   std::filesystem::remove(cfgPath);
   std::filesystem::remove_all(tmpDir);
 }
@@ -4959,7 +5067,7 @@ TEST_F(KeplerFormalCliTests, ConfigInputPathsWrongSizeFails) {
       "input_paths:\n"
       "  - only_one.v\n");
   int rc = runWithConfigFile(cfgPath);
-  EXPECT_EQ(rc, EXIT_FAILURE);
+  EXPECT_EQ(rc, kErrorExitCode);
   std::filesystem::remove(cfgPath);
 }
 
@@ -4971,7 +5079,7 @@ TEST_F(KeplerFormalCliTests, ConfigInputPathsNestedWrongCountFails) {
       "  - [b.v]\n"
       "  - [c.v]\n");
   int rc = runWithConfigFile(cfgPath);
-  EXPECT_EQ(rc, EXIT_FAILURE);
+  EXPECT_EQ(rc, kErrorExitCode);
   std::filesystem::remove(cfgPath);
 }
 
@@ -4984,7 +5092,7 @@ TEST_F(KeplerFormalCliTests, ConfigInputPathsNestedNonScalarFails) {
       "  -\n"
       "    - b.v\n");
   int rc = runWithConfigFile(cfgPath);
-  EXPECT_EQ(rc, EXIT_FAILURE);
+  EXPECT_EQ(rc, kErrorExitCode);
   std::filesystem::remove(cfgPath);
 }
 
@@ -4999,7 +5107,7 @@ TEST_F(KeplerFormalCliTests, SnlMultiFileRejected) {
       "    - c.if\n"
       "    - d.if\n");
   int rc = runWithConfigFile(cfgPath);
-  EXPECT_EQ(rc, EXIT_FAILURE);
+  EXPECT_EQ(rc, kErrorExitCode);
   std::filesystem::remove(cfgPath);
 }
 
@@ -5015,7 +5123,7 @@ TEST_F(KeplerFormalCliTests, MissingFirstNajaIfFails) {
       "  - /definitely/missing/first.if\n"
       "  - " + design1.string() + "\n");
   int rc = runWithConfigFile(cfgPath);
-  EXPECT_EQ(rc, EXIT_FAILURE);
+  EXPECT_EQ(rc, kErrorExitCode);
   std::filesystem::remove(cfgPath);
 }
 
@@ -5031,7 +5139,7 @@ TEST_F(KeplerFormalCliTests, MissingSecondNajaIfFails) {
       "  - " + design0.string() + "\n"
       "  - /definitely/missing/second.if\n");
   int rc = runWithConfigFile(cfgPath);
-  EXPECT_EQ(rc, EXIT_FAILURE);
+  EXPECT_EQ(rc, kErrorExitCode);
   std::filesystem::remove(cfgPath);
 }
 
@@ -5077,7 +5185,7 @@ TEST_F(KeplerFormalCliTests, CliUnknownOptionFails) {
                   argv4.data(), argv5.data(), argv6.data()};
   int argc = 7;
   int rc = KeplerFormalMain(argc, argv);
-  EXPECT_EQ(rc, EXIT_FAILURE);
+  EXPECT_EQ(rc, kErrorExitCode);
 }
 
 TEST_F(KeplerFormalCliTests, CliRemovedInternalStateCorrespondenceFlagFails) {
@@ -5090,7 +5198,7 @@ TEST_F(KeplerFormalCliTests, CliRemovedInternalStateCorrespondenceFlagFails) {
       argv0.data(), argv1.data(), argv2.data(), argv3.data(), argv4.data()};
   int argc = 5;
   int rc = KeplerFormalMain(argc, argv);
-  EXPECT_EQ(rc, EXIT_FAILURE);
+  EXPECT_EQ(rc, kErrorExitCode);
 }
 
 TEST_F(KeplerFormalCliTests, CliHelpPrintsUsage) {
@@ -5106,7 +5214,7 @@ TEST_F(KeplerFormalCliTests, ConfigInvalidVerificationModeFails) {
   const auto cfgPath = writeTempConfig(
       "format: verilog\n"
       "verification: bad\n");
-  EXPECT_EQ(runWithConfigFile(cfgPath), EXIT_FAILURE);
+  EXPECT_EQ(runWithConfigFile(cfgPath), kErrorExitCode);
   std::filesystem::remove(cfgPath);
 }
 
@@ -5115,7 +5223,7 @@ TEST_F(KeplerFormalCliTests, ConfigInvalidSecEngineFails) {
       "format: verilog\n"
       "verification: sec\n"
       "sec_engine: bad\n");
-  EXPECT_EQ(runWithConfigFile(cfgPath), EXIT_FAILURE);
+  EXPECT_EQ(runWithConfigFile(cfgPath), kErrorExitCode);
   std::filesystem::remove(cfgPath);
 }
 
@@ -5125,7 +5233,7 @@ TEST_F(KeplerFormalCliTests, ConfigSecEngineMustBeScalar) {
       "verification: sec\n"
       "sec_engine:\n"
       "  - pdr\n");
-  EXPECT_EQ(runWithConfigFile(cfgPath), EXIT_FAILURE);
+  EXPECT_EQ(runWithConfigFile(cfgPath), kErrorExitCode);
   std::filesystem::remove(cfgPath);
 }
 
@@ -5134,7 +5242,7 @@ TEST_F(KeplerFormalCliTests, ConfigInvalidSecEncodingFails) {
       "format: verilog\n"
       "verification: sec\n"
       "sec_encoding: mystery\n");
-  EXPECT_EQ(runWithConfigFile(cfgPath), EXIT_FAILURE);
+  EXPECT_EQ(runWithConfigFile(cfgPath), kErrorExitCode);
   std::filesystem::remove(cfgPath);
 }
 
@@ -5144,7 +5252,7 @@ TEST_F(KeplerFormalCliTests, ConfigSecEncodingMustBeScalar) {
       "verification: sec\n"
       "sec_encoding:\n"
       "  - dual_rail_steady\n");
-  EXPECT_EQ(runWithConfigFile(cfgPath), EXIT_FAILURE);
+  EXPECT_EQ(runWithConfigFile(cfgPath), kErrorExitCode);
   std::filesystem::remove(cfgPath);
 }
 
@@ -5171,7 +5279,7 @@ TEST_F(KeplerFormalCliTests, ConfigVerificationMustBeScalar) {
       "format: verilog\n"
       "verification:\n"
       "  - sec\n");
-  EXPECT_EQ(runWithConfigFile(cfgPath), EXIT_FAILURE);
+  EXPECT_EQ(runWithConfigFile(cfgPath), kErrorExitCode);
   std::filesystem::remove(cfgPath);
 }
 
@@ -5181,7 +5289,7 @@ TEST_F(KeplerFormalCliTests, ConfigMaxKMustBeScalar) {
       "verification: sec\n"
       "max_k:\n"
       "  - 4\n");
-  EXPECT_EQ(runWithConfigFile(cfgPath), EXIT_FAILURE);
+  EXPECT_EQ(runWithConfigFile(cfgPath), kErrorExitCode);
   std::filesystem::remove(cfgPath);
 }
 
@@ -5190,7 +5298,7 @@ TEST_F(KeplerFormalCliTests, ConfigRemovedSecBoundaryAbstractionKeyIsRejected) {
       "format: verilog\n"
       "verification: sec\n"
       "sec_uncomputable_seq_as_boundary: true\n");
-  EXPECT_EQ(runWithConfigFile(cfgPath), EXIT_FAILURE);
+  EXPECT_EQ(runWithConfigFile(cfgPath), kErrorExitCode);
   std::filesystem::remove(cfgPath);
 }
 
@@ -5204,7 +5312,7 @@ TEST_F(KeplerFormalCliTests, ConfigInvalidMaxKTokenFails) {
       "  - " + fixture.design0IfPath.string() + "\n"
       "  - " + fixture.design1IfPath.string() + "\n");
 
-  EXPECT_EQ(runWithConfigFile(cfgPath), EXIT_FAILURE);
+  EXPECT_EQ(runWithConfigFile(cfgPath), kErrorExitCode);
   std::filesystem::remove(cfgPath);
   std::filesystem::remove_all(fixture.tmpDir);
 }
@@ -5219,7 +5327,7 @@ TEST_F(KeplerFormalCliTests, ConfigEmptyMaxKTokenFails) {
       "  - " + fixture.design0IfPath.string() + "\n"
       "  - " + fixture.design1IfPath.string() + "\n");
 
-  EXPECT_EQ(runWithConfigFile(cfgPath), EXIT_FAILURE);
+  EXPECT_EQ(runWithConfigFile(cfgPath), kErrorExitCode);
   std::filesystem::remove(cfgPath);
   std::filesystem::remove_all(fixture.tmpDir);
 }
@@ -5234,7 +5342,7 @@ TEST_F(KeplerFormalCliTests, ConfigOutOfRangeMaxKTokenFails) {
       "  - " + fixture.design0IfPath.string() + "\n"
       "  - " + fixture.design1IfPath.string() + "\n");
 
-  EXPECT_EQ(runWithConfigFile(cfgPath), EXIT_FAILURE);
+  EXPECT_EQ(runWithConfigFile(cfgPath), kErrorExitCode);
   std::filesystem::remove(cfgPath);
   std::filesystem::remove_all(fixture.tmpDir);
 }
@@ -5251,7 +5359,7 @@ TEST_F(KeplerFormalCliTests, ConfigMaxKWithoutSecFails) {
       "input_paths:\n"
       "  - " + fixture.design0Path.string() + "\n"
       "  - " + fixture.design1Path.string() + "\n");
-  EXPECT_EQ(runWithConfigFile(cfgPath), EXIT_FAILURE);
+  EXPECT_EQ(runWithConfigFile(cfgPath), kErrorExitCode);
   std::filesystem::remove(cfgPath);
   std::filesystem::remove_all(fixture.tmpDir);
 }
@@ -5269,7 +5377,7 @@ TEST_F(KeplerFormalCliTests, ConfigSecEngineWithoutSecFails) {
       "input_paths:\n"
       "  - " + fixture.design0Path.string() + "\n"
       "  - " + fixture.design1Path.string() + "\n");
-  EXPECT_EQ(runWithConfigFile(cfgPath), EXIT_FAILURE);
+  EXPECT_EQ(runWithConfigFile(cfgPath), kErrorExitCode);
   std::filesystem::remove(cfgPath);
   std::filesystem::remove_all(fixture.tmpDir);
 }
@@ -5435,8 +5543,8 @@ TEST_F(KeplerFormalCliTests, ConfigSecResetBootstrapMissingPortFails) {
       "log_file: " + logPath.string() + "\n");
 
   const auto run = runStructuredWithConfigFile(cfgPath);
-  EXPECT_EQ(run.exitCode, kSecInconclusiveExitCode);
-  EXPECT_EQ(run.result.exitCode, kSecInconclusiveExitCode);
+  EXPECT_EQ(run.exitCode, kUnsupportedExitCode);
+  EXPECT_EQ(run.result.exitCode, kUnsupportedExitCode);
   EXPECT_EQ(run.result.status, KEPLER_FORMAL::RunStatus::Unsupported);
   EXPECT_NE(run.result.reason.find("missing"), std::string::npos);
   const auto contents = readFileContents(logPath);
@@ -5503,7 +5611,7 @@ TEST_F(KeplerFormalCliTests, ConfigSecResetBootstrapRejectsMalformedYaml) {
         "format: verilog\n"
         "verification: sec\n" +
         resetBlock);
-    EXPECT_EQ(runWithConfigFile(cfgPath), EXIT_FAILURE) << resetBlock;
+    EXPECT_EQ(runWithConfigFile(cfgPath), kErrorExitCode) << resetBlock;
     std::filesystem::remove(cfgPath);
   }
 }
@@ -5517,7 +5625,7 @@ TEST_F(KeplerFormalCliTests, CliSecResetBootstrapRejectsMalformedPortTokens) {
                      "--sec-reset-port",
                      resetPort,
                      "-verilog"}),
-        EXIT_FAILURE) << resetPort;
+        kErrorExitCode) << resetPort;
   }
 }
 
@@ -5537,7 +5645,7 @@ TEST_F(KeplerFormalCliTests, CliSecResetBootstrapIncompleteSpecFails) {
                    "-verilog",
                    fixture.design0Path.string(),
                    fixture.design1Path.string()}),
-      EXIT_FAILURE);
+      kErrorExitCode);
   EXPECT_EQ(
       runWithArgs({"kepler-formal",
                    "-v",
@@ -5547,7 +5655,7 @@ TEST_F(KeplerFormalCliTests, CliSecResetBootstrapIncompleteSpecFails) {
                    "-verilog",
                    fixture.design0Path.string(),
                    fixture.design1Path.string()}),
-      EXIT_FAILURE);
+      kErrorExitCode);
   std::filesystem::remove_all(fixture.tmpDir);
 }
 
@@ -5567,7 +5675,7 @@ TEST_F(KeplerFormalCliTests, CliSecResetBootstrapRejectedForLec) {
                    "-verilog",
                    fixture.design0Path.string(),
                    fixture.design1Path.string()}),
-      EXIT_FAILURE);
+      kErrorExitCode);
   std::filesystem::remove_all(fixture.tmpDir);
 }
 
@@ -5620,7 +5728,7 @@ TEST_F(KeplerFormalCliTests, ConfigSecResetBootstrapRejectsBareMultiBitBus) {
       "  - " + fixture.design1Path.string() + "\n"
       "log_file: " + logPath.string() + "\n");
 
-  EXPECT_EQ(runWithConfigFile(cfgPath), kSecInconclusiveExitCode);
+  EXPECT_EQ(runWithConfigFile(cfgPath), kUnsupportedExitCode);
   const auto contents = readFileContents(logPath);
   EXPECT_NE(
       contents.find("matched multiple input bits; name each reset bit explicitly"),
@@ -5654,7 +5762,7 @@ TEST_F(KeplerFormalCliTests, ConfigSecResetBootstrapRejectsDuplicateResolvedBusB
       "  - " + fixture.design1Path.string() + "\n"
       "log_file: " + logPath.string() + "\n");
 
-  EXPECT_EQ(runWithConfigFile(cfgPath), kSecInconclusiveExitCode);
+  EXPECT_EQ(runWithConfigFile(cfgPath), kUnsupportedExitCode);
   const auto contents = readFileContents(logPath);
   EXPECT_NE(contents.find("resolves to the same top-level input"),
             std::string::npos);
@@ -5701,7 +5809,7 @@ TEST_F(KeplerFormalCliTests, ConfigSecVerificationRejectsLegacyEngine) {
       "input_paths:\n"
       "  - " + fixture.design0IfPath.string() + "\n"
       "  - " + fixture.design1IfPath.string() + "\n");
-  EXPECT_EQ(runWithConfigFile(cfgPath), EXIT_FAILURE);
+  EXPECT_EQ(runWithConfigFile(cfgPath), kErrorExitCode);
   std::filesystem::remove(cfgPath);
   std::filesystem::remove_all(fixture.tmpDir);
 }
@@ -5906,7 +6014,7 @@ TEST_F(KeplerFormalCliTests, ConfigSecUnsupportedMismatchLogUsesUnsupportedResul
       "  - " + fixture.design1IfPath.string() + "\n"
       "log_file: " + logPath.string() + "\n");
 
-  EXPECT_EQ(runWithConfigFile(cfgPath), EXIT_FAILURE);
+  EXPECT_EQ(runWithConfigFile(cfgPath), kErrorExitCode);
   ASSERT_TRUE(std::filesystem::exists(logPath));
   const auto contents = readFileContents(logPath);
   EXPECT_NE(contents.find("SEC workflow failed:"), std::string::npos);
@@ -6625,7 +6733,7 @@ TEST_F(KeplerFormalCliTests, ConfigPythonLibraryPathIsLoggedBeforeLoadFailure) {
       "py_tech_files:\n"
       "  - " + missingPythonPath.string() + "\n");
 
-  EXPECT_EQ(runWithConfigFile(cfgPath), EXIT_FAILURE);
+  EXPECT_EQ(runWithConfigFile(cfgPath), kErrorExitCode);
 
   std::filesystem::remove(cfgPath);
   std::filesystem::remove_all(fixture.tmpDir);
@@ -6828,7 +6936,7 @@ TEST_F(KeplerFormalCliTests, ConfigSecRejectsScopeExtraction) {
       "input_paths:\n"
       "  - " + fixture.design0IfPath.string() + "\n"
       "  - " + fixture.design1IfPath.string() + "\n");
-  EXPECT_EQ(runWithConfigFile(cfgPath), EXIT_FAILURE);
+  EXPECT_EQ(runWithConfigFile(cfgPath), kErrorExitCode);
   std::filesystem::remove(cfgPath);
   std::filesystem::remove_all(fixture.tmpDir);
 }
@@ -6844,7 +6952,7 @@ TEST_F(KeplerFormalCliTests, ConfigSecRejectsCnfExport) {
       "input_paths:\n"
       "  - " + fixture.design0IfPath.string() + "\n"
       "  - " + fixture.design1IfPath.string() + "\n");
-  EXPECT_EQ(runWithConfigFile(cfgPath), EXIT_FAILURE);
+  EXPECT_EQ(runWithConfigFile(cfgPath), kErrorExitCode);
   std::filesystem::remove(cfgPath);
   std::filesystem::remove_all(fixture.tmpDir);
 }
@@ -7276,7 +7384,7 @@ TEST_F(KeplerFormalCliTests, LecBoundaryCheckEnabledByDefault) {
                    "-naja_if",
                    fixture.design0IfPath.string(),
                    fixture.design1IfPath.string()}),
-      EXIT_FAILURE);
+      kErrorExitCode);
 
   EXPECT_EQ(
       runWithArgs({"kepler-formal",
@@ -7317,10 +7425,10 @@ TEST_F(KeplerFormalCliTests, IgnoreUnconnectedPortsLeavesDanglingTopPortsOut) {
 
   // Off by default: the ports of both designs must match by name.
   EXPECT_EQ(runWithArgs({"kepler-formal", "-verilog", design0, design1}),
-            EXIT_FAILURE);
+            kErrorExitCode);
   EXPECT_EQ(runWithArgs({"kepler-formal", "-v", "sec", "-verilog", design0,
                          design1, "--ignore-unconnected-ports", "false"}),
-            EXIT_FAILURE);
+            kErrorExitCode);
 
   // On: accepted before and after the input format, in LEC and SEC.
   EXPECT_EQ(runWithArgs({"kepler-formal", "--ignore-unconnected-ports", "true",
@@ -7356,70 +7464,70 @@ TEST_F(KeplerFormalCliTests, IgnoreUnconnectedPortsLeavesDanglingTopPortsOut) {
     EXPECT_EQ(runWithArgs({"kepler-formal", "-v", mode,
                            "--ignore-unconnected-ports", "true", "-verilog",
                            design0, usedPortPath.string()}),
-              EXIT_FAILURE)
+              kErrorExitCode)
         << mode;
   }
 
   // A missing or malformed value is rejected.
   EXPECT_EQ(runWithArgs({"kepler-formal", "-verilog", design0, design1,
                          "--ignore-unconnected-ports"}),
-            EXIT_FAILURE);
+            kErrorExitCode);
   EXPECT_EQ(runWithArgs({"kepler-formal", "--ignore-unconnected-ports", "maybe",
                          "-verilog", design0, design1}),
-            EXIT_FAILURE);
+            kErrorExitCode);
 
   std::filesystem::remove(cfgPath);
   std::filesystem::remove_all(fixture.tmpDir);
 }
 
 TEST_F(KeplerFormalCliTests, CliMissingVerificationBeforeFormatFails) {
-  EXPECT_EQ(runWithArgs({"kepler-formal", "-v"}), EXIT_FAILURE);
+  EXPECT_EQ(runWithArgs({"kepler-formal", "-v"}), kErrorExitCode);
 }
 
 TEST_F(KeplerFormalCliTests, CliInvalidVerificationBeforeFormatFails) {
-  EXPECT_EQ(runWithArgs({"kepler-formal", "-v", "bad"}), EXIT_FAILURE);
+  EXPECT_EQ(runWithArgs({"kepler-formal", "-v", "bad"}), kErrorExitCode);
 }
 
 TEST_F(KeplerFormalCliTests, CliMissingMaxKBeforeFormatFails) {
-  EXPECT_EQ(runWithArgs({"kepler-formal", "-k"}), EXIT_FAILURE);
+  EXPECT_EQ(runWithArgs({"kepler-formal", "-k"}), kErrorExitCode);
 }
 
 TEST_F(KeplerFormalCliTests, CliInvalidMaxKBeforeFormatFails) {
-  EXPECT_EQ(runWithArgs({"kepler-formal", "-k", "-1"}), EXIT_FAILURE);
+  EXPECT_EQ(runWithArgs({"kepler-formal", "-k", "-1"}), kErrorExitCode);
 }
 
 TEST_F(KeplerFormalCliTests, CliMissingSecEngineBeforeFormatFails) {
-  EXPECT_EQ(runWithArgs({"kepler-formal", "--sec-engine"}), EXIT_FAILURE);
+  EXPECT_EQ(runWithArgs({"kepler-formal", "--sec-engine"}), kErrorExitCode);
 }
 
 TEST_F(KeplerFormalCliTests, CliMissingSecEncodingBeforeFormatFails) {
-  EXPECT_EQ(runWithArgs({"kepler-formal", "--sec-encoding"}), EXIT_FAILURE);
+  EXPECT_EQ(runWithArgs({"kepler-formal", "--sec-encoding"}), kErrorExitCode);
 }
 
 TEST_F(KeplerFormalCliTests, CliOutOfRangeMaxKBeforeFormatFails) {
   EXPECT_EQ(
       runWithArgs({"kepler-formal", "-k", "999999999999999999999999999999999999"}),
-      EXIT_FAILURE);
+      kErrorExitCode);
 }
 
 TEST_F(KeplerFormalCliTests, CliUnrecognizedOptionBeforeFormatFails) {
-  EXPECT_EQ(runWithArgs({"kepler-formal", "--mystery"}), EXIT_FAILURE);
+  EXPECT_EQ(runWithArgs({"kepler-formal", "--mystery"}), kErrorExitCode);
 }
 
 TEST_F(KeplerFormalCliTests, CliMissingInputFormatAfterPreOptionsFails) {
-  EXPECT_EQ(runWithArgs({"kepler-formal", "-v", "sec", "-k", "4"}), EXIT_FAILURE);
+  EXPECT_EQ(runWithArgs({"kepler-formal", "-v", "sec", "-k", "4"}), kErrorExitCode);
 }
 
 TEST_F(KeplerFormalCliTests, CliInvalidSecEngineBeforeFormatFails) {
   EXPECT_EQ(
       runWithArgs({"kepler-formal", "-v", "sec", "--sec-engine", "bad", "-verilog"}),
-      EXIT_FAILURE);
+      kErrorExitCode);
 }
 
 TEST_F(KeplerFormalCliTests, CliInvalidSecEncodingBeforeFormatFails) {
   EXPECT_EQ(
       runWithArgs({"kepler-formal", "-v", "sec", "--sec-encoding", "bad", "-verilog"}),
-      EXIT_FAILURE);
+      kErrorExitCode);
 }
 
 TEST_F(KeplerFormalCliTests, CliRemovedKInductionAliasesAreRejectedBeforeFormat) {
@@ -7434,7 +7542,7 @@ TEST_F(KeplerFormalCliTests, CliRemovedKInductionAliasesAreRejectedBeforeFormat)
                      "-naja_if",
                      fixture.design0IfPath.string(),
                      fixture.design1IfPath.string()}),
-        EXIT_FAILURE);
+        kErrorExitCode);
   }
   std::filesystem::remove_all(fixture.tmpDir);
 }
@@ -7444,69 +7552,69 @@ TEST_F(KeplerFormalCliTests, CliRemovedSecBoundaryFlagsAreRejectedBeforeFormat) 
                            "--no-sec-uncomputable-seq-boundary"}) {
     EXPECT_EQ(
         runWithArgs({"kepler-formal", "-v", "sec", flag, "-verilog"}),
-        EXIT_FAILURE);
+        kErrorExitCode);
   }
 }
 
 TEST_F(KeplerFormalCliTests, CliMissingVerificationAfterFormatFails) {
-  EXPECT_EQ(runWithArgs({"kepler-formal", "-verilog", "--verification"}), EXIT_FAILURE);
+  EXPECT_EQ(runWithArgs({"kepler-formal", "-verilog", "--verification"}), kErrorExitCode);
 }
 
 TEST_F(KeplerFormalCliTests, CliInvalidVerificationAfterFormatFails) {
   EXPECT_EQ(
       runWithArgs({"kepler-formal", "-verilog", "--verification", "bad"}),
-      EXIT_FAILURE);
+      kErrorExitCode);
 }
 
 TEST_F(KeplerFormalCliTests, CliMissingMaxKAfterFormatFails) {
-  EXPECT_EQ(runWithArgs({"kepler-formal", "-verilog", "--max-k"}), EXIT_FAILURE);
+  EXPECT_EQ(runWithArgs({"kepler-formal", "-verilog", "--max-k"}), kErrorExitCode);
 }
 
 TEST_F(KeplerFormalCliTests, CliInvalidMaxKAfterFormatFails) {
   EXPECT_EQ(
       runWithArgs({"kepler-formal", "-verilog", "--max-k", "oops"}),
-      EXIT_FAILURE);
+      kErrorExitCode);
 }
 
 TEST_F(KeplerFormalCliTests, CliOutOfRangeMaxKAfterFormatFails) {
   EXPECT_EQ(
       runWithArgs(
           {"kepler-formal", "-verilog", "--max-k", "999999999999999999999999999999999999"}),
-      EXIT_FAILURE);
+      kErrorExitCode);
 }
 
 TEST_F(KeplerFormalCliTests, CliMissingSecEngineAfterFormatFails) {
   EXPECT_EQ(runWithArgs({"kepler-formal", "-verilog", "--sec-engine"}),
-            EXIT_FAILURE);
+            kErrorExitCode);
 }
 
 TEST_F(KeplerFormalCliTests, CliMissingSecEncodingAfterFormatFails) {
   EXPECT_EQ(runWithArgs({"kepler-formal", "-verilog", "--sec-encoding"}),
-            EXIT_FAILURE);
+            kErrorExitCode);
 }
 
 TEST_F(KeplerFormalCliTests, CliSecEngineAcceptedAfterFormat) {
   EXPECT_EQ(
       runWithArgs({"kepler-formal", "-verilog", "--sec-engine", "pdr"}),
-      EXIT_FAILURE);
+      kErrorExitCode);
 }
 
 TEST_F(KeplerFormalCliTests, CliSecEncodingAcceptedAfterFormat) {
   EXPECT_EQ(
       runWithArgs({"kepler-formal", "-verilog", "--sec-encoding", "dual_rail_steady"}),
-      EXIT_FAILURE);
+      kErrorExitCode);
 }
 
 TEST_F(KeplerFormalCliTests, CliInvalidSecEngineAfterFormatFails) {
   EXPECT_EQ(
       runWithArgs({"kepler-formal", "-verilog", "--sec-engine", "bad"}),
-      EXIT_FAILURE);
+      kErrorExitCode);
 }
 
 TEST_F(KeplerFormalCliTests, CliInvalidSecEncodingAfterFormatFails) {
   EXPECT_EQ(
       runWithArgs({"kepler-formal", "-verilog", "--sec-encoding", "bad"}),
-      EXIT_FAILURE);
+      kErrorExitCode);
 }
 
 TEST_F(KeplerFormalCliTests, CliRemovedSecBoundaryFlagsAreRejectedAfterFormat) {
@@ -7514,7 +7622,7 @@ TEST_F(KeplerFormalCliTests, CliRemovedSecBoundaryFlagsAreRejectedAfterFormat) {
                            "--no-sec-uncomputable-seq-boundary"}) {
     EXPECT_EQ(
         runWithArgs({"kepler-formal", "-verilog", "-v", "sec", flag}),
-        EXIT_FAILURE);
+        kErrorExitCode);
   }
 }
 
@@ -7612,7 +7720,7 @@ TEST_F(KeplerFormalCliTests, ConfigSecUnsupportedMismatchFails) {
       "  - " + fixture.design0Path.string() + "\n"
       "  - " + fixture.design1Path.string() + "\n");
 
-  EXPECT_EQ(runWithConfigFile(cfgPath), EXIT_FAILURE);
+  EXPECT_EQ(runWithConfigFile(cfgPath), kErrorExitCode);
   std::filesystem::remove(cfgPath);
   std::filesystem::remove_all(fixture.tmpDir);
 }
@@ -7630,7 +7738,7 @@ TEST_F(KeplerFormalCliTests, CliLibertyFlagCollectsPaths) {
                   argv4.data(), argv5.data(), argv6.data(), argv7.data()};
   int argc = 8;
   int rc = KeplerFormalMain(argc, argv);
-  EXPECT_EQ(rc, EXIT_FAILURE);
+  EXPECT_EQ(rc, kErrorExitCode);
 }
 
 TEST_F(KeplerFormalCliTests, CliLibAliasCollectsPaths) {
@@ -7646,7 +7754,7 @@ TEST_F(KeplerFormalCliTests, CliLibAliasCollectsPaths) {
                   argv4.data(), argv5.data(), argv6.data(), argv7.data()};
   int argc = 8;
   int rc = KeplerFormalMain(argc, argv);
-  EXPECT_EQ(rc, EXIT_FAILURE);
+  EXPECT_EQ(rc, kErrorExitCode);
 }
 
 TEST_F(KeplerFormalCliTests, CliPositionalLibertyPathsAfterNetlistsAccepted) {
@@ -7751,7 +7859,7 @@ TEST_F(KeplerFormalCliTests, PythonLibraryFilesUnderLibertyFilesAreRejected) {
       "liberty_files:\n"
       "  - " + pyPrimitives.string() + "\n");
   int rc = runWithConfigFile(cfgPath);
-  EXPECT_EQ(rc, EXIT_FAILURE);
+  EXPECT_EQ(rc, kErrorExitCode);
   std::filesystem::remove(cfgPath);
   std::filesystem::remove_all(fixture.tmpDir);
 }
@@ -7799,7 +7907,7 @@ TEST_F(KeplerFormalCliTests, InvalidLibertyFileContentFails) {
       "liberty_files:\n"
       "  - " + badLibPath.string() + "\n");
   int rc = runWithConfigFile(cfgPath);
-  EXPECT_EQ(rc, EXIT_FAILURE);
+  EXPECT_EQ(rc, kErrorExitCode);
   std::filesystem::remove(cfgPath);
   std::filesystem::remove_all(fixture.tmpDir);
 }
@@ -7824,7 +7932,7 @@ TEST_F(KeplerFormalCliTests, CliPythonLibraryFilesAreRejected) {
   char* argv[] = {argv0.data(), argv1.data(), argv2.data(), argv3.data(), argv4.data()};
   int argc = 5;
 
-  EXPECT_EQ(KeplerFormalMain(argc, argv), EXIT_FAILURE);
+  EXPECT_EQ(KeplerFormalMain(argc, argv), kErrorExitCode);
   std::filesystem::remove_all(fixture.tmpDir);
 }
 
@@ -7918,7 +8026,7 @@ TEST_F(KeplerFormalCliTests, CliSystemVerilogTopCommandFileCreationFailureFails)
                   argv8.data(), argv9.data()};
   int argc = 10;
 
-  EXPECT_EQ(KeplerFormalMain(argc, argv), EXIT_FAILURE);
+  EXPECT_EQ(KeplerFormalMain(argc, argv), kErrorExitCode);
 
   std::filesystem::permissions(noWriteDir, perms);
   std::filesystem::remove_all(noWriteDir);
@@ -7960,7 +8068,7 @@ TEST_F(KeplerFormalCliTests, CliCompactSystemVerilogTopCommandFileCreationFailur
                   argv8.data(), argv9.data(), argv10.data()};
   int argc = 11;
 
-  EXPECT_EQ(KeplerFormalMain(argc, argv), EXIT_FAILURE);
+  EXPECT_EQ(KeplerFormalMain(argc, argv), kErrorExitCode);
 
   std::filesystem::permissions(noWriteDir, perms);
   std::filesystem::remove_all(noWriteDir);
@@ -8025,7 +8133,7 @@ TEST_F(KeplerFormalCliTests, CliSv2vPrimitiveStubFileCreationFailureFails) {
   EnvVarGuard tmpDirGuard("TMPDIR");
   tmpDirGuard.set(noWriteDir.string());
 
-  EXPECT_EQ(runWithConfigFile(cfgPath), EXIT_FAILURE);
+  EXPECT_EQ(runWithConfigFile(cfgPath), kErrorExitCode);
 
   std::filesystem::permissions(noWriteDir, perms);
   std::filesystem::remove_all(noWriteDir);
@@ -8071,7 +8179,7 @@ TEST_F(KeplerFormalCliTests, CliSystemVerilogFirstDesignFailureCleansTemporaryCo
                   argv8.data(), argv9.data()};
   int argc = 10;
 
-  EXPECT_EQ(KeplerFormalMain(argc, argv), EXIT_FAILURE);
+  EXPECT_EQ(KeplerFormalMain(argc, argv), kErrorExitCode);
   EXPECT_EQ(listTemporarySystemVerilogCommandFiles(), beforeTempFiles);
 
   std::filesystem::remove_all(tmpDir);
@@ -8130,7 +8238,7 @@ TEST_F(KeplerFormalCliTests, CliSv2vFirstDesignFailureCleansTemporaryStubAndComm
   const auto beforeCommandFiles = listTemporarySystemVerilogCommandFiles();
   const auto beforeStubFiles = listTemporarySystemVerilogPrimitiveStubFiles();
 
-  EXPECT_EQ(runWithConfigFile(cfgPath), EXIT_FAILURE);
+  EXPECT_EQ(runWithConfigFile(cfgPath), kErrorExitCode);
   EXPECT_EQ(listTemporarySystemVerilogCommandFiles(), beforeCommandFiles);
   EXPECT_EQ(listTemporarySystemVerilogPrimitiveStubFiles(), beforeStubFiles);
 
@@ -8175,7 +8283,7 @@ TEST_F(KeplerFormalCliTests, CliSystemVerilogSecondDesignFailureCleansTemporaryC
                   argv8.data(), argv9.data()};
   int argc = 10;
 
-  EXPECT_EQ(KeplerFormalMain(argc, argv), EXIT_FAILURE);
+  EXPECT_EQ(KeplerFormalMain(argc, argv), kErrorExitCode);
   EXPECT_EQ(listTemporarySystemVerilogCommandFiles(), beforeTempFiles);
 
   std::filesystem::remove_all(tmpDir);
@@ -8189,7 +8297,7 @@ TEST_F(KeplerFormalCliTests, CliExplicitMissingDesignsFails) {
   char* argv[] = {argv0.data(), argv1.data(), argv2.data(), argv3.data()};
   int argc = 4;
   int rc = KeplerFormalMain(argc, argv);
-  EXPECT_EQ(rc, EXIT_FAILURE);
+  EXPECT_EQ(rc, kErrorExitCode);
 }
 
 TEST_F(KeplerFormalCliTests, ConfigDebugLogLevelAccepted) {
@@ -8198,7 +8306,7 @@ TEST_F(KeplerFormalCliTests, ConfigDebugLogLevelAccepted) {
       "input_paths: [a.v, b.v]\n"
       "log_level: debug\n");
   int rc = runWithConfigFile(cfgPath);
-  EXPECT_EQ(rc, EXIT_FAILURE);
+  EXPECT_EQ(rc, kErrorExitCode);
   std::filesystem::remove(cfgPath);
 }
 
@@ -8208,7 +8316,7 @@ TEST_F(KeplerFormalCliTests, ConfigUnknownLogLevelDefaultsToInfo) {
       "input_paths: [a.v, b.v]\n"
       "log_level: loud\n");
   int rc = runWithConfigFile(cfgPath);
-  EXPECT_EQ(rc, EXIT_FAILURE);
+  EXPECT_EQ(rc, kErrorExitCode);
   std::filesystem::remove(cfgPath);
 }
 
@@ -8233,7 +8341,7 @@ TEST_F(KeplerFormalCliTests, VerilogNoLibertyCreatesDbAndFailsOnSecondParse) {
   int argc = 4;
 
   int rc = KeplerFormalMain(argc, argv);
-  EXPECT_EQ(rc, EXIT_FAILURE);
+  EXPECT_EQ(rc, kErrorExitCode);
   std::filesystem::remove_all(tmpDir);
 }
 
@@ -8395,7 +8503,7 @@ TEST_F(KeplerFormalCliTests, ConfigSetAsBoundaryRejectsMalformedPairValues) {
         "  - " + fixture.design1Path.string() + "\n"
         "set_as_boundary: " + value + "\n");
     const auto run = runStructuredWithConfigFile(cfgPath);
-    EXPECT_EQ(run.exitCode, EXIT_FAILURE);
+    EXPECT_EQ(run.exitCode, kErrorExitCode);
     EXPECT_EQ(run.result.status, KEPLER_FORMAL::RunStatus::Error);
     EXPECT_EQ(NLUniverse::get(), nullptr);
     std::filesystem::remove(cfgPath);
@@ -8417,7 +8525,7 @@ TEST_F(KeplerFormalCliTests, ConfigSetAsBoundaryRejectsScopeOperations) {
         "  - " + fixture.design1Path.string() + "\n"
         "set_as_boundary: [[u, u]]\n" + scopeOption + ": true\n");
     const auto run = runStructuredWithConfigFile(cfgPath);
-    EXPECT_EQ(run.exitCode, EXIT_FAILURE);
+    EXPECT_EQ(run.exitCode, kErrorExitCode);
     EXPECT_EQ(run.result.status, KEPLER_FORMAL::RunStatus::Error);
     EXPECT_EQ(NLUniverse::get(), nullptr);
     std::filesystem::remove(cfgPath);
@@ -8457,7 +8565,7 @@ TEST_F(KeplerFormalCliTests, CliSetAsBoundaryBeforeFormatRequiresBothPaths) {
         args.emplace_back("u");
       }
       const auto run = runStructuredWithArgs(std::move(args));
-      EXPECT_EQ(run.exitCode, EXIT_FAILURE);
+      EXPECT_EQ(run.exitCode, kErrorExitCode);
       EXPECT_EQ(run.result.status, KEPLER_FORMAL::RunStatus::Error);
     }
   }
@@ -8482,7 +8590,7 @@ TEST_F(KeplerFormalCliTests, CliSetAsBoundaryRejectsEitherEmptyPath) {
           args.insert(args.end(), inputArgs.begin(), inputArgs.end());
         }
         const auto run = runStructuredWithArgs(std::move(args));
-        EXPECT_EQ(run.exitCode, EXIT_FAILURE);
+        EXPECT_EQ(run.exitCode, kErrorExitCode);
         EXPECT_EQ(run.result.status, KEPLER_FORMAL::RunStatus::Error);
       }
     }
@@ -8513,7 +8621,7 @@ TEST_F(KeplerFormalCliTests,
                      "--set-as-boundary", failFirstDesign ? "missing" : "u",
                      failFirstDesign ? "u" : "missing"});
         const auto failed = runStructuredWithArgs(args);
-        EXPECT_EQ(failed.exitCode, EXIT_FAILURE);
+        EXPECT_EQ(failed.exitCode, kErrorExitCode);
         EXPECT_EQ(failed.result.status, KEPLER_FORMAL::RunStatus::Error);
         EXPECT_EQ(NLUniverse::get(), nullptr);
 
@@ -8564,12 +8672,12 @@ TEST_F(KeplerFormalCliTests, InternalRelationOptionsReachBothCliParsersAndYaml) 
   for (const auto* invalid : {"learn_internal_relations: maybe\n",
                             "allow_x_equality_in_internal_relations: []\n",
                             "learn_internal_relations: true\nlearn_ineternal_relations: false\n"}) {
-    EXPECT_EQ(runWithConfigFile(writeTempConfig(base + invalid)), EXIT_FAILURE);
+    EXPECT_EQ(runWithConfigFile(writeTempConfig(base + invalid)), kErrorExitCode);
   }
   for (const auto* flag : {"--learn-internal-relations", "--allow-x-equality-in-internal-relations"}) {
-    EXPECT_EQ(runWithArgs({"kepler-formal", "-v", "sec", flag}), EXIT_FAILURE);
-    EXPECT_EQ(runWithArgs({"kepler-formal", "-verilog", "-v", "sec", flag, "maybe"}), EXIT_FAILURE);
-    EXPECT_EQ(runWithArgs({"kepler-formal", "-verilog", source.string(), source.string(), flag, "false"}), EXIT_FAILURE);
+    EXPECT_EQ(runWithArgs({"kepler-formal", "-v", "sec", flag}), kErrorExitCode);
+    EXPECT_EQ(runWithArgs({"kepler-formal", "-verilog", "-v", "sec", flag, "maybe"}), kErrorExitCode);
+    EXPECT_EQ(runWithArgs({"kepler-formal", "-verilog", source.string(), source.string(), flag, "false"}), kErrorExitCode);
   }
   std::filesystem::remove_all(directory);
 }
@@ -8590,10 +8698,10 @@ TEST_F(KeplerFormalCliTests, LatchOptionsReachTheCliParserAndYaml) {
   // A missing or malformed value is rejected.
   EXPECT_EQ(runWithArgs({"kepler-formal", "-v", "sec", "-verilog", source.string(),
                          source.string(), "--latch-abstraction"}),
-            EXIT_FAILURE);
+            kErrorExitCode);
   EXPECT_EQ(runWithArgs({"kepler-formal", "-v", "sec", "--data-latch-model",
                          "maybe", "-verilog", source.string(), source.string()}),
-            EXIT_FAILURE);
+            kErrorExitCode);
   for (const auto* value : {"true", "false"}) {
     const auto log = directory / (std::string("latch_") + value + ".log");
     const auto config = writeTempConfig(
@@ -8717,7 +8825,7 @@ TEST_F(KeplerFormalCliTests, PropertyCheckFromConfig) {
   for (const auto& config : rejected) {
     SCOPED_TRACE(config);
     const auto refused = run("  a_max: assert property (n <= 2'd2);\n", config);
-    EXPECT_EQ(refused.exitCode, EXIT_FAILURE);
+    EXPECT_EQ(refused.exitCode, kErrorExitCode);
     EXPECT_EQ(refused.result.verification, "fpv");
     EXPECT_EQ(refused.result.status, KEPLER_FORMAL::RunStatus::Error);
   }
@@ -8812,7 +8920,7 @@ TEST_F(KeplerFormalCliTests, PropertyCheckExitCodesFollowTheVerdicts) {
 
   // Not one result.
   run = runPropertyCheck(propertyCounter(unsupported), kCounterReset);
-  EXPECT_EQ(run.exitCode, kSecInconclusiveExitCode);
+  EXPECT_EQ(run.exitCode, kUnsupportedExitCode);
   EXPECT_EQ(run.result.status, KEPLER_FORMAL::RunStatus::Unsupported);
 
   // One induction step neither proves nor refutes a failure a few cycles in.
@@ -8826,7 +8934,7 @@ TEST_F(KeplerFormalCliTests, PropertyCheckExitCodesFollowTheVerdicts) {
 
   // Nothing to check.
   run = runPropertyCheck(propertyCounter(""), kCounterReset);
-  EXPECT_EQ(run.exitCode, kSecInconclusiveExitCode);
+  EXPECT_EQ(run.exitCode, kUnsupportedExitCode);
   EXPECT_EQ(run.result.status, KEPLER_FORMAL::RunStatus::Unsupported);
   EXPECT_EQ(run.result.reason, "no properties found");
 
@@ -8839,7 +8947,7 @@ TEST_F(KeplerFormalCliTests, PropertyCheckExitCodesFollowTheVerdicts) {
       "  assign rval = store[rval];\n"
       "  a_any: assert property (@(posedge clk) we || !we);\n"
       "endmodule\n");
-  EXPECT_EQ(run.exitCode, kSecInconclusiveExitCode);
+  EXPECT_EQ(run.exitCode, kUnsupportedExitCode);
   EXPECT_EQ(run.result.status, KEPLER_FORMAL::RunStatus::Unsupported);
   EXPECT_NE(run.result.reason.find("Combinational loop"), std::string::npos)
       << run.result.reason;
@@ -9023,7 +9131,7 @@ TEST_F(KeplerFormalCliTests, PropertyCheckWritesCounterexampleWaveforms) {
   std::filesystem::remove_all(directory);
   std::filesystem::create_directories(directory / "a_low.vcd");
   run = runPropertyCheck(design, options);
-  EXPECT_EQ(run.exitCode, EXIT_FAILURE);
+  EXPECT_EQ(run.exitCode, kErrorExitCode);
   EXPECT_EQ(run.result.status, KEPLER_FORMAL::RunStatus::Error);
   EXPECT_NE(run.result.reason.find("Cannot write the waveform file " +
                                    (directory / "a_low.vcd").string()),
@@ -9162,7 +9270,7 @@ TEST_F(KeplerFormalCliTests, PropertyCheckWritesTheFilesOfARun) {
   std::filesystem::create_directories(other);
   std::ofstream(other / "a_low_bad") << "in the way\n";
   run = runWith({"--output-dir", other.string()});
-  EXPECT_EQ(run.exitCode, EXIT_FAILURE);
+  EXPECT_EQ(run.exitCode, kErrorExitCode);
   EXPECT_NE(run.result.reason.find("Cannot write the file " +
                                    (other / "a_low_bad" / "trace.vcd").string()),
             std::string::npos)
@@ -9170,7 +9278,7 @@ TEST_F(KeplerFormalCliTests, PropertyCheckWritesTheFilesOfARun) {
   std::filesystem::remove_all(other);
   std::filesystem::create_directories(other / "results.json");
   run = runWith({"--output-dir", other.string()});
-  EXPECT_EQ(run.exitCode, EXIT_FAILURE);
+  EXPECT_EQ(run.exitCode, kErrorExitCode);
   EXPECT_EQ(run.result.status, KEPLER_FORMAL::RunStatus::Error);
   EXPECT_NE(run.result.reason.find("Cannot write the file " +
                                    (other / "results.json").string()),
@@ -9410,7 +9518,7 @@ TEST_F(KeplerFormalCliTests, SecWritesTheFilesOfARun) {
   std::filesystem::remove_all(other);
   std::filesystem::create_directories(other / "results.json");
   run = compare("lossy.sv", {"--output-dir", other.string()}, {});
-  EXPECT_EQ(run.exitCode, EXIT_FAILURE);
+  EXPECT_EQ(run.exitCode, kErrorExitCode);
   EXPECT_EQ(run.result.status, KEPLER_FORMAL::RunStatus::Error);
   EXPECT_NE(run.result.reason.find("Cannot write the file " +
                                    (other / "results.json").string()),
@@ -9430,12 +9538,12 @@ TEST_F(KeplerFormalCliTests, SecWritesTheFilesOfARun) {
   EXPECT_EQ(output.find("Waveform: "), std::string::npos) << output;
 
   // The folder needs a name, and it belongs to SEC.
-  EXPECT_EQ(runWith({"--output-dir"}).exitCode, EXIT_FAILURE);
-  EXPECT_EQ(compare("lossy.sv", {}, {"--output-dir"}).exitCode, EXIT_FAILURE);
+  EXPECT_EQ(runWith({"--output-dir"}).exitCode, kErrorExitCode);
+  EXPECT_EQ(compare("lossy.sv", {}, {"--output-dir"}).exitCode, kErrorExitCode);
   EXPECT_EQ(runWith({"-verilog", "--output-dir", other.string(), "--design1",
                      "low.sv", "--design2", "low.sv"})
                 .exitCode,
-            EXIT_FAILURE);
+            kErrorExitCode);
   std::filesystem::remove_all(scratch);
 }
 
@@ -9467,7 +9575,7 @@ TEST_F(KeplerFormalCliTests, PropertyCheckRejectsUnusableCommandLines) {
       {{"package.sv"}, "No top design was found"}};
   for (const auto& [arguments, message] : cases) {
     const auto run = runPropertyCheck(files, arguments);
-    EXPECT_EQ(run.exitCode, EXIT_FAILURE) << message;
+    EXPECT_EQ(run.exitCode, kErrorExitCode) << message;
     EXPECT_EQ(run.result.status, KEPLER_FORMAL::RunStatus::Error) << message;
     EXPECT_NE(run.result.reason.find(message), std::string::npos)
         << message << ": " << run.result.reason;

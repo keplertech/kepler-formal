@@ -261,7 +261,7 @@ class PropertyCheckingTest(unittest.TestCase):
         design = self._load(counter(""))
         result = check_properties(design, options=PropertyCheckOptions(**RESET))
         self.assertEqual(VerificationStatus.UNSUPPORTED, result.status)
-        self.assertEqual(2, result.exit_code)
+        self.assertEqual(5, result.exit_code)
         self.assertEqual("no properties found", result.reason)
         self.assertEqual((), result.properties)
 
@@ -271,7 +271,7 @@ class PropertyCheckingTest(unittest.TestCase):
             keep_ast_link=False,
         )
         result = check_properties(design, options=PropertyCheckOptions(**RESET))
-        self.assertEqual(2, result.exit_code)
+        self.assertEqual(5, result.exit_code)
         self.assertEqual(
             [PropertyStatus.UNSUPPORTED],
             [item.status for item in result.properties],

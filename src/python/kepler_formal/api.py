@@ -5,7 +5,9 @@
 
 from __future__ import annotations
 
+import importlib.util
 import os
+import sys
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
@@ -178,8 +180,9 @@ def load_design(
 
     ``liberty`` names the Liberty files of the cells the design instantiates.
     ``primitives`` names built-in primitive sets (``"xilinx"``, ``"yosys"``)
-    or ``.py`` primitive files. Both are loaded before the design. ``top``
-    names the top module when the files hold more than one candidate.
+    or ``.py`` primitive files, the same as in a YAML run. Both are loaded
+    before the design. ``top`` names the top module when the files hold more
+    than one candidate.
 
     ``properties=True`` keeps the assert, assume and cover statements of a
     SystemVerilog design for :func:`check_properties`.
@@ -229,7 +232,7 @@ def load_design(
             netlist.load_liberty(liberty_files)
         for entry in primitive_sets:
             if entry.endswith(".py"):
-                netlist.load_primitives_from_file(entry)
+                _load_primitive_file(entry)
             else:
                 netlist.load_primitives(entry)
         if design_format is DesignFormat.VERILOG:
@@ -277,6 +280,42 @@ def load_design(
             database.destroy()
         raise
     return from_najaeda(design)
+
+
+def _load_primitive_file(path: str) -> None:
+    """Create the cells of a primitive file in the selected database.
+
+    The file is the one a YAML run takes: it imports ``naja``, may import
+    other files of its folder, and defines ``constructPrimitives(lib)``. Both
+    imports are set up only while it runs, with this package's own ``naja``.
+    A file may define ``load(db)`` instead, which creates its own library.
+    """
+
+    from .najaeda import netlist
+
+    if not os.path.isfile(path):
+        raise FileNotFoundError(f"the primitive file does not exist: {path}")
+    spec = importlib.util.spec_from_file_location("user_module", path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules["user_module"] = module
+    search_path = list(sys.path)
+    previous = sys.modules.get("naja")
+    sys.path.append(os.path.dirname(os.path.abspath(path)))
+    sys.modules["naja"] = _najaeda.naja
+    try:
+        spec.loader.exec_module(module)
+        if hasattr(module, "load"):
+            module.load(_najaeda.naja.NLUniverse.get().getTopDB())
+        elif hasattr(module, "constructPrimitives"):
+            module.constructPrimitives(netlist.get_primitives_library())
+        else:
+            raise RuntimeError(f"{path} must define constructPrimitives(lib)")
+    finally:
+        sys.path[:] = search_path
+        if previous is None:
+            sys.modules.pop("naja", None)
+        else:
+            sys.modules["naja"] = previous
 
 
 def _path_list(value: object, label: str) -> list[str]:

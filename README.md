@@ -109,6 +109,14 @@ Command line: `kepler-formal -verilog design0.v design1.v cells.lib`.
 
 Flags and YAML keys (shared with SEC): [docs/flags-spec.md](docs/flags-spec.md).
 
+| Result | Exit code | Meaning |
+| --- | --- | --- |
+| Equivalent | `0` | The logic between the registers is the same in both netlists. |
+| Partially proved | `1` | The outputs compared are the same, but some could not be compared, for example because no cell drives them. A warning names them. |
+| Different | `3` | A top output or a register input differs; the log names the file with the details. |
+| Error | `4` | The run stopped before a result, for example on a name mismatch. |
+| Unsupported | `5` | No output could be compared. |
+
 ## SEC
 
 Compares the outputs of two designs over time, RTL or netlist in any
@@ -140,12 +148,19 @@ SystemVerilog designs.
 
 Flags and YAML keys (shared with LEC): [docs/flags-spec.md](docs/flags-spec.md).
 
-Exit code: `0` proved, `1` partially proved, `2` inconclusive, `3`
-counterexample. A counterexample is written to `kepler_formal_results/cex/`
-(from Python, to the folder `output_dir` names) as a waveform of both
-designs, with a testbench that replays it. Engines, encodings, reset options
-and result files are in [docs/sec-flags-spec.md](docs/sec-flags-spec.md); see
-also [VHDL](docs/vhdl/README.md) (experimental),
+| Result | Exit code | Meaning |
+| --- | --- | --- |
+| Proved | `0` | Every compared output is proved equal. |
+| Partially proved | `1` | Some outputs are proved, the others are inconclusive. |
+| Inconclusive | `2` | Neither a proof nor a counterexample within the bound. |
+| Counterexample | `3` | An output differs; `kepler_formal_results/cex/` gets a waveform of both designs and a testbench that replays it. |
+| Error | `4` | The run stopped before a result, for example on a wrong option. |
+| Unsupported | `5` | The designs could not be modelled for SEC. |
+
+From Python, the counterexample goes to the folder `output_dir` names.
+Engines, encodings, reset options and result files are in
+[docs/sec-flags-spec.md](docs/sec-flags-spec.md); see also
+[VHDL](docs/vhdl/README.md) (under development),
 [designs built in Python](docs/python-design-input.md),
 [latches](docs/sec-latch-support.md) and
 [word-level primitives](docs/sec-primitive-expansion.md).
@@ -160,7 +175,7 @@ design.
 verification: fpv
 design:
   format: systemverilog
-  files: [counter.sv]
+  files: [design.sv]
 sec_reset:
   cycles: 1
   ports:
@@ -171,21 +186,29 @@ sec_reset:
 ```python
 from kepler_formal import PropertyCheckOptions, check_properties, load_design
 
-design = load_design("counter.sv", properties=True)
+design = load_design("design.sv", properties=True)
 options = PropertyCheckOptions(sec_reset_cycles=1, sec_reset_ports=[("rst", True)])
 result = check_properties(design, options=options)
 print(result.status, result.reason)
 ```
 
 Command line:
-`kepler-formal -sv -v fpv --sec-reset-cycles 1 --sec-reset-port rst=1 counter.sv`.
+`kepler-formal -sv -v fpv --sec-reset-cycles 1 --sec-reset-port rst=1 design.sv`.
 
 Flags and YAML keys: [docs/property-checking.md](docs/property-checking.md#cli).
 
-Each property ends `proved`, `failed` with a trace, `covered`, `unreachable`,
-`assumed`, `inconclusive` or `unsupported`; a property outside the supported
-subset is never counted as proved. Exit code: `0` all proved or covered, `3`
-a failed assertion or an unreachable cover, `1` or `2` results left open.
+| Result | Exit code | Meaning |
+| --- | --- | --- |
+| Proved | `0` | Every assertion is proved and every cover is reached. |
+| Partially proved | `1` | Some properties are proved or covered, the others are inconclusive or unsupported. |
+| Inconclusive | `2` | Nothing is proved or covered, and at least one property is inconclusive. |
+| Failed | `3` | An assertion fails or a cover is unreachable. |
+| Error | `4` | The run stopped before a result, for example on a wrong option. |
+| Unsupported | `5` | Nothing could be checked, for example because every property is unsupported. |
+
+The log also gives each property its own result: `proved`, `covered`, `assumed`,
+`inconclusive`, `unsupported`, `failed` or `unreachable`.
+
 Each failed assertion gets a waveform, a testbench and a `debug.sh` that
 replays it in [Verilator](https://verilator.org), in `kepler_formal_results/`
 (from Python, in the folder `output_dir` names).

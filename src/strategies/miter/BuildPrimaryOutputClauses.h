@@ -3,6 +3,7 @@
 
 #include <tbb/concurrent_vector.h>
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <vector>
 #include "BoolExpr.h"
@@ -148,6 +149,19 @@ class BuildPrimaryOutputClauses {  // LCOV_EXCL_LINE
   getSkippedOutputs() const {
     return skippedOutputs_;
   }
+  // A skipped output: its name and what stops the comparison.
+  struct SkippedSignal {
+    std::string name;
+    std::string reason;
+    // Nothing is connected to the pin.
+    bool unconnected = false;
+  };
+  // The skipped outputs by path. Needs the DNL of the design.
+  std::map<PathKey, SkippedSignal> getSkippedSignals() const;
+  // The names of the collected top-level outputs, by path.
+  const std::map<PathKey, std::string>& getTopOutputNames() const {
+    return topOutputNames_;
+  }
   void setLastCommonID(size_t id) { lastCommonID = id; }
 
  private:
@@ -186,6 +200,7 @@ class BuildPrimaryOutputClauses {  // LCOV_EXCL_LINE
   std::vector<size_t> termDNLID2varID_;  // Only for PIs
   size_t lastCommonID = 1;
   std::unordered_map<naja::DNL::DNLID, SkippedOutputInfo> skippedOutputs_;
+  std::map<PathKey, std::string> topOutputNames_;
   bool stopAtOpaqueInternalOutputs_ = false;
   bool modelXConstants_ = false;
   std::vector<std::pair<naja::DNL::DNLID, size_t>> xConstantVars_;

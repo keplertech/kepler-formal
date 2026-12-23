@@ -46,7 +46,7 @@ native API validates that both share the same runtime and universe.
 It runs the native borrowed-design tests and the full Python test suite,
 including the actual [TinyRocket example](../examples/tinyrocket/verify_python.py):
 
-- Original versus edited: must report `different` and exit 1.
+- Original versus edited: must report `different` and exit 3.
 - Original loaded into two databases: must report `equivalent` and exit 0.
 - Both designs must remain accessible in NajaEDA after verification.
 
@@ -59,7 +59,7 @@ root:
 ```bash
 export PYTHONPATH="$PWD/build/python-regress/packages"
 build/python-regress/venv/bin/python examples/tinyrocket/verify_python.py
-# Exit 1 is expected: this pair is intentionally different.
+# Exit 3 is expected: this pair is intentionally different.
 
 build/python-regress/venv/bin/python examples/tinyrocket/verify_python.py \
   examples/tinyrocket/tinyrocket.v examples/tinyrocket/tinyrocket.v

@@ -17,7 +17,7 @@ The SEC-specific flag surface is documented separately in
 | `sec` | Gate-level sequential equivalence checking | Sequential Verilog/SystemVerilog netlists plus Liberty/Python primitive libraries as needed. |
 | `sec` | RTL-level sequential equivalence checking | RTL Verilog/SystemVerilog sources, including SystemVerilog flists with explicit tops. |
 | `sec` | SystemVerilog-to-Verilog RTL-vs-gate checking (`sv2v`) | SystemVerilog design 1 and Verilog design 2, plus Liberty/Python primitive libraries as needed. |
-| `sec` | VHDL RTL-level sequential equivalence checking (`vhdl`) | VHDL sources for both designs, in any order. Experimental; see [VHDL support](vhdl/README.md). |
+| `sec` | VHDL RTL-level sequential equivalence checking (`vhdl`) | VHDL sources for both designs, in any order. Under development; see [VHDL support](vhdl/README.md). |
 | `fpv` | Property checking of one design | SystemVerilog sources with `assert`, `assume` and `cover` statements. It has its own small flag set; see [property checking](property-checking.md). |
 | `lec`, `sec` | Designs built by Python scripts (`python`) | One or more scripts per design that create the design with the Naja Python API, plus Liberty/Python primitive libraries. See [Python design input](python-design-input.md). |
 
@@ -53,7 +53,7 @@ SAT solver finished: UNSAT in <s> s
 | `--export-schematic-trace <bool>` | Write the [schematic trace](cex-report.md#schematic-trace) of a SEC or LEC difference: the counterexample report with the schematic items. Defaults to `false`. |
 | `--output-dir <dir>` | Folder that receives the [files of a SEC run](sec-flags-spec.md#files-of-a-run). Defaults to `kepler_formal_results`; SEC only. |
 | `--dump-btor2 <file>` | Write the prepared SEC equivalence obligation as BTOR2 before solving; SEC only. See [BTOR2 export](btor2-export.md). |
-| `--dump-only` | Stop after successful BTOR2 export; requires `--dump-btor2`. Exit code `0` indicates export success, without a proof verdict. |
+| `--dump-only` | Stop after successful BTOR2 export; requires `--dump-btor2`. Exit code `6` indicates export success, without a proof verdict. |
 | `--allow-boundary-mismatch` | Allow LEC to continue when top-level inputs or sequential-element outputs do not match by name. Without this flag, a mismatch stops the run before SAT solving. LEC only. |
 | `--ignore-unconnected-ports <bool>` | Leave top-level input and inout ports whose net reaches no cell pin and no other port out of the compared ports, for example the supply ports of a power-aware netlist. The ignored ports are logged. A port that drives logic is never ignored. Defaults to `false`. LEC and SEC. |
 | `--set-as-boundary <design1-path> <design2-path>` | Treat the paired leaf instances as a proof boundary. Repeat the flag for multiple instance pairs. The compatibility alias `--set_as_boundary` is also accepted. |
@@ -281,3 +281,36 @@ set_as_boundary:
   - [u_core/u_mem, u_core/u_mem_impl]
   - [u_io/u_phy, u_io/u_phy_gate]
 ```
+
+## LEC results
+
+| Result | Exit code | Meaning |
+| --- | --- | --- |
+| Equivalent | `0` | Every output was compared and is the same in both designs. |
+| Partially proved | `1` | The outputs compared are the same; others were not compared. |
+| Different | `3` | An output differs, whether or not others were skipped. |
+| Error | `4` | The run stopped before a result. |
+| Unsupported | `5` | No output could be compared. |
+
+An output is a top-level output or a cell pin where the compared logic ends: the
+input of a register, of a memory or of a black box. LEC cannot compare one when,
+in either design:
+
+- nothing drives it, or a net without a driver feeds its logic;
+- its net has several drivers;
+- its logic holds a combinational loop;
+- its logic reads the constant `1'bx` or `1'bz`;
+- it is a top-level output that the other design does not have.
+
+A warning lists each of these outputs with the reason and the design. Example:
+`z` has no driver in the second netlist, `y` is the same in both.
+
+```text
+LEC did not compare 1 of 2 outputs:
+  - z: nothing connected to it (design1)
+LEC partially proved equivalence: 1/2 outputs compared.
+```
+
+Two kinds of cell pins are not counted, because there is nothing to compare: a
+pin that both designs leave unconnected, such as a power pin, and a pin of a
+cell that only one design has.
