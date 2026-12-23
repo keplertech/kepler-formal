@@ -7,9 +7,17 @@ modes:
 
 | Mode | Proves | Inputs |
 | --- | --- | --- |
-| [LEC](#lec) (default) | Two netlists with the same registers compute the same logic | Netlists: Verilog, Naja IF, Python |
+| [LEC](#lec) (default) | Two netlists with the same registers compute the same logic | Verilog netlists with Liberty libraries, Naja IF |
 | [SEC](#sec) | Two designs give the same outputs over time | RTL or netlists: Verilog, SystemVerilog, VHDL, Naja IF, Python |
 | [FPV](#fpv-under-development), under development | The `assert`, `assume` and `cover` statements of one design | SystemVerilog |
+
+The [Naja interchange format](https://github.com/najaeda/naja-if) is meant for
+designs edited with [najaeda](https://pypi.org/project/najaeda/): its stable
+indices let a run check only the edited scopes.
+
+For technology library, the tool supports the Liberty format while custom cells can be described in Python:
+[docs/python-primitives.md](docs/python-primitives.md) and the
+[Xilinx example](examples/xilinx). 
 
 ### Acknowledgement
 
@@ -17,29 +25,6 @@ modes:
 [<img src="https://nlnet.nl/image/logos/NGI0Entrust_tag.svg" width=100>](https://nlnet.nl/project/Naja)
 
 This project is supported and funded by NLNet through the [NGI0 Entrust](https://nlnet.nl/entrust) Fund.
-
-## Supported formats
-
-| Format | Designs | Modes |
-| --- | --- | --- |
-| Verilog | Gate-level netlists | LEC, SEC |
-| SystemVerilog | RTL in Verilog or SystemVerilog, or netlists of the library cells | SEC, FPV |
-| [VHDL](docs/vhdl/README.md), under development | RTL | SEC |
-| [Naja IF](https://github.com/najaeda/naja-if) | Designs edited with [najaeda](https://pypi.org/project/najaeda/); their stable indices let a run check only the edited scopes | LEC, SEC |
-| [Python](docs/python-design-input.md) | Designs built by a Python script with the Naja API | LEC, SEC |
-
-The two designs of a run may have different formats, for example SystemVerilog
-RTL against a Verilog netlist.
-
-### Technology libraries
-
-In LEC and SEC, the cells a netlist instantiates come from technology
-libraries, in one of two forms or both together:
-
-| Library | Use it for | YAML | `load_design()` |
-| --- | --- | --- | --- |
-| Liberty (`.lib`, also gzipped) | Standard cells and memories | `liberty: [cells.lib]` under `design0` and `design1` | `liberty=["cells.lib"]` |
-| [Python primitives](docs/python-primitives.md) (`.py`) | Custom technology libraries can be defined through our Python API. See the example for [Xilinx FPGA primitives](examples/xilinx). | `py_tech_files: [xilinx.py]` | `primitives=["xilinx.py"]`, or a built-in set: `"xilinx"`, `"yosys"` |
 
 ## Install
 
@@ -175,6 +160,8 @@ Flags and YAML keys (shared with LEC): [docs/flags-spec.md](docs/flags-spec.md).
 From Python, the counterexample goes to the folder `output_dir` names.
 Engines, encodings, reset options and result files are in
 [docs/sec-flags-spec.md](docs/sec-flags-spec.md); see also
+[VHDL](docs/vhdl/README.md) (under development),
+[designs built in Python](docs/python-design-input.md),
 [latches](docs/sec-latch-support.md) and
 [word-level primitives](docs/sec-primitive-expansion.md).
 
@@ -230,6 +217,10 @@ Not supported yet: more than one clock, unknown (`x`) values, local
 variables, some liveness forms. Details are in
 [docs/property-checking.md](docs/property-checking.md) and
 [docs/property-forms.md](docs/property-forms.md).
+
+## Examples
+
+For collection of quick bring up tests, please see [examples](examples).
 
 ## License
 
