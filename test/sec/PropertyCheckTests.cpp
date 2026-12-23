@@ -11265,24 +11265,72 @@ module top(input logic clk, input logic clk2, input logic rst, input logic go,
   property p_first_bad; logic [1:0] x; @(posedge clk) (go && !got, x = d) |=> @(posedge clk2) (held != x); endproperty
   property p_any_bad;   logic [1:0] x; @(posedge clk) (go, x = d) |=> @(posedge clk2) (held == x); endproperty
   property p_same;      logic [1:0] x; @(posedge clk) (go, x = d) |=> (q == x); endproperty
-  // A sequence on two clocks that is a property by itself.
-  property p_back;      logic [1:0] y; @(posedge clk) got |=> @(posedge clk2) (1'b1, y = held) ##1 @(posedge clk) (held == y); endproperty
-  sequence s_cross;     logic [1:0] x; @(posedge clk) (go && !got, x = d) ##1 @(posedge clk2) (held == x); endsequence
   k_first:     assert property (disable iff (rst) p_first);
   k_first_bad: assert property (disable iff (rst) p_first_bad);
   k_any_bad:   assert property (disable iff (rst) p_any_bad);
   k_same:      assert property (disable iff (rst) p_same);
-  n_back:      assert property (disable iff (rst) p_back);
-  n_cross:     cover property (disable iff (rst) s_cross);
+
+  // A sequence on two clocks that is a property by itself: once held is
+  // taken it stays, so the value of one tick is the one of the next.
+  property p_back;      logic [1:0] y; @(posedge clk) got |=> @(posedge clk2) (1'b1, y = held) ##1 @(posedge clk) (held == y); endproperty
+  property p_back_bad;  logic [1:0] y; @(posedge clk) got |=> @(posedge clk2) (1'b1, y = held) ##1 @(posedge clk) (held != y); endproperty
+  property p_over;      logic [1:0] y; @(posedge clk2) got |-> (1'b1, y = held) ##1 @(posedge clk) (held == y); endproperty
+  property p_over_bad;  logic [1:0] y; @(posedge clk2) got |-> (1'b1, y = held) ##1 @(posedge clk) (held != y); endproperty
+  // Alone. Before held is taken, both clocks can tick in the step that
+  // takes it.
+  sequence s_alone;     logic [2:0] y; @(posedge clk2) (1'b1, y = {got, held}) ##1 @(posedge clk) (!y[2] || held == y[1:0]); endsequence
+  sequence s_alone_bad; logic [1:0] y; @(posedge clk2) (1'b1, y = held) ##1 @(posedge clk) (held == y); endsequence
+  // The value handed on over three parts, and a window before the change.
+  property p_three;      logic [1:0] x, y; @(posedge clk) got |=> @(posedge clk2) (1'b1, x = held) ##1 @(posedge clk) (1'b1, y = x) ##1 @(posedge clk2) (held == y); endproperty
+  property p_three_bad;  logic [1:0] x, y; @(posedge clk) got |=> @(posedge clk2) (1'b1, x = held) ##1 @(posedge clk) (1'b1, y = x) ##1 @(posedge clk2) (held != y); endproperty
+  property p_window;     logic [1:0] y; @(posedge clk) got |=> (1'b1, y = held) ##[1:2] 1'b1 ##1 @(posedge clk2) (held == y); endproperty
+  property p_window_bad; logic [1:0] y; @(posedge clk) got |=> (1'b1, y = held) ##[1:2] 1'b1 ##1 @(posedge clk2) (held != y); endproperty
+  // Strong and negated.
+  property p_strong;     logic [1:0] y; @(posedge clk2) got |-> strong((1'b1, y = held) ##1 @(posedge clk) (held == y)); endproperty
+  property p_strong_bad; logic [1:0] y; @(posedge clk2) got |-> strong((1'b1, y = held) ##1 @(posedge clk) (held != y)); endproperty
+  property p_not;        logic [1:0] y; @(posedge clk2) got |-> not ((1'b1, y = held) ##1 @(posedge clk) (held != y)); endproperty
+  property p_not_bad;    logic [1:0] y; @(posedge clk2) got |-> not ((1'b1, y = held) ##1 @(posedge clk) (held == y)); endproperty
+  // `and` and `or` of two of them join two properties.
+  property p_both;       logic [1:0] y, z; @(posedge clk) got |=> (@(posedge clk2) (1'b1, y = held) ##1 @(posedge clk) (held == y)) and (@(posedge clk2) (1'b1, z = held) ##1 @(posedge clk) (held == z)); endproperty
+  property p_both_bad;   logic [1:0] y, z; @(posedge clk) got |=> (@(posedge clk2) (1'b1, y = held) ##1 @(posedge clk) (held == y)) and (@(posedge clk2) (1'b1, z = held) ##1 @(posedge clk) (held != z)); endproperty
+  property p_either;     logic [1:0] y, z; @(posedge clk) got |=> (@(posedge clk2) (1'b1, y = held) ##1 @(posedge clk) (held != y)) or (@(posedge clk2) (1'b1, z = held) ##1 @(posedge clk) (held == z)); endproperty
+  property p_either_bad; logic [1:0] y, z; @(posedge clk) got |=> (@(posedge clk2) (1'b1, y = held) ##1 @(posedge clk) (held != y)) or (@(posedge clk2) (1'b1, z = held) ##1 @(posedge clk) (held != z)); endproperty
+  // Covered.
+  sequence s_cross;      logic [1:0] x; @(posedge clk) (go && !got, x = d) ##1 @(posedge clk2) (held == x); endsequence
+  sequence s_never;      logic [1:0] y; @(posedge clk2) (got, y = held) ##1 @(posedge clk) (held != y); endsequence
+  // An `or` of sequences on different clocks inside a sequence is not legal.
+  property p_inside;     logic [1:0] y; @(posedge clk) got ##1 ((@(posedge clk2) (1'b1, y = held)) or (@(posedge clk) (1'b1, y = held))) |=> @(posedge clk) (held == y); endproperty
+  k_back:       assert property (disable iff (rst) p_back);
+  k_back_bad:   assert property (disable iff (rst) p_back_bad);
+  k_over:       assert property (disable iff (rst) p_over);
+  k_over_bad:   assert property (disable iff (rst) p_over_bad);
+  k_alone:      assert property (disable iff (rst) s_alone);
+  k_alone_bad:  assert property (disable iff (rst) s_alone_bad);
+  k_three:      assert property (disable iff (rst) p_three);
+  k_three_bad:  assert property (disable iff (rst) p_three_bad);
+  k_window:     assert property (disable iff (rst) p_window);
+  k_window_bad: assert property (disable iff (rst) p_window_bad);
+  k_strong:     assert property (disable iff (rst) p_strong);
+  k_strong_bad: assert property (disable iff (rst) p_strong_bad);
+  k_not:        assert property (disable iff (rst) p_not);
+  k_not_bad:    assert property (disable iff (rst) p_not_bad);
+  k_both:       assert property (disable iff (rst) p_both);
+  k_both_bad:   assert property (disable iff (rst) p_both_bad);
+  k_either:     assert property (disable iff (rst) p_either);
+  k_either_bad: assert property (disable iff (rst) p_either_bad);
+  c_cross:      cover property (disable iff (rst) s_cross);
+  u_never:      cover property (disable iff (rst) s_never);
+  x_inside:     assert property (disable iff (rst) p_inside);
 endmodule
 )sv";
 
 TEST_F(PropertyCheckTests, LocalVariableOnTwoClocks) {
   const auto outcomes = check(kLocalVariableOnTwoClocks, resetBy("rst", true, 1));
-  EXPECT_EQ(6u, outcomes.size());
-  const char* alone = "a sequence on several clocks that is a property by itself, with a "
-                      "local variable that tells its matches apart";
-  expectByName(outcomes, {{"n_back", alone}, {"n_cross", alone}});
+  EXPECT_EQ(25u, outcomes.size());
+  expectByName(outcomes,
+               {{"x_inside", "`or` of sequences with a part on another clock, with a local "
+                             "variable that tells its matches apart"}},
+               {{"c_cross", kCovered}, {"u_never", kUnreachable}});
 }
 
 const char* kFirstMatchAroundALocalVariable = R"sv(

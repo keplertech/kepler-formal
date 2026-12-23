@@ -2842,26 +2842,49 @@ class Transcriber {
     return found;
   }
 
+  // Whether the expression is an `and` or an `or` with a part on another
+  // clock. Such sides are two properties, or two sequences of one clock
+  // (IEEE 1800-2017, 16.13.1 and 16.13.2): each is written by itself, and
+  // the builder tells which of the two they are.
+  bool joinsAcrossClocks(const AssertionExpr& expr) {
+    if (expr.kind != AssertionExprKind::Binary) {
+      return false;
+    }
+    const auto op = expr.as<slang::ast::BinaryAssertionExpr>().op;
+    if (op != slang::ast::BinaryAssertionOperator::And &&
+        op != slang::ast::BinaryAssertionOperator::Or) {
+      return false;
+    }
+    bool found = false;
+    auto visitor = slang::ast::makeVisitor(
+        [&](auto& visitor, const slang::ast::ClockingAssertionExpr& clocked) {
+          found = found || !compiler_.isPropertyClock(clocked.clocking);
+          visitor.visitDefault(clocked);
+        });
+    expr.visit(visitor);
+    return found;
+  }
+
   // A property, with the local variables in reach where it begins. They
   // pass every property operator unchanged (IEEE 1800-2017, Annex F.5.6):
   // an operator that moves on by a fixed number of ticks makes them that
   // much older, and one that moves on by any number leaves only the
   // constants readable.
   std::string property(const AssertionExpr& expr, const Locals& locals) {
-    if (isSequence(expr)) {
-      // A sequence is the `or` of the ways it can match. Sequences on
-      // several clocks are joined by a concatenation only (16.13.1).
+    if (isSequence(expr) && !joinsAcrossClocks(expr)) {
+      // A sequence is the `or` of the ways it can match. Under clocks it
+      // stands for a sequence without clocks (IEEE 1800-2017, Annex
+      // F.5.1.1), and the `or` of its ways is one there (Annex F.5.2 and
+      // F.5.5), whatever the clocks: it is written `ways`, apart from an
+      // `or` of the source, which joins sequences of one clock only
+      // (16.13.1).
       const size_t clocks = otherClocks_;
       std::vector<std::string> terms;
       for (auto& match : sequence(expr, locals)) {
         terms.push_back(std::move(match.term));
       }
-      if (terms.size() > 1 && otherClocks_ != clocks) {
-        throw Unsupported{"a sequence on several clocks that is a property by "
-                          "itself, with a local variable that tells its "
-                          "matches apart"};
-      }
-      return fold("or", std::move(terms));
+      return fold(terms.size() > 1 && otherClocks_ != clocks ? "ways" : "or",
+                  std::move(terms));
     }
     switch (expr.kind) {
       case AssertionExprKind::Clocking: {
@@ -3537,10 +3560,18 @@ class Transcriber {
         using Operator = slang::ast::BinaryAssertionOperator;
         if (binary.op == Operator::Or) {
           // Each side goes on with its own local variables (16.10).
+          const size_t clocks = otherClocks_;
           Matches left = sequence(binary.left, locals);
           Matches right = sequence(binary.right, std::move(locals));
           if (left.size() == 1 && right.size() == 1 && split_.count(&expr) == 0) {
             return {either(expr, left.front(), right.front())};
+          }
+          if (otherClocks_ != clocks) {
+            // Told apart, the sides are no longer under one `or`, where the
+            // builder checks that they are on one clock (16.13.1).
+            throw Unsupported{"`or` of sequences with a part on another "
+                              "clock, with a local variable that tells its "
+                              "matches apart"};
           }
           grown(1);
           left.insert(left.end(), std::make_move_iterator(right.begin()),

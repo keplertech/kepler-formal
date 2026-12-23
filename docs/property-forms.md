@@ -1280,6 +1280,19 @@ Under the other clock no number of ticks tells where that was, so the read
 is by value, with one copy for each value:
 `@(posedge clk) (go, x = d) |=> @(posedge clk2) (held == x)`.
 
+The assignment and the read can also be in one sequence that is a property
+by itself: alone, on the right of an implication, under `strong` or `not`,
+or in a cover, as
+`got |=> @(posedge clk2) (1'b1, y = q) ##1 @(posedge clk) (q == y)`. The
+copies are then the ways one sequence can match. A sequence under clocks
+stands for one without clocks, where each step waits for the tick of its
+clock (IEEE 1800-2017, Annex F.5.1.1), and there the `or` of the ways is a
+sequence, whatever their clocks (Annex F.5.2 and F.5.5): all the ways are
+followed together, as one sequence. `and` and `or` of two such sequences
+join two properties (16.13.2). A variable of 8 bits is followed so; with 10
+bits a cover still is, and an assertion is beyond the
+[limits](#limits) of a sequence.
+
 **The end point of a sequence.** `s.triggered` and `s.matched` on a sequence
 that has local variables follow each way they tell its matches apart. A
 variable that the property gives to the sequence, as in
@@ -1322,12 +1335,10 @@ What is not, each `unsupported` with its reason:
 - a round of such a repetition that can end with several values for the
   values it began with, as `(v, x = x + d)[*1:$]`, where the new value
   reads the old one and the design, or `((a, x++) or (v, x--))[*1:$]`;
-- a sequence on several clocks that is a property by itself, alone or on
-  the right of an implication, with a local variable that tells its matches
-  apart, as
-  `@(posedge clk2) (1'b1, y = q) ##1 @(posedge clk) (q == y)`: its copies
-  would be joined by `or`, and sequences on different clocks are joined by
-  `##0` and `##1` only (IEEE 1800-2017, 16.13.1).
+- an `or` inside a sequence, with a part on another clock and a local
+  variable that tells its matches apart: `or` joins sequences of one clock
+  only (IEEE 1800-2017, 16.13.1), and with the matches told apart that is
+  not checked.
 
 The test that a value is the one of a copy is written over the bits of the
 value (IEEE 1800-2017, 11.4.5). A cover, or `first_match`, then decides on

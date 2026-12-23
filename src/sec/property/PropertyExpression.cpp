@@ -140,6 +140,10 @@ class Parser {
       if (term.items.empty()) {
         malformed("empty list");
       }
+      if (term.items.front().isAtom && term.items.front().atom == "ways") {
+        term.items.front().atom = "or";
+        term.ways = true;
+      }
       return term;
     }
     if (text_[position_] == ')') {
@@ -1428,7 +1432,9 @@ size_t PropertyCompiler::follow(Automaton& automaton,
     return kind == "goto" ? end : waits(end);
   }
   if (op == "or" && items.size() == 3) {
-    requireOneClock(items[1], items[2], false);
+    if (!sequence.ways) {
+      requireOneClock(items[1], items[2], false);
+    }
     const size_t end = automaton.add();
     automaton.skip(follow(automaton, items[1], from, held), end);
     automaton.skip(follow(automaton, items[2], from, held), end);
@@ -2600,7 +2606,12 @@ void PropertyCompiler::checkAcrossClocks(const PropertyTerm& sequence) const {
 BoolExpr* PropertyCompiler::clockOfOperand(const PropertyTerm& operand,
                                            const PropertyTerm* around) const {
   const PropertyTerm* body = &operand;
-  while (isClockNode(*body)) {
+  // The ways of one sequence are on the same clocks: the first one tells.
+  while (isClockNode(*body) || body->ways) {
+    if (body->ways) {
+      body = &body->items[1];
+      continue;
+    }
     around = &body->items[1];
     body = &body->items[2];
   }
@@ -2640,6 +2651,19 @@ BoolExpr* PropertyCompiler::matchClocked(const PropertyTerm& sequence,
   }
   if (isOp(sequence, "repeat", 5) && isClockNode(sequence.items[4])) {
     return matchSequence(repeatUnderClock(sequence), start);
+  }
+  if (op == "or" && sequence.ways && sequence.items.size() == 3) {
+    // A match of either way (IEEE 1800-2017, Annex F.5.2). The ways of one
+    // sequence end at ticks of the same clock.
+    BoolExpr* one = matchSequence(sequence.items[1], start);
+    BoolExpr* other = matchSequence(sequence.items[2], start);
+    BoolExpr* end = clockOf(one != constFalse() ? one : other);
+    if (one != constFalse() && other != constFalse() && end != clockOf(other)) {
+      throw Unsupported{kOnlyConcatAcrossClocks};
+    }
+    BoolExpr* match = orExpr(one, other);
+    track(match, end);
+    return match;
   }
   if (op != "concat") {
     throw Unsupported{kOnlyConcatAcrossClocks};
@@ -3816,7 +3840,7 @@ struct PropertyCompiler::Parts {
     // also counts ticks of the clock around it once a side has ended.
     bool sides = false;
     if (severalClocks && (op == "and" || op == "or") && items.size() == 3 &&
-        containsClock(term)) {
+        containsClock(term) && !term.ways) {
       BoolExpr* ticks = compiler.clockOfOperand(items[1], clock);
       sides = ticks == nullptr ||
               ticks != compiler.clockOfOperand(items[2], clock) ||

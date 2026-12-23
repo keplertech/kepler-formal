@@ -23,6 +23,11 @@ struct PropertyTerm {
   bool isAtom = false;
   std::string atom;
   std::vector<PropertyTerm> items;
+  // An `or` written `ways`: its sides are the ways one sequence can match.
+  // Under clocks such a sequence stands for one without clocks, where `or`
+  // has no rule on clocks (IEEE 1800-2017, Annex F.5.1.1 and F.5.2), so the
+  // sides may be on different clocks.
+  bool ways = false;
 
   // Operator name of a list, empty for an atom or a list that starts with a
   // nested list.
