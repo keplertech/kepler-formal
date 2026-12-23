@@ -5101,7 +5101,7 @@ CompiledProperty PropertyCompiler::finishCover(BoolExpr* match) {
 }
 
 std::optional<PropertyTerm> PropertyCompiler::notVacuous(
-    const PropertyTerm& property) const {
+    const PropertyTerm& property, const PropertyTerm* ticks, bool begun) const {
   // The rules of IEEE 1800, 16.14.8, for the operators below. A Boolean
   // written with an implication or an `if` follows them too.
   if (isSequence(property)) {
@@ -5119,22 +5119,65 @@ std::optional<PropertyTerm> PropertyCompiler::notVacuous(
     }
     return term;
   };
-  // An operator that reads its operand from a later tick is not vacuous only
-  // when that tick comes (IEEE 1800-2017, 16.14.8 and F.5.3.3). On a clock
-  // that never stops it always does.
-  const auto laterTickComes = [&]() {
-    if (mayStop()) {
-      throw Unsupported{"what makes an attempt not vacuous includes one more "
-                        "tick of a clock that may stop"};
+  const bool abort = op == "accept_on" || op == "reject_on" ||
+                     op == "sync_accept_on" || op == "sync_reject_on";
+  if (!begun && op != "not" && op != "and" && op != "or" && op != "iff" &&
+      op != "property_implies" && !abort && !isClockNode(property)) {
+    // Every other operator reads a clock event (IEEE 1800-2017, 16.14.8):
+    // the first event of a clock that may stop has to come.
+    auto real = notVacuous(property, ticks, true);
+    PropertyTerm comes = list("strong", {*ticks});
+    if (!real) {
+      return comes;
     }
+    return list("and", {std::move(comes), std::move(*real)});
+  }
+  if (isClockNode(property)) {
+    // A part with a clock of its own is read at the events of that clock
+    // (IEEE 1800-2017, 16.13.2 and Annex F.5.1), so the rules count those.
+    // Only a clock that may stop can leave the part without a first event.
+    const PropertyTerm* own = op == "clock_gated" ? &items[1] : nullptr;
+    auto part = notVacuous(items[2], own, own == nullptr);
+    if (!part) {
+      return std::nullopt;
+    }
+    return list(op, {items[1], std::move(*part)});
+  }
+  // The clock event that follows a match of the left side of `|=>` or
+  // `#=#`, where the right side is read (IEEE 1800-2017, 16.14.8): an event
+  // of the clock of the right side (16.13.2). No value: that clock never
+  // stops.
+  const auto eventAfter =
+      [&](const PropertyTerm& side) -> std::optional<PropertyTerm> {
+    const PropertyTerm* clock = nullptr;
+    for (const PropertyTerm* part = &side; isClockNode(*part);
+         part = &part->items[2]) {
+      clock = part;
+    }
+    if (clock != nullptr) {
+      if (clock->op() != "clock_gated") {
+        return std::nullopt;
+      }
+      return list("clock_gated",
+                  {clock->items[1], list("strong", {clock->items[1]})});
+    }
+    if (ticks == nullptr) {
+      return std::nullopt;
+    }
+    if (containsClock(side)) {
+      throw Unsupported{"what makes an attempt not vacuous includes one more "
+                        "tick of a clock that may stop, before parts on "
+                        "several clocks"};
+    }
+    return *ticks;
   };
   if (op == "not" && items.size() == 2) {
-    return notVacuous(items[1]);
+    return notVacuous(items[1], ticks, begun);
   }
   if ((op == "and" || op == "or" || op == "iff") && items.size() == 3) {
     // Not vacuous when either side is.
-    auto left = notVacuous(items[1]);
-    auto right = notVacuous(items[2]);
+    auto left = notVacuous(items[1], ticks, begun);
+    auto right = notVacuous(items[2], ticks, begun);
     if (!left || !right) {
       return std::nullopt;
     }
@@ -5144,7 +5187,7 @@ std::optional<PropertyTerm> PropertyCompiler::notVacuous(
     // The left side holds, and neither side is vacuous.
     PropertyTerm both = items[1];
     for (const size_t side : {size_t{1}, size_t{2}}) {
-      if (auto real = notVacuous(items[side])) {
+      if (auto real = notVacuous(items[side], ticks, begun)) {
         both = list("and", {std::move(both), std::move(*real)});
       }
     }
@@ -5152,13 +5195,13 @@ std::optional<PropertyTerm> PropertyCompiler::notVacuous(
   }
   if (op == "if" && (items.size() == 3 || items.size() == 4)) {
     // The branch that is taken is not vacuous.
-    auto taken = notVacuous(items[2]);
+    auto taken = notVacuous(items[2], ticks, begun);
     PropertyTerm first =
         taken ? list("and", {items[1], std::move(*taken)}) : items[1];
     if (items.size() == 3) {
       return first;
     }
-    auto other = notVacuous(items[3]);
+    auto other = notVacuous(items[3], ticks, begun);
     if (!taken && !other) {
       return std::nullopt;
     }
@@ -5172,7 +5215,7 @@ std::optional<PropertyTerm> PropertyCompiler::notVacuous(
       isSequence(items[1])) {
     // Some match of the left side is followed by a right side that is not
     // vacuous.
-    auto after = notVacuous(items[2]);
+    auto after = notVacuous(items[2], ticks, begun);
     if (!after && next && admitsEmpty(items[1])) {
       // The match of no step is one: the right side is read from the first
       // step on.
@@ -5180,7 +5223,9 @@ std::optional<PropertyTerm> PropertyCompiler::notVacuous(
     }
     if (!after) {
       if (next) {
-        laterTickComes();
+        if (auto event = eventAfter(items[2])) {
+          return list("followed_by_next", {items[1], std::move(*event)});
+        }
       }
       return list("strong", {items[1]});
     }
@@ -5190,12 +5235,15 @@ std::optional<PropertyTerm> PropertyCompiler::notVacuous(
   if ((op == "nexttime" || op == "s_nexttime") &&
       (items.size() == 2 || items.size() == 4)) {
     // The operand is not vacuous from the step that is read.
-    auto operand = notVacuous(items.back());
+    auto operand = notVacuous(items.back(), ticks, begun);
     if (!operand) {
-      if (items.size() == 2 || parseCount(items[1]) != size_t{0}) {
-        laterTickComes();
+      if (ticks == nullptr ||
+          (items.size() == 4 && parseCount(items[1]) == size_t{0})) {
+        return std::nullopt;
       }
-      return std::nullopt;
+      // The event that is read has to come (16.14.8, the rules for
+      // `nexttime` and `s_nexttime`): `ticks` holds in it.
+      operand = *ticks;
     }
     if (items.size() == 2) {
       return list("s_nexttime", {std::move(*operand)});
@@ -5235,10 +5283,12 @@ std::optional<PropertyTerm> PropertyCompiler::notVacuous(
       (items.size() == 2 || items.size() == 4)) {
     // `always`: the operand holds before the witness. `s_eventually`: it
     // does not.
-    auto operand = notVacuous(items.back());
+    auto operand = notVacuous(items.back(), ticks, begun);
     if (!operand) {
-      if (items.size() == 4 && parseCount(items[1]) != size_t{0}) {
-        laterTickComes();
+      if (ticks != nullptr && items.size() == 4 &&
+          parseCount(items[1]) != size_t{0}) {
+        // The first event of the range has to come (16.14.8 q, r, t and u).
+        return list("s_nexttime", {items[1], items[1], *ticks});
       }
       return std::nullopt;
     }
@@ -5250,8 +5300,8 @@ std::optional<PropertyTerm> PropertyCompiler::notVacuous(
     // Before the witness the left side holds and the right side does not.
     // The witness is a step of the left side, or of the right side for the
     // forms without `with`.
-    auto left = notVacuous(items[1]);
-    auto right = notVacuous(items[2]);
+    auto left = notVacuous(items[1], ticks, begun);
+    auto right = notVacuous(items[2], ticks, begun);
     if (!left || (!with && !right)) {
       return std::nullopt;
     }
@@ -5261,11 +5311,11 @@ std::optional<PropertyTerm> PropertyCompiler::notVacuous(
     return list("s_until", {std::move(before), std::move(witness)});
   }
   const bool sync = op == "sync_accept_on" || op == "sync_reject_on";
-  if ((sync || op == "accept_on" || op == "reject_on") && items.size() == 3) {
+  if (abort && items.size() == 3) {
     // The operand is not vacuous on the trace as it is, and the abort
     // condition does not hold in any step until the operand is decided, one
     // way or the other (IEEE 1800-2017, F.5.3.3).
-    auto operand = notVacuous(items[2]);
+    auto operand = notVacuous(items[2], ticks, begun);
     const std::string reject = sync ? "sync_reject_on" : "reject_on";
     PropertyTerm decided =
         list("or", {list(reject, {items[1], items[2]}),
@@ -5465,7 +5515,7 @@ CompiledProperty PropertyCompiler::compileNotVacuous(const PropertyTerm& propert
     std::optional<PropertyTerm> real;
     bool unread = false;
     try {
-      real = notVacuous(body);
+      real = notVacuous(body, mayStop() ? tickTerm_ : nullptr);
     } catch (const Unsupported&) {
       // The inside of the right side is not read: what the left side asks.
       // After `|=>` on a clock that may stop that includes one more tick.
@@ -5536,7 +5586,7 @@ CompiledProperty PropertyCompiler::compileCover(const PropertyTerm& property) {
     }
     // Any other property: a hit is an attempt that holds, and not vacuously.
     PropertyTerm read = strongInCover(body);
-    auto real = notVacuous(read);
+    auto real = notVacuous(read, mayStop() ? tickTerm_ : nullptr);
     if (!real) {
       return finishHit(std::move(read));
     }

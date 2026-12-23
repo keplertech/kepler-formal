@@ -1461,9 +1461,9 @@ PropertyCheckResult PropertyCheckStrategy::check(
   // first time: the model gets them as clocks in a new run.
   std::vector<std::string> moreClockInputs;
   // The property being translated reads the falling edge of this clock of
-  // the design state, or a falling edge of another kind.
+  // the design state, or reads that edge one step late.
   std::optional<size_t> fallingOf;
-  bool fallingOther = false;
+  bool fallingLate = false;
   // 1 from the step on where an input of the design changes at another time
   // than just after a falling edge of the clock: the condition that an input
   // is stable between two falling edges, which Melham, "Formalizing
@@ -1528,7 +1528,7 @@ PropertyCheckResult PropertyCheckStrategy::check(
                              : modelClockByLevel.end();
       endless = clock != modelClockByLevel.end() &&
                 !modelClocks[clock->second].free;
-      fallingOther = fallingOther || !up;
+      fallingLate = fallingLate || (!up && endless);
       return andExpr(notExpr(level), now);
     }
     bool rising = true;
@@ -1547,10 +1547,12 @@ PropertyCheckResult PropertyCheckStrategy::check(
       if (const auto clock = modelClockByLevel.find(level->getId());
           clock != modelClockByLevel.end()) {
         endless = !modelClocks[clock->second].free;
+        // A clock that only properties read is a signal of the model like
+        // any other: its falling edge ends a step as its rising edge does
+        // (IEEE 1800-2017, 9.4.2), with no condition on the inputs.
         if (!rising && endless) {
           fallingOf = clock->second;
         }
-        fallingOther = fallingOther || (!rising && !endless);
         return clockEdge(clock->second, rising);
       }
       for (const auto& key : model.environmentInputs) {
@@ -1624,7 +1626,7 @@ PropertyCheckResult PropertyCheckStrategy::check(
     PropertyTranslationRequest request;
     request.instance = site.instance;
     fallingOf.reset();
-    fallingOther = false;
+    fallingLate = false;
     wantsDelay = false;
     delayedProperty = delayEvery;
     // The value one step before, for a property read one step late.
@@ -1827,7 +1829,7 @@ PropertyCheckResult PropertyCheckStrategy::check(
       syntheticStateCount = firstState;
       readsEndpoint = false;
       fallingOf.reset();
-      fallingOther = false;
+      fallingLate = false;
       delayedValue.clear();
       delayedProperty = true;
       readLate();
@@ -1919,10 +1921,11 @@ PropertyCheckResult PropertyCheckStrategy::check(
       }
       continue;
     }
-    if (fallingOther && !compiled.obligations.empty()) {
+    if (fallingLate && !compiled.obligations.empty()) {
+      // The inputs are not held from one falling edge to the next here.
       unsupported("a property with a liveness part is not supported on the "
-                  "falling edge of a clock that is not a clock of the design "
-                  "state");
+                  "falling edge of a design clock when another clock of the "
+                  "property is not a clock of the model");
       continue;
     }
     if (diag) {

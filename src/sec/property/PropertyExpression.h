@@ -218,8 +218,12 @@ class PropertyCompiler {
                        BoolExpr** match);
   CompiledProperty finishCover(BoolExpr* match);
   // What makes an attempt of the property not vacuous, as a property. No
-  // value: every attempt is.
-  std::optional<PropertyTerm> notVacuous(const PropertyTerm& property) const;
+  // value: every attempt is. `ticks` are the ticks of the clock of the
+  // property when that clock may stop, and `begun` tells that the attempt
+  // begins at one of them.
+  std::optional<PropertyTerm> notVacuous(const PropertyTerm& property,
+                                         const PropertyTerm* ticks,
+                                         bool begun = true) const;
   // The property with every sequence that has no strength written made
   // strong, as a cover reads it.
   PropertyTerm strongInCover(const PropertyTerm& property) const;

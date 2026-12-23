@@ -4895,10 +4895,10 @@ TranslatedProperty translate(const PropertyTranslationRequest& request) {
 
     const auto* assertion =
         &bound->statement->as<slang::ast::ConcurrentAssertionStatement>();
-    if (assertion->assertionKind == slang::ast::AssertionKind::Restrict) {
-      throw Unsupported{"`restrict property` is not supported"};
-    }
-    if (assertion->assertionKind == slang::ast::AssertionKind::Assume) {
+    // A restriction limits the traces of a proof as an assumption does (IEEE
+    // 1800-2017, 16.14.4).
+    if (assertion->assertionKind == slang::ast::AssertionKind::Assume ||
+        assertion->assertionKind == slang::ast::AssertionKind::Restrict) {
       noLimitOnFreeVariable(*assertion);
     }
     // In procedural code the assertion is tried when its block reaches it:

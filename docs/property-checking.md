@@ -72,7 +72,7 @@ open-source projects is described in
 
 | Part | Supported |
 | --- | --- |
-| Statements | `assert property`, `assume property`, `cover property` and `cover sequence`, written as module items, in an `always` block with a clock, or in a checker. Immediate assertions `assert (expr)`, `assume (expr)` and `cover (expr)` in an `always` block, in a function that a block calls and in an `initial` block, also deferred (`#0`, `final`) and as module items. The label is the property name; without a label the name is the kind and the line, for example `assert_line42`. An action block, as in `else $error(...)`, is not run: the assertion is checked as if it had none. |
+| Statements | `assert property`, `assume property`, `restrict property`, `cover property` and `cover sequence`, written as module items, in an `always` block with a clock, or in a checker. Immediate assertions `assert (expr)`, `assume (expr)` and `cover (expr)` in an `always` block, in a function that a block calls and in an `initial` block, also deferred (`#0`, `final`) and as module items. The label is the property name; without a label the name is the kind and the line, for example `assert_line42`. An action block, as in `else $error(...)`, is not run: the assertion is checked as if it had none. |
 | Clock | `@(posedge c)`, `@(negedge c)` and `@(edge c)` of a signal or of an expression, `@(c)`, lists with `or` or a comma, a condition with `iff`, the name of a clocking block and `$global_clock`; written in the property or taken from `default clocking`, also several in one property. An immediate assertion has the clock of its block, and so has a concurrent assertion of a block that names no clock. |
 | Disable | `disable iff (expr)` and `default disable iff`. The condition can read `s.triggered` for a named sequence `s` that is written with a clocking event of its own. |
 | Expressions | Packed signals of the module, constants and parameters; a signal read through a clocking block, as `cb.a`, in a property on the clock of that block; a `let` declaration with its arguments; logical, bitwise and reduction operators; `==`, `!=`, `===`, `!==`, `==?`, `!=?`, `<`, `<=`, `>`, `>=`; `+`, `-`, `*`, `/`, `%` and `**` at any width, also by a signal that cannot be zero and to a power that is a signal or negative; constants with `x` or `z` bits as wildcards and under `===`; shifts; `?:`, also with `matches` on a constant or on the members of a packed structure and with `&&&`; `inside`, also with wildcard bits; `dist`, which is read as `inside`; concatenation and replication; assignment patterns of a packed type; casts to a size, a sign or a packed type; a `min:typ:max` expression, which takes its middle value; bit selects, part selects with constant bounds or with a variable base, and packed structure fields; `$past(x)`, `$past(x, n)`, `$past(x, n, enable)`, `$rose`, `$fell`, `$stable`, `$changed`, also with their own clocking event, `$onehot`, `$onehot0`, `$countones`, `$countbits`, `$isunknown`, `$sampled`, `$signed`, `$unsigned`; the functions of the global clock `$past_gclk`, `$rose_gclk`, `$fell_gclk`, `$stable_gclk`, `$changed_gclk`, `$future_gclk`, `$rising_gclk`, `$falling_gclk`, `$steady_gclk` and `$changing_gclk`; `s.triggered` and `s.matched` for a named sequence `s`. Widths and signs follow the SystemVerilog rules. |
@@ -85,14 +85,15 @@ open-source projects is described in
 
 Not supported yet: the liveness kind that the table leaves out, a liveness
 assumption that reads the end point of a sequence, a liveness form on the
-falling edge of a clock that only properties read, a cover of a property
-with a part on another clock that is not a sequence, a cover that is not
-vacuous only when one more tick of a clock that may stop comes, the
+falling edge of the design clock in a property that has another clock
+which is not a clock of the model, a cover that is not vacuous only when
+one more tick of a clock that may stop comes before parts on several
+clocks, the
 [local variables that are not followed](property-forms.md#local-variables),
 a cover of a recursive property and the other
 [limits of recursive properties](property-forms.md#recursive-properties),
-a subroutine call on a match of a sequence, `restrict property`, an
-`assume` on a free variable of a checker,
+a subroutine call on a match of a sequence, an
+`assume` or a `restrict` on a free variable of a checker,
 and in expressions:
 `triggered` on a sequence that has a local variable or is given one, `triggered` in a disable
 condition on a sequence without a clocking event of its own, `triggered` in
@@ -180,7 +181,9 @@ A [free signal](#model) gets one added input per level in the same way.
   the falling edge. A property with a liveness part on that edge is checked
   over the model of several clocks, where the falling edge ends a step of its
   own, on the traces where every input keeps its value from one falling edge
-  to the next.
+  to the next. A clock that only properties read is a signal of that model:
+  a property on its falling edge is read there like one on its rising edge,
+  with or without a liveness part.
 - **Immediate assertions.** An immediate assertion of a clocked block is
   checked at each edge of the clock of the block that reaches the statement,
   on the values the edge samples. One of a block without a clock is checked
@@ -657,7 +660,9 @@ a_grant: assert property (@(posedge clk) disable iff (rst) req |=> gnt);
      where an input changes at another time than just after a falling edge,
      the condition that T. Melham, "Formalizing Abstraction Mechanisms for
      Hardware Verification in Higher Order Logic" (1990), section 6.3.5.2,
-     puts on an input that is read at the edges of a clock.
+     puts on an input that is read at the edges of a clock. A clock that only
+     properties read is already a signal of that model, with both of its
+     edges (IEEE 1800-2017, 9.4.2): nothing is asked of the inputs for it.
 
 Set `KEPLER_FPV_DIAG=1` to print the transcribed expression and the monitor
 size of every property.

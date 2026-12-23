@@ -690,8 +690,14 @@ module top(input logic clk, input logic rst, input logic a, input logic en, outp
   m_gated:       assume property (@(posedge clk iff en) a |=> s_eventually !a);
   m_gated_plain: assume property (@(posedge clk iff en) a |-> s_eventually !a);
   g_drop_bad:    assert property (@(posedge clk) a |=> s_eventually !q); // false: en may stay low
-  // The falling edge of a clock that only properties read.
-  g_fall:        assert property (@(negedge en) s_eventually q);
+  // The falling edge of a clock that only properties read: what is read
+  // there is the value before the edge.
+  g_fall:        assert property (@(negedge en) s_eventually en);
+  g_fall_bad:    assert property (@(negedge en) s_eventually q);  // false: a may stay low
+  g_rise_bad:    assert property (@(posedge en) s_eventually en); // false: low before a rising edge
+  // The falling edge of the design clock, in a property that is read one
+  // step late for another clock of it.
+  x_late:        assert property (@(negedge clk) a |=> @(posedge q) s_eventually a);
 endmodule
 )sv";
 
@@ -6565,12 +6571,19 @@ endmodule
 )sv";
 
 const char* kRestrictAndCoverSequence = R"sv(
-module top(input logic clk, input logic rst, input logic a, output logic q);
+module top(input logic clk, input logic rst, input logic a, input logic b,
+           output logic q, output logic p);
   always_ff @(posedge clk) q <= rst ? 1'b0 : a;
+  always_ff @(posedge clk) p <= rst ? 1'b0 : b;
   r_low: restrict property (@(posedge clk) !a);
   p_low: assert property (@(posedge clk) disable iff (rst) 1'b1 |=> !q);
+  p_free_bad: assert property (@(posedge clk) disable iff (rst) 1'b1 |=> !p);
   c_seq: cover sequence (@(posedge clk) !a ##1 !q);
   c_never: cover sequence (@(posedge clk) a ##1 !q);
+  // A restriction with a liveness part.
+  r_live: restrict property (@(posedge clk) s_eventually b);
+  p_live: assert property (@(posedge clk) disable iff (rst) s_eventually p);
+  p_dead_bad: assert property (@(posedge clk) disable iff (rst) s_eventually q);
 endmodule
 )sv";
 
@@ -7454,9 +7467,15 @@ TEST_F(PropertyCheckTests, LivenessAssumptionsReadWithEachClaim) {
   expectStatuses(gated, {{"m_gated", kAssumed},
                          {"m_gated_plain", kAssumed},
                          {"g_drop_bad", kFailed},
-                         {"g_fall", kUnsupported}});
+                         {"g_fall", kProved},
+                         {"g_fall_bad", kFailed},
+                         {"g_rise_bad", kFailed},
+                         {"x_late", kUnsupported}});
+  for (const char* name : {"g_fall_bad", "g_rise_bad"}) {
+    EXPECT_NE(std::string::npos, gated.at(name).detail.find("Loop: cycle ")) << name;
+  }
   EXPECT_NE(std::string::npos,
-            gated.at("g_fall").detail.find("falling edge of a clock that is not a clock of the"));
+            gated.at("x_late").detail.find("falling edge of a design clock when another clock"));
   // With several clocks a falling edge is a step like any other: a liveness
   // part on it is checked there.
   const auto clocks = check(kLivenessTwoClocks, resetBy("rst", true, 1));
@@ -9019,15 +9038,20 @@ TEST_F(PropertyCheckTests, ConcurrentAssertionsInProceduralCode) {
 }
 
 TEST_F(PropertyCheckTests, RestrictPropertyAndCoverSequence) {
-  // `restrict property` is not supported: the proof runs without it, so the
-  // assertion fails. A cover of a sequence is hit by any match.
+  // `restrict property` limits the traces of the proof as `assume property`
+  // does (IEEE 1800-2017, 16.14.4): the assertion on what it limits is
+  // proved, and a cover that needs a trace it rules out is not reached. A
+  // cover of a sequence is hit by any match.
   const auto outcomes = check(kRestrictAndCoverSequence, resetBy("rst", true, 1));
-  expectStatuses(outcomes, {{"r_low", kUnsupported},
-                            {"p_low", kFailed},
+  expectStatuses(outcomes, {{"r_low", kAssumed},
+                            {"p_low", kProved},
+                            {"p_free_bad", kFailed},
                             {"c_seq", kCovered},
-                            {"c_never", kUnreachable}});
-  EXPECT_NE(std::string::npos,
-            outcomes.at("r_low").detail.find("`restrict property` is not supported"));
+                            {"c_never", kUnreachable},
+                            {"r_live", kAssumed},
+                            {"p_live", kProved},
+                            {"p_dead_bad", kFailed}});
+  EXPECT_NE(std::string::npos, outcomes.at("p_dead_bad").detail.find("Loop: cycle "));
 }
 
 TEST_F(PropertyCheckTests, ImmediateAssertionsInFunctions) {
@@ -10401,13 +10425,13 @@ module top(input logic clk, input logic rst, input logic a, input logic b,
   v_abort:  assert property (accept_on (d) ((q |-> c) or (nexttime (d |-> c))));
   v_never:  assert property (accept_on (d) (q |-> c));
   // An operator that reads a later tick is not vacuous only when that tick
-  // comes. On a clock that may stop this is not translated.
-  x_next:   cover property (@(posedge clk iff en) nexttime (q || a));
-  x_range:  cover property (@(posedge clk iff en) always [2:3] (q || a));
-  x_abort:  cover property (@(posedge clk iff en) accept_on (d) nexttime (q || a));
-  x_impl:   cover property (@(posedge clk iff en) accept_on (d) (a |=> b));
-  // On a clock that never stops it is, and so is an operator that reads no
-  // later tick.
+  // comes: on a clock that may stop the hit shows it.
+  g_next:   cover property (@(posedge clk iff en) nexttime (q || a));
+  g_range:  cover property (@(posedge clk iff en) always [2:3] (q || a));
+  g_abort:  cover property (@(posedge clk iff en) accept_on (d) nexttime (q || a));
+  g_impl:   cover property (@(posedge clk iff en) accept_on (d) (a |=> b));
+  // On a clock that never stops it always comes, and an operator may read
+  // no later tick.
   c_next:   cover property (nexttime (q || a));
   c_now:    cover property (@(posedge clk iff en) nexttime [0] (q || a));
 endmodule
@@ -10416,24 +10440,141 @@ endmodule
 TEST_F(PropertyCheckTests, NotVacuousUnderAnAbortOperator) {
   const auto outcomes = check(kNotVacuousUnderAbort, resetBy("rst", true, 1));
   EXPECT_EQ(13u, outcomes.size());
-  const char* oneMoreTick =
-      "what makes an attempt not vacuous includes one more tick of a clock that may stop";
-  expectByName(outcomes,
-               {{"x_next", oneMoreTick},
-                {"x_range", oneMoreTick},
-                {"x_abort", oneMoreTick},
-                {"x_impl", oneMoreTick}},
+  expectByName(outcomes, {},
                {{"c_plain", kCovered},
                 {"c_abort", kCovered},
                 {"c_reject", kCovered},
                 {"c_sync", kCovered},
                 {"c_never", kUnreachable},
+                {"g_next", kCovered},
+                {"g_range", kCovered},
+                {"g_abort", kCovered},
+                {"g_impl", kCovered},
                 {"c_next", kCovered},
                 {"c_now", kCovered}});
   ASSERT_EQ(1u, outcomes.count("v_abort"));
   ASSERT_EQ(1u, outcomes.count("v_never"));
   EXPECT_EQ(std::optional<bool>(false), outcomes.at("v_abort").vacuous);
   EXPECT_EQ(std::optional<bool>(true), outcomes.at("v_never").vacuous);
+}
+
+// What makes an attempt not vacuous counts the events of the clock of each
+// part (IEEE 1800-2017, 16.14.8, 16.13.2). `once` gives its clock one tick
+// after the reset and `twice` two, so an event that a rule asks for may
+// never come: the property then holds, and only vacuously.
+const char* kNotVacuousOnAClockThatStops = R"sv(
+module top(input logic clk, input logic rst, input logic a, input logic b);
+  logic q;
+  logic [1:0] cnt;
+  always_ff @(posedge clk) q <= rst ? 1'b0 : a;
+  always_ff @(posedge clk) cnt <= rst ? 2'd0 : (cnt == 2'd3 ? cnt : cnt + 2'd1);
+  wire once = cnt == 2'd0;
+  wire twice = cnt <= 2'd1;
+  default disable iff (rst);
+  // One more tick of the clock of the property.
+  o_next:    cover property (@(posedge clk iff once) nexttime a);
+  t_next:    cover property (@(posedge clk iff twice) nexttime a);
+  t_next2:   cover property (@(posedge clk iff twice) nexttime [2] a);
+  o_impl:    cover property (@(posedge clk iff once) a |=> (b or always b));
+  t_impl:    cover property (@(posedge clk iff twice) a |=> (b or always b));
+  o_range:   cover property (@(posedge clk iff once) always [1:2] a);
+  t_range:   cover property (@(posedge clk iff twice) always [1:2] a);
+  t_strong:  cover property (@(posedge clk iff twice) s_always [1:2] a);
+  o_some:    cover property (@(posedge clk iff once) s_eventually [1:2] a);
+  t_some:    cover property (@(posedge clk iff twice) s_eventually [1:2] a);
+  o_now:     cover property (@(posedge clk iff once) always [0:1] a);
+  // A part that is not a sequence, on a clock of its own.
+  g_none:    cover property (@(posedge clk) a |=> @(posedge clk iff once) always !q);
+  g_some:    cover property (@(posedge clk) a |=> @(posedge clk iff twice) always q);
+  g_now:     cover property (@(posedge clk) a |-> @(posedge clk iff once) always !q);
+  g_late:    cover property (@(posedge clk) (a && cnt != 2'd0) |->
+                             @(posedge clk iff once) always !q);
+  g_if:      cover property (@(posedge clk) (cnt == 2'd0) |-> @(posedge clk iff once) if (a) b);
+  g_if_late: cover property (@(posedge clk) (cnt != 2'd0) |-> @(posedge clk iff once) if (a) b);
+  // A sequence is never vacuous (16.14.8), so neither is an `or` with one.
+  g_or:      cover property (@(posedge clk) (cnt != 2'd0) |->
+                             @(posedge clk iff once) (b or always b));
+  // The tick after `|=>` or `#=#` is one of the clock of the right side.
+  g_fb_none: cover property (@(posedge clk) a #=# @(posedge clk iff once) (q || !q));
+  g_fb_some: cover property (@(posedge clk) a #=# @(posedge clk iff twice) (q || !q));
+  // Before parts on several clocks it is not one tick.
+  x_parts:   cover property (@(posedge clk iff twice) a |=>
+                             ((@(posedge clk) always b) or
+                              (@(posedge clk iff once) always b)));
+  // The report of a proof tells the two apart.
+  v_once:    assert property (@(posedge clk iff once) a |=> (q || !q));
+  v_twice:   assert property (@(posedge clk iff twice) a |=> (q || !q));
+  v_part_once:  assert property (@(posedge clk) a |=> @(posedge clk iff once) (q || !q));
+  v_part_twice: assert property (@(posedge clk) a |=> @(posedge clk iff twice) (q || !q));
+endmodule
+)sv";
+
+// The same on a second clock of the design, which never stops.
+const char* kNotVacuousOnAnotherDesignClock = R"sv(
+module top(input logic clk, input logic clk2, input logic rst, input logic a,
+           output logic q, output logic p);
+  always_ff @(posedge clk) q <= rst ? 1'b0 : a;
+  always_ff @(posedge clk2) p <= rst ? 1'b0 : q;
+  default disable iff (rst);
+  c_always:      cover property (@(posedge clk) a |=> @(posedge clk2) always !p);
+  c_always_none: cover property (@(posedge clk) (a && !a) |=> @(posedge clk2) always !p);
+  c_inner:       cover property (@(posedge clk) a |-> @(posedge clk2) (q |-> p));
+  c_inner_none:  cover property (@(posedge clk) a |-> @(posedge clk2) ((q && !q) |-> p));
+  c_next:        cover property (@(posedge clk) a |-> @(posedge clk2) nexttime p);
+  v_inner:       assert property (@(posedge clk) a |-> @(posedge clk2) ((q && !q) |-> p));
+  v_some:        assert property (@(posedge clk) a |-> @(posedge clk2) (q |-> (p || !p)));
+endmodule
+)sv";
+
+TEST_F(PropertyCheckTests, NotVacuousOnAClockOfThePart) {
+  const auto outcomes = check(kNotVacuousOnAClockThatStops, resetBy("rst", true, 1));
+  EXPECT_EQ(25u, outcomes.size());
+  expectByName(outcomes,
+               {{"x_parts", "one more tick of a clock that may stop, before parts on "
+                            "several clocks"}},
+               {{"o_next", kUnreachable},
+                {"t_next", kCovered},
+                {"t_next2", kUnreachable},
+                {"o_impl", kUnreachable},
+                {"t_impl", kCovered},
+                {"o_range", kUnreachable},
+                {"t_range", kCovered},
+                {"t_strong", kUnreachable},
+                {"o_some", kUnreachable},
+                {"t_some", kCovered},
+                {"o_now", kCovered},
+                {"g_none", kUnreachable},
+                {"g_some", kCovered},
+                {"g_now", kCovered},
+                {"g_late", kUnreachable},
+                {"g_if", kCovered},
+                {"g_if_late", kUnreachable},
+                {"g_or", kCovered},
+                {"g_fb_none", kUnreachable},
+                {"g_fb_some", kCovered},
+                {"v_once", kProved},
+                {"v_twice", kProved},
+                {"v_part_once", kProved},
+                {"v_part_twice", kProved}});
+  EXPECT_EQ(std::optional<bool>(true), outcomes.at("v_once").vacuous);
+  EXPECT_EQ(std::optional<bool>(false), outcomes.at("v_twice").vacuous);
+  EXPECT_EQ(std::optional<bool>(true), outcomes.at("v_part_once").vacuous);
+  EXPECT_EQ(std::optional<bool>(false), outcomes.at("v_part_twice").vacuous);
+
+  const auto clocks = check(kNotVacuousOnAnotherDesignClock, resetBy("rst", true, 1));
+  EXPECT_EQ(7u, clocks.size());
+  expectByName(clocks, {},
+               {{"c_always", kCovered},
+                {"c_always_none", kUnreachable},
+                {"c_inner", kCovered},
+                {"c_inner_none", kUnreachable},
+                {"c_next", kCovered},
+                {"v_inner", kProved},
+                {"v_some", kProved}});
+  // A hit of `always` is a trace without an end.
+  EXPECT_NE(std::string::npos, clocks.at("c_always").detail.find("Loop: cycle "));
+  EXPECT_EQ(std::optional<bool>(true), clocks.at("v_inner").vacuous);
+  EXPECT_EQ(std::optional<bool>(false), clocks.at("v_some").vacuous);
 }
 
 // An unknown value is refused where the property makes it. The one that a

@@ -948,7 +948,11 @@ clock that is not the clock of the design, the check runs on a finer model.
   property names, such as a strobe input, is one more clock of the model.
 - **The clocks keep running.** In a counterexample with a loop, every clock
   of a register rises and falls within the loop: a run where one stops is
-  not a counterexample. A clock that only properties read may stop.
+  not a counterexample. A clock that only properties read may stop. Its
+  falling edge ends a step as its rising edge does, and a property on it
+  reads the value before the edge: for a strobe input `s`,
+  `@(negedge s) s_eventually s` is proved and `@(negedge s) s_eventually !s`
+  fails.
 - **Reset.** The reset window of `N` cycles takes `2N` steps, where every
   clock of a register rises `N` times.
 - **Memories.** A memory is state on the clock that writes it, so a memory
@@ -1341,7 +1345,7 @@ These are `unsupported`, with the reason:
 | `assert property` | The property holds from every step, on every trace that keeps the assumptions. | The monitor of the property detects a violation. The engine proves that its output is never 1: `proved`. If it is not so, the counterexample of the engine is the trace: `failed`. |
 | `assume property` | Only the traces where the property holds from every step are looked at. | The same violation monitor. It is added to the model of every other property, with one register that remembers that an assumption was violated in an earlier step. A violation of an assertion, or a hit of a cover, counts only if no assumption was violated up to that step, that step included. The status is `assumed`. |
 | `cover property` | Some trace that keeps the assumptions has a match of the sequence. For a property that is not a sequence: some attempt holds, and not vacuously. | The monitor of the sequence detects a match. A trace where its output is 1 is the hit: `covered`. A proof that it is never 1 gives `unreachable`. |
-| `restrict property` | For a proof, the same as `assume property`: only the traces where the property holds are looked at (IEEE 1800, 16.14.4). A simulator does not check it. | Not supported: the statement is `unsupported` and the other properties are checked without it. |
+| `restrict property` | For a proof, the same as `assume property`: only the traces where the property holds are looked at (IEEE 1800, 16.14.4). A simulator does not check it. | Read as `assume property` is, with the same monitor. The status is `assumed`, and the result line shows the statement as an `assume`. |
 | `cover sequence` | Some trace that keeps the assumptions has a match of the sequence (IEEE 1800, 16.14.3). A simulator counts every match; for a proof one match is the hit. | The same match monitor as `cover property` of a sequence. |
 
 An action block is not run. `assert property (a |-> b) else $error("...");`,
@@ -1359,8 +1363,8 @@ The assumption `assume property (!(run && go))` keeps `go` at 0 during a run:
 | `assert property (go \|=> run)` | failed at cycle 5 | proved |
 | `cover property (run && go)` | covered at cycle 1 | unreachable |
 
-`restrict property (!(run && go))` is `unsupported`, and the two properties
-then give the results of the first column.
+`restrict property (!(run && go))` gives the results of the second column
+too.
 `cover sequence (launch ##1 run[*4] ##1 !run)` is covered at cycle 5, like
 the first cover of the table below.
 
@@ -1419,10 +1423,35 @@ inside the property are met:
 | `accept_on (c) p`, `reject_on (c) p`, and the `sync_` forms | the attempt of `p` is not vacuous on the trace as it goes on, and `c` does not come before `p` is decided, one way or the other (IEEE 1800-2017, F.5.3.3) |
 
 A rule that reads a later tick, as for `nexttime`, a range that begins
-after the first step, and `|=>`, also asks that this tick comes. On a clock
-that never stops it always does. On a clock that may stop the rule is not
-evaluated: the cover, or the report of a vacuous proof, is then
-`unsupported`.
+after the first step, and `|=>`, also asks that this tick comes (IEEE
+1800-2017, 16.14.8). On a clock that never stops it always does. On a clock
+that may stop the tick is asked for with the strong form of the operator, so
+an attempt that holds only because the clock has stopped is vacuous.
+
+A part with a clock of its own is read at the ticks of that clock (IEEE
+1800-2017, 16.13.2), and the rules count those ticks. After `|=>` the tick
+that has to come is one of the clock of the right side. A part that is not a
+sequence, on a clock that may stop, also needs a first tick of that clock,
+at or after the step where it is reached.
+
+With the assumption `assume property (run |-> always !go)` the timer runs
+once, so a clock with `iff run` has four ticks and then stops:
+
+| Cover | Alone | With the assumption |
+| --- | --- | --- |
+| `@(posedge clk iff run) nexttime (t == 3'd4)` | covered at cycle 4 | covered at cycle 4 |
+| `@(posedge clk iff run) nexttime (t == 3'd1)` | covered at cycle 6 | unreachable |
+| `launch \|=> @(posedge clk iff run) always !go` | covered, with a loop | covered, with a loop |
+| `(t == 3'd4) \|=> @(posedge clk iff run) always !go` | covered, with a loop | unreachable |
+
+In the second row the attempt at the last tick of the run holds, as a weak
+`nexttime` does when no tick comes, and it is vacuous. In the last row no
+tick of the clock of the right side comes after the run.
+
+Before parts on several clocks, as in
+`s |=> (@(posedge c1) p) or (@(posedge c2) q)` on a clock that may stop, the
+tick that has to come is not one tick: the cover, or the report of a vacuous
+proof, is then `unsupported`.
 
 "The attempt holds and is not vacuous" is itself a property, built from the
 cover by these rules. In a cover, a sequence written without `weak` or
@@ -1772,9 +1801,10 @@ and the exit code is the same. An assumption is not checked.
 
 The second check is a search for a step. When what makes an attempt not
 vacuous can hold by lasting for ever, no step shows it: the check is not run
-and the result is the plain `proved`. With a property under a clock of its
-own inside, an implication is checked for its left side alone, and any other
-property is not checked.
+and the result is the plain `proved`. A part under a clock of its own is
+read at the ticks of that clock, by the same rules. On a clock that may
+stop, an attempt of `a |=> b` whose left side matches at the last tick is
+vacuous as well: the tick that `|=>` reads never comes.
 
 A proved `assert` with a `disable iff` condition, an implication or not, holds
 for no better reason when that condition is true in every step. A check of the
@@ -1962,10 +1992,9 @@ obligation and are checked as that class says.
 - In an `assume` that reads the end point of a sequence.
 - Where telling the vacuity of a proof would take a cover of a property
   that can hold by lasting for ever, the proof is reported without it.
-- On the falling edge of a clock that only properties read.
-- In a cover of a property with a part on another clock that is not a
-  sequence, and in a cover that is not vacuous only when one more tick of a
-  clock that may stop comes ([Vacuity](#vacuity)).
+- On the falling edge of the design clock, in a property that is read one
+  step late for another of its clocks
+  ([Several clocks](#several-clocks)).
 - In a [recursive property](#recursive-properties).
 
 A property of this class that no attempt can violate by waiting for ever is
