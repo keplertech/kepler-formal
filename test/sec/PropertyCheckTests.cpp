@@ -6419,6 +6419,154 @@ module top(input logic clk, input logic rst, input logic d, output logic q);
 endmodule
 )sv";
 
+// Values of the next tick under an assumption on them, and in a property
+// whose clock has a condition.
+const char* kFutureValuesOnAConditionedClock = R"sv(
+module top(input logic clk, input logic rst, input logic d, input logic go,
+           input logic low, output logic q);
+  always_ff @(posedge clk) q <= rst ? 1'b0 : d;
+  global clocking gc @(posedge clk); endclocking
+  default disable iff (rst);
+  sequence pair; @(posedge clk) d ##1 go; endsequence
+  m_low:      assume property (@(posedge clk) !low);
+  f_low_ok:   assert property (@(posedge clk) !$future_gclk(low));
+  f_low:      cover property (@(posedge clk) $future_gclk(low));
+  f_go_ok:    assert property (@(posedge clk iff go) $future_gclk(q) == d);
+  f_go_bad:   assert property (@(posedge clk iff go) $future_gclk(q));
+  f_go_cover: cover property (@(posedge clk iff go) $rising_gclk(q) ##1 $falling_gclk(q));
+  // A past value at the next tick is the value of this one.
+  f_past_ok:  assert property (@(posedge clk) $future_gclk($past(d)) == d);
+  f_past_bad: assert property (@(posedge clk) $future_gclk($past(d)) == $past(d));
+  f_end_ok:   assert property (@(posedge clk) $future_gclk(pair.triggered) |-> d);
+  f_end_bad:  assert property (@(posedge clk) $future_gclk(pair.triggered) |-> go);
+  f_match:    assert property (@(posedge clk) (d, $display("d")) |-> $future_gclk(q));
+  f_disable:  assert property (@(posedge clk) disable iff ($future_gclk(rst)) q || !q);
+endmodule
+)sv";
+
+// A global clock on the falling edge.
+const char* kFutureValuesOnTheFallingEdge = R"sv(
+module top(input logic clk, input logic rst, input logic d, input logic go,
+           output logic q, output logic q2);
+  always_ff @(posedge clk) q <= rst ? 1'b0 : d;
+  always_ff @(negedge clk) q2 <= rst ? 1'b0 : q;
+  global clocking gc @(negedge clk); endclocking
+  default disable iff (rst);
+  f_next_ok:   assert property (@($global_clock) $future_gclk(q2) == q);
+  f_next_bad:  assert property (@($global_clock) $future_gclk(q2) == !q);
+  f_rising_ok: assert property (@(negedge clk) $rising_gclk(q2) |-> q && !q2);
+  f_go_ok:     assert property (@(negedge clk iff go) $steady_gclk(q2) == (q2 == q));
+  f_go_bad:    assert property (@(negedge clk iff go) $steady_gclk(q2));
+  f_cover:     cover property (@(negedge clk) $rising_gclk(q2) ##1 $falling_gclk(q2));
+  f_never:     cover property (@(negedge clk) $rising_gclk(q2) && !q);
+  f_rising:    assert property (@(posedge clk) $future_gclk(q2) == q);
+endmodule
+)sv";
+
+// A global clock that ticks where its condition holds: a property reads
+// its values at those ticks.
+const char* kFutureValuesOnAGatedGlobalClock = R"sv(
+module top(input logic clk, input logic rst, input logic en, input logic d,
+           output logic [1:0] c, output logic q);
+  always_ff @(posedge clk) begin
+    if (rst) c <= 2'd0;
+    else if (en) c <= c + 2'd1;
+  end
+  always_ff @(posedge clk) q <= rst ? 1'b0 : d;
+  global clocking gc @(posedge clk iff en); endclocking
+  default disable iff (rst);
+  g_next_ok:   assert property (@($global_clock) $future_gclk(c) == c + 2'd1);
+  g_next_bad:  assert property (@($global_clock) $future_gclk(c) == c);
+  g_change_ok: assert property (@(posedge clk iff en) $changing_gclk(c));
+  g_part_ok:   assert property (@(posedge clk iff (en && d)) $future_gclk(c) == c + 2'd1);
+  g_past_ok:   assert property (@($global_clock) ##1 $past_gclk(c) + 2'd1 == c);
+  // q moves at the edges between two ticks of the global clock too.
+  g_other_bad: assert property (@($global_clock) $future_gclk(q) == d);
+  g_cover:     cover property (@($global_clock) $future_gclk(c) == 2'd3);
+  g_never:     cover property (@($global_clock) $steady_gclk(c));
+  g_every:     assert property (@(posedge clk) $future_gclk(c) == c + 2'd1);
+  m_steady:    assume property (@($global_clock) $steady_gclk(d));
+  g_live:      assert property (@($global_clock) $changing_gclk(c) |-> s_eventually d);
+endmodule
+)sv";
+
+// The same on the falling edge.
+const char* kFutureValuesOnAGatedFallingClock = R"sv(
+module top(input logic clk, input logic rst, input logic e, input logic d,
+           output logic en, output logic [1:0] c, output logic q);
+  always_ff @(posedge clk) en <= rst ? 1'b0 : e;
+  always_ff @(negedge clk) begin
+    if (rst) c <= 2'd0;
+    else if (en) c <= c + 2'd1;
+  end
+  always_ff @(negedge clk) q <= rst ? 1'b0 : d;
+  global clocking gc @(negedge clk iff en); endclocking
+  default disable iff (rst);
+  g_next_ok:   assert property (@($global_clock) $future_gclk(c) == c + 2'd1);
+  g_next_bad:  assert property (@($global_clock) $future_gclk(c) == c);
+  g_other_bad: assert property (@($global_clock) $future_gclk(q) == d);
+  g_cover:     cover property (@($global_clock) $future_gclk(c) == 2'd3);
+  g_never:     cover property (@($global_clock) $steady_gclk(c));
+endmodule
+)sv";
+
+// Two clocks, with the global clock on one of them.
+const char* kFutureValuesWithTwoClocks = R"sv(
+module top(input logic clk, input logic clk2, input logic rst, input logic d,
+           output logic q, output logic q2);
+  always_ff @(posedge clk) q <= rst ? 1'b0 : d;
+  always_ff @(posedge clk2) q2 <= rst ? 1'b0 : q;
+  global clocking gc @(posedge clk); endclocking
+  default disable iff (rst);
+  sequence twice; @(posedge clk) d ##1 d; endsequence
+  sequence twice2; @(posedge clk2) d ##1 d; endsequence
+  t_next_ok:   assert property (@(posedge clk) $future_gclk(q) == d);
+  t_next_bad:  assert property (@(posedge clk) $future_gclk(q) == !d);
+  t_rising_ok: assert property (@(posedge clk) $rising_gclk(q) |-> d && !q);
+  t_seq_ok:    assert property (@(posedge clk) d ##1 $steady_gclk(q) |-> d);
+  t_seq_bad:   assert property (@(posedge clk) d ##1 $steady_gclk(q) |-> !d);
+  t_past_ok:   assert property (@(posedge clk) ##1 $past(d) == q && $future_gclk(q) == d);
+  t_go_ok:     assert property (@(posedge clk iff d) $future_gclk(q));
+  t_cover:     cover property (@(posedge clk) $falling_gclk(q) ##1 $rising_gclk(q));
+  t_never:     cover property (@(posedge clk) $rising_gclk(q) && !d);
+  t_other:     assert property (@(posedge clk2) $future_gclk(q2) == q);
+  // Every clock of the property is to tick with the global clock.
+  t_mixed:     assert property (@(posedge clk2) d |=> @(posedge clk) $future_gclk(q) == d);
+  t_end:       assert property (@(posedge clk) twice2.matched |-> $future_gclk(q) == d);
+  t_end_ok:    assert property (@(posedge clk) twice.triggered |-> $future_gclk(q) && d);
+  t_end_bad:   assert property (@(posedge clk) twice.triggered |-> !$future_gclk(q));
+  t_inner_ok:  assert property (@(posedge clk) $future_gclk($past(d)) == d);
+  t_inner_bad: assert property (@(posedge clk) $future_gclk($past(d)) == $past(d));
+  t_ends_ok:   assert property (@(posedge clk) $future_gclk(twice.triggered) |-> d);
+  m_steady:    assume property (@(posedge clk) $steady_gclk(d));
+  t_live:      assert property (@(posedge clk) $rising_gclk(q) |-> s_eventually d);
+endmodule
+)sv";
+
+// A global clock that ticks at every edge of two clocks.
+const char* kFutureValuesOnEveryEdge = R"sv(
+module top(input logic clk, input logic clk2, input logic rst, input logic d,
+           output logic q, output logic q2, output logic q3);
+  always_ff @(posedge clk) q <= rst ? 1'b0 : d;
+  always_ff @(posedge clk2) q2 <= rst ? 1'b0 : q;
+  always_ff @(negedge clk) q3 <= rst ? 1'b0 : d;
+  global clocking gc @(clk or clk2); endclocking
+  default disable iff (rst);
+  e_rise_ok:   assert property (@($global_clock) $changing_gclk(q) |-> $rising_gclk(clk));
+  e_rise_bad:  assert property (@($global_clock) $changing_gclk(q) |-> $rising_gclk(clk2));
+  e_two_ok:    assert property (@($global_clock) $changing_gclk(q2) |-> $rising_gclk(clk2));
+  e_fall_ok:   assert property (@($global_clock) $changing_gclk(q3) |-> $falling_gclk(clk));
+  e_fall_bad:  assert property (@($global_clock) $changing_gclk(q) |-> $falling_gclk(clk));
+  e_edge_ok:   assert property (@(posedge clk) $future_gclk(q) == d);
+  e_edge_bad:  assert property (@(posedge clk) $future_gclk(q) != d);
+  e_every_bad: assert property (@($global_clock) $future_gclk(q) == d);
+  e_both:      cover property (@($global_clock) $rising_gclk(clk) && $rising_gclk(clk2));
+  e_still:     cover property (@($global_clock) $steady_gclk(clk) && $steady_gclk(clk2));
+  e_twice:     cover property (@($global_clock) $rising_gclk(clk) ##1 $rising_gclk(clk));
+  e_period:    cover property (@($global_clock) $rising_gclk(clk) ##1 $falling_gclk(clk) ##1 $rising_gclk(clk));
+endmodule
+)sv";
+
 // Strong forms on a clock whose ticks may stop.
 const char* kStrongFormsOnAGatedClock = R"sv(
 module top(input logic clk, input logic rst, input logic en, input logic a,
@@ -9430,12 +9578,105 @@ TEST_F(PropertyCheckTests, ValuesOfTheNextTickOfTheGlobalClock) {
                             {"f_seq_ok", kProved},      {"f_cover", kCovered},
                             {"f_event_ok", kProved},    {"f_other_clock", kUnsupported}});
   EXPECT_NE(std::string::npos,
-            outcomes.at("f_other_clock").detail.find("not on the global clock"));
+            outcomes.at("f_other_clock").detail.find("Annex F.3.1"));
   // The failure is in the cycle where q rises, read one step later.
   EXPECT_EQ(1u, outcomes.at("f_falling_bad").bound);
   expectStatuses(check(kFutureAssumption, resetBy("rst", true, 1)),
                  {{"m_steady", kAssumed}, {"a_ok", kProved}, {"a_bad", kFailed},
                   {"c_change", kUnreachable}});
+}
+
+// A value of the next tick is one of the step where the verdict comes: an
+// assumption on it holds there. The clock of the property may have a
+// condition; the uses that the standard forbids are refused.
+TEST_F(PropertyCheckTests, NextTickValuesOnAConditionedClock) {
+  for (const SecEngine engine : {SecEngine::Pdr, SecEngine::KInduction}) {
+    const auto outcomes =
+        check(kFutureValuesOnAConditionedClock, resetBy("rst", true, 1), engine);
+    expectStatuses(outcomes,
+                   {{"m_low", kAssumed},        {"f_low_ok", kProved},
+                    {"f_low", kUnreachable},    {"f_go_ok", kProved},
+                    {"f_go_bad", kFailed},      {"f_go_cover", kCovered},
+                    {"f_past_ok", kProved},     {"f_past_bad", kFailed},
+                    {"f_end_ok", kProved},      {"f_end_bad", kFailed},
+                    {"f_match", kUnsupported},  {"f_disable", kUnsupported}});
+    EXPECT_NE(std::string::npos,
+              outcomes.at("f_match").detail.find("the match of a sequence"));
+    EXPECT_NE(std::string::npos,
+              outcomes.at("f_disable").detail.find("in a disable condition"));
+  }
+}
+
+TEST_F(PropertyCheckTests, NextTickValuesOnAFallingGlobalClock) {
+  for (const SecEngine engine : {SecEngine::Pdr, SecEngine::KInduction}) {
+    const auto outcomes =
+        check(kFutureValuesOnTheFallingEdge, resetBy("rst", true, 1), engine);
+    expectStatuses(outcomes,
+                   {{"f_next_ok", kProved},   {"f_next_bad", kFailed},
+                    {"f_rising_ok", kProved}, {"f_go_ok", kProved},
+                    {"f_go_bad", kFailed},    {"f_cover", kCovered},
+                    {"f_never", kUnreachable}, {"f_rising", kUnsupported}});
+    EXPECT_NE(std::string::npos,
+              outcomes.at("f_rising").detail.find("Annex F.3.1"));
+  }
+}
+
+// The property is read at the ticks of the global clock, one tick late.
+TEST_F(PropertyCheckTests, NextTickValuesOnAGatedGlobalClock) {
+  for (const SecEngine engine : {SecEngine::Pdr, SecEngine::KInduction}) {
+    const auto outcomes =
+        check(kFutureValuesOnAGatedGlobalClock, resetBy("rst", true, 1), engine);
+    expectStatuses(outcomes,
+                   {{"g_next_ok", kProved},     {"g_next_bad", kFailed},
+                    {"g_change_ok", kProved},   {"g_part_ok", kProved},
+                    {"g_past_ok", kProved},     {"g_other_bad", kFailed},
+                    {"g_cover", kCovered},      {"g_never", kUnreachable},
+                    {"g_every", kUnsupported},  {"m_steady", kUnsupported},
+                    {"g_live", kUnsupported}});
+    EXPECT_NE(std::string::npos,
+              outcomes.at("g_every").detail.find("Annex F.3.1"));
+    EXPECT_NE(std::string::npos,
+              outcomes.at("m_steady").detail.find("an assumption on a value"));
+    EXPECT_NE(std::string::npos,
+              outcomes.at("g_live").detail.find("a liveness part"));
+    // The cycle reported is the one of the tick where the value is known.
+    EXPECT_NE(std::string::npos,
+              outcomes.at("g_next_bad").detail.find("where the value is known"));
+    expectStatuses(check(kFutureValuesOnAGatedFallingClock,
+                         resetBy("rst", true, 1), engine),
+                   {{"g_next_ok", kProved},   {"g_next_bad", kFailed},
+                    {"g_other_bad", kFailed}, {"g_cover", kCovered},
+                    {"g_never", kUnreachable}});
+  }
+}
+
+TEST_F(PropertyCheckTests, NextTickValuesWithSeveralClocks) {
+  for (const SecEngine engine : {SecEngine::Pdr, SecEngine::KInduction}) {
+    const auto outcomes =
+        check(kFutureValuesWithTwoClocks, resetBy("rst", true, 1), engine);
+    expectStatuses(outcomes,
+                   {{"t_next_ok", kProved},   {"t_next_bad", kFailed},
+                    {"t_rising_ok", kProved}, {"t_seq_ok", kProved},
+                    {"t_seq_bad", kFailed},   {"t_past_ok", kProved},
+                    {"t_go_ok", kProved},     {"t_cover", kCovered},
+                    {"t_never", kUnreachable}, {"t_other", kUnsupported},
+                    {"t_mixed", kUnsupported}, {"t_end", kUnsupported},
+                    {"t_end_ok", kProved},    {"t_end_bad", kFailed},
+                    {"t_inner_ok", kProved},  {"t_inner_bad", kFailed},
+                    {"t_ends_ok", kProved},
+                    {"m_steady", kUnsupported}, {"t_live", kUnsupported}});
+    for (const char* refused : {"t_other", "t_mixed", "t_end"}) {
+      EXPECT_NE(std::string::npos,
+                outcomes.at(refused).detail.find("Annex F.3.1"));
+    }
+    expectStatuses(check(kFutureValuesOnEveryEdge, resetBy("rst", true, 1), engine),
+                   {{"e_rise_ok", kProved},   {"e_rise_bad", kFailed},
+                    {"e_two_ok", kProved},    {"e_fall_ok", kProved},
+                    {"e_fall_bad", kFailed},  {"e_edge_ok", kProved},
+                    {"e_edge_bad", kFailed},  {"e_every_bad", kFailed},
+                    {"e_both", kCovered},     {"e_still", kUnreachable},
+                    {"e_twice", kUnreachable}, {"e_period", kCovered}});
+  }
 }
 
 TEST_F(PropertyCheckTests, PropertiesOnTheFallingClockEdge) {

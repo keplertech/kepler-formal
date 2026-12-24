@@ -118,9 +118,12 @@ struct PropertyTranslationRequest {
   // one register that runs in every step, whatever the reset or disable
   // condition.
   std::function<BoolExpr*(BoolExpr* events, BoolExpr* ticks)> align;
-  // The value `bit` has at the next tick of the clock of the property, or
-  // null with `problem` set.
-  std::function<BoolExpr*(BoolExpr* bit, std::string& problem)> future;
+  // The value `bit` has at the next tick of the global clock, or null with
+  // `problem` set. `globalTicks` is 1 in a step that ends with a tick of
+  // that clock, and the constant 1 when every step does.
+  std::function<BoolExpr*(BoolExpr* bit, BoolExpr* globalTicks,
+                          std::string& problem)>
+      future;
   // 1 in the first step of the trace, where the design is in its start
   // state. Null, with the reason in `problem`, when no property is checked
   // in that step.

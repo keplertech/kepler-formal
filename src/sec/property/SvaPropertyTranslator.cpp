@@ -285,6 +285,7 @@ class ExpressionCompiler {
   // From here on the operands are those of the property itself, sampled at
   // the ticks of its clocking event: the steps where `gate` holds.
   void enterBody(const slang::ast::SignalEventControl* event, BoolExpr* gate) {
+    met(gate);
     event_ = event;
     gate_ = gate;
     inBody_ = true;
@@ -293,6 +294,11 @@ class ExpressionCompiler {
   // Why `triggered` cannot be read where the compiler stands, outside the
   // body of a property.
   void outside(std::string why) { outside_ = std::move(why); }
+
+  // Whether the assertion has an item on the match of a sequence: a value
+  // of the next tick of the global clock is not read in such an assertion
+  // (IEEE 1800-2017, 16.9.4).
+  void withMatchItems(bool has) { matchItems_ = has; }
 
   // The `iff` condition of a clocking event, whose edge is `event` in a
   // model of one clock. Nothing in it takes the clock of the property, but
@@ -2287,7 +2293,7 @@ class ExpressionCompiler {
         any = orExpr(any, ticksOf(*event, each));
         endless = endless || each;
       }
-      return any;
+      return met(any);
     }
     if (clocking.kind != slang::ast::TimingControlKind::SignalEvent) {
       throw Unsupported{"a clocking event that is not one posedge or negedge"};
@@ -2333,7 +2339,7 @@ class ExpressionCompiler {
       ticks = andExpr(ticks, clockCondition(*event.iffCondition, nullptr));
       endless = false;
     }
-    return ticks;
+    return met(ticks);
   }
 
   // Compiles what `body` writes under the clocking event: the values it
@@ -2415,20 +2421,65 @@ class ExpressionCompiler {
         name == "$falling_gclk" || name == "$steady_gclk" ||
         name == "$changing_gclk") {
       // The value at the next tick of the global clock (IEEE 1800-2017,
-      // 16.9.4), for a property on that clock.
+      // 16.9.4; Annex F.6.3). The standard has these functions in a
+      // sequence or a property expression only.
+      if (disabling_) {
+        throw Unsupported{"`" + name + "` in a disable condition, where the "
+                          "standard does not allow it (IEEE 1800-2017, "
+                          "16.9.4)"};
+      }
+      if (matchItems_) {
+        throw Unsupported{"`" + name + "` in an assertion that has an item on "
+                          "the match of a sequence, which the standard does "
+                          "not allow (IEEE 1800-2017, 16.9.4)"};
+      }
       const auto* block = globalClocking();
       if (block == nullptr || !future_) {
         throw Unsupported{"`" + name + "` without a global clocking"};  // LCOV_EXCL_LINE
       }
-      if (!isPropertyClock(block->getEvent())) {
-        throw Unsupported{"`" + name + "` in a property that is not on the "
-                          "global clock"};
+      // The steps that end with a tick of the global clock. In a model of
+      // one clock every step ends with an edge of that clock.
+      BoolExpr* global = constTrue();
+      bool within = true;
+      if (tick_) {
+        bool endless = false;
+        global = ticksOf(block->getEvent(), endless);
+      } else {
+        const auto& clocking = resolved(block->getEvent());
+        const auto* edge =
+            clocking.kind == slang::ast::TimingControlKind::SignalEvent
+                ? &clocking.as<slang::ast::SignalEventControl>()
+                : nullptr;
+        if (edge == nullptr || event_ == nullptr ||
+            (edge->edge != slang::ast::EdgeKind::PosEdge &&
+             edge->edge != slang::ast::EdgeKind::NegEdge) ||
+            compile(edge->expr) != compile(event_->expr)) {
+          throw NeedsSeveralClocks{};
+        }
+        within = edge->edge == event_->edge;
+        if (edge->iffCondition != nullptr) {
+          global = clockCondition(*edge->iffCondition, nullptr);
+        }
+      }
+      // The formal semantics has every clocking event at a tick of the
+      // global clock (IEEE 1800-2017, Annex F.3.1): the next tick after one
+      // of the property is then known before its next one. This holds for
+      // each clock of the property, those met later too.
+      globalTicks_ = global;
+      outsideGlobal_ = "`" + name + "` in a property with a clock that can "
+                       "tick where the global clock does not (IEEE 1800-2017, "
+                       "Annex F.3.1)";
+      if (!within ||
+          !std::all_of(ticksMet_.begin(), ticksMet_.end(), [&](BoolExpr* ticks) {
+            return ticksWithin(ticks, global);
+          })) {
+        throw Unsupported{outsideGlobal_};
       }
       const Bits now = compile(argument);
       Bits next = now;
       for (auto& value : next) {
         std::string problem;
-        value = future_(value, problem);
+        value = future_(value, global, problem);
         if (value == nullptr) {
           throw Unsupported{problem};
         }
@@ -3487,6 +3538,39 @@ class ExpressionCompiler {
     return bits;
   }
 
+  // Notes the ticks of a clocking event of the property. Once a value of the
+  // next tick of the global clock is read, each of them is to be a tick of
+  // the global clock.
+  BoolExpr* met(BoolExpr* ticks) {
+    ticksMet_.push_back(ticks);
+    if (globalTicks_ != nullptr && !ticksWithin(ticks, globalTicks_)) {
+      throw Unsupported{outsideGlobal_};
+    }
+    return ticks;
+  }
+
+  // Whether every step where `ticks` is 1 is one where `global` is 1, as far
+  // as the forms of the two show.
+  static bool ticksWithin(BoolExpr* ticks, BoolExpr* global) {
+    if (ticks == global || global == constTrue() || ticks == constFalse()) {
+      return true;
+    }
+    if (ticks->getOp() == Op::OR) {
+      return ticksWithin(ticks->getLeft(), global) &&
+             ticksWithin(ticks->getRight(), global);
+    }
+    if (global->getOp() == Op::AND) {
+      return ticksWithin(ticks, global->getLeft()) &&
+             ticksWithin(ticks, global->getRight());
+    }
+    return (global->getOp() == Op::OR &&
+            (ticksWithin(ticks, global->getLeft()) ||
+             ticksWithin(ticks, global->getRight()))) ||
+           (ticks->getOp() == Op::AND &&
+            (ticksWithin(ticks->getLeft(), global) ||
+             ticksWithin(ticks->getRight(), global)));
+  }
+
   // `edgeOnly` is for a sequence that is followed on a clock of its own:
   // every step of a model of one clock is a tick of that edge, whatever
   // condition the clock of the property has.
@@ -3545,7 +3629,7 @@ class ExpressionCompiler {
                                 std::string&)>& endpoint_;
   const std::function<BoolExpr*(BoolExpr*, bool&, std::string&)>& tick_;
   const std::function<BoolExpr*(BoolExpr*, BoolExpr*)>& align_;
-  const std::function<BoolExpr*(BoolExpr*, std::string&)>& future_;
+  const std::function<BoolExpr*(BoolExpr*, BoolExpr*, std::string&)>& future_;
   std::map<std::pair<BoolExpr*, BoolExpr*>, BoolExpr*> previousByBit_;
   // The clocking event of the property and its gate, once its body is being
   // compiled.
@@ -3563,6 +3647,13 @@ class ExpressionCompiler {
   // `triggered` before that.
   bool inBody_ = false;
   std::string outside_;
+  bool matchItems_ = false;
+  // The ticks of the clocking events met, and those of the global clock
+  // with the reason to refuse a clock outside them, once a value of its
+  // next tick is read.
+  std::vector<BoolExpr*> ticksMet_;
+  BoolExpr* globalTicks_ = nullptr;
+  std::string outsideGlobal_;
 };
 
 std::string formatRange(const slang::ast::SequenceRange& range) {
@@ -3811,12 +3902,12 @@ class Transcriber {
   }
 
   // Whether an assertion expression has a local variable or an item that
-  // comes with a match of a sequence.
-  static bool hasLocals(const AssertionExpr& expr) {
+  // comes with a match of a sequence: such an item only, with `itemsOnly`.
+  static bool hasLocals(const AssertionExpr& expr, bool itemsOnly = false) {
     bool found = false;
     auto visitor = slang::ast::makeVisitor(
         [&](auto& visitor, const slang::ast::AssertionInstanceExpression& instance) {
-          found = found || !instance.localVars.empty();
+          found = found || (!itemsOnly && !instance.localVars.empty());
           visitor.visitDefault(instance);
         },
         [&](auto& visitor, const slang::ast::SequenceWithMatchExpr& matched) {
@@ -7060,6 +7151,8 @@ TranslatedProperty translate(const PropertyTranslationRequest& request) {
     }
     compiler.inferClocks(assertion->propertySpec, atStatement,
                          held != nullptr ? blockClock : nullptr);
+    compiler.withMatchItems(
+        Transcriber::hasLocals(assertion->propertySpec, true));
     if (clocking == nullptr) {
       clocking = atStatement;
     }

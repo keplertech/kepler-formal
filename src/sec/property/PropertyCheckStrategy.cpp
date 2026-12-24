@@ -362,6 +362,12 @@ struct PreparedProperty {
   // Reads every value one step after the model has it: its verdict for a
   // step comes in the next step.
   bool delayed = false;
+  // Reads a value of the next tick of the global clock, which is a value of
+  // the step where its verdict comes.
+  bool readsNext = false;
+  // Reads its values at the ticks of a global clock that does not tick in
+  // every step: its verdict for a tick comes at the next one.
+  bool held = false;
   // The reset window as the property sees it.
   BoolExpr* inReset = nullptr;
   // A liveness assumption in another form than the two that the tableau of
@@ -1455,6 +1461,15 @@ PropertyCheckResult PropertyCheckStrategy::check(
   // by the same step, so the property sees the same trace, one step later.
   bool delayedProperty = false;
   bool wantsDelay = false;
+  // A property that reads a value of the next tick of the global clock
+  // (IEEE 1800-2017, 16.9.4) is read one tick of that clock late: the
+  // standard itself delays its outcome to that tick. Where the global clock
+  // ticks in every step, that is one step late. Where it does not, the
+  // property is read at the ticks of the global clock, the points of time
+  // of the formal semantics (Annex F.3.1): each register of the property
+  // moves at those ticks only, and holds the values of the tick before
+  // (F.6.3). Set to the ticks of the global clock, as the model has them.
+  BoolExpr* heldTicks = nullptr;
   std::unordered_map<size_t, BoolExpr*> undelayed;
   std::unordered_map<BoolExpr*, BoolExpr*> undelayMemo;
   // Top-level inputs that clock a property and no register, met for the
@@ -1513,7 +1528,7 @@ PropertyCheckResult PropertyCheckStrategy::check(
       tickProblem = severalClocksProblem;
       return nullptr;
     }
-    if (delayedProperty) {
+    if (delayedProperty && heldTicks == nullptr) {
       BoolExpr* now =
           substituteBoolExprVariableExpressions(level, undelayed, undelayMemo);
       // A clock of the model keeps running.
@@ -1628,8 +1643,18 @@ PropertyCheckResult PropertyCheckStrategy::check(
     fallingOf.reset();
     fallingLate = false;
     wantsDelay = false;
+    heldTicks = nullptr;
     delayedProperty = delayEvery;
-    // The value one step before, for a property read one step late.
+    // What a register of a property read at the ticks of the global clock
+    // takes: `next` at a tick, and what it has, `kept`, in any other step.
+    const auto atTick = [&](BoolExpr* next, BoolExpr* kept) {
+      return heldTicks == nullptr || heldTicks == constTrue()
+                 ? next
+                 : orExpr(andExpr(heldTicks, next),
+                          andExpr(notExpr(heldTicks), kept));
+    };
+    // The value one step before, for a property read one step late: one
+    // tick of the global clock before, for one read at those ticks.
     std::unordered_map<BoolExpr*, BoolExpr*> delayedValue;
     const auto delay = [&](BoolExpr* value) -> BoolExpr* {
       if (value == constTrue() || value == constFalse()) {
@@ -1644,6 +1669,7 @@ PropertyCheckResult PropertyCheckStrategy::check(
                                         "[0]",
                                     value);
       BoolExpr* read = BoolExpr::Var(state.var);
+      state.next = atTick(value, read);
       undelayed[state.var] = value;
       property.history.push_back(std::move(state));
       return delayedValue.emplace(value, read).first->second;
@@ -1652,7 +1678,21 @@ PropertyCheckResult PropertyCheckStrategy::check(
     if (severalClocks) {
       request.tick = [&](BoolExpr* level, bool& endless,
                          std::string& tickProblem) -> BoolExpr* {
-        return clockTick(level, endless, tickProblem);
+        if (!delayedProperty || heldTicks == nullptr) {
+          return clockTick(level, endless, tickProblem);
+        }
+        // Read at the ticks of the global clock: whether the tick before
+        // ended with the edge, as the model has it. Reading the edge from
+        // the values of two ticks would miss the clock that makes them.
+        BoolExpr* ticks = clockTick(
+            substituteBoolExprVariableExpressions(level, undelayed, undelayMemo),
+            endless, tickProblem);
+        if (ticks == nullptr) {
+          tickProblem += ", in a property that reads a value of the next tick "
+                         "of the global clock";
+          return nullptr;
+        }
+        return delay(ticks);
       };
     }
     std::string problem;
@@ -1725,6 +1765,9 @@ PropertyCheckResult PropertyCheckStrategy::check(
           orExpr(andExpr(propertyStarted, BoolExpr::Var(state.var)),
                  andExpr(notExpr(propertyStarted), BoolExpr::Var(input.var)));
       // In a step that is not enabled the register keeps the value it shows.
+      if (heldTicks != nullptr) {
+        enable = andExpr(enable, heldTicks);
+      }
       state.next = orExpr(andExpr(enable, bit), andExpr(notExpr(enable), value));
       initialInputs.push_back(std::move(input));
       property.history.push_back(std::move(state));
@@ -1763,7 +1806,7 @@ PropertyCheckResult PropertyCheckStrategy::check(
         MonitorState state;
         state.key = propertyStateKey(syntheticStateCount);
         state.var = bit.var;
-        state.next = bit.next;
+        state.next = atTick(bit.next, BoolExpr::Var(bit.var));
         state.displayName = "__kepler_property_state_" +
                             std::to_string(syntheticStateCount) + "[0]";
         ++syntheticStateCount;
@@ -1783,7 +1826,8 @@ PropertyCheckResult PropertyCheckStrategy::check(
               "[0]",
           nullptr);
       BoolExpr* kept = BoolExpr::Var(waiting.var);
-      waiting.next = orExpr(events, andExpr(kept, notExpr(ticks)));
+      waiting.next =
+          atTick(orExpr(events, andExpr(kept, notExpr(ticks))), kept);
       property.history.push_back(std::move(waiting));
       return andExpr(ticks, kept);
     };
@@ -1798,18 +1842,51 @@ PropertyCheckResult PropertyCheckStrategy::check(
       }
       return notExpr(propertyStarted);
     };
-    request.future = [&](BoolExpr* bit, std::string& futureProblem) -> BoolExpr* {
-      if (severalClocks) {
-        futureProblem = "a value of the next tick of the global clock in a "
-                        "design with several clocks";
-        return nullptr;
-      }
+    request.future = [&](BoolExpr* bit, BoolExpr* globalTicks,
+                         std::string& futureProblem) -> BoolExpr* {
+      const bool everyStep = globalTicks == constTrue();
       if (!delayedProperty) {
+        if (!everyStep && site.kind == PropertyKind::Assume) {
+          // The other properties of the run would have to be read at the
+          // same ticks.
+          futureProblem = "an assumption on a value of the next tick of a "
+                          "global clock that does not tick in every step of "
+                          "the model";
+          return nullptr;
+        }
         wantsDelay = true;
+        heldTicks = globalTicks;
         futureProblem = "a value of the next tick of the global clock";
         return nullptr;
       }
-      return substituteBoolExprVariableExpressions(bit, undelayed, undelayMemo);
+      if (heldTicks == nullptr && !everyStep) {
+        futureProblem = "a value of the next tick of a global clock that "
+                        "does not tick in every step of the model, in a "
+                        "property that is read one step late";
+        return nullptr;
+      }
+      property.readsNext = true;
+      // The value is the one at the next letter of the trace (IEEE
+      // 1800-2017, Annex F.6.3). A register of the property that it reads,
+      // as the one of a past value, shows there what it takes at this tick.
+      const auto read = bit->getSupportVars();
+      std::unordered_map<size_t, BoolExpr*> taken;
+      for (const auto& state : property.history) {
+        if (read.count(state.var) != 0 && undelayed.count(state.var) == 0) {
+          taken.emplace(state.var, state.next);
+        }
+      }
+      if (taken.empty()) {
+        return substituteBoolExprVariableExpressions(bit, undelayed,
+                                                     undelayMemo);
+      }
+      for (const size_t var : read) {
+        if (const auto now = undelayed.find(var); now != undelayed.end()) {
+          taken.emplace(var, now->second);
+        }
+      }
+      std::unordered_map<BoolExpr*, BoolExpr*> memo;
+      return substituteBoolExprVariableExpressions(bit, taken, memo);
     };
     const size_t firstInitialInput = initialInputs.size();
     const size_t firstState = syntheticStateCount;
@@ -1856,9 +1933,10 @@ PropertyCheckResult PropertyCheckStrategy::check(
         continue;
       }
     }
-    if (property.falling && delayedProperty && !clockProblem) {
-      unsupported("a value of the next tick of the global clock on the "
-                  "falling clock edge");
+    if (property.falling && delayedProperty && heldTicks == nullptr &&
+        !clockProblem) {
+      unsupported("a property on the falling clock edge in a run where every "
+                  "property is read one step late");
       continue;
     }
     if (property.falling && !clockProblem) {
@@ -1867,16 +1945,34 @@ PropertyCheckResult PropertyCheckStrategy::check(
       // the rising edge updates after their update, and everything else as
       // it is in the step: what the model gives a register on the falling
       // edge to read. The property is translated again over those values.
-      for (size_t bit = 0; bit < site.width; ++bit) {
-        request.data[bit] = substitute(substituteBoolExprVariableExpressions(
-            modelData[bit], valueAfterRisingEdge, fallingEdgeMemo));
+      const auto onFallingEdge = [&] {
+        property.history.clear();
+        initialInputs.resize(firstInitialInput);
+        unknownCount = 0;
+        syntheticStateCount = firstState;
+        readsEndpoint = false;
+        delayedValue.clear();
+        for (size_t bit = 0; bit < site.width; ++bit) {
+          request.data[bit] = substitute(substituteBoolExprVariableExpressions(
+              modelData[bit], valueAfterRisingEdge, fallingEdgeMemo));
+          if (delayedProperty) {
+            // The values of the falling edge before: a value of the next
+            // tick of a global clock on the falling edge is then the one of
+            // this falling edge.
+            request.data[bit] = delay(request.data[bit]);
+          }
+        }
+        propertyStarted = delayedProperty ? delay(started) : started;
+        translated = translator_(request);
+      };
+      if (delayedProperty) {
+        // The ticks of the global clock, on the values of the falling edge.
+        delayedProperty = false;
+        heldTicks = nullptr;
+        onFallingEdge();
+        delayedProperty = true;
       }
-      property.history.clear();
-      initialInputs.resize(firstInitialInput);
-      unknownCount = 0;
-      syntheticStateCount = firstState;
-      readsEndpoint = false;
-      translated = translator_(request);
+      onFallingEdge();
     }
     if (!translated.unsupportedReason.empty()) {
       unsupported(translated.unsupportedReason);
@@ -1940,6 +2036,14 @@ PropertyCheckResult PropertyCheckStrategy::check(
               translated.expression.c_str());
       fflush(stderr);
     }
+    if (delayedProperty && heldTicks != nullptr && heldTicks != constTrue() &&
+        !compiled.obligations.empty()) {
+      // The liveness check follows every step of the model.
+      unsupported("a property with a liveness part that reads a value of the "
+                  "next tick of a global clock that does not tick in every "
+                  "step of the model");
+      continue;
+    }
     // A liveness assumption in the forms `s_eventually b` and
     // `a |-> s_eventually b` goes into the tableau of the liveness check as
     // it is. One in another form is read in one property with each liveness
@@ -1970,14 +2074,20 @@ PropertyCheckResult PropertyCheckStrategy::check(
                                        std::to_string(syntheticStateCount) +
                                        "[0]",
                                    constTrue());
+      live.next = atTick(constTrue(), BoolExpr::Var(live.var));
       propertyInReset =
           orExpr(notExpr(BoolExpr::Var(live.var)), delay(inReset));
       property.history.push_back(std::move(live));
       property.delayed = true;
+      property.held = heldTicks != nullptr && heldTicks != constTrue();
     }
     property.inReset = propertyInReset;
     BoolExpr* active =
         andExpr(notExpr(propertyInReset), notExpr(translated.disable));
+    if (property.held) {
+      // A verdict comes at a tick of the global clock only.
+      active = andExpr(active, heldTicks);
+    }
     BoolExpr* enabled = active;
     if (only != nullptr && fallingOf && !compiled.obligations.empty()) {
       // Sent here from the model of one clock, where an input has one value
@@ -2014,7 +2124,11 @@ PropertyCheckResult PropertyCheckStrategy::check(
         MonitorState state;
         state.key = propertyStateKey(syntheticStateCount);
         state.var = bit.var;
-        state.next = BoolExpr::simplify(andExpr(active, bit.next));
+        state.next = BoolExpr::simplify(
+            property.held ? orExpr(andExpr(active, bit.next),
+                                   andExpr(notExpr(heldTicks),
+                                           BoolExpr::Var(bit.var)))
+                          : andExpr(active, bit.next));
         state.displayName = "__kepler_property_state_" +
                             std::to_string(syntheticStateCount) + "[0]";
         ++syntheticStateCount;
@@ -2791,8 +2905,13 @@ PropertyCheckResult PropertyCheckStrategy::check(
     }
     // The checked signal is 1 in a legal step: no violation (or no cover hit)
     // on a trace that kept every assumption so far.
+    // A value of the next tick of the global clock is a value of the step
+    // itself: the assumptions hold in that step too, as an assumed property
+    // is a hypothesis for the asserted ones (IEEE 1800-2017, 16.14.2).
     BoolExpr* broken =
-        property.delayed && !delayEvery ? brokenBefore : constraintBroken;
+        property.delayed && !delayEvery && !property.readsNext
+            ? brokenBefore
+            : constraintBroken;
     BoolExpr* bad = andExpr(property.signal, notExpr(broken));
     SequentialEquivalenceResult sec;
     if (bad == constFalse() && !property.obligations.empty()) {
@@ -2821,7 +2940,14 @@ PropertyCheckResult PropertyCheckStrategy::check(
             formatInputTrace(sec.reason, resetSteps, hiddenInputNames,
                              clockNames) +
             unsupportedAssumptionNote;
-        if (property.delayed && property.result.bound != 0) {
+        if (property.held) {
+          // IEEE 1800-2017, 16.9.4: a message may give the time step where
+          // the outcome is known.
+          property.result.detail +=
+              "\nNote: the property reads a value of the next tick of the "
+              "global clock: the cycle reported is the one of that tick, "
+              "where the value is known.";
+        } else if (property.delayed && property.result.bound != 0) {
           --property.result.bound;
           property.result.detail +=
               "\nNote: the property reads every value one step late, to see "

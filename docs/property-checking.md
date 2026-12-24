@@ -118,11 +118,15 @@ What the standard does not allow there is not supported: a delay other than
 `##0` or `##1`, or another sequence operator, between sequences on different
 clocks, and a part beside a change of clock that matches without any step
 ([Several clocks](property-forms.md#several-clocks)). The functions on the
-next tick of the global clock are not supported yet in a design with several
-clocks, on the falling edge or in a property that is not on the global
-clock. Under a clock with
-`iff`, a past value in the `iff` condition or in the `disable iff` condition is
-not supported.
+next tick of the global clock are read one tick of that clock late, with one
+clock or several
+([Values of the next tick](property-forms.md#values-of-the-next-tick-of-the-global-clock)).
+They are not supported in a property with a clock that can tick where the
+global clock does not, in a disable condition, or in an assertion with an
+item on the match of a sequence; and, where the global clock does not tick
+in every step, in an assumption or in a property with a liveness part. Under
+a clock with `iff`, a past value in the `iff` condition or in the
+`disable iff` condition is not supported.
 
 In a design with latches, a property on the falling clock edge, a property
 with a clock that is not the one of the design state, and an immediate

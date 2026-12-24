@@ -148,7 +148,7 @@ earlier steps. Values are two-valued: no bit is `x` or `z`.
 | `$sampled(x)`, `$signed(x)`, `$unsigned(x)` | The value of `x`, read as signed or as unsigned for the last two. | The value itself. |
 | `$past(x, n, e, @(c))`, `$rose(x, @(c))` and the others with a clocking event | The same, at the ticks of that event instead of the steps of the property. | History registers that move at those ticks only. |
 | `$past_gclk(x)`, `$rose_gclk(x)`, `$fell_gclk(x)`, `$stable_gclk(x)`, `$changed_gclk(x)` | Same as `$past(x, 1, 1, @$global_clock)` and the others on the global clock: the clock of the `global clocking` declaration. | The history registers of that clock. |
-| `$future_gclk(x)`, `$rising_gclk(x)`, `$falling_gclk(x)`, `$steady_gclk(x)`, `$changing_gclk(x)` | The value of `x` at the next tick of the global clock, and whether its low bit rises, falls, stays or changes up to that tick. | The property is read one step late ([Several clocks](#several-clocks)): the value of the next tick is then the value of the step. |
+| `$future_gclk(x)`, `$rising_gclk(x)`, `$falling_gclk(x)`, `$steady_gclk(x)`, `$changing_gclk(x)` | The value of `x` at the next tick of the global clock, and whether its low bit rises, falls, stays or changes up to that tick. | The property is read one tick of the global clock late ([Values of the next tick](#values-of-the-next-tick-of-the-global-clock)): the value of the next tick is then the value of the step. |
 
 A history register is not a monitor register. It runs in every step, also
 during reset and while the property is disabled, and it starts from an
@@ -1028,9 +1028,7 @@ a clock made by a register or the declared reset, makes the property read
 every value one step late: the values just before the edge are then those of
 the step before, and the edge is seen between that step and this one. Its
 verdicts come one step later; the cycle reported is the one of the edge, and
-the trace goes one cycle further. The functions on the next tick of the
-global clock are read the same way, with one clock only: the value of the
-next tick is then the value of the step. When an assumption is read late,
+the trace goes one cycle further. When an assumption is read late,
 every property of the run is read late too, so that the assumptions and the
 other properties count the same steps.
 
@@ -1127,11 +1125,73 @@ so (IEEE 1800, 16.13.1):
 - A property whose first parts are on two clocks, as in
   `@(posedge c1) a and (@(posedge c2) b)` (IEEE 1800, 16.16).
 
-Not taken: the functions on the next tick of the global clock in a design
-with several clocks, on the falling edge or in a property that is not on the
-global clock; and a design with
+Not taken: a design with
 latches: a latch is read by clock phase, which the model of several clocks
 does not give yet.
+
+### Values of the next tick of the global clock
+
+`$future_gclk(x)` and the four functions made of it read the value `x` has
+at the next tick of the global clock. The standard gives the outcome of such
+a property at that tick (IEEE 1800-2017, 16.9.4), so the property is read
+one tick of the global clock late: the value asked for is then the value of
+the step.
+
+- When every step of the model ends with a tick of the global clock, that
+  is one step late. This is the case with one clock and a global clock on
+  one edge of it. The clock of the property may have a condition more, and
+  on the falling edge the values are those of the falling edge before.
+- Otherwise the property is read at the ticks of the global clock, the
+  points of time of the formal semantics (Annex F.3.1): each register of the
+  property moves at those ticks only and holds the values of the tick before
+  (Annex F.6.3). This is the case with several clocks, with a global clock
+  on both edges or on several events, and with a condition on the global
+  clock. The verdict for a tick comes at the next one, and the cycle
+  reported is the cycle of that next tick.
+
+An assumption of the run holds also in the step where the value of the next
+tick is read (16.14.2). A past value or the end point of a sequence inside
+the function is the one of the next tick: `$future_gclk($past(d)) == d`
+holds.
+
+For example, with `q <= d` on `clk`, a second clock `clk2`, and
+`global clocking @(posedge clk)`:
+
+| Property | Result |
+| --- | --- |
+| `assert property (@(posedge clk) $future_gclk(q) == d)` | proved |
+| `assert property (@(posedge clk) $rising_gclk(q) \|-> d && !q)` | proved |
+| `assert property (@(posedge clk iff d) $future_gclk(q))` | proved |
+| `cover property (@(posedge clk) $rising_gclk(q) && !d)` | unreachable |
+| `assert property (@(posedge clk2) $future_gclk(q) == d)` | unsupported: `clk2` can tick where the global clock does not |
+
+With `global clocking @(clk or clk2)`, the global clock ticks at every edge
+of the two clocks, and
+`assert property (@($global_clock) $changing_gclk(q) |-> $rising_gclk(clk))`
+is proved: `q` changes only where `clk` rises.
+
+Limits:
+
+- Every clock of the property ticks only where the global clock ticks, as
+  the formal semantics has it (Annex F.3.1). The tool takes it from the form
+  of the two events: the same event, the same event with a condition more,
+  or one event of the list of the global clock. Any other clock is not
+  supported, as the other edge of the global clock, a part of the property
+  on another clock, or a sequence on another clock whose end point is read.
+- The model keeps its clocks unrelated: it does not assume that the other
+  clocks of the design change only at ticks of the global clock. With a
+  global clock faster than the clock of a register, a failure or a cover may
+  show a trace where that slower clock has edges between two ticks of the
+  global clock. A proof holds also when the clocks are tied.
+- A value between two ticks of the global clock is not seen: a pulse of the
+  disable condition that begins and ends between two ticks disables nothing.
+  A simulator sees it.
+- Where the global clock does not tick in every step, an assumption and a
+  property with a liveness part are not supported, and neither is a property
+  of a run where every property is read one step late.
+- The standard allows these functions in a sequence or a property only, and
+  not in an assertion that has an item on the match of a sequence (16.9.4):
+  the disable condition and such an assertion are not supported.
 
 ### Abort operators
 
