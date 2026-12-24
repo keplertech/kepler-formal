@@ -1027,7 +1027,9 @@ A block gives `triggered` no step of a proof either. An immediate assertion
 reads it as its block runs, and the end points of a time step are set after
 its blocks have run (IEEE 1800, 16.13.6). A block that waits for a sequence,
 as in `always @(s)`, is a process of a simulation (IEEE 1800, 9.4.2.4). Both
-are `unsupported`, with that reason.
+are `unsupported`, with that reason. When such a block assigns a signal of the
+design, as `always @(s) z <= a;`, the run stops: no step of the model is the
+one where the block runs.
 
 ### Signals of a clocking block
 

@@ -146,11 +146,12 @@ The frontend stops the whole run, with the source position, on what it
 cannot keep at all: an `expect` statement, a checker with an output port
 that an action block assigns, an `always_latch` procedure or an array of
 instances, a block of the design that waits for the name of a
-clocking block, as `always @(cb)`, and a block whose list of events has an
-`iff` condition. A block on one edge with a condition, as
-`always_ff @(posedge clk iff en)`, runs only at the edges where the
-condition is 1 (IEEE 1800-2017, 9.4.2.3). When it keeps the assertion but not
-one of its operands, it warns and goes on, and that assertion is then
+clocking block, as `always @(cb)`, a block that assigns a signal when a
+sequence ends or a named event is triggered, as `always @(s) z <= a;`, and a
+block whose list of events has an `iff` condition. A block on one edge with a
+condition, as `always_ff @(posedge clk iff en)`, runs only at the edges where
+the condition is 1 (IEEE 1800-2017, 9.4.2.3). When it keeps the assertion but
+not one of its operands, it warns and goes on, and that assertion is then
 `unsupported`: an [unpacked value](property-forms.md#unpacked-values) without
 a fixed size or of more than 65536 bits, a variable declared inside a block, a
 signal of another top-level module, or a signal of a
