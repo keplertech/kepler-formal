@@ -6909,7 +6909,7 @@ module top(input logic clk, input logic rst, input logic a, input logic b,
   // Arguments that change from one instance to the next.
   property p_swap(x, y); x and (1'b1 |=> p_swap(y, x)); endproperty           // x, y, x, y, ...
   property p_const(x, y); (x || y) and (1'b1 |=> p_const(x, 1'b0)); endproperty // x or y, then always x
-  property p_rotate(x, y, z); x and (1'b1 |=> p_rotate(y, z, x)); endproperty
+  property p_rotate(x, y, z); x and (1'b1 |=> p_rotate(y, z, x)); endproperty // x, y, z, x, ...
   // Steps of other lengths.
   property p_step(x); x and ((b ##1 a) |=> p_step(x)); endproperty
   property p_second(x); x and nexttime nexttime p_second(x); endproperty      // every second step
@@ -7019,10 +7019,139 @@ module top(input logic clk, input logic rst, input logic a, input logic b,
   x_open:         assert property (b[*1:$] #-# p_always(a));
   x_some:         assert property (p_some(a));
   x_vacuity:      cover property (p_chain(a));
-  x_rotate:       assert property (p_rotate(a, b, go));
+  r_rotate:       assert property (go |-> p_rotate(kept, kept || a, hold || go)); // true: kept stays
+  r_rotate_bad:   assert property (p_rotate(a, b, go));                       // false: all are free
   x_default:      assert property (go |-> p_default(kept, a));
   r_local:        assert property (go |-> p_local(kept, kept));               // true: kept stays
   r_local_bad:    assert property (p_local(a, b));                            // false: b is free
+endmodule
+)sv";
+
+const char* kRecursiveExchange = R"sv(
+// A recursive property whose instances pass their arguments on in another
+// order (IEEE 1800-2017, 16.12.17). An instance is the declaration with each
+// formal argument replaced by its actual argument (Annex F.4.1.1), at every
+// depth (Annex F.7): the arguments come back after as many instances as the
+// exchange is long.
+module top(input logic clk, input logic rst, output logic [2:0] one,
+           output logic [3:0] four, output logic [1:0] two, output logic [3:0] t);
+  // One bit goes round three places, four places and two places.
+  always_ff @(posedge clk) begin
+    if (rst) begin
+      one <= 3'b001;
+      four <= 4'b0001;
+      two <= 2'b01;
+      t <= 4'd0;
+    end
+    else begin
+      one <= {one[1:0], one[2]};
+      four <= {four[2:0], four[3]};
+      two <= {two[0], two[1]};
+      t <= t + 4'd1;
+    end
+  end
+  wire any = one[0] | one[1] | one[2];
+  wire some = |one;
+
+  default clocking cb @(posedge clk); endclocking
+  default disable iff (rst);
+
+  property p_turn(a, b, c); a and nexttime p_turn(b, c, a); endproperty
+  k_turn:      assert property (one[0] |-> p_turn(one[0], one[1], one[2]));
+  k_turn_bad:  assert property (one[0] |-> p_turn(one[0], one[2], one[1]));
+  k_third_bad: assert property (one[0] |-> p_turn(one[0], one[1], one[1]));
+  k_late_bad:  assert property (one[0] |-> p_turn(one[0] && t < 4'd9, one[1], one[2]));
+  // Two arguments that are always the same, written in two ways.
+  k_twice:     assert property (p_turn(any, any, some));
+  c_turn:      cover property (p_turn(one[0], one[1], one[2]));
+
+  property p_step(x, y, z); x and (1'b1 |=> p_step(y, z, x)); endproperty
+  k_step:      assert property (one[0] |-> p_step(one[0], one[1], one[2]));
+  k_step_bad:  assert property (one[0] |-> p_step(one[1], one[2], one[0]));
+
+  property p_four(a, b, c, d); a and nexttime p_four(b, c, d, a); endproperty
+  k_four:      assert property (four[0] |-> p_four(four[0], four[1], four[2], four[3]));
+  k_four_bad:  assert property (four[0] |-> p_four(four[0], four[1], four[2], four[2]));
+
+  // Three places and two places together come back after six instances.
+  property p_six(a, b, c, d, e); (a && d) and nexttime p_six(b, c, a, e, d); endproperty
+  k_six:       assert property (one[0] && two[0] |-> p_six(one[0], one[1], one[2], two[0], two[1]));
+  k_six_bad:   assert property (one[0] && two[0] |-> p_six(one[0], one[1], one[2], two[0], two[0]));
+
+  // An argument that keeps its place, which can be a sequence.
+  property p_kept(k, a, b, c); (a || !k) and nexttime p_kept(k, b, c, a); endproperty
+  k_kept:      assert property (one[0] |-> p_kept(any, one[0], one[1], one[2]));
+  k_kept_bad:  assert property (one[0] |-> p_kept(any, one[0], one[2], one[1]));
+  sequence s_any; any; endsequence
+  property p_seq(sequence s, untyped a, untyped b, untyped c);
+    (s |-> a) and nexttime p_seq(s, b, c, a);
+  endproperty
+  k_seq:       assert property (one[0] |-> p_seq(s_any, one[0], one[1], one[2]));
+  k_seq_bad:   assert property (one[0] |-> p_seq(s_any, one[0], one[2], one[1]));
+
+  // More than one argument in a step, a sampled value, a select.
+  property p_expr(a, b, c); (a && !b) and nexttime p_expr(b, c, a); endproperty
+  k_expr:      assert property (one[0] |-> p_expr(one[0], one[1], one[2]));
+  property p_both(a, b, c); (a && b) and nexttime p_both(b, c, a); endproperty
+  k_both_bad:  assert property (one[0] |-> p_both(one[0], one[1], one[2]));
+  property p_past(a, b, c); (a && !$past(b)) and nexttime p_past(b, c, a); endproperty
+  k_past:      assert property (one[0] && t != 4'd0 |-> p_past(one[0], one[1], one[2]));
+  property p_fell(a, b, c); (!a || $fell(a)) and nexttime p_fell(b, c, a); endproperty
+  k_fell_bad:  assert property (t != 4'd0 |-> p_fell(one[0], one[1], one[2]));
+
+  // Typed formal arguments: of the type of the actual ones, and wider, where
+  // the cast to the type of the formal argument stays around each use.
+  property p_typed(logic a, logic b, logic c); a and nexttime p_typed(b, c, a); endproperty
+  k_typed:     assert property (one[0] |-> p_typed(one[0], one[1], one[2]));
+  k_typed_bad: assert property (one[0] |-> p_typed(one[0], one[1], one[1]));
+  property p_bit(logic [2:0] a, logic [2:0] b, logic [2:0] c);
+    a[0] and nexttime p_bit(b, c, a);
+  endproperty
+  k_bit:       assert property (one[0] |-> p_bit(one, {1'b0, one[2:1]}, {2'b00, one[2]}));
+  k_bit_bad:   assert property (one[0] |-> p_bit(one, {2'b00, one[2]}, {1'b0, one[2:1]}));
+  property p_cast(logic [3:0] a, logic [3:0] b, logic [3:0] c);
+    (a == 4'd1) and nexttime p_cast(b, c, a);
+  endproperty
+  k_cast:      assert property (one[0] |-> p_cast(one, {1'b0, one[2:1]}, {2'b00, one[2]}));
+  k_cast_bad:  assert property (one[0] |-> p_cast(one, {2'b00, one[2]}, {1'b0, one[2:1]}));
+
+  // From a property that has formal arguments of its own.
+  property p_outer(x, y, z); x |-> p_turn(x, y, z); endproperty
+  k_outer:     assert property (p_outer(one[0], one[1], one[2]));
+  k_outer_bad: assert property (p_outer(one[0], one[2], one[1]));
+
+  // Not followed: the body was read with the arguments of one instance.
+  property p_const(a, b, c); a and nexttime p_const(b, c, 1'b1); endproperty
+  x_const:     assert property (one[0] |-> p_const(one[0], one[1], one[2]));
+  property p_types(a, b, c); (a != 0) and nexttime p_types(b, c, a); endproperty
+  x_types:     assert property (one[0] |-> p_types(one[0], one[1:0] + 2'd1, t + 4'd1));
+  sequence s_one(u); u; endsequence
+  property p_given(a, b, c); s_one(a) and nexttime p_given(b, c, a); endproperty
+  x_given:     assert property (one[0] |-> p_given(one[0], one[1], one[2]));
+  property p_inside(a, b, c); s_one(any ##1 a) and nexttime p_inside(b, c, a); endproperty
+  x_inside:    assert property (one[0] |-> p_inside(one[0], one[1], one[2]));
+  property p_clock(a, b, c); @(posedge a) b and nexttime p_clock(b, c, a); endproperty
+  x_clock:     assert property (p_clock(one[0], one[1], one[2]));
+  property p_parts(sequence a, sequence b, sequence c); a and nexttime p_parts(b, c, a); endproperty
+  x_parts:     assert property (p_parts(s_any, s_any ##1 1'b1, 1'b1));
+  property p_wide(a, b, c); (a + 4'd1 != 4'd0) and nexttime p_wide(b, c, a); endproperty
+  x_wide:      assert property (p_wide(one[1:0] + 2'd1, one[2:1] + 2'd1, {one[0], one[2]} + 2'd1));
+  property p_first(a, b, c); a and nexttime p_second(b, c, a); endproperty
+  property p_second(a, b, c); a and nexttime p_first(b, c, a); endproperty
+  x_pair:      assert property (one[0] |-> p_first(one[0], one[1], one[2]));
+  // A variable of its own, which is new in each instance.
+  property p_own(a, b, c);
+    logic v;
+    (a, v = b) |=> ((v || !v) and p_own(b, c, a));
+  endproperty
+  x_own:       assert property (one[0] |-> p_own(one[0], one[1], one[2]));
+  // Places of four, five and seven come back after 140 instances.
+  property p_long(a0, a1, a2, a3, b0, b1, b2, b3, b4, c0, c1, c2, c3, c4, c5, c6);
+    a0 and nexttime p_long(a1, a2, a3, a0, b1, b2, b3, b4, b0, c1, c2, c3, c4, c5, c6, c0);
+  endproperty
+  x_long:      assert property (p_long(any, t[0], t[1], t[2], t[3], one[0], one[1], one[2],
+                                       two[0], two[1], four[0], four[1], four[2], four[3],
+                                       some, rst));
 endmodule
 )sv";
 
@@ -10382,7 +10511,7 @@ void expectByName(const std::map<std::string, Outcome>& outcomes,
 
 TEST_F(PropertyCheckTests, RecursiveProperties) {
   const auto outcomes = check(kRecursiveProperties, resetBy("rst", true, 1));
-  EXPECT_EQ(81u, outcomes.size());
+  EXPECT_EQ(82u, outcomes.size());
   expectByName(
       outcomes,
       {{"x_left", "is under a negation"},
@@ -10390,7 +10519,6 @@ TEST_F(PropertyCheckTests, RecursiveProperties) {
        {"x_open", "waits for one of its steps without a bound"},
        {"x_some", "waits for one of its steps without a bound"},
        {"x_vacuity", "not vacuous is read through its own name"},
-       {"x_rotate", "whose innermost instance has arguments that no instance around it has"},
        {"x_default", "or that are not given in order"}},
       {{"c_always", kCovered},
        {"c_until", kCovered},
@@ -10409,6 +10537,25 @@ TEST_F(PropertyCheckTests, RecursiveProperties) {
   const auto ticks = check(kRecursiveAfterATick, resetBy("rst", true, 1));
   EXPECT_EQ(6u, ticks.size());
   expectByName(ticks, {});
+}
+
+TEST_F(PropertyCheckTests, RecursivePropertiesWithExchangedArguments) {
+  const auto outcomes = check(kRecursiveExchange, resetBy("rst", true, 1));
+  EXPECT_EQ(38u, outcomes.size());
+  const char* fixed = "exchange arguments that are not values of one type";
+  expectByName(
+      outcomes,
+      {{"x_const", fixed},
+       {"x_types", fixed},
+       {"x_given", fixed},
+       {"x_inside", fixed},
+       {"x_clock", fixed},
+       {"x_parts", fixed},
+       {"x_wide", "where the operator around one of them widens it"},
+       {"x_pair", "whose innermost instance has arguments that no instance around it has"},
+       {"x_own", "local variables in a recursive property whose other arguments are not"},
+       {"x_long", "more than 128 instances inside one another"}},
+      {{"c_turn", kCovered}});
 }
 
 TEST_F(PropertyCheckTests, SubroutineCallsOnAMatch) {

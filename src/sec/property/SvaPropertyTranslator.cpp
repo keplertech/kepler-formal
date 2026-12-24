@@ -383,7 +383,45 @@ class ExpressionCompiler {
     return std::move(hits_);
   }
 
+  // A reference to a formal argument, in a body that is written for other
+  // actual arguments than the ones it was bound with: where it stands, the
+  // actual argument it was bound as, and the one it is read as.
+  struct Exchanged {
+    slang::SourceRange at;
+    const Expression* bound = nullptr;
+    const Expression* given = nullptr;
+  };
+  // The references that are read as another argument, while such a body is
+  // written.
+  const std::vector<Exchanged>* exchanged = nullptr;
+
   Bits compile(const Expression& expr) {
+    if (exchanged != nullptr) {
+      for (const auto& entry : *exchanged) {
+        if (entry.at != expr.sourceRange) {
+          continue;
+        }
+        if (expr.isEquivalentTo(*entry.bound)) {
+          // The argument given now stands for itself.
+          const struct Itself {
+            const std::vector<Exchanged>*& slot;
+            const std::vector<Exchanged>* outer;
+            ~Itself() { slot = outer; }
+          } itself{exchanged, std::exchange(exchanged, nullptr)};
+          return compile(*entry.given);
+        }
+        if (expr.kind != ExpressionKind::Conversion) {
+          // The frontend gave the argument the type of the operator around
+          // it, so it is no longer the expression that was given.
+          throw Unsupported{"a recursive property whose instances exchange "
+                            "arguments, where the operator around one of "
+                            "them widens it"};
+        }
+        // A cast around the reference, to the type of the formal argument
+        // or of the operator around it.
+        break;
+      }
+    }
     if (expr.kind == ExpressionKind::MinTypMax) {
       return compile(expr.as<slang::ast::MinTypMaxExpression>().selected());
     }
@@ -440,6 +478,9 @@ class ExpressionCompiler {
     return equalBits(resize(compile(a), width, isSigned),
                      resize(compile(b), width, isSigned));
   }
+
+  // Whether the value of an expression depends on no signal.
+  bool isConstant(const Expression& expr) const { return constant(expr).has_value(); }
 
  private:
   // The value of an expression that does not depend on any signal.
@@ -3140,17 +3181,31 @@ class Transcriber {
   // each of its values).
   template <typename Write>
   std::string named(const slang::ast::AssertionInstanceExpression& instance,
-                    const Locals& locals, const Write& write) {
+                    const Locals& locals, const Write& write,
+                    const std::vector<
+                        slang::ast::AssertionInstanceExpression::ActualArg>* given = nullptr,
+                    const std::vector<ExpressionCompiler::Exchanged>* exchanged = nullptr) {
     if (instance.isRecursiveProperty) {
       return called(instance, locals);
     }
     std::vector<Actual> actuals;
     for (const auto& [formal, actual] : instance.arguments) {
-      if (!formal->isLocalVar()) {
+      if (given == nullptr && !formal->isLocalVar()) {
         actuals.push_back(actual);
       }
     }
-    if (!open_.empty() && open_.back().depth == actuals_) {
+    if (given != nullptr) {
+      actuals = *given;
+    }
+    // A body is read as it was bound, unless it is written for other
+    // arguments.
+    const auto* const outer = std::exchange(compiler_.exchanged, exchanged);
+    struct Restore {
+      ExpressionCompiler& compiler;
+      const std::vector<ExpressionCompiler::Exchanged>* outer;
+      ~Restore() { compiler.exchanged = outer; }
+    } restore{compiler_, outer};
+    if (given == nullptr && !open_.empty() && open_.back().depth == actuals_) {
       around_.emplace(&instance, open_.back().instance);
     }
     std::vector<std::string> terms;
@@ -3179,7 +3234,7 @@ class Transcriber {
         // apart by one copy for each value, and the writing begins again.
         bool marked = false;
         if (looking_) {
-          open_.push_back({&instance, actuals, actuals_, std::nullopt, nullptr, seen});
+          open_.push_back({&instance, actuals, actuals_, std::nullopt, nullptr, seen, {}});
           for (const auto& open : open_) {
             for (const auto& told : open.seen) {
               for (const void* site : told.constant ? std::vector<const void*>{} : told.sites) {
@@ -3199,7 +3254,8 @@ class Transcriber {
       }
       grown(seen.empty() ? 0 : 1);
       open_.push_back({&instance, actuals, actuals_, std::nullopt,
-                       compiler_.ticksInForce(), std::move(seen)});
+                       compiler_.ticksInForce(), std::move(seen),
+                       given != nullptr ? *given : std::vector<Actual>()});
       // A variable that is declared with a start value has it when the
       // property begins: one copy of the body for each start that is told
       // apart.
@@ -4493,7 +4549,17 @@ class Transcriber {
     BoolExpr* clock = nullptr;
     // The local variables that it can read where it begins.
     Seen seen;
+    // The actual argument of each formal one, when the body is written for
+    // other arguments than the ones it was bound with.
+    std::vector<Actual> given;
   };
+
+  // The actual argument that a formal argument of an open instance stands
+  // for.
+  static const Actual& argumentOf(const Open& open, size_t index) {
+    return open.given.empty() ? std::get<1>(open.instance->arguments[index])
+                              : open.given[index];
+  }
 
   // Whether an expression reads local variables whose values are constants,
   // and nothing else.
@@ -4598,8 +4664,11 @@ class Transcriber {
     const auto made = std::find_if(open_.rbegin(), open_.rend(), [&](const Open& open) {
       return open.instance->syntax == call.syntax && same(open);
     });
-    if (!told || made == open_.rend()) {
-      throw Unsupported{told ? kRecursiveLocals : kOtherArguments};
+    if (!told) {
+      return writtenFor(call, actuals, locals);
+    }
+    if (made == open_.rend()) {
+      throw Unsupported{kRecursiveLocals};
     }
     const auto& instance = *made->instance;
     const auto& within = *open_.back().instance;
@@ -4628,6 +4697,144 @@ class Transcriber {
       return property(instance.body, inside);
     });
   }
+
+  // An instance of a recursive property that comes without a body, with
+  // arguments that no instance around it has. An instance stands for the
+  // declaration with each reference to a formal argument replaced by its
+  // actual argument (IEEE 1800-2017, Annex F.4.1.1, flatten_property), at
+  // every depth of a recursion too (Annex F.7, the k-fold approximations).
+  // The body of the instance around the call is that declaration, bound for
+  // other actual arguments: it is written again, with each reference to a
+  // formal argument read as the argument given now. An argument of a
+  // recursive instance is a formal argument of the property around it or
+  // names none of them (Annex F.7, restriction 4), so the instances are
+  // finitely many, and one with the arguments of an instance around it
+  // comes back.
+  //
+  // The rewriting casts an actual argument to its own type, or to the type
+  // of a typed formal argument. The body holds the second cast around each
+  // reference, and the first one changes nothing as long as an argument is
+  // read as another one of its type. A constant is not exchanged: a delay
+  // or a count that reads it was fixed when the body was bound. Neither is
+  // an argument that is used in a clock or given on to another named
+  // sequence or property, which read it apart from the body.
+  std::string writtenFor(const slang::ast::AssertionInstanceExpression& call,
+                         const std::vector<Actual>& actuals, const Locals& locals) {
+    const auto& instance = *open_.back().instance;
+    const auto& ports = call.symbol.as<slang::ast::PropertySymbol>().ports;
+    if (&instance.symbol != &call.symbol || actuals.size() != ports.size() ||
+        instance.arguments.size() != ports.size()) {
+      throw Unsupported{kOtherArguments};
+    }
+    if (!instance.localVars.empty()) {
+      throw Unsupported{kRecursiveLocals};
+    }
+    if (open_.size() >= kMaxNested) {
+      throw Unsupported{"a recursive property with more than " +
+                        std::to_string(kMaxNested) +
+                        " instances inside one another"};
+    }
+    const auto plain = [](const Actual& actual) -> const Expression* {
+      const auto* const* expr = std::get_if<const Expression*>(&actual);
+      return expr != nullptr ? *expr : nullptr;
+    };
+    std::vector<ExpressionCompiler::Exchanged> table;
+    std::vector<std::string_view> names;
+    for (size_t i = 0; i < ports.size(); ++i) {
+      const Actual& bound = std::get<1>(instance.arguments[i]);
+      if (std::get<0>(instance.arguments[i]) != ports[i]) {
+        throw Unsupported{kOtherArguments};  // LCOV_EXCL_LINE
+      }
+      if (sameActual(bound, actuals[i])) {
+        continue;
+      }
+      const Expression* was = plain(bound);
+      const Expression* now = plain(actuals[i]);
+      if (was == nullptr || now == nullptr || !was->type->isIntegral() ||
+          !was->type->isMatching(*now->type) || compiler_.isConstant(*was) ||
+          compiler_.isConstant(*now)) {
+        throw Unsupported{kExchangedArguments};
+      }
+      table.push_back({slang::SourceRange(), was, now});
+      names.push_back(ports[i]->name);
+    }
+    const auto* declaration = instance.symbol.getSyntax();
+    if (table.empty() || declaration == nullptr) {
+      throw Unsupported{kOtherArguments};  // LCOV_EXCL_LINE
+    }
+    // One entry for each place where the name of such a formal argument is
+    // written in the declaration.
+    std::vector<ExpressionCompiler::Exchanged> places;
+    const auto collect = [&](const auto& self,
+                             const slang::syntax::SyntaxNode& node) -> void {
+      for (size_t i = 0; i < node.getChildCount(); ++i) {
+        if (const auto* child = node.childNode(i)) {
+          self(self, *child);
+          continue;
+        }
+        const auto token = node.childToken(i);
+        if (token.kind != slang::parsing::TokenKind::Identifier) {
+          continue;
+        }
+        for (size_t entry = 0; entry < table.size(); ++entry) {
+          if (token.valueText() == names[entry]) {
+            places.push_back({token.range(), table[entry].bound, table[entry].given});
+          }
+        }
+      }
+    };
+    collect(collect, *declaration);
+    const auto at = [&](slang::SourceRange range) {
+      return std::any_of(places.begin(), places.end(),
+                         [&](const auto& place) { return place.at == range; });
+    };
+    // A reference that is given on to another named sequence or property is
+    // bound again there, where its place is no longer the one of the name,
+    // and a clock is read where it comes into force.
+    bool apart = false;
+    size_t outside = 0;
+    auto reads = slang::ast::makeVisitor([&](auto& self, const auto& item) {
+      using Item = std::decay_t<decltype(item)>;
+      if constexpr (std::is_base_of_v<Expression, Item>) {
+        apart = apart || (outside != 0 && at(item.sourceRange));
+      }
+      if constexpr (std::is_same_v<Item, slang::ast::AssertionInstanceExpression>) {
+        ++outside;
+        for (const auto& [formal, actual] : item.arguments) {
+          (void)formal;
+          std::visit(
+              [&](const auto* argument) {
+                if (argument != nullptr) {
+                  argument->visit(self);
+                }
+              },
+              actual);
+        }
+        --outside;
+      }
+      if constexpr (std::is_base_of_v<slang::ast::TimingControl, Item>) {
+        ++outside;
+        self.visitDefault(item);
+        --outside;
+      } else {
+        self.visitDefault(item);
+      }
+    });
+    instance.body.visit(reads);
+    if (apart) {
+      throw Unsupported{kExchangedArguments};
+    }
+    return named(
+        instance, locals,
+        [&](const Locals& inside) { return property(instance.body, inside); },
+        &actuals, &places);
+  }
+
+  static constexpr const char* kExchangedArguments =
+      "a recursive property whose instances exchange arguments that are not "
+      "values of one type: a constant, a sequence, a property, an event, "
+      "values of different types, or an argument that is used in a clock or "
+      "given on to another named sequence or property";
 
   static constexpr const char* kOtherArguments =
       "a recursive property whose innermost instance has arguments that no "
@@ -4726,11 +4933,12 @@ class Transcriber {
                          return std::get<0>(entry)->name == name;
                        });
       if (!name.empty() && passed != around.arguments.end()) {
-        result.push_back(std::get<1>(*passed));
+        result.push_back(argumentOf(
+            open_.back(), static_cast<size_t>(passed - around.arguments.begin())));
       } else if (!names(*written, formals) && call.syntax == around.syntax &&
                  i < around.arguments.size() &&
                  std::get<0>(around.arguments[i]) == ports[i]) {
-        result.push_back(std::get<1>(around.arguments[i]));
+        result.push_back(argumentOf(open_.back(), i));
       } else {
         throw Unsupported{kOtherArguments};
       }

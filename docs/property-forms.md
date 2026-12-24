@@ -1391,6 +1391,31 @@ a property that breaks one of these rules as an error.
 | `launch \|=> holds_until(run, t == 3'd4)` | proved | 2 |
 | `launch \|=> holds_until(run, t == 3'd6)` | failed at cycle 5 | 2 |
 
+An instance can pass its arguments on in another order:
+
+```systemverilog
+property in_turn(x, y, z, stop);
+  stop or (x and (1'b1 |=> in_turn(y, z, x, stop)));
+endproperty
+```
+
+asks for `x`, then `y`, then `z`, then `x` again, until `stop`. An instance
+stands for the declaration with each formal argument replaced by its actual
+argument (IEEE 1800-2017, Annex F.4.1.1), at every depth of the unrolling
+(Annex F.7). So there is one instance for each order of the arguments that
+the unrolling meets, written inside one another until an order comes back:
+three for `in_turn`. An argument that is passed on is a formal argument as it
+is or names none of them, so the orders are finitely many.
+
+The arguments that change places are values of one type, and an argument
+that keeps its place can be anything. A typed formal argument keeps the cast
+to its type around each use.
+
+| Assertion | Result |
+| --- | --- |
+| `launch \|=> in_turn(t == 3'd1, t == 3'd2, t == 3'd3, t == 3'd4)` | proved |
+| `launch \|=> in_turn(t == 3'd1, t == 3'd3, t == 3'd2, t == 3'd4)` | failed at cycle 2 |
+
 Some uses need each attempt to be followed apart from the others: a
 recursive property next to another property under `or`, on the right side of
 `implies` or of `until`, after `#-#` or `#=#`, under `reject_on` or
@@ -1460,11 +1485,16 @@ These are `unsupported`, with the reason:
   is read through the name itself, as in
   `property p(x); x |=> p(x); endproperty`: the standard gives no rule for
   it. A proof of such an assertion is reported without its vacuity;
-- a property that passes its arguments on in an order that never comes back
-  after two rounds, such as three arguments that rotate, one whose innermost
-  name leaves out an argument that has a default value, when the arguments
-  change from one round to the next, and one that changes its clock over
-  more than two rounds;
+- a property whose arguments change places, when one of them is a constant,
+  a sequence, a property or an event, when they are not of one type, when
+  one is used in a clock or given on to another named sequence or property,
+  or when the operator around one widens it: the body is read once, and
+  these uses are fixed by the arguments it was read with;
+- a property whose arguments do not come back to an order they had within
+  128 instances inside one another;
+- two properties that name each other with arguments that change places,
+  and one whose innermost name leaves out an argument that has a default
+  value, when the arguments change from one round to the next;
 - a recursive property with local variables whose other arguments are not
   the same in every instance, as arguments that change places;
 - a recursive property whose local variables do not come back to values
@@ -2226,7 +2256,7 @@ for one operator: `a |-> ##4096 b ##4096 c` is accepted.
 | A sequence that is followed through places | 4096 places and 16384 edges. 10 Booleans in the edges that leave one set of places. On the right of an implication, 1024 sets of places, each with one register. In `first_match`, 1024 sets of places. |
 | A property of [class 7](#class-7-operators-with-a-property-on-each-side) | 1024 alternatives. 10 Booleans in one step, the clocks among them when parts are on several clocks. A range `[M:N]` of `eventually`, `s_eventually`, `always` or `s_always`: `N - M` is at most 4096. For [an attempt that waits for ever](#an-attempt-that-waits-for-ever): 1024 open parts and 1024 free variables. |
 | The copies of a property for its [local variables](#local-variables) | 4096, for all the variables of the property together. The rounds of a repetition without an upper bound that are written one value after the other, and the instances of a recursive property that local variables tell apart, count as copies. |
-| The instances of a [recursive property](#recursive-properties) that local variables tell apart, inside one another | 128. |
+| The instances of a [recursive property](#recursive-properties) that local variables or the order of the arguments tell apart, inside one another | 128. |
 | The steps between an assignment to a local variable and a read at a fixed distance | 4096. |
 | A value | 4096 bits. |
 | One `*`, `/`, `%` or `**` | 524288 one-bit adders. A multiplier takes its width for each bit of its right operand that is not a constant 0: two signals of 724 bits fit. A divider takes three for each bit of its quotient and each bit of its rest, which has one more bit than its operands: 417 bits fit. A power takes one multiplier for each bit of its exponent that is not a constant 0, and one more for each bit above the lowest. |
