@@ -122,8 +122,15 @@ state bit with no initial value whose next state is itself: under the
 dual-rail encoding it is X forever, so a binary value on the other side is not
 a binary-defined difference. This is the usual don't-care reading of such
 literals. Under the binary encoding the bit behaves like any uninitialized
-register, and dependent outputs are skipped. Z literals remain unsupported and
-skip the cones that read them.
+register, and dependent outputs are skipped.
+
+A high-impedance value is unknown to the logic that reads it (IEEE Std
+1800-2017, 11.4.2, 11.4.4 and 11.4.5), and a net that nothing drives holds
+high impedance (6.7.1). So in SEC a `z` literal and an undriven net get the
+same state when a gate or a register reads them, displayed as `1'bz#<iso>` and
+`undriven#<iso>`. An assignment passes the value on unchanged, so an output
+that is such a net, directly or through assignments only, is still skipped:
+it has no value to compare.
 
 A primitive output that reads X somewhere gets the same state: a
 `VECTOR_SELECT` whose offset can leave its vector

@@ -104,6 +104,10 @@ class BuildPrimaryOutputClauses {  // LCOV_EXCL_LINE
   // the cones that read it. SEC models those variables as permanently-X
   // state. Off by default: the binary LEC encoding has no X value.
   void setModelXConstants(bool model) { modelXConstants_ = model; }
+  // With X constants modeled: a high-impedance value that logic reads, a
+  // `1'bz` literal or a net without a driver, is unknown like an X constant.
+  void setModelHighImpedance(bool model) { modelHighImpedance_ = model; }
+  bool modelsHighImpedance() const { return modelHighImpedance_; }
   // (iso, variable) pairs assigned by build(); deterministic for one DNL.
   const std::vector<std::pair<naja::DNL::DNLID, size_t>>& getXConstantVars()
       const {
@@ -203,6 +207,7 @@ class BuildPrimaryOutputClauses {  // LCOV_EXCL_LINE
   std::map<PathKey, std::string> topOutputNames_;
   bool stopAtOpaqueInternalOutputs_ = false;
   bool modelXConstants_ = false;
+  bool modelHighImpedance_ = false;
   std::vector<std::pair<naja::DNL::DNLID, size_t>> xConstantVars_;
   std::vector<std::pair<naja::DNL::DNLID, size_t>> unknownReadVars_;
   std::optional<size_t> unknownReadVarBase_;

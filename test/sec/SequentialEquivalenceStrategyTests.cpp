@@ -15916,8 +15916,9 @@ TEST_F(SequentialEquivalenceStrategyTests,
       SecEncoding::DualRailSteady);
   // Without an initial predicate, and with X/X internal relations disallowed,
   // IMC must not turn an X-only startup relation into an equivalence proof or
-  // count guarded equality as output coverage.
-  dualRailImcStrategy.setInternalRelationOptions({true, false});
+  // count guarded equality as output coverage. The 0/1 passes are off as
+  // well: they prove each of these outputs by itself over the pair b_q.
+  dualRailImcStrategy.setInternalRelationOptions({true, false, false});
   const auto dualRailImcResult =
       dualRailImcStrategy.runExtractedModels(model0, model1, 1);
   EXPECT_EQ(dualRailImcResult.status, SequentialEquivalenceStatus::Inconclusive);
@@ -20813,6 +20814,21 @@ TEST_F(SequentialEquivalenceStrategyTests,
   EXPECT_EQ(
       extracted.connectivitySkipInfoByKey.at(stateKey).origin,
       ConnectivitySkipOrigin::NoDriver);
+
+  // With high impedance modeled, as SEC does, the net that the gate reads is
+  // an unknown value like an x literal (IEEE Std 1800-2017, 6.7.1 and 11.4):
+  // a state of its own that stays unknown, never a private symbol, and the
+  // register that reads it stays in the model.
+  const auto modeled = SequentialDesignModel::extract(top, {}, 0, false, true);
+  EXPECT_EQ(modeled.coveredObservedOutputCount(), 2u);
+  EXPECT_TRUE(modeled.skippedStateBits.empty());
+  EXPECT_TRUE(modeled.connectivitySkipInfoByKey.empty());
+  EXPECT_EQ(
+      std::count_if(
+          modeled.displayNameByKey.begin(),
+          modeled.displayNameByKey.end(),
+          [](const auto& entry) { return entry.second.starts_with("undriven#"); }),
+      1);
 }
 
 TEST_F(SequentialEquivalenceStrategyTests,

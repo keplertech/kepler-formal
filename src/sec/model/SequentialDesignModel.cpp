@@ -707,7 +707,8 @@ MaterializedBuilderOutputs materializeBuilderOutputs(
     const char* topName,
     const char* phaseLabel,
     const LeafBoundary* boundary,
-    bool modelXConstants) {
+    bool modelXConstants,
+    bool modelHighImpedance) {
   MaterializedBuilderOutputs result;
 
   KEPLER_FORMAL::BuildPrimaryOutputClauses builder;
@@ -715,6 +716,7 @@ MaterializedBuilderOutputs materializeBuilderOutputs(
   builder.setLeafBoundary(boundary);
   builder.setStopAtOpaqueInternalOutputs(true);
   builder.setModelXConstants(modelXConstants);
+  builder.setModelHighImpedance(modelHighImpedance);
   std::vector<naja::DNL::DNLID> normalizedRoots;
   normalizedRoots.reserve(requestedOutputs.size());
   std::unordered_map<naja::DNL::DNLID, std::vector<naja::DNL::DNLID>> requestedByRoot;
@@ -3757,17 +3759,23 @@ void pruneUnusedXConstantStates(SequentialDesignModel& model) {
 
 // An X-constant literal (`1'bx`) becomes a state bit with no initial value
 // whose next state is itself: permanently X under the dual-rail encoding, so a
-// binary value on the other side is not a difference. Register these before
-// other synthetic state so later variable IDs are allocated above them.
+// binary value on the other side is not a difference. A high-impedance value
+// that logic reads, a `1'bz` literal or a net without a driver, is the same
+// state. Register these before other synthetic state so later variable IDs
+// are allocated above them.
 void assignXConstantStateVars(
     const ExtractContext& ctx,
     SequentialDesignModel& model) {
+  const auto& isoDB = naja::DNL::get()->getDNLIsoDB();
   for (const auto& [isoID, varID] : ctx.builder.getXConstantVars()) {
     const SignalKey key = xConstantStateKey(isoID);
+    const auto& iso = isoDB.getIsoFromIsoIDconst(isoID);
     model.stateBits.push_back(key);
     model.inputVarByKey.emplace(key, varID);
     model.nextStateExprByStateKey.emplace(key, BoolExpr::Var(varID));
-    model.displayNameByKey.emplace(key, "1'bx#" + std::to_string(isoID));
+    model.displayNameByKey.emplace(
+        key, (iso.isConstantX() ? "1'bx#" : iso.isConstantZ() ? "1'bz#" : "undriven#") +
+                 std::to_string(isoID));
   }
 }
 
@@ -4937,7 +4945,8 @@ RebuiltTransitionArtifacts rebuildRequiredStateTransitions(
       const auto dependencyOutputs = materializeBuilderOutputs(
           batchOutputTerms, builderInputs, termDNLID2varID,
           ctx.collectedSkippedOutputs, ctx.secDiagEnabled, ctx.topName.c_str(),
-          "dependency build", ctx.boundary, /*modelXConstants=*/true);
+          "dependency build", ctx.boundary, /*modelXConstants=*/true,
+          ctx.builder.modelsHighImpedance());
       appendUniqueTermIDs(builderInputs, dependencyOutputs.inputs);
       appendUniqueTermIDs(builderOutputs, dependencyOutputs.outputs);
       mergeBuilderTermVarIDs(termDNLID2varID,
@@ -5104,6 +5113,13 @@ RebuiltTransitionArtifacts rebuildRequiredStateTransitions(
                                       termDNLID2varID, topClockCarrierVarIDs,
                                       pureClockCarrierTermIDs);
       model.nextStateExprByStateKey.emplace(pending.stateKey, nextStateExpr);
+      if (const auto& next = pending.sequentialState->nextState;
+          next.isValid() &&
+          (next.nodes[next.root].operation ==
+           naja::NL::SNLDesignModeling::BooleanExpression::Operator::Not) !=
+              pending.stateOutputIsComplemented) {
+        model.complementStoringStates.insert(pending.stateKey);
+      }
       if (clockEvent.has_value()) {
         model.clockEventByStateKey.emplace(pending.stateKey, *clockEvent);
       } else if (!pending.isLatch) {
@@ -6118,7 +6134,7 @@ void logExtractedModelDebugSummary(const ExtractContext& ctx,
 
 SequentialDesignModel SequentialDesignModel::extract(
     naja::NL::SNLDesign* top, const BoundaryPairs& pairs, size_t side,
-    bool clockEdgesAsInputs) {
+    bool clockEdgesAsInputs, bool highImpedanceAsUnknown) {
   if (top == nullptr) {
     throw std::invalid_argument("SequentialDesignModel::extract: null top");
   }
@@ -6146,6 +6162,7 @@ SequentialDesignModel SequentialDesignModel::extract(
   ctx.builder.setRetainDnl(true);
   ctx.builder.setBoundaryPairs(pairs, side);
   ctx.builder.setModelXConstants(true);
+  ctx.builder.setModelHighImpedance(highImpedanceAsUnknown);
 
   // Phase 1: collect the raw boundary, classify top I/O vs sequential state,
   // and scan leaf sequentials so the later formula build knows what it must
@@ -6227,7 +6244,7 @@ SequentialDesignModel SequentialDesignModel::extract(
         // Memory control pins keep their existing rules: an X write enable
         // stays a disabled write rather than a modeled X.
         "structured memory dependency build", ctx.boundary,
-        /*modelXConstants=*/false);
+        /*modelXConstants=*/false, /*modelHighImpedance=*/false);
     appendUniqueTermIDs(builderInputs, dependencyOutputs.inputs);
     appendUniqueTermIDs(builderOutputs, dependencyOutputs.outputs);
     mergeBuilderTermVarIDs(termDNLID2varID, dependencyOutputs.termDNLID2varID);

@@ -29,6 +29,28 @@ only after a proof over the original transitions and the boot state.
   variable does not enter.
 - **Same driver.** Inside one design, both have the identical next-state
   expression.
+- **Same register name.** One name space for the two designs, for flows
+  where one design is the netlist of the other. A register has the name of
+  its output net, and a flop that synthesis named after a register has that
+  register's name: `core/state[1]$_DFF_P_` is `core.state[1]`. A bit of a
+  memory has the name of its word and bit, `core.ram[3][0]`, which is the
+  name of the flop a flow builds for it. Matching by name comes first in
+  compare-point matching (Anastasakis, Damiano, Ma and Stanion, DAC 2002).
+- **A flop that stores the complement.** Some library flops keep the
+  complement of their data, an inverter on the output giving the value back.
+  Such a flop, paired by the name of the register it implements, is proposed
+  as the complement of that register (section 7 says how the rails relate
+  complements). A flop that also has an output for the value itself is named
+  by that output only. Such a pair is an antivalent one (van Eijk, TCAD 2000,
+  section III).
+- **Same function.** Registers that no name pairs are partnered by their
+  next-state functions, the latch mapping of Burch and Singhal (ICCAD 1998,
+  sections 3 and 5): they start as one class, every class holds one random
+  value, as do the two registers of every pair proposed so far, and random
+  input vectors split a class by the next values of its registers until none
+  splits. A class left with one register of each design is proposed. This
+  runs once, before any proof, on the 0/1 functions, and only in the
+  dual-rail encoding with the 0/1 passes on.
 
 Candidates of this kind are not guessed from simulation; sections 11 and 12
 do that. After the first proof the candidates are extended by propagation, see
@@ -166,7 +188,8 @@ joint induction proves them together.
 
 The `SEC summary` diagnostics line reports the candidates by source
 (`name_candidates`, `net_name_candidates`, `driver_candidates`,
-`propagated_candidates`) and the number of propagation rounds.
+`propagated_candidates`, `function_candidates`) and the number of propagation
+rounds.
 
 ## 8. Merging the proved relations into the proof
 
@@ -231,11 +254,17 @@ next-state functions are equal.
 
 Candidates the rail check leaves unproved are retried in binary semantics on
 the next-state functions the lazy store keeps before lifting: a register reads
-by its may-be-one rail, an input by its shared symbol. The base case is the
+by its may-be-one rail, an input by its shared symbol. Where a name pairs a
+flop with the register it stores the complement of, every such flop is read
+through an inverter, by the value it was loaded with: the register and the
+flop are then equal, not complementary, and are compared like any other pair
+(the inverter pair that Mishchenko, Case, Brayton and Jang, ICCAD 2008,
+section 3.1, put on a register and move over it). The base case is the
 common initial state (both registers hold the same value, or both are
 unknown), the step is the joint induction of section 4 with every rail-equal
 pair merged as well, and the query is the combinational equivalence a LEC
-solves, so it is allowed a hundred times the rail check's budget. A pair
+solves, so it is allowed a hundred times the rail check's budget. A
+counterexample is replayed as in section 5, on the 0/1 functions. A pair
 proved this way is equal from every common initial state (van Eijk, TCAD
 2000; Savoj et al., FMCAD 2010, Theorem 1).
 

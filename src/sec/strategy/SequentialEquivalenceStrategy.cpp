@@ -2562,7 +2562,7 @@ SequentialDesignModel extractSecDesign(naja::NL::SNLDesign* top,
                                        size_t side) {
   // LCOV_DISABLED_START
   SequentialDesignModel model =
-      SequentialDesignModel::extract(top, pairs, side, true);
+      SequentialDesignModel::extract(top, pairs, side, true, true);
   // LCOV_DISABLED_STOP
   logSecDiagLine(secDiagEnabled, extractedMessage);
   return model;
@@ -3895,7 +3895,14 @@ SequentialEquivalenceResult finishDualRailImcProof(
           outputIndex, problem.dualRailOutputSkipReasons[outputIndex]);
       continue;
     }
-    if (guardedCoveredOutputs[outputIndex]) {
+    // On a large design the engine proves each output by itself. An output
+    // the passes proved carries a true obligation there: it is proved whether
+    // or not the engine reached it before it stopped at another one.
+    const bool provedByPasses =
+        problem.usesLargeDualRailImc() &&
+        outputIndex < problem.structurallyProvedOutputs.size() &&
+        problem.structurallyProvedOutputs[outputIndex];
+    if (guardedCoveredOutputs[outputIndex] || provedByPasses) {
       provedOutputIndices.push_back(outputIndex);
     } else {
       proofState.skipReasons.emplace(

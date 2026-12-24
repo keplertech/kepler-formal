@@ -6078,12 +6078,12 @@ TEST_F(KeplerFormalCliTests,
     const char* diagnostic;
     bool undriven = false;
   };
-  // SEC models X literals as permanently-X state (see
-  // docs/sec-sequential-models.md), so only Z literals are reported.
+  // SEC models X literals, and Z literals that logic reads, as permanently-X
+  // state (see docs/sec-sequential-models.md), so only an output that is a Z
+  // literal itself is reported.
   const Case cases[] = {
       {"x_ternary", "assign y = sel ? d : 1'bx;", nullptr},
-      {"z_bitwise", "assign y = d & 1'bz;",
-       "unsupported Z constant (1'bz)"},
+      {"z_bitwise", "assign y = d & 1'bz;", nullptr},
       {"x_direct", "assign y = 1'bx;", nullptr},
       {"z_direct", "assign y = 1'bz;", "unsupported Z constant (1'bz)"},
       {"x_next_state", "always_ff @(posedge clk) y <= sel ? d : 1'bx;",
@@ -6824,7 +6824,7 @@ TEST_F(KeplerFormalCliTests, ConfigSecReportsPartialObservedOutputCoverage) {
             std::string::npos);
   const auto resultLine = logLineContaining(
       contents,
-      "SEC partially proved equivalence at k = 0: 1/2 outputs proved; "
+      "SEC partially proved equivalence at k = 1: 1/2 outputs proved; "
       "remaining outputs are inconclusive.");
   ASSERT_FALSE(resultLine.empty());
   EXPECT_NE(resultLine.find("[info]"), std::string::npos);

@@ -125,6 +125,37 @@ on the rails, they would be unequal for every completion, which the 0/1
 proof excludes. The verdict of section 1 asks no more than that ([KH03],
 section 6.1).
 
+### Outputs that read a value unknown for good
+
+An output is not one function in 0/1 when one design reads a value that
+stays unknown, an `x` or `z` literal or an undriven net, where the other
+design has logic: synthesis is free to choose there. Example: the source
+drives `y` from a register when `c` is set and from `x` otherwise, the
+netlist drives `c & q`. With `c` clear the source shows X, the netlist 0,
+and X against a known value is no difference.
+
+Each open output port is proved by itself, on the three-valued values:
+
+1. Take a state of the two designs and give the two registers of every pair
+   of section 2 one known value. Three-valued evaluation is monotonic
+   ([BBS95], Definition 5 and Theorem 1): a value that was known stays what
+   it was. A difference is a 0 against a 1 only ([SB01], section 2.1). So an
+   output without a difference on the state with the known values has none
+   on the state itself.
+2. Such known values always exist: the proof of section 2 says the two
+   registers of a pair never load opposite known values.
+3. The output is then proved by one induction step over the states with the
+   known values. It has no difference at the start, whatever known values
+   the pairs take there. From a state without a difference, the next state
+   has none: there each pair takes any known value that both its registers
+   can load, and every other register loads what its logic gives. A register
+   that only holds its value keeps the one it starts with, so a value
+   unknown for good stays unknown.
+
+Only output ports are proved this way, each alone, and a proved output is
+not used to prove another. The logic taken on is counted first, and the
+outputs above about two million nodes are left to the engine.
+
 ## 5. Signal correspondence on the binary functions
 
 Outputs still open are tried by signal correspondence ([vE00]), decided with
@@ -145,7 +176,11 @@ when both are unknown at boot. What rests on it:
 - **The rules of section 3 do not.** They are proved on the rails, where
   every unknown register starts as X on its own.
 - **Nor do the rules of section 7 and the outputs they close.**
-- **The closed outputs of sections 4 and 5 do**, in this sense: the 0/1
+- **Nor do the outputs of section 4 that read a value unknown for good.**
+  Their proof takes from a pair only its induction step, that the two
+  registers never load opposite known values, and it works on states that
+  are more known than the real ones, never less.
+- **The other closed outputs of sections 4 and 5 do**, in this sense: the 0/1
   proof covers the completions in which the paired registers agree. The
   verdict is still about the rails. A known rail value holds for every
   completion (section 1), one of the covered ones included, so two outputs
@@ -216,7 +251,8 @@ SEC summary: binary_relation_round candidates=... binary_pairs=... covering_clau
 
 `candidates` are the pairs the rail check left unproved, `binary_pairs` the
 ones proved in 0/1, the two clause counts what section 3 proved for them
-(two clauses per rule), and `discharged_outputs` the outputs of section 4.
+(two clauses per rule), and `discharged_outputs` the outputs of section 4,
+both kinds.
 Signal correspondence prints its own line per run, with `semantics=binary`.
 Each proof of rules, of section 3 and section 7, prints
 
@@ -230,7 +266,7 @@ that held at boot and those proved, and the outputs it closed.
 ## References
 
 - [BBS95] D. Brand, R. A. Bergamaschi, L. Stok, "Be careful with don't
-  cares", ICCAD 1995. Cited through [HCC01].
+  cares", ICCAD 1995.
 - [BC00] P. Bjesse, K. Claessen, "SAT-based verification without state space
   traversal", FMCAD 2000.
 - [BS98] J. R. Burch, V. Singhal, "Robust latch mapping for combinational
@@ -253,6 +289,8 @@ that held at boot and those proved, and the outputs it closed.
 - [LC06] F. Lu, K.-T. Cheng, "IChecker: an efficient checker for inductive
   invariants", IEEE International High-Level Design Validation and Test
   Workshop 2006.
+- [SB01] C. Scholl, B. Becker, "Checking equivalence for partial
+  implementations", DAC 2001.
 - [SBMB10] H. Savoj, D. Berthelot, A. Mishchenko, R. Brayton, "Combinational
   techniques for sequential equivalence checking", FMCAD 2010.
 - [SSS00] M. Sheeran, S. Singh, G. Stålmarck, "Checking safety properties

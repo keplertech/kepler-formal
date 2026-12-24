@@ -1335,6 +1335,11 @@ bool SNLLogicCloud::rejectOpaqueInternalOutput(naja::DNL::DNLID termID) {
   return true;
 }
 
+bool SNLLogicCloud::isLogicRead(naja::DNL::DNLID termID) {
+  const auto* instTerm = naja::DNL::get()->getDNLTerminalFromID(termID).getSnlTerm();
+  return instTerm != nullptr && !instTerm->getInstance()->getModel()->isAssign();
+}
+
 void SNLLogicCloud::compute() {
   refreshPerDnlCaches(dnl_);
   clearNewIterationInputsTL();
@@ -1484,7 +1489,7 @@ void SNLLogicCloud::compute() {
       const auto& iso = dnl_.getDNLIsoDB().getIsoFromIsoIDconst(
           getIsoIDCached(input, termIsoIDs));
       const bool cachedAsInput = canUseCachedIsoShortcut(iso, input);
-      if (!isInput(input) && !cachedAsInput && !iso.isConstant()) {
+      if (!isInput(input) && !cachedAsInput && !isLeafNet(iso, input)) {
         reachedPIs = false;
         break;
       }
@@ -1510,7 +1515,7 @@ void SNLLogicCloud::compute() {
       const auto& iso = dnl_.getDNLIsoDB().getIsoFromIsoIDconst(
           getIsoIDCached(input, termIsoIDs));
       if (isInput(input) || canUseCachedIsoShortcut(iso, input) ||
-          iso.isConstant()) {
+          isLeafNet(iso, input)) {
         newIterationInputs.emplace_back(input);
         DEBUG_LOG("Adding input id: %zu %s\n", input,
                   dnl_.getDNLTerminalFromID(input)
@@ -1722,7 +1727,7 @@ void SNLLogicCloud::compute() {
     const auto& iso = dnl_.getDNLIsoDB().getIsoFromIsoIDconst(
         dnl_.getDNLTerminalFromID(input).getIsoID());
     const bool cachedAsInput = canUseCachedIsoShortcut(iso, input);
-    assert(isInput(input) || cachedAsInput || iso.isConstant());
+    assert(isInput(input) || cachedAsInput || isLeafNet(iso, input));
   }
   #endif
 }

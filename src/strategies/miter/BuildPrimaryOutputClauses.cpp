@@ -936,10 +936,36 @@ void BuildPrimaryOutputClauses::initVarNames() {
   // input lists still agree on each X variable (the iso set is ordered).
   size_t nextVar = termDNLID2varID_.size() + 2;
   if (modelXConstants_) {
-    for (DNLID isoID : naja::DNL::get()->getDNLIsoDB().getConstantXIsos()) {
-      const auto& iso = naja::DNL::get()->getDNLIsoDB().getIsoFromIsoIDconst(isoID);
+    // A high-impedance value that logic reads is unknown there (IEEE Std
+    // 1800-2017, 11.4.2, 11.4.4 and 11.4.5), so the `1'bz` nets and the nets
+    // without a driver, which hold z (6.7.1), get a variable like an X
+    // constant where logic reads them. An assignment passes the value on, so
+    // an output that is such a net, directly or by assignments, is still
+    // skipped.
+    const auto& isoDB = naja::DNL::get()->getDNLIsoDB();
+    std::vector<DNLID> unknownIsos(isoDB.getConstantXIsos().begin(),
+                                   isoDB.getConstantXIsos().end());
+    if (modelHighImpedance_) {
+      unknownIsos.insert(unknownIsos.end(), isoDB.getConstantZIsos().begin(),
+                         isoDB.getConstantZIsos().end());
+      for (DNLID isoID = 0; isoID < isoDB.getNumIsos(); ++isoID) {
+        const auto& iso = isoDB.getIsoFromIsoIDconst(isoID);
+        if (!iso.isConstant() && iso.getDrivers().empty() && !iso.getReaders().empty()) {
+          unknownIsos.push_back(isoID);
+        }
+      }
+    }
+    for (DNLID isoID : unknownIsos) {
+      const auto& iso = isoDB.getIsoFromIsoIDconst(isoID);
+      bool read = iso.isConstantX();
       for (auto termID : iso.getReaders()) {
-        termDNLID2varID_[termID] = nextVar;
+        if (iso.isConstantX() || SNLLogicCloud::isLogicRead(termID)) {
+          termDNLID2varID_[termID] = nextVar;
+          read = true;
+        }
+      }
+      if (!read) {
+        continue;
       }
       for (auto termID : iso.getDrivers()) {
         termDNLID2varID_[termID] = nextVar;
@@ -1125,7 +1151,8 @@ void BuildPrimaryOutputClauses::build() {
         out,
         IsPIs_,
         IsPOs_,
-        stopAtOpaqueInternalOutputs_);
+        stopAtOpaqueInternalOutputs_,
+        modelXConstants_ && modelHighImpedance_);
     #ifdef DEBUG_CHECKS
     auto startComp = std::chrono::steady_clock::now();
     #endif
