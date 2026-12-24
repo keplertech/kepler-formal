@@ -53,6 +53,11 @@ The classifier handles:
 - Simple routed clock-tree buffers.
 - Gated clock expressions, such as `clk & en` or equivalent Boolean forms.
 
+A clock that the source writes as an expression, as in `always_ff @(posedge
+v[2])` or `always_ff @(posedge (clk & en))`, is classified like a wire that is
+assigned the expression (IEEE 1800-2017, 9.4.2 and 10.3.2). The run stops when
+the frontend cannot build the expression.
+
 For each recognized clock-pin expression, SEC extracts a `ClockEvent`:
 
 ```text

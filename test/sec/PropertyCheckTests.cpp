@@ -13629,6 +13629,38 @@ TEST_F(PropertyCheckTests, UnpackedValuesInLocalVariablesAndArguments) {
   expectByName(outcomes, {});
 }
 
+// Registers of the design whose clock is an expression (IEEE 1800-2017, 9.4.2
+// and 10.3.2). The signal named `clk` drives none of them.
+const char* kDesignClocksWrittenAsExpressions = R"sv(
+module top(input logic clk, rst, d, input logic [3:0] v, output logic q);
+  logic picked, turned, low, second, cleared;
+  logic [1:0] m [4];
+  assign q = picked ^ turned ^ low ^ second ^ cleared ^ m[0][0];
+  always_ff @(posedge v[2]) picked <= d;
+  always_ff @(posedge !v[1]) turned <= d;
+  always_ff @(posedge !v[1]) second <= turned;
+  always_ff @(posedge v) low <= d;
+  always_ff @(negedge v[3] or posedge rst) if (rst) cleared <= 0; else cleared <= d;
+  always_ff @(posedge v[2]) if (d) m[v[1:0]] <= v[1:0];
+  picked_ok:      assert property (@(posedge v[2]) ##1 picked == $past(d));
+  picked_clk_bad: assert property (@(posedge clk) ##1 picked == $past(d));
+  turned_ok:      assert property (@(negedge v[1]) ##1 turned == $past(d));
+  second_ok:      assert property (@(negedge v[1]) ##2 second == $past(d, 2));
+  second_bad:     assert property (@(negedge v[1]) ##1 second == $past(d));
+  low_ok:         assert property (@(posedge v[0]) ##1 low == $past(d));
+  low_bad:        assert property (@(posedge v[1]) ##1 low == $past(d));
+  cleared_ok:     assert property (@(negedge v[3]) disable iff (rst) ##1 cleared == $past(d));
+  word_ok:        assert property (@(posedge v[2]) d |=> m[$past(v[1:0])] == $past(v[1:0]));
+  word_bad:       assert property (@(posedge v[2]) d |=> m[$past(v[1:0])] == v[1:0]);
+endmodule
+)sv";
+
+TEST_F(PropertyCheckTests, DesignClocksWrittenAsExpressions) {
+  const auto outcomes = check(kDesignClocksWrittenAsExpressions, SecResetSpec{});
+  EXPECT_EQ(10u, outcomes.size());
+  expectByName(outcomes, {});
+}
+
 const char* kUnpackedValuesRefused = R"sv(
 module top(input logic clk, input logic [3:0] a, input logic i, output logic q);
   typedef logic [3:0] row_t [0:2];
