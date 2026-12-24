@@ -2883,8 +2883,11 @@ class Transcriber {
       for (auto& match : sequence(expr, locals)) {
         terms.push_back(std::move(match.term));
       }
-      return fold(terms.size() > 1 && otherClocks_ != clocks ? "ways" : "or",
-                  std::move(terms));
+      // Chosen before the call: a compiler may move `terms` into the second
+      // argument before it evaluates the first one.
+      const char* const op =
+          terms.size() > 1 && otherClocks_ != clocks ? "ways" : "or";
+      return fold(op, std::move(terms));
     }
     switch (expr.kind) {
       case AssertionExprKind::Clocking: {
