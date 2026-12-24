@@ -136,6 +136,112 @@ constexpr size_t kMaxArithmeticCells = size_t{1} << 19;
 // turns of one loop.
 constexpr size_t kMaxCallDepth = 16;
 constexpr size_t kMaxLoopTurns = 4096;
+// Bounds on an unpacked value, in bits, and on a string, in characters.
+constexpr size_t kMaxUnpackedWidth = 65536;
+constexpr size_t kMaxStringLength = 128;
+
+// The number of bits that the value of a type is followed as. An unpacked
+// array or structure is followed as its bit stream (IEEE 1800-2017, 6.24.3):
+// the first element and the first member are the most significant ones. A
+// read of an element is a select of the array and a write gives the same
+// array but for that element, and a structure is the tuple of its members (L.
+// Cordeiro, B. Fischer and J. Marques-Silva, "SMT-Based Bounded Model Checking
+// for Embedded ANSI-C Software", arXiv 0907.2072, sections 3.3.3 and 3.3.4).
+// A string has its first character in the most significant byte and zeros
+// after its last one: it holds no character of the value 0 (6.16), so two
+// strings are equal, or in lexicographic order, when these numbers are.
+size_t widthOfType(const slang::ast::Type& type) {
+  const auto& actual = type.getCanonicalType();
+  if (actual.isIntegral()) {
+    const size_t width = actual.getBitWidth();
+    if (width == 0 || width > kMaxWidth) {
+      throw Unsupported{"an operand of unsupported width"};
+    }
+    return width;
+  }
+  if (actual.isString()) {
+    return 8 * kMaxStringLength;
+  }
+  size_t width = 0;
+  if (actual.kind == SymbolKind::FixedSizeUnpackedArrayType) {
+    width = size_t{actual.getFixedRange().width()} *
+            widthOfType(*actual.getArrayElementType());
+  } else if (actual.kind == SymbolKind::UnpackedStructType) {
+    for (const auto* field : actual.as<slang::ast::UnpackedStructType>().fields) {
+      width += widthOfType(field->getType());
+    }
+  } else {
+    throw Unsupported{actual.isFloating() ? "a real value that is not a constant"
+                      : actual.isUnpackedUnion()
+                          ? "an unpacked union"
+                      : actual.isArray()
+                          ? "a dynamic array, a queue or an associative array"
+                          : "an operand that is not a packed value"};
+  }
+  if (width == 0 || width > kMaxUnpackedWidth) {
+    throw Unsupported{"an unpacked value of more than " +
+                      std::to_string(kMaxUnpackedWidth) + " bits"};
+  }
+  return width;
+}
+
+// The same for an item of a case. A range of a `case ... inside` has no value
+// of its own.
+size_t widthOfItem(const Expression& item) {
+  return item.type->isVoid() ? 0 : widthOfType(*item.type);
+}
+
+// Calls `each` with the type and the lowest bit of every part of a value that
+// is neither an unpacked array nor an unpacked structure.
+template <typename Each>
+void forEachPart(const slang::ast::Type& type, size_t low, const Each& each) {
+  const auto& actual = type.getCanonicalType();
+  if (actual.kind == SymbolKind::FixedSizeUnpackedArrayType) {
+    const auto& element = *actual.getArrayElementType();
+    const size_t width = widthOfType(element);
+    for (size_t i = 0; i < actual.getFixedRange().width(); ++i) {
+      forEachPart(element, low + i * width, each);
+    }
+  } else if (actual.kind == SymbolKind::UnpackedStructType) {
+    const auto& fields = actual.as<slang::ast::UnpackedStructType>().fields;
+    for (auto field = fields.rbegin(); field != fields.rend(); ++field) {
+      forEachPart((*field)->getType(), low, each);
+      low += widthOfType((*field)->getType());
+    }
+  } else {
+    each(actual, low);
+  }
+}
+
+bool hasString(const slang::ast::Type& type) {
+  bool found = false;
+  forEachPart(type, 0, [&](const slang::ast::Type& part, size_t) {
+    found = found || part.isString();
+  });
+  return found;
+}
+
+// Whether the elements of a value of this type can be selected.
+bool isFixedArray(const slang::ast::Type& type) {
+  return (type.isIntegral() || type.isUnpackedArray()) && type.hasFixedRange();
+}
+
+// The lowest bit of a member in a value of the structure that holds it.
+size_t memberOffset(const slang::ast::FieldSymbol& member,
+                    const slang::ast::Type& holder) {
+  const auto& actual = holder.getCanonicalType();
+  if (actual.isIntegral()) {
+    return static_cast<size_t>(member.bitOffset);
+  }
+  widthOfType(actual);
+  size_t offset = 0;
+  for (const auto* field : actual.as<slang::ast::UnpackedStructType>().fields) {
+    if (field->fieldIndex > member.fieldIndex) {
+      offset += widthOfType(field->getType());
+    }
+  }
+  return offset;
+}
 
 BoolExpr* orReduce(const Bits& bits) {
   BoolExpr* result = constFalse();
@@ -719,14 +825,13 @@ class ExpressionCompiler {
       return std::move(hits_);
     }
     for (const auto* expr : evaluatedBy(caller)) {
-      while (expr->kind == ExpressionKind::Conversion &&
-             !expr->type->isIntegral()) {
+      while (expr->kind == ExpressionKind::Conversion && expr->type->isVoid()) {
         // `void'(f(a))`: the call alone.
         expr = &expr->as<slang::ast::ConversionExpression>().operand();
       }
       if (expr->kind == ExpressionKind::Call &&
           !expr->as<slang::ast::CallExpression>().isSystemCall() &&
-          !expr->type->isIntegral()) {
+          expr->type->isVoid()) {
         callFunction(expr->as<slang::ast::CallExpression>(), std::nullopt);
       } else {
         compile(*expr);
@@ -1025,6 +1130,9 @@ class ExpressionCompiler {
         checked_.insert(&item);
         note(item);
         around.push_back(&item);
+        if (comparesUnpacked(item)) {
+          notConstant_.insert(around.begin(), around.end());
+        }
       }
       if constexpr (std::is_same_v<Item, Instance>) {
         Owner owner{&item.symbol, item.syntax, {}};
@@ -1080,6 +1188,36 @@ class ExpressionCompiler {
     }
     node.visit(visitor);
   }
+
+  // Whether an expression compares two unpacked values, itself or in a
+  // function that it calls. The evaluator of the frontend stops such a
+  // comparison at the first element that decides it as if it were the last:
+  // it is made here, on all the bits (IEEE 1800-2017, 11.4.5).
+  bool comparesUnpacked(const Expression& expr) const {
+    if (expr.kind == ExpressionKind::BinaryOp) {
+      const auto& type = *expr.as<slang::ast::BinaryExpression>().left().type;
+      return type.isUnpackedArray() || type.isUnpackedStruct();
+    }
+    if (expr.kind != ExpressionKind::Call ||
+        expr.as<slang::ast::CallExpression>().isSystemCall()) {
+      return false;
+    }
+    const auto* function =
+        std::get<0>(expr.as<slang::ast::CallExpression>().subroutine);
+    const auto [found, added] = comparing_.try_emplace(function, false);
+    if (added) {
+      bool compares = false;
+      auto visitor = slang::ast::makeVisitor(
+          [&](auto& self, const std::derived_from<Expression> auto& inner) {
+            compares = compares || comparesUnpacked(inner);
+            self.visitDefault(inner);
+          });
+      function->getBody().visit(visitor);
+      comparing_[function] = compares;
+    }
+    return comparing_[function];
+  }
+  mutable std::unordered_map<const slang::ast::SubroutineSymbol*, bool> comparing_;
 
   // Whether an operator takes the type of its context, with the operands
   // that take it too (IEEE 1800-2017, 11.6.1, Table 11-21). Every other
@@ -1265,12 +1403,9 @@ class ExpressionCompiler {
     if (expr.kind == ExpressionKind::MinTypMax) {
       return compile(expr.as<slang::ast::MinTypMaxExpression>().selected());
     }
-    if (!expr.type->isIntegral()) {
-      throw Unsupported{"an operand that is not a packed value"};
-    }
-    const size_t width = expr.type->getBitWidth();
-    if (width == 0 || width > kMaxWidth) {
-      throw Unsupported{"an operand of unsupported width"};
+    const size_t width = widthOfType(*expr.type);
+    if (const auto given = standIns_.find(&expr); given != standIns_.end()) {
+      return given->second;
     }
     if (const Reference* reference = exchangedHere ? nullptr : readFrom(expr)) {
       // The cast is a simple operand of the operator around the reference.
@@ -1279,9 +1414,10 @@ class ExpressionCompiler {
     // A `tagged` value is laid out here, where its bits that the standard
     // leaves undefined are seen, also when it is a constant.
     if (const auto value = expr.kind != ExpressionKind::TaggedUnion
-                               ? constant(expr)
-                               : std::nullopt) {
-      return fromConstant(*value, width);
+                               ? evaluated(expr)
+                               : slang::ConstantValue();
+        value && (value.isInteger() || !expr.type->isIntegral())) {
+      return fromConstant(value, *expr.type);
     }
     Bits bits = compileNonConstant(expr, width);
     if (bits.size() != width) {
@@ -1311,16 +1447,21 @@ class ExpressionCompiler {
   bool isConstant(const Expression& expr) const { return constant(expr).has_value(); }
 
  private:
-  // The value of an expression that does not depend on any signal.
-  std::optional<slang::SVInt> constant(const Expression& expr) const {
+  // The value of an expression that does not depend on any signal: no value
+  // for one that does.
+  slang::ConstantValue evaluated(const Expression& expr) const {
     if (checked_.count(&expr) == 0) {
       noteArguments(expr);
     }
     if (notConstant_.count(&expr) != 0) {
-      return std::nullopt;
+      return {};
     }
     slang::ast::EvalContext context(astContext_);
-    const auto value = expr.eval(context);
+    return expr.eval(context);
+  }
+
+  std::optional<slang::SVInt> constant(const Expression& expr) const {
+    const auto value = evaluated(expr);
     if (!value.isInteger()) {
       return std::nullopt;
     }
@@ -1348,28 +1489,33 @@ class ExpressionCompiler {
   Bits streamOf(const slang::ast::StreamingConcatenationExpression& stream) {
     Bits bits;
     for (const auto& item : stream.streams()) {
-      const Expression& operand = *item.operand;
-      if (item.withExpr != nullptr) {
-        throw Unsupported{"a stream item with a `with` range"};
-      }
+      // A `with` range is a slice of the array before it (11.4.14.4).
+      const Expression& operand =
+          item.withExpr != nullptr ? *item.withExpr : *item.operand;
       Bits part;
       if (operand.kind == ExpressionKind::Streaming) {
         part = streamOf(operand.as<slang::ast::StreamingConcatenationExpression>());
-      } else if (operand.type->isIntegral()) {
-        part = compile(operand);
       } else {
-        throw Unsupported{"a stream item that is not a packed value"};
+        part = compile(operand);
+        if (hasString(*operand.type)) {
+          throw Unsupported{"a stream item that holds a string"};
+        }
       }
       bits.insert(bits.begin(), part.begin(), part.end());
     }
-    const size_t slice = stream.getSliceSize();
+    return inBlocks(bits, stream.getSliceSize(), stream.getSliceSize());
+  }
+
+  // The blocks of `slice` bits, cut from the right, in the reverse order. The
+  // rightmost one has `first` bits.
+  static Bits inBlocks(const Bits& bits, size_t slice, size_t first) {
     if (slice == 0) {
       return bits;
     }
     Bits reordered;
-    for (size_t start = 0; start < bits.size(); start += slice) {
+    for (size_t start = 0, end = first; start < bits.size(); start = end, end += slice) {
       reordered.insert(reordered.begin(), bits.begin() + start,
-                       bits.begin() + std::min(start + slice, bits.size()));
+                       bits.begin() + std::min(end, bits.size()));
     }
     return reordered;
   }
@@ -1437,6 +1583,78 @@ class ExpressionCompiler {
     return resize(std::move(bits), width, value.isSigned());
   }
 
+  // The string that a packed value is converted to: its bytes from the left,
+  // without the ones that are 0, which no string holds (IEEE 1800-2017, 6.16).
+  static Bits textOf(Bits bits) {
+    bits = asTwoState(std::move(bits));
+    bits.resize((bits.size() + 7) / 8 * 8, constFalse());
+    if (bits.size() > 8 * kMaxStringLength) {
+      throw Unsupported{"a string of more than " + std::to_string(kMaxStringLength) +
+                        " characters"};
+    }
+    Bits text(8 * kMaxStringLength, constFalse());
+    for (size_t low = 0; low < bits.size(); low += 8) {
+      // The character goes before those that are there.
+      Bits longer(text.begin() + 8, text.end());
+      longer.insert(longer.end(), bits.begin() + low, bits.begin() + low + 8);
+      BoolExpr* there = orReduce(Bits(longer.end() - 8, longer.end()));
+      for (size_t i = 0; i < text.size(); ++i) {
+        text[i] = muxOf(there, longer[i], text[i]);
+      }
+    }
+    return text;
+  }
+
+  Bits fromConstant(const slang::ConstantValue& value,
+                    const slang::ast::Type& type) const {
+    Bits bits(widthOfType(type), constFalse());
+    fill(value, type.getCanonicalType(), 0, bits);
+    return bits;
+  }
+
+  void fill(const slang::ConstantValue& value, const slang::ast::Type& type,
+            size_t low, Bits& bits) const {
+    if (type.isString()) {
+      const std::string text = value.convertToStr().str();
+      if (text.size() > kMaxStringLength) {
+        throw Unsupported{"a string of more than " +
+                          std::to_string(kMaxStringLength) + " characters"};
+      }
+      for (size_t i = 0; i < 8 * text.size(); ++i) {
+        const size_t character = text.size() - 1 - i / 8;
+        if (((static_cast<unsigned char>(text[character]) >> (i % 8)) & 1) != 0) {
+          bits[low + 8 * (kMaxStringLength - text.size()) + i] = constTrue();
+        }
+      }
+      return;
+    }
+    if (type.isIntegral()) {
+      const Bits part = fromConstant(value.integer(), type.getBitWidth());
+      std::copy(part.begin(), part.end(), bits.begin() + low);
+      return;
+    }
+    // The evaluator has the leftmost element and the first member first.
+    const auto elements = value.elements();
+    const auto* fields = type.kind == SymbolKind::UnpackedStructType
+                             ? &type.as<slang::ast::UnpackedStructType>().fields
+                             : nullptr;
+    for (size_t i = elements.size(); i-- > 0;) {
+      const auto& part = fields != nullptr ? (*fields)[i]->getType()
+                                           : *type.getArrayElementType();
+      fill(elements[i], part.getCanonicalType(), low, bits);
+      low += widthOfType(part);
+    }
+  }
+
+  // The value that a variable of the type starts from, which is also the one
+  // read from an array element that does not exist (IEEE 1800-2017, 6.8, 7.2.2
+  // and Table 7-1): x or 0 in a packed part, as its type has four states or
+  // two, the start value that a member of a structure is declared with, and
+  // the empty string.
+  Bits startOf(const slang::ast::Type& type) const {
+    return fromConstant(type.getDefaultValue(), type);
+  }
+
   // Whether `expr` is a constant with a bit that is x or z.
   bool hasUnknownBits(const Expression& expr) const {
     const auto value = constant(expr);
@@ -1451,8 +1669,13 @@ class ExpressionCompiler {
       if (bound == signals_.end() || bound->second.size() != width) {
         throw Unsupported{"operand `" + *name + "` is not bound by the frontend"};  // LCOV_EXCL_LINE
       }
-      return bound->second;
+      return whereItExists(expr, bound->second);
     }
+    return compileParts(expr, width);
+  }
+
+  // The same from the parts of the expression.
+  Bits compileParts(const Expression& expr, size_t width) {
     switch (expr.kind) {
       case ExpressionKind::NamedValue:
       case ExpressionKind::HierarchicalValue: {
@@ -1498,8 +1721,17 @@ class ExpressionCompiler {
           bits.insert(bits.end(), stream.begin(), stream.end());
           return heldBy(*expr.type, std::move(bits));
         }
-        if (!operand.type->isIntegral()) {
-          throw Unsupported{"a conversion from a value that is not packed"};
+        if (expr.type->isString() && operand.type->isIntegral()) {
+          return textOf(compile(operand));
+        }
+        // Between other types than packed ones it is a bit-stream cast, which
+        // keeps the bits (IEEE 1800-2017, 6.24.3), or no change at all.
+        if ((!operand.type->isIntegral() || !expr.type->isIntegral()) &&
+            !operand.type->isEquivalent(*expr.type) &&
+            (widthOfType(*operand.type) != width || hasString(*operand.type) ||
+             hasString(*expr.type))) {
+          throw Unsupported{"a conversion of a string or of a value of another "
+                            "size"};
         }
         if (const auto* variable = kept(conversion)) {
           for (auto call = calls_.rbegin(); call != calls_.rend(); ++call) {
@@ -1538,11 +1770,9 @@ class ExpressionCompiler {
         // variable of that type, gives 0 for an unknown bit (IEEE 1800-2017,
         // 6.11.2 and 6.24.1). The operand of an operator keeps it, whatever
         // its type is (11.3.4).
-        if (conversion.conversionKind != slang::ast::ConversionKind::Propagated &&
-            !expr.type->isFourState()) {
-          bits = asTwoState(std::move(bits));
-        }
-        return bits;
+        return conversion.conversionKind != slang::ast::ConversionKind::Propagated
+                   ? heldBy(*expr.type, std::move(bits))
+                   : bits;
       }
       case ExpressionKind::UnaryOp:
         return unary(expr.as<slang::ast::UnaryExpression>(), width);
@@ -1569,6 +1799,28 @@ class ExpressionCompiler {
         // a bit that is the same known bit in both is kept, every other bit
         // is x (IEEE 1800-2017, 11.4.11, Table 11-20).
         BoolExpr* ambiguous = select.ambiguous();
+        if (!expr.type->isIntegral() && ambiguous != constFalse()) {
+          // Two values of another type that are equal are kept too. Of two
+          // arrays the elements that are equal are kept, and the others are
+          // those of an array element that does not exist; so is a value of
+          // any other type as a whole.
+          const auto& part = expr.type->isUnpackedArray()
+                                 ? *expr.type->getArrayElementType()
+                                 : *expr.type;
+          const Bits none = startOf(part);
+          for (size_t low = 0; low < width; low += none.size()) {
+            const auto of = [&](const Bits& bits) {
+              return Bits(bits.begin() + low, bits.begin() + low + none.size());
+            };
+            BoolExpr* equal = equalOf(of(whenTrue), of(whenFalse)).yes;
+            for (size_t i = 0; i < none.size(); ++i) {
+              result[low + i] =
+                  muxOf(ambiguous, muxOf(equal, whenTrue[low + i], none[i]),
+                        result[low + i]);
+            }
+          }
+          return result;
+        }
         for (size_t i = 0; i < width && ambiguous != constFalse(); ++i) {
           BoolExpr* differs =
               orExpr(orExpr(isUnknown(whenTrue[i]), isUnknown(whenFalse[i])),
@@ -1597,8 +1849,8 @@ class ExpressionCompiler {
       case ExpressionKind::SimpleAssignmentPattern:
       case ExpressionKind::StructuredAssignmentPattern:
       case ExpressionKind::ReplicatedAssignmentPattern: {
-        // The members of a packed value in their order, the first one in the
-        // most significant place (IEEE 1800-2017, 10.9).
+        // The members or elements of a value in their order, the first one in
+        // the most significant place (IEEE 1800-2017, 10.9).
         int64_t count = 1;
         if (expr.kind == ExpressionKind::ReplicatedAssignmentPattern) {
           count = constantInt(
@@ -1624,7 +1876,12 @@ class ExpressionCompiler {
         return result;
       }
       case ExpressionKind::Concatenation: {
-        // Operands are written most significant first.
+        // Operands are written most significant first, which are the first
+        // elements in a concatenation that makes an unpacked array (IEEE
+        // 1800-2017, 11.4.12 and 10.10).
+        if (expr.type->isString()) {
+          throw Unsupported{"a concatenation of strings"};
+        }
         const auto operands =
             expr.as<slang::ast::ConcatenationExpression>().operands();
         Bits result;
@@ -1639,6 +1896,9 @@ class ExpressionCompiler {
       }
       case ExpressionKind::Replication: {
         const auto& replication = expr.as<slang::ast::ReplicationExpression>();
+        if (expr.type->isString()) {
+          throw Unsupported{"a concatenation of strings"};
+        }
         const auto count = constantInt(replication.count());
         if (!count || *count < 0) {
           throw Unsupported{"a replication with a variable count"};
@@ -1657,13 +1917,12 @@ class ExpressionCompiler {
         return rangeSelect(expr.as<slang::ast::RangeSelectExpression>(), width);
       case ExpressionKind::MemberAccess: {
         const auto& access = expr.as<slang::ast::MemberAccessExpression>();
-        if (access.member.kind != SymbolKind::Field ||
-            !access.value().type->isIntegral()) {
-          throw Unsupported{"a member access outside a packed structure"};
+        if (access.member.kind != SymbolKind::Field) {
+          throw Unsupported{"a member access outside a structure"};
         }
         const Bits value = compile(access.value());
-        const auto offset = static_cast<size_t>(
-            access.member.as<slang::ast::FieldSymbol>().bitOffset);
+        const size_t offset =
+            memberOffset(access.member.as<slang::ast::FieldSymbol>(), *access.value().type);
         if (offset + width > value.size()) {
           throw Unsupported{"a member access outside its structure"};  // LCOV_EXCL_LINE
         }
@@ -2110,7 +2369,8 @@ class ExpressionCompiler {
   // type. The two readings give one result when no operator takes its size
   // from the set, and when no pair is signed in a set that is not: the other
   // forms are refused. Without a match the result is ambiguous when one of
-  // the comparisons is.
+  // the comparisons is. An unpacked array in the set stands for the values
+  // in it.
   Truth isInside(const Expression& value,
                  std::span<const Expression* const> items) {
     const auto sizedBySet = [](const Expression& expr) {
@@ -2127,7 +2387,12 @@ class ExpressionCompiler {
         throw Unsupported{"`inside` with an operator whose size depends on "
                           "the other values of the set"};
       }
-      if (mixed && signedByItself(item)) {
+      const auto* element = &item.type->getCanonicalType();
+      while (element->isUnpackedArray()) {
+        element = &element->getArrayElementType()->getCanonicalType();
+      }
+      if (mixed && (item.type->isUnpackedArray() ? element->isSigned()
+                                                 : signedByItself(item))) {
         throw Unsupported{"`inside` with a signed value and both signed and "
                           "unsigned values in its set"};
       }
@@ -2143,6 +2408,21 @@ class ExpressionCompiler {
     }
     const bool leftSigned = value.type->isSigned();
     const Bits left = compile(value);
+    // The values that an item stands for: an unpacked array for the single
+    // values in it.
+    struct Item {
+      Bits bits;
+      bool isSigned;
+    };
+    const auto valuesIn = [&](const Expression& item) {
+      const Bits bits = compile(item);
+      std::vector<Item> values;
+      forEachPart(*item.type, 0, [&](const slang::ast::Type& part, size_t low) {
+        values.push_back({Bits(bits.begin() + low, bits.begin() + low + widthOfType(part)),
+                          part.isSigned()});
+      });
+      return values;
+    };
     // Each comparison is made at the common width of its two operands, signed
     // only when both are.
     struct Pair {
@@ -2150,11 +2430,10 @@ class ExpressionCompiler {
       Bits other;
       bool isSigned;
     };
-    const auto widen = [&](const Expression& other) {
-      const Bits bits = compile(other);
-      const size_t common = std::max(left.size(), bits.size());
-      const bool isSigned = leftSigned && other.type->isSigned();
-      return Pair{resize(left, common, isSigned), resize(bits, common, isSigned),
+    const auto widen = [&](const Item& other) {
+      const size_t common = std::max(left.size(), other.bits.size());
+      const bool isSigned = leftSigned && other.isSigned;
+      return Pair{resize(left, common, isSigned), resize(other.bits, common, isSigned),
                   isSigned};
     };
     // a >= b for the two values of a pair: ambiguous with an unknown bit.
@@ -2175,16 +2454,18 @@ class ExpressionCompiler {
           result = orOf(result, exactly(matchesPattern(left, *pattern)));
           continue;
         }
-        const Pair pair = widen(*item);
-        result = orOf(result, wildcardEqualOf(pair.value, pair.other));
+        for (const Item& single : valuesIn(*item)) {
+          const Pair pair = widen(single);
+          result = orOf(result, wildcardEqualOf(pair.value, pair.other));
+        }
         continue;
       }
       const auto& range = item->as<slang::ast::ValueRangeExpression>();
       if (range.rangeKind != slang::ast::ValueRangeKind::Simple) {
         throw Unsupported{"a tolerance range"};
       }
-      const Pair low = widen(range.left());
-      const Pair high = widen(range.right());
+      const Pair low = widen(valuesIn(range.left()).front());
+      const Pair high = widen(valuesIn(range.right()).front());
       result = orOf(result,
                     andOf(atLeast(low.value, low.other, low.isSigned),
                           atLeast(high.other, high.value, high.isSigned)));
@@ -2216,9 +2497,9 @@ class ExpressionCompiler {
     return result;
   }
 
-  // `value matches pattern` for a packed value (IEEE 1800-2017, 12.6): a
-  // constant, the wildcard `.*`, a name, which is given the value, a member
-  // of a tagged union, or a pattern for each member of a packed structure.
+  // `value matches pattern` (IEEE 1800-2017, 12.6): a constant, the wildcard
+  // `.*`, a name, which is given the value, a member of a packed tagged
+  // union, or a pattern for each member of a structure.
   // The result is never ambiguous: a constant is compared as a case compares
   // it, in the kind of case that `condition` is (12.6.1).
   BoolExpr* matches(const slang::ast::Pattern& pattern, const Bits& value,
@@ -2226,7 +2507,7 @@ class ExpressionCompiler {
                         slang::ast::CaseStatementCondition::Normal) {
     // The member of this type that starts at `offset`, read as such.
     const auto part = [&](size_t offset, const slang::ast::Type& type) {
-      const size_t width = type.getBitWidth();
+      const size_t width = widthOfType(type);
       if (offset + width > value.size()) {
         throw Unsupported{"a pattern of unresolved width"};  // LCOV_EXCL_LINE
       }
@@ -2266,7 +2547,7 @@ class ExpressionCompiler {
         for (const auto& member :
              pattern.as<slang::ast::StructurePattern>().patterns) {
           all = andExpr(all, matches(*member.pattern,
-                                     part(static_cast<size_t>(member.field->bitOffset),
+                                     part(memberOffset(*member.field, holderOf(*member.field)),
                                           member.field->getType()),
                                      condition));
         }
@@ -2275,6 +2556,11 @@ class ExpressionCompiler {
       default:
         throw Unsupported{"a pattern that is not supported yet"};  // LCOV_EXCL_LINE
     }
+  }
+
+  // The structure that a member is declared in.
+  static const slang::ast::Type& holderOf(const slang::ast::FieldSymbol& member) {
+    return member.getParentScope()->asSymbol().as<slang::ast::Type>();
   }
 
   // The width of the tag of the packed tagged union that `member` belongs
@@ -2357,7 +2643,7 @@ class ExpressionCompiler {
   }
 
  private:
-  // Offset of element `index` of a packed value, in elements from its least
+  // Offset of element `index` of a value, in elements from its least
   // significant end.
   static std::optional<size_t> elementOffset(const slang::ConstantRange& range,
                                              int64_t index) {
@@ -2370,15 +2656,17 @@ class ExpressionCompiler {
   Bits elementSelect(const slang::ast::ElementSelectExpression& expr,
                      size_t width) {
     const auto& valueType = *expr.value().type;
-    if (!valueType.isIntegral() || !valueType.hasFixedRange()) {
-      throw Unsupported{"an element select on a value that is not packed"};
+    if (!isFixedArray(valueType)) {
+      throw Unsupported{"an element select on a value that is no array of a "
+                        "fixed size"};
     }
     const Bits value = compile(expr.value());
     const auto range = valueType.getFixedRange();
+    const Bits none = outside(width, valueType);
     const auto element = [&](int64_t index) {
       const auto offset = elementOffset(range, index);
       if (!offset || (*offset + 1) * width > value.size()) {
-        return outside(width, valueType);
+        return none;
       }
       return Bits(value.begin() + *offset * width,
                   value.begin() + (*offset + 1) * width);
@@ -2386,17 +2674,11 @@ class ExpressionCompiler {
     if (const auto index = fixedInt(expr.selector())) {
       return element(*index);
     }
-    // An index with an unknown bit reads like one outside the vector (IEEE
-    // 1800-2017, 11.5.1).
+    // An index with an unknown bit reads like one outside the vector or the
+    // array (IEEE 1800-2017, 7.4.6 and 11.5.1).
     const Bits givenIndex = compile(expr.selector());
     const Bits selector = valuesOf(givenIndex);
     const bool selectorSigned = expr.selector().type->isSigned();
-    const size_t indexBits = selector.size();
-    const bool canLeave =
-        indexBits > 30 ||
-        (selectorSigned ? -(int64_t{1} << (indexBits - 1)) : 0) < range.lower() ||
-        (int64_t{1} << (selectorSigned ? indexBits - 1 : indexBits)) - 1 >
-            range.upper();
     Bits result(width, constFalse());
     Bits inside(width, constFalse());
     for (int64_t index = range.lower(); index <= range.upper(); ++index) {
@@ -2410,10 +2692,83 @@ class ExpressionCompiler {
         inside[i] = orExpr(inside[i], selected);
       }
     }
-    if (canLeave) {
-      result = unknownOutside(std::move(result), inside, valueType);
+    if (canLeave(selector.size(), selectorSigned, range)) {
+      result = unknownOutside(std::move(result), inside, none);
     }
-    return outsideWhere(std::move(result), anyUnknown(givenIndex), valueType);
+    return outsideWhere(std::move(result), anyUnknown(givenIndex), none);
+  }
+
+  // Whether an index of that many bits has values outside the range.
+  static bool canLeave(size_t bits, bool isSigned, const slang::ConstantRange& range) {
+    return bits > 30 || (isSigned ? -(int64_t{1} << (bits - 1)) : 0) < range.lower() ||
+           (int64_t{1} << (isSigned ? bits - 1 : bits)) - 1 > range.upper();
+  }
+
+  // `bits` is an element or a member of an unpacked value as the frontend
+  // selects it. In the steps where a signal in one of its selects is no index
+  // of its array, the select reads an element that does not exist (IEEE
+  // 1800-2017, 7.4.6), and what is written around it is read from that.
+  Bits whereItExists(const Expression& expr, Bits bits) {
+    struct Select {
+      const slang::ast::ElementSelectExpression* expr;
+      BoolExpr* outside;
+    };
+    std::vector<Select> selects;
+    std::unordered_map<const Expression*, Bits> given;
+    for (const Expression* part = &expr;;) {
+      if (part->kind == ExpressionKind::MemberAccess) {
+        part = &part->as<slang::ast::MemberAccessExpression>().value();
+        continue;
+      }
+      if (part->kind != ExpressionKind::ElementSelect) {
+        break;
+      }
+      const auto& select = part->as<slang::ast::ElementSelectExpression>();
+      part = &select.value();
+      if (constantInt(select.selector())) {
+        continue;
+      }
+      const auto range = part->type->getFixedRange();
+      const Bits index = compile(select.selector());
+      given.emplace(&select.selector(), index);
+      const bool isSigned = select.selector().type->isSigned();
+      BoolExpr* outside = anyUnknown(index);
+      if (canLeave(index.size(), isSigned, range)) {
+        const size_t width = std::max<size_t>(index.size(), 32) + 1;
+        const Bits value = resize(valuesOf(index), width, isSigned);
+        const auto bound = [&](int32_t at) {
+          return fromConstant(slang::SVInt(static_cast<slang::bitwidth_t>(width),
+                                           static_cast<uint64_t>(int64_t{at}), true),
+                              width);
+        };
+        outside = orExpr(outside, orExpr(lessThan(value, bound(range.lower()), true),
+                                         lessThan(bound(range.upper()), value, true)));
+      }
+      if (outside != constFalse()) {
+        selects.push_back({&select, outside});
+      }
+    }
+    // The select nearest to the signal decides: it comes last.
+    for (const Select& select : selects) {
+      const auto& read = *select.expr;
+      Bits none = outside(widthOfType(*read.type), *read.value().type);
+      if (&read != &expr) {
+        given[&read] = std::move(none);
+        std::swap(standIns_, given);
+        try {
+          none = compileParts(expr, bits.size());
+        } catch (...) {
+          std::swap(standIns_, given);
+          throw;
+        }
+        std::swap(standIns_, given);
+        given.erase(&read);
+      }
+      for (size_t i = 0; i < bits.size(); ++i) {
+        bits[i] = muxOf(select.outside, none[i], bits[i]);
+      }
+    }
+    return bits;
   }
 
   // One more value of a read that a signal selects: the bits of `bit` in
@@ -2423,39 +2778,33 @@ class ExpressionCompiler {
                orExpr(isUnknown(sum), andExpr(selected, isUnknown(bit))));
   }
 
-  // A bit read outside its vector has no value of the design: in a vector of
-  // two-state bits it is 0, as `bits` has it, and otherwise it is x (IEEE
-  // 1800-2017, 11.5.1). `inside` tells for each bit the steps where it is
-  // read inside.
-  static Bits unknownOutside(Bits bits, const Bits& inside,
-                             const slang::ast::Type& vector) {
-    for (size_t i = 0; vector.isFourState() && i < bits.size(); ++i) {
-      BoolExpr* outside = notExpr(inside[i]);
-      bits[i] = Bit(orExpr(bits[i].value, outside),
-                    orExpr(isUnknown(bits[i]), outside));
+  // A bit read outside its vector or its array has no value of the design: it
+  // is the one of `none`, the element read there. `bits` has 0 for it.
+  // `inside` tells for each bit the steps where it is read inside.
+  static Bits unknownOutside(Bits bits, const Bits& inside, const Bits& none) {
+    for (size_t i = 0; i < bits.size(); ++i) {
+      bits[i] = orWhen(bits[i], notExpr(inside[i]), none[i % none.size()]);
     }
     return bits;
   }
 
   // The same for a read that is outside as a whole in the steps `outside`.
-  static Bits outsideWhere(Bits bits, BoolExpr* outside,
-                           const slang::ast::Type& vector) {
-    if (outside == constFalse()) {
-      return bits;
-    }
-    if (vector.isFourState()) {
-      return unknownWhere(std::move(bits), outside);
-    }
-    for (Bit& bit : bits) {
-      bit = Bit(andExpr(bit.value, notExpr(outside)),
-                andExpr(isUnknown(bit), notExpr(outside)));
+  static Bits outsideWhere(Bits bits, BoolExpr* outside, const Bits& none) {
+    for (size_t i = 0; outside != constFalse() && i < bits.size(); ++i) {
+      const Bit inside(andExpr(bits[i].value, notExpr(outside)),
+                       andExpr(isUnknown(bits[i]), notExpr(outside)));
+      bits[i] = orWhen(inside, outside, none[i % none.size()]);
     }
     return bits;
   }
 
-  // The bits of a read that a constant index puts outside its vector.
-  static Bits outside(size_t width, const slang::ast::Type& vector) {
-    return vector.isFourState() ? allUnknown(width) : Bits(width, constFalse());
+  // An element of `width` bits read outside its vector or its array: x, or 0
+  // for two-state bits (IEEE 1800-2017, 11.5.1), and in an unpacked array what
+  // Table 7-1 gives for the type of the element.
+  Bits outside(size_t width, const slang::ast::Type& vector) const {
+    return vector.isUnpackedArray() ? startOf(*vector.getArrayElementType())
+           : vector.isFourState()   ? allUnknown(width)
+                                    : Bits(width, constFalse());
   }
 
   static BoolExpr* equalsConstant(const Bits& bits, int64_t value, bool isSigned) {
@@ -2497,8 +2846,9 @@ class ExpressionCompiler {
 
   Bits rangeSelect(const slang::ast::RangeSelectExpression& expr, size_t width) {
     const auto& valueType = *expr.value().type;
-    if (!valueType.isIntegral() || !valueType.hasFixedRange()) {
-      throw Unsupported{"a part select on a value that is not packed"};
+    if (!isFixedArray(valueType)) {
+      throw Unsupported{"a part select on a value that is no array of a fixed "
+                        "size"};
     }
     const auto kind = expr.getSelectionKind();
     const auto first = fixedInt(expr.left());
@@ -2510,6 +2860,7 @@ class ExpressionCompiler {
     const Bits value = compile(expr.value());
     const auto range = valueType.getFixedRange();
     const size_t elementWidth = value.size() / range.width();
+    const Bits none = outside(elementWidth, valueType);
     // Where the bits selected when the first bound is `start` begin: outside
     // the vector when the select leaves it.
     const auto lowest = [&](int64_t start) {
@@ -2530,7 +2881,7 @@ class ExpressionCompiler {
         const int64_t position = lowest(*first) + static_cast<int64_t>(i);
         result[i] = position >= 0 && position < static_cast<int64_t>(value.size())
                         ? value[position]
-                        : outside(1, valueType).front();
+                        : none[i % elementWidth];
       }
       return result;
     }
@@ -2538,7 +2889,7 @@ class ExpressionCompiler {
     const Bits base = valuesOf(givenBase);
     const bool baseSigned = expr.left().type->isSigned();
     const auto reached = reach(base, baseSigned);
-    const bool canLeave =
+    const bool leaves =
         !reached || !holds(reached->first) || !holds(reached->second);
     // The bounds that keep a part of the select inside the vector.
     const int64_t span = static_cast<int64_t>(width / elementWidth);
@@ -2558,10 +2909,10 @@ class ExpressionCompiler {
         }
       }
     }
-    if (canLeave) {
-      result = unknownOutside(std::move(result), inside, valueType);
+    if (leaves) {
+      result = unknownOutside(std::move(result), inside, none);
     }
-    return outsideWhere(std::move(result), anyUnknown(givenBase), valueType);
+    return outsideWhere(std::move(result), anyUnknown(givenBase), none);
   }
 
   // The least and the greatest value an index can take, read from its
@@ -2895,6 +3246,59 @@ class ExpressionCompiler {
       throw Unsupported{"`" + name + "` without an argument"};
     }
     const Expression& argument = *arguments[0];
+    if (argument.type->isUnpackedArray() &&
+        (name == "sum" || name == "product" || name == "and" || name == "or" ||
+         name == "xor")) {
+      return reduction(expr, name);
+    }
+    if (name == "index" && argument.kind == ExpressionKind::NamedValue) {
+      // The index of the element that the iterator names (IEEE 1800-2017,
+      // 7.12.4).
+      const auto at = iteratorIndex_.find(
+          &argument.as<slang::ast::NamedValueExpression>().symbol);
+      if (at == iteratorIndex_.end() ||
+          (present(1) && constantInt(*arguments[1]) != 1)) {
+        throw Unsupported{"`index` of another dimension than the one that the "
+                          "array method goes over"};
+      }
+      return fromConstant(slang::SVInt(static_cast<slang::bitwidth_t>(width),
+                                       static_cast<uint64_t>(at->second), true),
+                          width);
+    }
+    if (name == "name" && argument.type->isEnum()) {
+      // The name of the member that has the value, and the empty string when
+      // none has it (IEEE 1800-2017, 6.19.5.6).
+      const auto& type = argument.type->getCanonicalType().as<slang::ast::EnumType>();
+      const Bits value = compile(argument);
+      Bits result(width, constFalse());
+      for (const auto& member : type.values()) {
+        BoolExpr* is =
+            sameBits(value, fromConstant(member.getValue().integer(), value.size()));
+        const Bits text = fromConstant(std::string(member.name), *expr.type);
+        for (size_t i = 0; i < width; ++i) {
+          result[i] = orWhen(result[i], is, text[i]);
+        }
+      }
+      return result;
+    }
+    if (name == "len" && argument.type->isString()) {
+      // The number of characters (IEEE 1800-2017, 6.16.1): the place of the
+      // last one.
+      const Bits text = compile(argument);
+      Bits result(width, constFalse());
+      for (size_t i = 1; i <= kMaxStringLength; ++i) {
+        const auto character = text.end() - 8 * i;
+        BoolExpr* there = truthOf(Bits(character, character + 8)).yes;
+        const Bits length = number(i, width);
+        for (size_t at = 0; at < width; ++at) {
+          result[at] = muxOf(there, length[at], result[at]);
+        }
+      }
+      return result;
+    }
+    if (name == "$countbits" && hasString(*argument.type)) {
+      throw Unsupported{"`$countbits` of a string"};
+    }
     if (name == "$future_gclk" || name == "$rising_gclk" ||
         name == "$falling_gclk" || name == "$steady_gclk" ||
         name == "$changing_gclk") {
@@ -3142,6 +3546,54 @@ class ExpressionCompiler {
     throw Unsupported{"the system function `" + name + "`"};
   }
 
+  // The sum, the product or a bitwise operator over the elements of an
+  // unpacked array, or over what a `with` clause gives for each of them, in
+  // the type of an element or of the clause (IEEE 1800-2017, 7.12.3).
+  Bits reduction(const slang::ast::CallExpression& expr, const std::string& name) {
+    const Expression& array = *expr.arguments()[0];
+    const auto [each, iterator] =
+        std::get<1>(expr.subroutine).getIteratorInfo();
+    const Bits elements = compile(array);
+    const auto range = array.type->getFixedRange();
+    const size_t width = widthOfType(*array.type->getArrayElementType());
+    const auto names = patternValues_;
+    const auto indices = iteratorIndex_;
+    size_t cells = kMaxArithmeticCells;
+    Bits result;
+    for (int64_t index = range.lower(); index <= range.upper(); ++index) {
+      const auto low = elements.begin() + *elementOffset(range, index) * width;
+      Bits value(low, low + width);
+      if (each != nullptr) {
+        patternValues_[iterator] = std::move(value);
+        iteratorIndex_[iterator] = index;
+        value = compile(*each);
+      }
+      if (result.empty()) {
+        result = std::move(value);
+        continue;
+      }
+      if (name == "sum" || name == "product") {
+        // Unknown on every bit with an unknown bit (11.4.3).
+        BoolExpr* unknown = orExpr(anyUnknown(result), anyUnknown(value));
+        result = valuesOf(std::move(result));
+        value = valuesOf(std::move(value));
+        result = unknownWhere(name == "sum"
+                                  ? addBits(result, value, constFalse())
+                                  : multiplyBits(result, value, cells),
+                              unknown);
+        continue;
+      }
+      for (size_t i = 0; i < result.size(); ++i) {
+        result[i] = name == "and"  ? andOf(result[i], value[i])
+                    : name == "or" ? orOf(result[i], value[i])
+                                   : xorOf(result[i], value[i]);
+      }
+    }
+    patternValues_ = names;
+    iteratorIndex_ = indices;
+    return result;
+  }
+
   BoolExpr* endpoint(const Expression& sequence, bool crossing = false);
 
   // Whether `clocking` is the clocking event of the property, written again.
@@ -3252,12 +3704,20 @@ class ExpressionCompiler {
   }
 
   static size_t variableWidth(const slang::ast::ValueSymbol& variable) {
+    return widthOfType(variable.getType());
+  }
+
+  // What a variable of a function holds before a statement sets it. An
+  // automatic one that is not packed is given the start value of its type at
+  // once (IEEE 1800-2017, 6.8 and 6.21); the bits of the others have no value
+  // yet, see `unset`.
+  Bits unsetOf(const slang::ast::ValueSymbol& variable) const {
     const auto& type = variable.getType();
-    if (!type.isIntegral() || type.getBitWidth() == 0 ||
-        type.getBitWidth() > kMaxWidth) {
-      throw Unsupported{"a function variable that is not a packed value"};
-    }
-    return type.getBitWidth();
+    return !type.isIntegral() && slang::ast::VariableSymbol::isKind(variable.kind) &&
+                   variable.as<slang::ast::VariableSymbol>().lifetime ==
+                       slang::ast::VariableLifetime::Automatic
+               ? startOf(type)
+               : Bits(variableWidth(variable), nullptr);
   }
 
   // What a bit of a variable of a function holds before a statement of the
@@ -3270,7 +3730,8 @@ class ExpressionCompiler {
       return Bit();  // LCOV_EXCL_LINE
     }
     const auto& variable = symbol.as<slang::ast::VariableSymbol>();
-    if (variable.lifetime != slang::ast::VariableLifetime::Automatic) {
+    if (variable.lifetime != slang::ast::VariableLifetime::Automatic ||
+        !variable.getType().isIntegral()) {
       return Bit();
     }
     return variable.getType().isFourState() ? Bit(constTrue(), constTrue())
@@ -3302,7 +3763,19 @@ class ExpressionCompiler {
   // What a variable of this type holds once it is given the value: the
   // unknown bits are 0 in a type of two-state bits (IEEE 1800-2017, 6.11.2).
   static Bits heldBy(const slang::ast::Type& type, Bits bits) {
-    return type.isFourState() ? bits : asTwoState(std::move(bits));
+    if (!type.isFourState()) {
+      return asTwoState(std::move(bits));
+    }
+    if (!type.isIntegral() && canBeUnknown(bits)) {
+      forEachPart(type, 0, [&](const slang::ast::Type& part, size_t low) {
+        if (!part.isFourState()) {
+          const auto begin = bits.begin() + low;
+          const Bits held = asTwoState(Bits(begin, begin + widthOfType(part)));
+          std::copy(held.begin(), held.end(), begin);
+        }
+      });
+    }
+    return bits;
   }
 
   // Runs a function for these arguments. Its statements run in order on
@@ -3345,8 +3818,7 @@ class ExpressionCompiler {
                  actuals[i]->type->isSigned()));
     }
     if (function->returnValVar != nullptr) {
-      call.values[function->returnValVar] =
-          Bits(variableWidth(*function->returnValVar), nullptr);
+      call.values[function->returnValVar] = unsetOf(*function->returnValVar);
     }
     Reach entered(*this, here());
     // The names of the patterns of the caller are its own.
@@ -3509,7 +3981,7 @@ class ExpressionCompiler {
       match = orExpr(
           match,
           caseItem(choice, selector, *expression,
-                   std::max<size_t>(selector.size(), expression->type->getBitWidth()),
+                   std::max(selector.size(), widthOfItem(*expression)),
                    choice.expr.type->isSigned(), expression->type->isSigned()));
     }
     choose(match, [&] { run(*item.stmt); },
@@ -3823,7 +4295,7 @@ class ExpressionCompiler {
         initializer != nullptr
             ? heldBy(variable.getType(), resize(compile(*initializer), width,
                                                 initializer->type->isSigned()))
-            : Bits(width, nullptr);
+            : unsetOf(variable);
   }
 
   // An expression used as a statement: an assignment, a step of a variable,
@@ -3842,6 +4314,15 @@ class ExpressionCompiler {
       } else if (call.hasOutputArgs() || !call.type->isVoid()) {
         // $cast, $sscanf or std::randomize write a variable of the caller.
         throw Unsupported{"a system call that can write its arguments"};
+      } else if (call.getSubroutineName() == "reverse") {
+        // The elements of the array in the other order (IEEE 1800-2017,
+        // 7.12.2).
+        const Expression& array = *call.arguments()[0];
+        const size_t width = widthOfType(*array.type->getArrayElementType());
+        store(array, inBlocks(compile(array), width, width));
+      } else if (!call.getSubroutineName().starts_with('$')) {
+        // A method that writes the value it is called on.
+        throw Unsupported{"the method `" + std::string(call.getSubroutineName()) + "`"};
       }
       return;
     }
@@ -3853,9 +4334,12 @@ class ExpressionCompiler {
         // nothing that the block reads changes.
         return;
       }
-      if (assignment.isNonBlocking() || assignment.timingControl != nullptr ||
-          !assignment.left().type->isIntegral()) {
+      if (assignment.isNonBlocking() || assignment.timingControl != nullptr) {
         throw Unsupported{"a function statement that is not supported yet"};
+      }
+      if (assignment.left().kind == ExpressionKind::Streaming) {
+        return unpack(assignment.left().as<slang::ast::StreamingConcatenationExpression>(),
+                      assignment.right());
       }
       const Expression* outer = target_;
       target_ = &assignment.left();
@@ -3868,7 +4352,7 @@ class ExpressionCompiler {
       }
       target_ = outer;
       return store(assignment.left(),
-                   resize(std::move(value), assignment.left().type->getBitWidth(),
+                   resize(std::move(value), widthOfType(*assignment.left().type),
                           assignment.right().type->isSigned()));
     }
     if (expr.kind == ExpressionKind::UnaryOp) {
@@ -3902,14 +4386,14 @@ class ExpressionCompiler {
 
   // The variable of the function that `target` writes, and where in it. A
   // select by a signal gives one place for each value that the signal can
-  // take. A place outside the vector is left out, so that the write has no
-  // effect there (IEEE 1800-2017, 11.5.1). A place is written when the
-  // signal equals its number, the address comparison of M. Ganai, A. Gupta
-  // and P. Ashar, "Verification of Embedded Memory Systems using Efficient
-  // Memory Modeling" (DATE 2005, section 2.3).
+  // take. A place outside the vector or the array is left out, so that the
+  // write has no effect there (IEEE 1800-2017, 7.4.6 and 11.5.1). A place is
+  // written when the signal equals its number, the address comparison of M.
+  // Ganai, A. Gupta and P. Ashar, "Verification of Embedded Memory Systems
+  // using Efficient Memory Modeling" (DATE 2005, section 2.3).
   const slang::ast::Symbol& places(const Expression& target,
                                    std::vector<Place>& result) {
-    const auto width = static_cast<int64_t>(target.type->getBitWidth());
+    const auto width = static_cast<int64_t>(widthOfType(*target.type));
     std::vector<Place> around;
     const auto add = [&](const Place& place, BoolExpr* when, int64_t offset) {
       offset += place.offset;
@@ -3931,7 +4415,7 @@ class ExpressionCompiler {
     } else if (target.kind == ExpressionKind::ElementSelect) {
       const auto& select = target.as<slang::ast::ElementSelectExpression>();
       const auto& type = *select.value().type;
-      if (type.isIntegral() && type.hasFixedRange()) {
+      if (isFixedArray(type)) {
         const auto& symbol = places(select.value(), around);
         const auto range = type.getFixedRange();
         const auto index = fixedInt(select.selector());
@@ -3959,12 +4443,12 @@ class ExpressionCompiler {
       const auto first = fixedInt(select.left());
       const auto second = fixedInt(select.right());
       // Only the base of an indexed select may vary.
-      if (type.isIntegral() && type.hasFixedRange() && second &&
+      if (isFixedArray(type) && second &&
           (first || kind != slang::ast::RangeSelectionKind::Simple)) {
         const auto& symbol = places(select.value(), around);
         const auto range = type.getFixedRange();
         const auto elementWidth =
-            static_cast<int64_t>(type.getBitWidth() / range.width());
+            static_cast<int64_t>(widthOfType(type) / range.width());
         const int64_t span = width / elementWidth;
         const Bits given = first ? Bits() : compile(select.left());
         const Bits base = valuesOf(given);
@@ -3983,13 +4467,12 @@ class ExpressionCompiler {
       }
     } else if (target.kind == ExpressionKind::MemberAccess) {
       const auto& access = target.as<slang::ast::MemberAccessExpression>();
-      if (access.member.kind == SymbolKind::Field &&
-          access.value().type->isIntegral()) {
+      if (access.member.kind == SymbolKind::Field) {
         const auto& symbol = places(access.value(), around);
+        const auto offset = static_cast<int64_t>(
+            memberOffset(access.member.as<slang::ast::FieldSymbol>(), *access.value().type));
         for (const auto& place : around) {
-          add(place, constTrue(),
-              static_cast<int64_t>(
-                  access.member.as<slang::ast::FieldSymbol>().bitOffset));
+          add(place, constTrue(), offset);
         }
         return symbol;
       }
@@ -3997,17 +4480,116 @@ class ExpressionCompiler {
     throw Unsupported{"a function that writes outside its own variables"};
   }
 
-  // Writes a variable of the function: all of it, or a part.
-  void store(const Expression& target, const Bits& given) {
-    std::vector<Place> found;
-    const auto& symbol = places(target, found);
-    const Bits value = heldBy(*target.type, given);
-    Bits& bits = calls_.back()->values[&symbol];
-    for (const auto& place : found) {
-      for (int64_t position = place.low; position < place.high; ++position) {
-        bits[position] = choice(place.when, value[position - place.offset],
-                                bits[position], symbol);
+  // A value and the places of a variable where it is written.
+  struct Write {
+    const slang::ast::Symbol* symbol;
+    std::vector<Place> places;
+    Bits value;
+  };
+
+  // The writes that give `given` to `target`: to each operand of a
+  // concatenation and each element of an assignment pattern the bits that it
+  // has there (IEEE 1800-2017, 10.9 and 11.4.12).
+  void writesTo(const Expression& target, const Bits& given, std::vector<Write>& writes) {
+    std::span<const Expression* const> parts;
+    if (target.kind == ExpressionKind::Concatenation) {
+      parts = target.as<slang::ast::ConcatenationExpression>().operands();
+    } else if (target.kind == ExpressionKind::SimpleAssignmentPattern) {
+      parts = target.as<slang::ast::SimpleAssignmentPatternExpression>().elements();
+    } else {
+      Write write{nullptr, {}, heldBy(*target.type, given)};
+      write.symbol = &places(target, write.places);
+      writes.push_back(std::move(write));
+      return;
+    }
+    size_t high = given.size();
+    for (const auto* part : parts) {
+      // The frontend writes an element of a pattern as an assignment from a
+      // value of the type of that element, which has no operand of its own.
+      const Expression* source = part;
+      if (part->kind == ExpressionKind::Assignment) {
+        const auto& element = part->as<slang::ast::AssignmentExpression>();
+        part = &element.left();
+        source = &element.right();
+        while (source->kind == ExpressionKind::Conversion) {
+          source = &source->as<slang::ast::ConversionExpression>().operand();
+        }
       }
+      const size_t width = widthOfType(*source->type);
+      if (width > high) {
+        throw Unsupported{"an assignment of unresolved width"};  // LCOV_EXCL_LINE
+      }
+      high -= width;
+      writesTo(*part,
+               resize(Bits(given.begin() + high, given.begin() + high + width),
+                      widthOfType(*part->type), source->type->isSigned()),
+               writes);
+    }
+  }
+
+  // Writes variables of the function: all of them, or parts.
+  void store(const Expression& target, const Bits& given) {
+    std::vector<Write> writes;
+    writesTo(target, given, writes);
+    store(writes);
+  }
+
+  void store(const std::vector<Write>& writes) {
+    for (const auto& write : writes) {
+      Bits& bits = calls_.back()->values[write.symbol];
+      for (const auto& place : write.places) {
+        for (int64_t position = place.low; position < place.high; ++position) {
+          bits[position] = choice(place.when, write.value[position - place.offset],
+                                  bits[position], *write.symbol);
+        }
+      }
+    }
+  }
+
+  // An assignment to a streaming concatenation (IEEE 1800-2017, 11.4.14.3),
+  // the reverse of making a stream: the blocks are put back in their order,
+  // the one that can be shorter being on the right here, and the bits go from
+  // the left to the operands in their order.
+  void unpack(const slang::ast::StreamingConcatenationExpression& target,
+              const Expression& source) {
+    const Bits bits = source.kind == ExpressionKind::Streaming
+                          ? streamOf(source.as<slang::ast::StreamingConcatenationExpression>())
+                          : compile(source);
+    if (source.kind != ExpressionKind::Streaming && hasString(*source.type)) {
+      throw Unsupported{"an assignment of a string to a stream"};
+    }
+    std::vector<Write> writes;
+    unpack(target, bits, writes);
+    store(writes);
+  }
+
+  void unpack(const slang::ast::StreamingConcatenationExpression& target, Bits bits,
+              std::vector<Write>& writes) {
+    const size_t width = target.getBitstreamWidth();
+    if (bits.size() < width) {
+      throw Unsupported{"an assignment to a stream of another size"};  // LCOV_EXCL_LINE
+    }
+    const size_t slice = target.getSliceSize();
+    const size_t rest = slice != 0 ? width % slice : 0;
+    bits = inBlocks(Bits(bits.end() - width, bits.end()), slice, rest != 0 ? rest : slice);
+    for (const auto& item : target.streams()) {
+      const Expression& operand =
+          item.withExpr != nullptr ? *item.withExpr : *item.operand;
+      const auto* inner = operand.kind == ExpressionKind::Streaming
+                              ? &operand.as<slang::ast::StreamingConcatenationExpression>()
+                              : nullptr;
+      const size_t part =
+          inner != nullptr ? inner->getBitstreamWidth() : widthOfType(*operand.type);
+      if (part > bits.size()) {
+        throw Unsupported{"an assignment to a stream of another size"};  // LCOV_EXCL_LINE
+      }
+      Bits given(bits.end() - part, bits.end());
+      if (inner != nullptr) {
+        unpack(*inner, std::move(given), writes);
+      } else {
+        writesTo(operand, given, writes);
+      }
+      bits.resize(bits.size() - part);
     }
   }
 
@@ -4136,7 +4718,7 @@ class ExpressionCompiler {
   // What a variable holds once it is given `value`.
   Bits valueFor(const slang::ast::ValueSymbol& variable, const Expression& value) {
     return heldBy(variable.getType(),
-                  resize(compile(value), variable.getType().getBitWidth(),
+                  resize(compile(value), variableWidth(variable),
                          value.type->isSigned()));
   }
 
@@ -4230,6 +4812,10 @@ class ExpressionCompiler {
   const std::function<BoolExpr*(BoolExpr*, BoolExpr*)>& previous_;
   // The value that each name of a pattern was given by the last match.
   std::unordered_map<const slang::ast::Symbol*, Bits> patternValues_;
+  // The place in its array of the element that an iterator names.
+  std::unordered_map<const slang::ast::Symbol*, int64_t> iteratorIndex_;
+  // Expressions that are read with another value than their own.
+  std::unordered_map<const Expression*, Bits> standIns_;
   // The named blocks being run, each with the depth of its function call.
   std::vector<std::pair<size_t, const slang::ast::Symbol*>> blocks_;
   bool procedural_ = false;
@@ -4797,7 +5383,7 @@ class Transcriber {
         size_t width = 0;
         bool isSigned = true;
         for (const auto* operand : compared) {
-          width = std::max<size_t>(width, operand->type->getBitWidth());
+          width = std::max(width, widthOfItem(*operand));
           isSigned = isSigned && operand->type->isSigned();
         }
         // The expressions come from slang with that one type already: each
@@ -5898,12 +6484,7 @@ class Transcriber {
   }
 
   static size_t widthOf(const slang::ast::ValueSymbol& variable) {
-    const auto& type = variable.getType();
-    if (!type.isIntegral() || type.getBitWidth() == 0 ||
-        type.getBitWidth() > kMaxWidth) {
-      throw Unsupported{"a local variable that is not a packed value"};
-    }
-    return type.getBitWidth();
+    return widthOfType(variable.getType());
   }
 
   // Gives `variable` the value that `compile` returns, at the last tick of
@@ -6433,9 +7014,8 @@ class Transcriber {
       }
       const Expression* was = plain(bound);
       const Expression* now = plain(actuals[i]);
-      if (was == nullptr || now == nullptr || !was->type->isIntegral() ||
-          !was->type->isMatching(*now->type) || compiler_.isConstant(*was) ||
-          compiler_.isConstant(*now)) {
+      if (was == nullptr || now == nullptr || !was->type->isMatching(*now->type) ||
+          compiler_.isConstant(*was) || compiler_.isConstant(*now)) {
         throw Unsupported{kExchangedArguments};
       }
       // The cast to a wider type of the formal argument evaluates the
@@ -7161,7 +7741,7 @@ BlockReach reachOf(const slang::ast::ProceduralBlockSymbol& block,
         size_t width = 0;
         bool isSigned = true;
         for (const auto* operand : compared) {
-          width = std::max<size_t>(width, operand->type->getBitWidth());
+          width = std::max(width, widthOfItem(*operand));
           isSigned = isSigned && operand->type->isSigned();
         }
         // The expressions of a case statement come from slang with one

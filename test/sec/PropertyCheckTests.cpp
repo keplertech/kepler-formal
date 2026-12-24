@@ -5097,7 +5097,7 @@ module top(input logic clk, input logic rst, input logic d, input logic [3:0] wo
   bad_element: assert property (@(posedge clk) out == word[0]);
   bad_member: assert property (@(posedge clk) pair.head == pair.tail);
   bad_same_name: assert property (@(posedge clk) 1'b1 |=> first.hold == second.hold);
-  x_whole: assert property (@(posedge clk) word == word);
+  whole: assert property (@(posedge clk) word == word);
 endmodule
 )sv";
 
@@ -5300,7 +5300,7 @@ module top(input logic clk, input logic [3:0] a, input logic [3:0] b, output log
     parts[0] = x;
     return parts[0];
   endfunction
-  // The refusal comes from inside a branch and an assignment.
+  // A read from inside a branch and an assignment.
   function automatic logic [3:0] branch(logic [3:0] x);
     logic [3:0] work = x;
     if (x[0]) work = store[x[1:0]];
@@ -5346,10 +5346,10 @@ module top(input logic clk, input logic [3:0] a, input logic [3:0] b, output log
   x_unset: assert property (@(posedge clk) unset(a) == a);
   x_value: assert property (@(posedge clk) no_value(a) == a);
   x_again: assert property (@(posedge clk) again(a) == a);
-  x_indexed: assert property (@(posedge clk) indexed(b[1:0]) == a);
+  p_indexed: assert property (@(posedge clk) indexed(b[1:0]) == a);
   x_static: assert property (@(posedge clk) seen(a) == a);
-  x_listed: assert property (@(posedge clk) listed(a) == a);
-  x_branch: assert property (@(posedge clk) branch(a) == a);
+  p_listed: assert property (@(posedge clk) listed(a) == a);
+  p_branch: assert property (@(posedge clk) branch(a) == a);
   x_whole: assert property (@(posedge clk) whole(a) == a);
   // A pattern that names a part, `case ... matches` and a stream are read.
   p_named: assert property (@(posedge clk) named(a) == a[3:2]);
@@ -10056,8 +10056,7 @@ TEST_F(PropertyCheckTests, ImmediateAssertionsUnderWildcardCasesAndPatterns) {
 }
 
 TEST_F(PropertyCheckTests, SignalsReadByPathAndElementsOfUnpackedValues) {
-  expectProvedExcept(check(kPaths, resetBy("rst", true, 1)),
-                     {{"x_whole", "an operand that is not a packed value"}},
+  expectProvedExcept(check(kPaths, resetBy("rst", true, 1)), {},
                      {"bad_block", "bad_deep", "bad_element", "bad_member", "bad_same_name"});
 }
 
@@ -10079,11 +10078,8 @@ TEST_F(PropertyCheckTests, FunctionsCalledFromProperties) {
        {"x_unset", "function variable `work` read before it is set"},
        {"x_value", "function `no_value` can end without a value"},
        {"x_again", "a call to `again`"},
-       {"x_indexed", "an element select on a value that is not packed"},
        {"x_static", "a static function variable with a start value"},
-       {"x_listed", "a function variable that is not a packed value"},
-       {"x_branch", "an element select on a value that is not packed"},
-       {"x_whole", "a function statement that is not supported yet"},
+       {"x_whole", "a function that writes outside its own variables"},
        {"x_output", "`with_output` with an argument that is not an input"},
        {"x_leaks", "a function that writes outside its own variables"}});
 }
@@ -12084,7 +12080,7 @@ module top(input logic clk, input logic [7:0] a, input logic [7:0] b, input logi
   d_skips:   assert property (skips(a[1:0]) == (a[0] ? 4'd6 : a[1] ? 4'd4 : 4'd7));
   d_skips_bad: assert property (skips(a[1:0]) != 4'd4);
   x_other:   assert property (other(a[3:0]) == a[3:0]);
-  // Not followed: a stream over an unpacked array, and an unpacked union.
+  // A stream over an unpacked array. An unpacked union is not followed.
   logic [3:0] parts [0:1];
   assign parts[0] = a[3:0];
   assign parts[1] = b[3:0];
@@ -12095,8 +12091,8 @@ module top(input logic clk, input logic [7:0] a, input logic [7:0] b, input logi
     if (made matches tagged High .part) return part;
     return 4'd0;
   endfunction
-  x_unpacked: assert property (byte_t'({<<4{parts}}) == {b[3:0], a[3:0]});
-  x_with:     assert property (nibble_t'({>>{parts with [0:0]}}) == a[3:0]);
+  s_unpacked: assert property (byte_t'({<<4{parts}}) == {b[3:0], a[3:0]});
+  s_with:     assert property (nibble_t'({>>{parts with [0:0]}}) == a[3:0]);
   x_loose:    assert property (loose(a[3:0]) == a[3:0]);
 endmodule
 )sv";
@@ -12106,9 +12102,7 @@ TEST_F(PropertyCheckTests, StreamsEnumStepsLogarithmAndDisable) {
   EXPECT_EQ(23u, outcomes.size());
   expectByName(outcomes,
                {{"x_log", "`$clog2` of a value that can be unknown"},
-                {"x_unpacked", "a stream item that is not a packed value"},
-                {"x_with", "a stream item with a `with` range"},
-                {"x_loose", "a function variable that is not a packed value"},
+                {"x_loose", "an unpacked union"},
                 {"x_other", "a `disable` of anything but a named block of the function that "
                             "the statement is in"}});
 }
@@ -13144,6 +13138,7 @@ module top(input logic clk, input logic rst, input logic rst_n, input logic [2:0
            input logic [3:0] y);
   logic [7:0] q;
   logic en, en2, en3, t, t1, t2, seen;
+  logic [4999:0] t3;
   logic [1:0] u;
   logic [3:0] w, sum_q, and_q, and_r, acc;
   integer k;
@@ -13243,10 +13238,14 @@ module top(input logic clk, input logic rst, input logic rst_n, input logic [2:0
       if (en3) c_turn_bad: assert property (y[(i + 1) % 4]);
     end
   end
-  // An assignment that is not followed.
+  // An assignment to several variables, and one that is not followed.
   always @(posedge clk) begin
     {t1, t2} = x[1:0];
-    if (t1) x_follow: assert property (x[1]);
+    if (t1) s_several: assert property (x[1]);
+  end
+  always @(posedge clk) begin
+    t3 = {5000{x[0]}};
+    if (t3[0]) x_follow: assert property (x[0]);
   end
 endmodule
 )sv";
@@ -13254,7 +13253,7 @@ endmodule
 // IEEE 1800-2017, 16.14.6.1.
 TEST_F(PropertyCheckTests, ConcurrentAssertionsReachedThroughTheStatementsOfTheirBlock) {
   const auto outcomes = check(kFollowedBlocks, resetBy("rst", true, 1));
-  EXPECT_EQ(40u, outcomes.size());
+  EXPECT_EQ(41u, outcomes.size());
   const std::string writes = "a loop whose turns are not given by constants in its header";
   expectByName(
       outcomes,
@@ -13272,4 +13271,428 @@ TEST_F(PropertyCheckTests, ConcurrentAssertionsReachedThroughTheStatementsOfThei
        {"c_turn_bad_1", kFailed},
        {"c_turn_bad_2", kFailed},
        {"c_turn_bad_3", kFailed}});
+}
+
+// A value of an unpacked type of a fixed size is its bits, in the order of a
+// bit-stream cast (IEEE 1800-2017, 6.24.3).
+const char* kUnpackedValues = R"sv(
+interface lanes_if(input logic clk);
+  logic [3:0] lane [0:1];
+  modport seen(input lane);
+endinterface
+module table_rows(input logic clk, input logic we, input logic [1:0] at, input logic [3:0] d,
+                  output logic [3:0] y);
+  logic [3:0] rows [0:3];
+  always_ff @(posedge clk) if (we) rows[at] <= d;
+  assign y = rows[at];
+endmodule
+module beside(input logic clk, input logic we, input logic [3:0] rows [0:3]);
+  default clocking cb @(posedge clk); endclocking
+  a_port:     assert property (!we |=> $stable(rows));
+  a_port_bad: assert property ($stable(rows));
+endmodule
+module reader(lanes_if.seen p, input logic clk, input logic [3:0] a, input logic i);
+  default clocking cb @(posedge clk); endclocking
+  a_lane:     assert property (p.lane[0] == a);
+  a_lanes:    assert property (##1 $past(p.lane[1]) == $past(p.lane)[1]);
+  a_lane_bad: assert property (p.lane[i] == a);
+endmodule
+bind table_rows beside u_beside(.clk(clk), .we(we), .rows(rows));
+module top(input logic clk, input logic we, input logic [1:0] at, input logic [3:0] a,
+           input logic [3:0] b, input logic [3:0] given [0:1],
+           output logic [3:0] y, output logic [3:0] handed [1:0]);
+  typedef logic [3:0] row_t [0:2];
+  typedef logic [3:0] grid_t [0:1][2:0];
+  typedef struct { logic [3:0] left; logic ok; } pair_t;
+  typedef struct packed { logic [2:0] hi; logic lo; } flags_t;
+  typedef logic [11:0] w12_t;
+  typedef logic [7:0] w8_t;
+  row_t r;
+  grid_t g;
+  pair_t pairs [0:1];
+  logic signed [3:0] s [0:1];
+  logic [3:0] rows [0:3];
+  flags_t flags [0:3];
+  assign r = '{a, b, a ^ b};
+  assign g[0] = '{a, b, 4'd3};
+  assign g[1] = '{b, a, 4'd9};
+  assign pairs[0] = '{a, 1'b1};
+  assign pairs[1] = '{b, 1'b0};
+  assign s[0] = a;
+  assign s[1] = b;
+  assign handed = given;
+  always_ff @(posedge clk) if (we) rows[at] <= a;
+  always_ff @(posedge clk) if (we) flags[at] <= a;
+  table_rows u_rows(.clk(clk), .we(we), .at(at), .d(a), .y(y));
+  lanes_if u_lanes(clk);
+  assign u_lanes.lane[0] = a;
+  assign u_lanes.lane[1] = b;
+  reader u_reader(.p(u_lanes), .clk(clk), .a(a), .i(at[0]));
+  default clocking cb @(posedge clk); endclocking
+  // Comparison, choice, membership: 11.2.2, 11.4.5, 11.4.11 and 11.4.13.
+  a_built:      assert property (r == row_t'{a, b, a ^ b});
+  a_built_bad:  assert property (r == row_t'{b, a, a ^ b});
+  a_nested:     assert property (g == grid_t'{'{a, b, 4'd3}, '{b, a, 4'd9}});
+  a_struct:     assert property (pairs[0] == pair_t'{a, 1'b1});
+  a_ports:      assert property (handed == given && handed[1] == given[0]);
+  a_choice:     assert property ((we ? pairs[0] : pairs[1]) == pairs[!we]);
+  a_member:     assert property (pairs[at[0]].left == (at[0] ? b : a));
+  a_inside:     assert property (a inside {r, 4'd2});
+  a_inside_bad: assert property (4'd2 inside {r});
+  // Selects: 7.4.5 and 7.4.6.
+  a_slice:      assert property (r[1:2] == r[1 +: 2] && w8_t'(r[0:1]) == {a, b});
+  a_any:        assert property (g[at[0]][2] == (at[0] ? b : a));
+  a_moved:      assert property (we |=> rows[$past(at)] == $past(a));
+  a_moved_bad:  assert property (we |=> rows[at] == $past(a));
+  a_field:      assert property (we |=> flags[$past(at)].hi == $past(a[3:1]));
+  // Sampled values: 16.9.3.
+  a_kept:       assert property (!we |=> $stable(rows));
+  a_kept_bad:   assert property (we |=> $changed(rows));
+  a_past:       assert property (##1 $past(r)[0] == $past(a));
+  a_below:      assert property (we |=> u_rows.rows[$past(at)] == $past(a));
+  // Counts, streams and casts: 20.9, 11.4.14 and 6.24.3.
+  a_count:      assert property ($countones(r) == $countones({a, b, a ^ b}));
+  a_stream:     assert property (w12_t'({>>{r}}) == {a, b, a ^ b});
+  a_blocks:     assert property (w12_t'({<<4{r}}) == {a ^ b, b, a});
+  a_range:      assert property (w8_t'({>>{r with [1 +: 2]}}) == {b, a ^ b});
+  a_cast:       assert property (row_t'({a, b, a ^ b}) == r && w12_t'(r) == {a, b, a ^ b});
+  // Reductions of an array: 7.12.3 and 7.12.4.
+  a_sum:        assert property (r.sum() == 4'(a + b + (a ^ b)));
+  a_sum_wide:   assert property (r.sum() with (8'(item)) == 8'(a) + b + (a ^ b));
+  a_sum_signed: assert property (s.sum() with (8'(item)) == 8'($signed(a)) + 8'($signed(b)));
+  a_sum_grid:   assert property (g.sum() with (8'(item[2])) == a + b);
+  a_sum_bad:    assert property (r.sum() with (8'(item)) == 8'(4'(a + b + (a ^ b))));
+  a_product:    assert property (r.product() with (8'(item)) == 8'(a) * b * (a ^ b));
+  a_and:        assert property (r.and() == (a & b & (a ^ b)) && r.or() == (a | b));
+  a_xor:        assert property (r.xor() == 4'd0);
+  a_index:      assert property (r.sum(e) with (e.index == 1 ? 8'(e) : 8'd0) == b);
+endmodule
+)sv";
+
+TEST_F(PropertyCheckTests, ValuesOfUnpackedTypes) {
+  const auto outcomes = check(kUnpackedValues, SecResetSpec{});
+  EXPECT_EQ(37u, outcomes.size());
+  expectByName(outcomes, {});
+}
+
+const char* kUnpackedValuesInFunctions = R"sv(
+package heat;
+  typedef enum logic [1:0] {Off = 0, Warm = 1, Hot = 2} heat_t;
+  typedef struct { logic [2:0] level = 3'd5; bit [1:0] mark; } part_t;
+endpackage
+module top(input logic clk, input logic [3:0] a, input logic [3:0] b, input logic [1:0] i,
+           output logic q);
+  import heat::*;
+  typedef logic [3:0] row_t [0:2];
+  typedef bit [3:0] bits_t [0:2];
+  typedef logic [3:0] grid_t [0:1][2:0];
+  heat_t h;
+  row_t r;
+  assign h = heat_t'(i);
+  assign r = '{a, b, a ^ b};
+  always_ff @(posedge clk) q <= a[0];
+  default clocking cb @(posedge clk); endclocking
+  function automatic row_t put(row_t v, logic [1:0] at, logic [3:0] x);
+    v[at] = x;
+    return v;
+  endfunction
+  function automatic row_t part(row_t v, logic [3:0] x);
+    v[1:2] = '{x, 4'd1};
+    return v;
+  endfunction
+  function automatic row_t turn(row_t v);
+    v.reverse();
+    return v;
+  endfunction
+  // Several targets: a concatenation, a pattern and a stream.
+  function automatic logic [4:0] split(logic [3:0] p, logic [3:0] n);
+    logic c;
+    logic [3:0] t;
+    {c, t} = p + n;
+    return {t, c};
+  endfunction
+  function automatic logic signed [7:0] pattern(row_t v);
+    logic signed [7:0] m;
+    logic [1:0] n;
+    logic [3:0] o;
+    '{m, n, o} = v;
+    return m + n;
+  endfunction
+  function automatic row_t unpacked(logic [11:0] v);
+    row_t f;
+    {<<4{f}} = v;
+    return f;
+  endfunction
+  // The shorter block is on the right (IEEE 1800-2017, 11.4.14.3).
+  function automatic logic [7:0] uneven(logic [7:0] v);
+    logic [2:0] c;
+    logic [4:0] d;
+    {<<3{c, d}} = v;
+    return {c, d};
+  endfunction
+  function automatic grid_t filled(logic [3:0] v);
+    grid_t f;
+    foreach (f[m, n]) f[m][n] = v + 4'(m * 3 + n);
+    return f;
+  endfunction
+  function automatic bits_t two_state(row_t v);
+    bits_t t;
+    foreach (v[k]) t[k] = v[k];
+    return t;
+  endfunction
+  // A structure starts from the values of its members (7.2.2).
+  function automatic logic [3:0] fresh();
+    part_t z;
+    return {z.level, z.mark[0]};
+  endfunction
+  function automatic string label(heat_t v);
+    string t;
+    t = "none";
+    if (v == Hot) t = "very hot";
+    return t;
+  endfunction
+  // A byte that is 0 is no character of a string (6.16).
+  function automatic string text(logic [15:0] v);
+    return string'(v);
+  endfunction
+  a_put:        assert property (put(r, 2'd1, 4'd7) == row_t'{a, 4'd7, a ^ b});
+  a_put_any:    assert property (i < 3 |-> put(r, i, 4'd7)[i] == 4'd7);
+  a_put_out:    assert property (put(r, 2'd3, 4'd7) == r);
+  a_put_bad:    assert property (put(r, i, 4'd7) == r);
+  a_part:       assert property (part(r, b) == row_t'{a, b, 4'd1});
+  a_turn:       assert property (turn(r) == row_t'{a ^ b, b, a});
+  a_split:      assert property (split(a, b) == {4'(a + b), 5'(a + b) > 5'd15});
+  a_pattern:    assert property (pattern(r) == 8'(a) + b[1:0]);
+  a_stream:     assert property (unpacked({a, b, a ^ b}) == row_t'{a ^ b, b, a});
+  a_uneven:     assert property (uneven({a, b}) == {b[1:0], a[0], b[3:2], a[3:1]});
+  a_filled:     assert property (filled(a)[1][2] == a + 4'd5);
+  a_two_state:  assert property (two_state(r) == bits_t'({a, b, a ^ b}));
+  a_fresh:      assert property (fresh() == 4'b1010);
+  a_label:      assert property (label(h) == (h == Hot ? "very hot" : "none"));
+  a_label_bad:  assert property (label(h) == "none");
+  a_length:     assert property (label(h).len() == (i == 2 ? 8 : 4));
+  a_name:       assert property (h == Warm |-> h.name() == "Warm");
+  a_name_none:  assert property (i == 2'd3 |-> h.name() == "");
+  a_name_bad:   assert property (h.name() != "Hot");
+  a_text:       assert property (text({8'h41, i[0] ? 8'h42 : 8'h0}) == (i[0] ? "AB" : "A"));
+  a_text_zero:  assert property (text({i[0] ? 8'h41 : 8'h0, 8'h42}).len() == 1 + i[0]);
+endmodule
+)sv";
+
+TEST_F(PropertyCheckTests, UnpackedValuesAndStringsInFunctions) {
+  const auto outcomes = check(kUnpackedValuesInFunctions, SecResetSpec{});
+  EXPECT_EQ(21u, outcomes.size());
+  expectByName(outcomes, {});
+}
+
+// What a read outside an array gives (IEEE 1800-2017, 7.4.6 and Table 7-1),
+// and unknown bits in unpacked values.
+const char* kUnpackedValuesWithUnknownBits = R"sv(
+module top(input logic clk, input logic [1:0] i, input logic [2:0] k, input logic [3:0] a,
+           output logic q);
+  typedef logic [3:0] row_t [0:2];
+  typedef bit [3:0] bits_t [2:0];
+  typedef logic [3:0] duo_t [0:1];
+  typedef struct { logic [1:0] l = 2'd2; bit [1:0] m; logic [3:0] w [0:1]; } mix_t;
+  row_t r;
+  bits_t b;
+  mix_t m [0:2];
+  assign r = '{a, 4'd2, 4'd3};
+  assign b = '{a, 4'd5, 4'd6};
+  always_comb
+    for (int n = 0; n < 3; n++) begin
+      m[n].l = 2'(n);
+      m[n].m = a[1:0];
+      m[n].w[0] = a;
+      m[n].w[1] = 4'(n);
+    end
+  always_ff @(posedge clk) q <= a[0];
+  default clocking cb @(posedge clk); endclocking
+  function automatic row_t pick(logic [1:0] n);
+    case (n)
+      0: return '{4'd1, 4'd2, 4'd3};
+      1: return '{4'd1, 4'bx01z, 4'd3};
+      default: return '{4'd1, 4'd2, 4'd9};
+    endcase
+  endfunction
+  function automatic mix_t mixed(logic n);
+    return n ? '{2'd1, 2'd3, '{4'd1, 4'd2}} : '{2'd1, 2'd1, '{4'd1, 4'd2}};
+  endfunction
+  function automatic logic vague(logic n);
+    return n ? 1'bx : 1'bz;
+  endfunction
+  a_out:        assert property (i == 3 |-> r[i] === 4'bxxxx);
+  a_out_bad:    assert property (r[i] == r[i]);
+  a_out_bits:   assert property (i == 3 |-> b[i] === 4'd0);
+  a_out_member: assert property (i == 3 |-> m[i].l === 2'd2 && m[i].m === 2'd0);
+  a_out_deep:   assert property (i == 3 |-> m[i].w[k[0]] === 4'bxxxx);
+  a_out_struct: assert property (i == 3 |-> m[i] === mix_t'{2'd2, 2'd0, '{4'bx, 4'bx}});
+  a_in:         assert property (i < 3 |-> m[i].w[1] == i);
+  a_slice:      assert property (i == 2 |-> r[i +: 2] === duo_t'{4'd3, 4'bx});
+  a_index_x:    assert property (r[1'bx] === 4'bx && b[1'bz] === 4'd0);
+  a_equal_x:    assert property ((pick(0) == pick(1)) === 1'bx);
+  a_differ:     assert property ((pick(1) == pick(2)) === 1'b0);
+  a_constant:   assert property (duo_t'{4'd1, 4'd2} != duo_t'{4'd1, 4'd3});
+  a_choice:     assert property ((vague(i[0]) ? pick(0) : pick(2)) === row_t'{4'd1, 4'd2, 4'bx});
+  a_choice_eq:  assert property ((vague(i[0]) ? mixed(0) : mixed(0)) === mixed(0));
+  a_choice_def: assert property ((vague(i[0]) ? mixed(0) : mixed(1)) ===
+                                 mix_t'{2'd2, 2'd0, '{4'bx, 4'bx}});
+  a_reduced:    assert property (pick(1).sum() === 4'bx && $isunknown(pick(1)));
+  a_inside:     assert property ((4'd3 inside {pick(1)}) === 1'b1);
+  a_two_state:  assert property (bits_t'(pick(1)) === bits_t'{4'd1, 4'd2, 4'd3});
+endmodule
+)sv";
+
+TEST_F(PropertyCheckTests, UnpackedValuesOutsideTheirRangeAndWithUnknownBits) {
+  const auto outcomes = check(kUnpackedValuesWithUnknownBits, SecResetSpec{});
+  EXPECT_EQ(18u, outcomes.size());
+  expectByName(outcomes, {});
+}
+
+const char* kUnpackedValuesInProperties = R"sv(
+module top(input logic clk, input logic clk2, input logic [3:0] a, input logic [3:0] b,
+           input logic s, output logic q);
+  typedef logic [3:0] two_t [0:1];
+  typedef struct { logic [3:0] left; two_t right; } rec_t;
+  two_t in;
+  two_t late;
+  rec_t rec;
+  assign in = '{a, b};
+  assign rec = '{a, in};
+  always_ff @(posedge clk) begin
+    late <= in;
+    q <= s;
+  end
+  default clocking cb @(posedge clk); endclocking
+  // Local variables (IEEE 1800-2017, 16.10).
+  property carried;
+    two_t v;
+    (s, v = in) |=> late == v;
+  endproperty
+  property carried_wrong;
+    two_t v;
+    (s, v = in) |=> in == v;
+  endproperty
+  property element;
+    two_t v;
+    (s, v = '{a, 4'd0}) ##1 (1'b1, v[1] = b) |-> v == two_t'{$past(a), b};
+  endproperty
+  property member;
+    rec_t v;
+    (s, v = rec) |=> v.right[0] == v.left;
+  endproperty
+  sequence held(two_t p, local output two_t o);
+    (1'b1, o = p);
+  endsequence
+  property handed;
+    two_t v;
+    held(in, v) |=> v == late;
+  endproperty
+  property clocks;
+    two_t v;
+    @(posedge clk) (s, v = in) |=> @(posedge clk2) v == v;
+  endproperty
+  // Formal arguments (16.8), also of a recursive property (16.12.17).
+  property typed(two_t p, two_t n);
+    p == n;
+  endproperty
+  property untyped_ones(one, other);
+    one == other;
+  endproperty
+  property turning(two_t p, two_t n);
+    p == n and nexttime turning(n, p);
+  endproperty
+  a_carried:     assert property (carried);
+  a_carried_bad: assert property (carried_wrong);
+  a_element:     assert property (element);
+  a_member:      assert property (member);
+  a_handed:      assert property (handed);
+  a_clocks:      assert property (clocks);
+  a_typed:       assert property (typed(in, two_t'{a, b}));
+  a_typed_bad:   assert property (typed(in, late));
+  a_untyped:     assert property (untyped_ones(in, two_t'{a, b}));
+  a_turning:     assert property (turning(in, in));
+  // A variable of a block (16.14.6.1).
+  always @(posedge clk) begin
+    two_t t;
+    t = in;
+    t[1] = a;
+    if (t == two_t'{a, a}) a_block: assert property (const'(t) == two_t'{a, a});
+    a_block_bad: assert property (const'(t) == in);
+  end
+endmodule
+)sv";
+
+TEST_F(PropertyCheckTests, UnpackedValuesInLocalVariablesAndArguments) {
+  const auto outcomes = check(kUnpackedValuesInProperties, SecResetSpec{});
+  EXPECT_EQ(12u, outcomes.size());
+  expectByName(outcomes, {});
+}
+
+const char* kUnpackedValuesRefused = R"sv(
+module top(input logic clk, input logic [3:0] a, input logic i, output logic q);
+  typedef logic [3:0] row_t [0:2];
+  typedef union { logic [3:0] n; logic [3:0] m; } either_t;
+  row_t r;
+  logic [16:0] wide [0:4095];
+  assign r = '{a, 4'd2, 4'd3};
+  always_ff @(posedge clk) begin
+    q <= a[0];
+    wide[a] <= 17'(a);
+  end
+  default clocking cb @(posedge clk); endclocking
+  function automatic row_t sorted(row_t v);
+    v.sort();
+    return v;
+  endfunction
+  function automatic row_t shuffled(row_t v);
+    v.shuffle();
+    return v;
+  endfunction
+  function automatic logic [3:0] grown(logic [3:0] v);
+    logic [3:0] d [];
+    d = new[2];
+    d[0] = v;
+    return d[0];
+  endfunction
+  function automatic logic [3:0] either(logic [3:0] v);
+    either_t u;
+    u.n = v;
+    return u.n;
+  endfunction
+  function automatic string cut(logic v);
+    string t;
+    t = v ? "ab" : "cd";
+    return t.substr(0, 0);
+  endfunction
+  function automatic string joined(logic v);
+    string t;
+    t = v ? "ab" : "cd";
+    return {t, "e"};
+  endfunction
+  x_sort:    assert property (sorted(r) == r);
+  x_shuffle: assert property (shuffled(r) == r);
+  x_grown:   assert property (grown(a) == a);
+  x_union:   assert property (either(a) == a);
+  x_real:    assert property (a * 1.5 >= 0.0);
+  x_min:     assert property (r.min() == r.min());
+  x_wide:    assert property (i |=> $stable(wide));
+  x_cut:     assert property (cut(i) == "a");
+  x_joined:  assert property (joined(i) == "abe");
+endmodule
+)sv";
+
+TEST_F(PropertyCheckTests, FormsOfUnpackedValuesThatAreRefused) {
+  const auto outcomes = check(kUnpackedValuesRefused, SecResetSpec{});
+  EXPECT_EQ(9u, outcomes.size());
+  const std::string sized = "a dynamic array, a queue or an associative array";
+  expectByName(outcomes, {{"x_sort", "the method `sort`"},
+                          {"x_shuffle", "the method `shuffle`"},
+                          {"x_grown", sized},
+                          {"x_union", "an unpacked union"},
+                          {"x_real", "a real value that is not a constant"},
+                          {"x_min", sized},
+                          {"x_wide", "an unpacked value of more than 65536 bits"},
+                          {"x_cut", "`substr`"},
+                          {"x_joined", "a concatenation of strings"}});
 }

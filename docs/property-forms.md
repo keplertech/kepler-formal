@@ -127,8 +127,8 @@ earlier steps. A bit of a signal is 0 or 1. A bit that the expression makes
 | `/`, `%` | The quotient, cut toward zero, and the remainder, which has the sign of the left operand. By zero both are unknown (IEEE 1800-2017, 11.4.3). | One test for a divisor of zero, and a divider: one comparison and one subtraction per bit, from the top bit down. Signed operands are divided as magnitudes. |
 | `<<`, `>>`, `<<<`, `>>>` | The bits moved left or right by the amount. The emptied positions are filled with 0; `>>>` of a signed value fills them with the sign bit. | A constant amount only moves the bits. A variable amount takes one multiplexer stage per bit of the amount. |
 | `?:` | The second operand when the condition is true, the third when it is false. When it is unknown, each bit that both operands agree on, and `x` for the others (IEEE 1800-2017, 11.4.11). | One multiplexer per bit. |
-| `x matches pattern` as the condition of `?:`, also with `&&& condition` | `x` has the value of the pattern: a constant, `.*` for any value, `.v` for any value, which the name `v` then stands for, `'{member: pattern, ...}` with a pattern for each member of a packed structure, or `tagged Member pattern` for a packed tagged union that holds that member. `&&&` adds a condition that must hold as well, and that is evaluated only when what comes before it holds (IEEE 1800-2017, 12.6.2). | One equality per constant and one for the tag, then the AND of all. |
-| `inside` | The value is equal to one of the listed values, or lies in one of the listed ranges. A listed value with `x`, `z` or `?` bits is compared like `==?`. Each listed value is compared apart, with the size and the sign of that pair (IEEE 1800-2017, 11.4.13). Two forms where that could differ from one size for the whole set are not supported: an operator, as in `a + b`, as the value or in a list of more than one plain value; and a signed value with a list of signed and unsigned values. | One equality per value and two comparisons per range, then the OR of all. |
+| `x matches pattern` as the condition of `?:`, also with `&&& condition` | `x` has the value of the pattern: a constant, `.*` for any value, `.v` for any value, which the name `v` then stands for, `'{member: pattern, ...}` with a pattern for each member of a structure, or `tagged Member pattern` for a packed tagged union that holds that member. `&&&` adds a condition that must hold as well, and that is evaluated only when what comes before it holds (IEEE 1800-2017, 12.6.2). | One equality per constant and one for the tag, then the AND of all. |
+| `inside` | The value is equal to one of the listed values, or lies in one of the listed ranges. A listed value with `x`, `z` or `?` bits is compared like `==?`. Each listed value is compared apart, with the size and the sign of that pair (IEEE 1800-2017, 11.4.13). Two forms where that could differ from one size for the whole set are not supported: an operator, as in `a + b`, as the value or in a list of more than one plain value; and a signed value with a list of signed and unsigned values. An unpacked array in the list stands for the values in it. | One equality per value and two comparisons per range, then the OR of all. |
 | `x dist {a := 2, [b:c] :/ 1}` | Same as `x inside {a, [b:c]}`: a weight says how often a simulator draws a value, which has no meaning in a proof. | The logic of `inside`. |
 | Concatenation, replication, constant bit and part selects, fields of a packed structure | The chosen bits, in the order written. The bits outside the vector are 0 for a vector of two-state bits and `x` for a four-state one (IEEE 1800-2017, 11.5.1). | A choice of bits: no logic. |
 | A streaming concatenation under a cast, `T'({<<n{a, b}})`, or assigned to a variable of a function | `>>` keeps the order of the bits. `<<` cuts them into blocks of `n` bits from the right and reverses the order of the blocks (IEEE 1800-2017, 11.4.14). In a variable that is wider the stream is on the left, with zeros after it. | A choice of bits: no logic. |
@@ -138,9 +138,11 @@ earlier steps. A bit of a signal is 0 or 1. A bit that the expression makes
 | An assignment pattern of a packed type: `t'{a, b}`, `t'{hi: a, lo: b}`, `t'{default: a}`, `t'{2{a}}` | The members in the order of the type, the first one in the highest bits. | A choice of bits: no logic. |
 | A cast to a size, to a sign or to a packed type: `4'(x)`, `signed'(x)`, `unsigned'(x)`, `int'(x)` | The value of `x`, cut or extended to the new width and read with the new sign. An extension copies the sign bit when `x` is signed, and adds zeros when it is not. | A choice of bits: no logic. |
 | A `min:typ:max` expression, `(a:b:c)` | The middle value, `b`. | The logic of `b`. |
-| A select with a variable index | The element that the index names. Every value that the index can take must name an element. | A multiplexer over the elements. |
+| A select with a variable index | The element that the index names. An index outside the vector reads as said above for a constant one. | A multiplexer over the elements. |
 | A signal named with its path: in a generate block, in an instance below | The value of that signal. | The signal itself: no logic. |
-| An element of an unpacked array, a member of an unpacked structure | The chosen element or member. An index can be a signal. | A choice of bits, or a multiplexer over the elements. |
+| An unpacked array of a fixed size, an unpacked structure, and an element, a slice or a member of one | The value, or the chosen part of it. An index can be any expression ([Unpacked values](#unpacked-values)). | A choice of bits, or a multiplexer over the elements. |
+| `a.sum()`, `a.product()`, `a.and()`, `a.or()`, `a.xor()` on an unpacked array, also with `with (expression)` | The operator over all the elements, or over the value of the expression for each of them, in the type of an element or of the expression. `item` is the element and `item.index` its index (IEEE 1800-2017, 7.12.3 and 7.12.4). | The operator, once for each element. |
+| `e.name()`, `s.len()`, comparison of strings | The name of the member that an enumeration value is, empty for none (6.19.5.6); the number of characters (6.16.1); the lexicographic order (6.16). | One equality per member, or a comparison of the characters. |
 | A call of a function | The value that the function returns for these arguments. | The logic of its statements, run in order on the arguments: one multiplexer per bit where a branch depends on a signal. No register. |
 | A part select with a variable base, `x[i +: W]` or `x[i -: W]` | As many bits as the width says, from the position that the base gives, upward or downward. Each position that the base can take must keep the select inside the vector. | A multiplexer over the positions that the base can take. The positions are bounded from the bits of the base that are constant. |
 | `$past(x)`, `$past(x, n)` | The value that `x` had one step earlier, or `n` steps earlier. | `n` history registers per bit of `x`. |
@@ -167,14 +169,20 @@ A function can hold variables, assignments to a variable or to a part of it,
 which only choose the action that runs, and the loops `for`, `while`,
 `do while`, `repeat`, `foreach` and `forever` with `break` and `continue`. A
 print or a stop of the simulation inside it is ignored. An argument is an
-input or a `const ref`.
+input or a `const ref`. Variables, arguments and the returned value can be
+[unpacked values](#unpacked-values).
 
 - A loop runs turn by turn. When its end depends on a signal, the values of
   the signal that leave after a turn keep the values of that turn, and the
   loop goes on for the others, until none is left. A loop that is not over
   for every value after 4096 turns is not supported.
 - A write to an element or a part that a signal chooses changes the place
-  that the signal names. A write outside the vector changes nothing.
+  that the signal names. A write outside the vector or the array changes
+  nothing.
+- The target of an assignment can be a concatenation, `{c, t} = a + b`, an
+  assignment pattern, `'{m, n} = v`, or a stream, `{<<4{r}} = v`: each
+  variable takes its part of the value (IEEE 1800-2017, 10.9, 11.4.12 and
+  11.4.14.3).
 - A variable of an automatic function starts each call from the default of
   its type: 0 for a two-state type and `x` for a four-state one. So does the
   value of a function that ends without one.
@@ -191,8 +199,7 @@ read before it is set or a static function that ends without a value (it
 would return what an earlier call left), a write to a signal of the module,
 a system call that can write its arguments (`$cast`, `$sscanf`,
 `std::randomize`), a `disable` of anything but a named block of the function
-around it, a variable that is not packed, a read of an unpacked value of the
-module, or calls nested more than 16 deep, as in a function that calls
+around it, or calls nested more than 16 deep, as in a function that calls
 itself.
 
 The examples use `|->` and `|=>`, from classes 2 and 3, to choose the step
@@ -225,6 +232,45 @@ as its gate, `$past` reads `t` in the last step before the run, where it is 0.
 Without a gate it reads the step before, which is inside the run from its
 second step on.
 
+### Unpacked values
+
+An unpacked array of a fixed size, or an unpacked structure, is read as one
+vector: its elements or members one after the other, the first one in the
+highest bits. That is the order of a cast to a stream of bits (IEEE 1800-2017,
+6.24.3). With `logic [3:0] m [0:2]`:
+
+| Form | Same as |
+| --- | --- |
+| `m == n` | `m[0] == n[0] && m[1] == n[1] && m[2] == n[2]` |
+| `m == '{a, b, c}`, with the type of `m` in front of the pattern | `m[0] == a && m[1] == b && m[2] == c` |
+| `m[1:2]` | the array of `m[1]` and `m[2]` |
+| `m[i]` | `m[0]`, `m[1]` or `m[2]`, as `i` says, and `x` for `i == 3` |
+| `$stable(m)`, `$past(m)` | the same function of every element |
+| `$countones(m)` | `$countones({m[0], m[1], m[2]})` |
+| `m.sum() with (8'(item))` | `8'(m[0]) + 8'(m[1]) + 8'(m[2])` |
+
+An unpacked value can be compared, chosen with `?:`, listed in a set of
+`inside`, cast, sampled in the past, given to a function, a sequence or a
+property, and kept in a [local variable](#local-variables). A memory of the
+design is such an array. All its bits are read, so a property over a whole
+memory costs as much as the same property written for each word.
+
+A read with an index outside the array, or with an unknown one, gives the
+value of an element that does not exist (IEEE 1800-2017, 7.4.6 and Table
+7-1): `x` for a four-state element, 0 for a two-state one, the declared
+initial values for a structure. So `m[i] == m[i]` fails for an `i` that can be
+3. Write `i < 3 |-> ...` where the other values are not meant.
+
+A string is followed up to 128 characters.
+
+Not supported: a dynamic array, a queue, an associative array and the methods
+that return a queue (`find`, `min`, `max`, `unique` and those like them); the
+methods `sort`, `rsort` and `shuffle`; an unpacked union; arithmetic on real
+numbers with a signal in it; `item.index(2)`, as an array method goes over
+the first dimension only; and the operations on a string that make another
+one or read a part of it, as `{s, t}`, `s.substr(0, 1)`, `s[0]` and a cast
+of a string to bits.
+
 ### Unknown values
 
 A bit that can be `x` or `z` is two bits of logic: its value, and a mark that
@@ -236,7 +282,8 @@ These make an unknown value:
 
 - a bit written `x`, `z` or `?` in a constant that is used as a value;
 - `/` and `%` by zero, and 0 to a negative power;
-- a read outside a four-state vector, or at an unknown index;
+- a read outside a four-state vector or an [unpacked
+  array](#unpacked-values), or at an unknown index;
 - a four-state variable of an automatic function that is not set, and the
   value of a function that ends without one.
 
@@ -252,7 +299,7 @@ Each operator then follows its table in the standard:
 | `===`, `!==`, `$isunknown`, `$countbits`, `$stable`, `$changed`, `case` | Compare `x` and `z` as values. Never unknown. |
 | `$countones`, `$onehot`, `$onehot0` | Count the bits that are 1 (20.9). |
 | Shifts | An unknown amount gives `x` in every bit (11.4.10). |
-| `?:` | See the table above. |
+| `?:` | See the table above. Of two unpacked arrays, an element that is not equal in both is the one of an index outside the array, and so is a structure that is not equal in both (11.4.11). |
 | A cast or an assignment to a two-state type, a read of a two-state member of a structure | `x` and `z` become 0 (6.11.2, 7.2.1). |
 | `$past` and the other functions of earlier steps, a local variable | Keep `x` and `z`: one more history register for the mark. |
 
@@ -2598,7 +2645,7 @@ for one operator: `a |-> ##4096 b ##4096 c` is accepted.
 | The copies of a property for its [local variables](#local-variables) | 4096, for all the variables of the property together. The rounds of a repetition without an upper bound that are written one value after the other, and the instances of a recursive property that local variables tell apart, count as copies. |
 | The instances of a [recursive property](#recursive-properties) that local variables or the order of the arguments tell apart, inside one another | 128. |
 | The steps between an assignment to a local variable and a read at a fixed distance | 4096. |
-| A value | 4096 bits. |
+| A value | 4096 bits for a packed one, 65536 bits for an unpacked one, 128 characters for a string. |
 | One `*`, `/`, `%` or `**` | 524288 one-bit adders. A multiplier takes its width for each bit of its right operand that is not a constant 0: two signals of 724 bits fit. A divider takes three for each bit of its quotient and each bit of its rest, which has one more bit than its operands: 417 bits fit. A power takes one multiplier for each bit of its exponent that is not a constant 0, and one more for each bit above the lowest. |
 | A loop in a function | 4096 turns. |
 | A loop around a concurrent assertion | 4096 turns, all loops around it counted together. |
