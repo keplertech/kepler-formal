@@ -1720,8 +1720,9 @@ A concurrent assertion can be a statement of an `always` block (IEEE 1800,
 | Part | Rule |
 | --- | --- |
 | Clock | The one written in the assertion. Without one, the clock of the block: the edge in its event control whose signal no statement of the block reads. It comes before `default clocking`. |
-| Condition | The conditions of the `if` and `case` statements around the assertion. The assertion of `p` under the condition `c` is checked as `c \|-> p`, with `c` read at the tick like the rest of the property. A cover under `c` is hit by an attempt that begins at a tick where `c` is 1, and an assumption under `c` limits those attempts only. |
-| Loop | A `for` loop gives one assertion for each turn, with the value that the loop variable has in that turn. The name ends with that value: `a_next_3` and `a_next_4` below, `p_1_2` under two loops. A loop without a turn gives no assertion. |
+| Condition | The conditions of the `if` and `case` statements around the assertion. The assertion of `p` under the condition `c` is checked as `c \|-> p`, with `c` read as the block reads it when it runs: on the values of the tick, and on what the block has assigned before with a blocking assignment. A cover under `c` is hit by an attempt that begins at a tick where `c` is 1, and an assumption under `c` limits those attempts only. |
+| Loop | A `for` loop gives one attempt for each turn, with the value that the loop variable has in that turn. When the header gives the turns by constants, each turn is an assertion of its own, and its name ends with that value: `a_next_3` and `a_next_4` below, `p_1_2` under two loops. When a bound is a signal, the statement is one assertion: at each tick it has one attempt for each turn that the loop reaches at that tick, and all of them must hold. A loop without a turn gives no assertion. |
+| Kept value | A `const'` cast, and a variable that the block declares as `automatic`, have for the whole attempt the value that they have when the block reaches the statement. Anything else is read as each tick of the attempt samples it. |
 
 ```systemverilog
 default disable iff (rst);
@@ -1758,6 +1759,35 @@ also a run at the edge of an asynchronous reset. Here only the clock edges
 start one, so the statement must not be reached at another edge: under the
 `else` of the reset test it is not.
 
+When the block has changed what a condition reads, or when the turns of a
+loop depend on a signal, the block is run statement by statement on the
+values of the tick, up to the assertion (IEEE 1800-2017, 16.14.6.1): an `if`
+or a `case` keeps the values of both sides, a blocking assignment changes
+the value that the next statements read, and a nonblocking one changes
+nothing that the block reads. A loop is unrolled turn by turn until its
+condition is 0 whatever the signals are, as in bounded model checking of
+programs (E. Clarke, D. Kroening, F. Lerda, "A Tool for Checking ANSI-C
+Programs", TACAS 2004), up to 4096 turns.
+
+```systemverilog
+always_ff @(posedge clk) begin q <= d; q2 <= q; end
+always @(posedge clk) begin
+  en = a & b;
+  if (en) a_en: assert property (a && b);
+  for (int i = 0; i < n; i++)
+    a_bits: assert property (##1 q[i] == $past(d[i]));
+  a_kept: assert property (##2 q2 == const'(d));
+  a_late_bad: assert property (##2 q2 == d);
+end
+```
+
+| Statement | Checked as | Result |
+| --- | --- | --- |
+| `a_en` | `a & b \|-> a && b` | proved |
+| `a_bits`, with `n` of two bits | `0 < n \|-> ##1 q[0] == $past(d[0])`, and the same for turns 1 and 2 | proved |
+| `a_kept` | two ticks later, `q2` is what `d` was at the tick of the attempt | proved |
+| `a_late_bad` | two ticks later, `q2` is what `d` is then | failed at cycle 2 |
+
 `always assert property (a |-> b);` is the module item
 `assert property (a |-> b);`.
 
@@ -1769,21 +1799,83 @@ A concurrent assertion of a block is `unsupported`, with the reason, when:
 - the clock of its block cannot be told: two edges, and no statement that
   reads the signal of one of them;
 - it names another clock than the one of its block;
-- a loop around it does not give its turns by constants: a bound that is a
-  signal, a loop variable that is declared outside the loop header or that
-  the body assigns, a `break` or a `continue`, or more than 4096 turns;
-- a condition around it reads a variable that the block assigns with a
-  blocking assignment;
+- a loop around it is not a `for` loop, declares its variable outside its
+  header, assigns that variable in its body, or has more than 4096 turns;
+- it is a `cover` in a loop whose bound is a signal: each turn would be
+  counted on its own;
+- its block has, before it, a statement that cannot be followed, as an
+  assignment to several variables at once;
 - its block also reaches it when another edge than its clock wakes the
   block, as a statement written before the reset test of a block with an
   asynchronous reset;
-- it has a `const'` cast: the value at the time the block runs, which is not
-  the value that the tick samples (IEEE 1800-2017, 16.14.6.1);
-- it is in an `initial` block, where it is tried once, at the first tick of
-  its clock, or in a `final` block.
+- a `const'` cast or an `automatic` variable is read inside a sampled value
+  function such as `$past`, or a `const'` cast is in the disable condition;
+- it is in a `final` block.
+
+Outside procedural code a `const'` cast is the value at the time it is read,
+where the rest of the property has the sampled one (IEEE 1800-2017, 16.5.1).
+It is `unsupported` there unless its operand is a constant.
 
 An `expect` statement stops the run: its procedure waits for the end of the
-property.
+property. So does a block with a `while` loop, and a block that assigns no
+signal and has an `automatic` variable or a loop on a variable declared
+outside the loop header: the frontend does not build such a block.
+
+#### In an initial block
+
+A concurrent assertion of an `initial` block has one attempt, where one
+outside has an attempt at each tick (IEEE 1800-2017, 16.12.11). The block
+runs once, before the first clock edge, and the attempt begins at the first
+tick of the clock (16.14.6). The conditions around the statement are read on
+the start state.
+
+```systemverilog
+logic r = 1'b0;
+always_ff @(posedge clk) r <= 1'b1;
+initial begin
+  i_once: assert property (!r);
+  i_next: assert property (!r ##1 r);
+  i_late_bad: assert property (##1 !r);
+end
+o_every_bad: assert property (!r);
+```
+
+| Statement | Result, without a reset window |
+| --- | --- |
+| `i_once` | proved |
+| `i_next` | proved |
+| `i_late_bad` | failed at cycle 1 |
+| `o_every_bad` | failed at cycle 1: tried at every tick |
+
+With a reset window the first step is a reset step, and the assertion is
+`unsupported`, as an immediate assertion of an `initial` block is. So is one
+with a `const'` cast on a clock that does not tick in every step. An
+`initial` block that waits, or that holds an assignment beside the
+assertion, stops the run.
+
+#### Inferred clock and disable condition
+
+`$inferred_clock` and `$inferred_disable` are default values of arguments
+(IEEE 1800-2017, 16.14.7). In a property or a sequence they stand for the
+clock and for the `default disable iff` condition in force where it is
+instantiated: `$inferred_disable` is 0 without such a declaration. For an
+instance that is the whole property of a statement, the clock is the one of
+the block, or else the default clocking. For an instance inside a property
+it is the clock written around the instance. In a checker they are read
+where the checker is instantiated (17.4).
+
+```systemverilog
+default clocking cb @(posedge clk); endclocking
+default disable iff (clr);
+property follows(s, e, ck = $inferred_clock, r = $inferred_disable);
+  @ck disable iff (r) s |=> e;
+endproperty
+k_item: assert property (follows(d == 4'd3, q == 4'd3));
+```
+
+`k_item` is checked as
+`@(posedge clk) disable iff (clr) d == 4'd3 |=> q == 4'd3`. Where no clock
+is in force the assertion is `unsupported`.
 
 ### Immediate assertions
 
@@ -1991,8 +2083,6 @@ These are `unsupported`:
 - an immediate assertion that reads a free variable;
 - an `assume` that reads a free variable, or another variable of a checker
   that has a free variable, which may carry its value;
-- a property on a clock argument that is left to its default
-  `$inferred_clock`: the instance must name its clock;
 - an assertion of a `final` block.
 
 ### Vacuity

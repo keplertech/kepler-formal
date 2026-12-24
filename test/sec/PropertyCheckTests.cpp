@@ -6598,8 +6598,8 @@ module top(input logic clk, input logic rst, input logic a, input logic go,
     for (int i = 1; i < 3; i++)
       for (int j = 3; j >= 2; j--) begin
         p_pair: assert property (!rst && v[i] && v[j] |=> w[i] && w[j]);
-        // A `const'` cast is not translated in a block.
-        x_pair: assert property (!rst && v[i] && v[j] |=> w[i] && w[const'(j)]);
+        // A `const'` cast keeps the value that the variable has in its turn.
+        p_cast: assert property (!rst && v[i] && v[j] |=> w[i] && w[const'(j)]);
       end
   end
   always p_item_form: assert property (@(posedge clk) a |=> t);
@@ -6651,13 +6651,13 @@ module top(input logic clk, input logic rst, input logic [3:0] a,
     q <= a;
     x_other: assert property (@(negedge clk) a[0] |=> q[0]);
     for (int i = 0; i < n; i++) begin
-      x_bound: assert property (a[0] |=> q[0]);
+      p_bound: assert property (a[0] |=> q[0]);
     end
     for (k = 0; k < 2; k++) begin
       x_static: assert property (a[0] |=> q[0]);
     end
     t = a[1];
-    if (t) x_blocking: assert property (a[1]);
+    if (t) p_blocking: assert property (a[1]);
     if (a[2]) p_plain: assert property (a[2]);
   end
   always @(posedge clk or posedge rst) begin
@@ -6838,7 +6838,7 @@ checker follows(logic x, logic y, sequence s, property p, event clock, logic off
   inner u_in(both, clock);
 endchecker
 checker late(logic x, event clock = $inferred_clock);
-  x_inferred: assert property (@clock x |-> x);
+  a_inferred: assert property (@clock x |-> x);
 endchecker
 module top(input logic clk, input logic rst, input logic a, output logic q);
   default clocking ticks @(posedge clk); endclocking
@@ -9467,18 +9467,11 @@ TEST_F(PropertyCheckTests, ConcurrentAssertionsInProceduralCode) {
                             {"p_pair_1_2", kProved},
                             {"p_pair_2_3", kProved},
                             {"p_pair_2_2", kProved},
-                            {"x_pair_1_3", kUnsupported},
-                            {"x_pair_1_2", kUnsupported},
-                            {"x_pair_2_3", kUnsupported},
-                            {"x_pair_2_2", kUnsupported},
+                            {"p_cast_1_3", kProved},
+                            {"p_cast_1_2", kProved},
+                            {"p_cast_2_3", kProved},
+                            {"p_cast_2_2", kProved},
                             {"p_item_form", kProved}});
-  for (const char* name : {"x_pair_1_3", "x_pair_1_2", "x_pair_2_3", "x_pair_2_2"}) {
-    ASSERT_EQ(1u, outcomes.count(name)) << name;
-    EXPECT_NE(std::string::npos,
-              outcomes.at(name).detail.find("a `const'` cast in a concurrent assertion of a "
-                                            "block"))
-        << name << ": " << outcomes.at(name).detail;
-  }
   // The procedural assertion and the module item fail in the same cycle.
   EXPECT_EQ(outcomes.at("bad_all_m").bound, outcomes.at("bad_all").bound);
   // An assertion under a condition that never holds is proved vacuously.
@@ -9498,10 +9491,7 @@ TEST_F(PropertyCheckTests, ConcurrentAssertionsInProceduralCode) {
       check(kProceduralRefused, resetBy("rst", true, 1)),
       {{"x_comb", "a concurrent assertion in a block without a clock"},
        {"x_other", "a concurrent assertion whose clock is not the clock of its block"},
-       {"x_bound", "a loop whose turns are not given by constants in its header"},
-       {"x_static", "a loop whose turns are not given by constants in its header"},
-       {"x_blocking", "a concurrent assertion under a condition that reads `t`, which its "
-                      "block assigns with a blocking assignment"},
+       {"x_static", "a loop whose variable is not declared in its header"},
        {"x_two", "a concurrent assertion in a block whose clock cannot be told from its "
                  "event control"},
        {"x_event", "a concurrent assertion in a block that runs on a list of signals "
@@ -9634,9 +9624,9 @@ TEST_F(PropertyCheckTests, CheckerInstances) {
                                      .detail.find("the free variable `pick` of a checker"));
     EXPECT_EQ(kUnsupported, status("x_end")) << instance;
   }
-  EXPECT_EQ(kUnsupported, outcomes.at("top_u_late_x_inferred").status);
-  EXPECT_NE(std::string::npos,
-            outcomes.at("top_u_late_x_inferred").detail.find("$inferred_clock"));
+  // The default value of the clock argument is the default clocking where
+  // the checker is instantiated.
+  EXPECT_EQ(kProved, outcomes.at("top_u_late_a_inferred").status);
 }
 
 TEST_F(PropertyCheckTests, ImmediateAssertionsUnderWildcardCasesAndPatterns) {
@@ -11353,7 +11343,8 @@ TEST_F(PropertyCheckTests, BlockOnAnEdgeWithACondition) {
 // A block with a clock and a second edge in its event control. A concurrent
 // assertion in the `else` of the test of that edge is never reached when the
 // edge wakes the block. One that the block also reaches then is not
-// translated, and neither is a `const'` cast in an assertion of a block.
+// translated. A `const'` cast in an assertion of a block is the value at the
+// tick where the attempt begins.
 const char* kBlockWithASecondEdge = R"sv(
 module top(input logic clk, input logic rst, input logic a, input logic d,
            output logic q, output logic en);
@@ -11373,7 +11364,7 @@ module top(input logic clk, input logic rst, input logic a, input logic d,
     end
   end
   always @(posedge clk) begin
-    x_const: assert property (const'(d) == d);
+    p_const: assert property (const'(d) == d);
     p_plain: assert property (d |-> d);
   end
 endmodule
@@ -11384,8 +11375,7 @@ TEST_F(PropertyCheckTests, ConcurrentAssertionInABlockWithASecondEdge) {
   EXPECT_EQ(5u, outcomes.size());
   expectByName(outcomes,
                {{"x_both", "a concurrent assertion that its block also reaches when another "
-                           "edge than its clock wakes it"},
-                {"x_const", "a `const'` cast in a concurrent assertion of a block"}});
+                           "edge than its clock wakes it"}});
 }
 
 // A value goes through three registers, with a mark beside it.
@@ -12032,4 +12022,373 @@ TEST_F(PropertyCheckTests, CoverWithALocalVariableReadAtAnyDistance) {
   const auto outcomes = check(kCoverWithALocalVariable, resetBy("rst", true, 1));
   EXPECT_EQ(3u, outcomes.size());
   expectByName(outcomes, {}, {{"c_ok4", kCovered}, {"u_no4", kUnreachable}});
+}
+
+const char* kInferredValueFunctions = R"sv(
+// `$inferred_clock` and `$inferred_disable` as the default values of
+// arguments: each stands for the clock, or for the default disable
+// condition, in force where the property or the sequence is instantiated.
+module top(input logic clk, input logic ck2, input logic rst, input logic clr,
+           input logic off, input logic [3:0] d);
+  logic [3:0] q, q2;
+  logic t1;
+  always_ff @(posedge clk) q <= clr ? '0 : d;
+  always_ff @(posedge ck2) q2 <= d;
+  always_ff @(posedge clk) t1 <= ~t1;
+  default clocking cb @(posedge clk); endclocking
+  default disable iff (clr);
+  property follows(s, e, ck = $inferred_clock, r = $inferred_disable);
+    @ck disable iff (r) s |=> e;
+  endproperty
+  property plain(s, e, r = $inferred_disable);
+    disable iff (r) s |=> e;
+  endproperty
+  sequence seen(s, ck = $inferred_clock);
+    @ck s;
+  endsequence
+  property own(ck = $inferred_clock);
+    @(posedge ck2) 1 |=> @ck (t1 ##1 !t1 or !t1 ##1 t1);
+  endproperty
+  // The default clocking and the default disable condition.
+  k_item: assert property (follows(d == 4'd3, q == 4'd3));
+  k_item_bad: assert property (follows(d == 4'd3, q == 4'd4));
+  // Arguments that are given are used as they are.
+  k_named: assert property (follows(d == 4'd3, q == 4'd3, posedge clk, clr));
+  k_dis: assert property (plain(d == 4'd3, q == 4'd3));
+  k_nodis_bad: assert property (follows(d == 4'd3, q == 4'd3, posedge clk, off));
+  // The clock of the block.
+  always @(posedge clk) begin
+    k_block: assert property (follows(d == 4'd3, q == 4'd3));
+  end
+  // The clock written around an instance that is not the whole property.
+  k_flow: assert property (@(posedge ck2) seen(d == 4'd3) |=> q2 == 4'd3);
+  k_flow_bad: assert property (@(posedge ck2) seen(d == 4'd3) |=> q2 == 4'd4);
+  // The clock where the property is instantiated, not the one that is in
+  // force where its body reads the argument.
+  k_own: assert property (own());
+  k_own_bad: assert property (@(posedge ck2) own());
+endmodule
+)sv";
+
+const char* kInferredWithoutADefaultClocking = R"sv(
+module top(input logic clk, input logic rst, input logic [3:0] d);
+  logic [3:0] q;
+  always_ff @(posedge clk) q <= d;
+  property follows(s, e, ck = $inferred_clock, r = $inferred_disable);
+    @ck disable iff (r) s |=> e;
+  endproperty
+  always @(posedge clk) begin
+    n_block: assert property (follows(d == 4'd3, q == 4'd3));
+  end
+  n_named: assert property (follows(d == 4'd3, q == 4'd3, posedge clk));
+  x_none: assert property (follows(d == 4'd3, q == 4'd3));
+endmodule
+)sv";
+
+const char* kInferredInACheckerArgument = R"sv(
+// As the default value of an argument of a checker, an inferred value
+// function is read where the checker is instantiated.
+checker late(logic x, logic y, event clock = $inferred_clock,
+             logic off = $inferred_disable);
+  k_follow: assert property (@clock disable iff (off) x |=> y);
+  k_bad: assert property (@clock x |=> y);
+  k_back_bad: assert property (@clock disable iff (off) y |=> x);
+endchecker
+checker own(logic x, logic y, event clock = $inferred_clock);
+  // Not the default clocking of the checker itself.
+  default clocking @(negedge x); endclocking
+  o_follow: assert property (@clock x |=> y);
+endchecker
+module top(input logic clk, input logic rst, input logic clr, input logic a,
+           output logic q);
+  default clocking ticks @(posedge clk); endclocking
+  default disable iff (clr);
+  logic was;
+  always_ff @(posedge clk) q <= clr ? 1'b0 : a;
+  always_ff @(posedge clk) was <= clr;
+  late u_late(a, q);
+  own u_own(a, q || was);
+endmodule
+)sv";
+
+// IEEE 1800-2017, 16.14.7 and 17.4.
+TEST_F(PropertyCheckTests, InferredClockAndDisableFunctions) {
+  const auto outcomes = check(kInferredValueFunctions, resetBy("rst", true, 1));
+  EXPECT_EQ(10u, outcomes.size());
+  expectByName(outcomes, {});
+  const auto alone = check(kInferredWithoutADefaultClocking, resetBy("rst", true, 1));
+  EXPECT_EQ(3u, alone.size());
+  expectByName(alone,
+               {{"x_none", "`$inferred_clock` where no clocking event is in force"}});
+  const auto checkers = check(kInferredInACheckerArgument, resetBy("rst", true, 1));
+  EXPECT_EQ(4u, checkers.size());
+  expectByName(checkers, {});
+}
+
+const char* kInitialBlockAssertions = R"sv(
+// A concurrent assertion of an initial block has one attempt, which begins
+// at the first tick of its clock.
+module top(input logic clk, input logic rst, input logic go);
+  logic r = 1'b0;
+  logic [1:0] n = 2'd0;
+  logic r_go;
+  always_ff @(posedge clk) r <= 1'b1;
+  always_ff @(posedge clk) n <= n + 2'd1;
+  always_ff @(posedge clk) r_go <= go;
+  default clocking cb @(posedge clk); endclocking
+  initial begin
+    i_once: assert property (!r);
+    i_next: assert property (!r ##1 r);
+    i_late_bad: assert property (##1 !r);
+    // A condition around it is read on the start state.
+    if (go) i_cond: assert property (go);
+    if (go) i_cond_bad: assert property (!go);
+    i_cov: cover property (!r ##1 r);
+    i_never: cover property (r);
+    i_third: assert property (##3 n == 2'd3);
+    i_third_bad: assert property (##2 n == 2'd3);
+  end
+  initial i_always: assert property (always (r |=> r));
+  initial i_always_bad: assert property (always !r);
+  // A `const'` cast keeps the value of the first step.
+  initial i_kept: assert property (const'(go) == go);
+  initial i_kept_next: assert property (##1 r_go == const'(go));
+  initial i_kept_bad: assert property (##2 r_go == const'(go));
+  initial x_gate: assert property (@(posedge clk iff go) const'(go) |-> go);
+  // Outside an initial block the same property is tried at every tick.
+  o_every_bad: assert property (!r);
+endmodule
+)sv";
+
+const char* kInitialBlockOnASecondClock = R"sv(
+module top(input logic clk, input logic ck2, input logic rst, input logic go);
+  logic r = 1'b0;
+  logic s = 1'b0;
+  always_ff @(posedge clk) r <= 1'b1;
+  always_ff @(posedge ck2) s <= 1'b1;
+  initial begin
+    t_first: assert property (@(posedge ck2) !s);
+    t_next: assert property (@(posedge ck2) !s ##1 s);
+    t_late_bad: assert property (@(posedge ck2) ##1 !s);
+    // The other clock may have ticked before the first tick of this one.
+    t_other_bad: assert property (@(posedge ck2) !r);
+    if (!r) t_cond: assert property (@(posedge ck2) !s);
+    if (r) t_cond_never: cover property (@(posedge ck2) 1);
+    t_cov: cover property (@(posedge ck2) !s ##1 s);
+  end
+  t_every_bad: assert property (@(posedge ck2) !s);
+endmodule
+)sv";
+
+// IEEE 1800-2017, 16.12.11 and 16.14.6.
+TEST_F(PropertyCheckTests, ConcurrentAssertionsOfInitialBlocks) {
+  const auto outcomes = check(kInitialBlockAssertions, SecResetSpec{});
+  EXPECT_EQ(16u, outcomes.size());
+  expectByName(outcomes,
+               {{"x_gate", "a `const'` cast in an initial block, on a clock that does not "
+                           "tick in every step"}},
+               {{"i_cov", kCovered}, {"i_never", kUnreachable}});
+  const auto second = check(kInitialBlockOnASecondClock, SecResetSpec{});
+  EXPECT_EQ(8u, second.size());
+  expectByName(second, {}, {{"t_cond_never", kUnreachable}, {"t_cov", kCovered}});
+  // With a reset window the start state is not a state of the proof.
+  for (const auto& [name, outcome] : check(kInitialBlockAssertions, resetBy("rst", true, 1))) {
+    if (name == "o_every_bad") {
+      continue;
+    }
+    EXPECT_EQ(kUnsupported, outcome.status) << name;
+    EXPECT_NE(std::string::npos,
+              outcome.detail.find("a concurrent assertion in an initial block: the start "
+                                  "state is inside the reset window"))
+        << name << ": " << outcome.detail;
+  }
+}
+
+const char* kConstCasts = R"sv(
+// A `const'` cast in a concurrent assertion of a block is the value of its
+// operand at the tick where the attempt begins, for the whole attempt.
+module top(input logic clk, input logic rst, input logic go, input logic [3:0] d);
+  logic [3:0] q, q2, held;
+  always_ff @(posedge clk) begin
+    q <= d;
+    q2 <= q;
+    if (go) held <= d;
+  end
+  default clocking cb @(posedge clk); endclocking
+  always @(posedge clk) begin
+    if (go) c_one: assert property (##1 q == const'(d));
+    if (go) c_two: assert property (##2 q2 == const'(d));
+    if (go) c_one_bad: assert property (##1 q == d);
+    if (go) c_two_bad: assert property (##2 q == const'(d));
+    // Read at a distance from the start that is not fixed.
+    if (go) c_until: assert property (nexttime ((held == const'(d)) until go));
+    if (go) c_always_bad: assert property (nexttime always (held == const'(d)));
+    if (go) c_window: assert property (##[1:2] q2 == const'(d));
+    if (go) c_both: assert property (##1 q == const'(d) ##1 q2 == const'(d));
+    // In a condition around the assertion it is the value that the block reads.
+    if (const'(go)) c_cond: assert property (##1 q == const'(d));
+    if (go) x_past: assert property (##1 $past(const'(d)) == q);
+    if (go) c_cov: cover property (##1 q == const'(d) && q == 4'd9);
+    for (int i = 0; i < 4; i++)
+      if (d[i]) c_bit: assert property (##1 q[const'(i)]);
+    x_dis: assert property (disable iff (const'(go)) 1'b1);
+  end
+  // Outside procedural code it is the value at the time it is read, not the
+  // sampled one: only a constant is the same.
+  x_outside: assert property (go |-> const'(d) == d);
+  s_param: assert property (const'(4'd3) == 4'd3);
+endmodule
+)sv";
+
+// IEEE 1800-2017, 16.14.6.1 and 16.5.1.
+TEST_F(PropertyCheckTests, ConstCastsInConcurrentAssertions) {
+  const auto outcomes = check(kConstCasts, resetBy("rst", true, 1));
+  EXPECT_EQ(18u, outcomes.size());
+  expectByName(
+      outcomes,
+      {{"x_past", "a `const'` cast inside a sampled value function"},
+       {"x_dis", "a `const'` cast where the value that it has at the start of the attempt "
+                 "is not followed"},
+       {"x_outside", "a `const'` cast outside procedural code on a value that is not a "
+                     "constant"}},
+      {{"c_cov", kCovered}});
+}
+
+const char* kFollowedBlocks = R"sv(
+// Concurrent assertions that their block reaches through a loop with a
+// signal as its bound, or under a condition on a variable that the block
+// assigns with a blocking assignment.
+module top(input logic clk, input logic rst, input logic rst_n, input logic [2:0] n,
+           input logic [7:0] a, input logic [7:0] b, input logic [3:0] x,
+           input logic [3:0] y);
+  logic [7:0] q;
+  logic en, en2, en3, t, t1, t2, seen;
+  logic [1:0] u;
+  logic [3:0] w, sum_q, and_q, and_r, acc;
+  integer k;
+  default clocking cb @(posedge clk); endclocking
+  always @(posedge clk) begin
+    q <= a;
+    seen <= x[2];
+    sum_q <= x + y;
+    and_q <= x & y;
+  end
+  // One attempt for each turn that the loop reaches at the tick.
+  always @(posedge clk) begin
+    for (int i = 0; i < n; i++) begin
+      l_next: assert property (##1 q[i] == $past(a[i]));
+      l_reach_bad: assert property (a[i] == 1'b0);
+      m_low: assume property (b[i] == 1'b0);
+    end
+  end
+  p_low: assert property (n == 3'd3 |-> b[2:0] == 3'd0);
+  p_low_bad: assert property (n == 3'd3 |-> b[3] == 1'b0);
+  always @(posedge clk) begin
+    for (int i = 0; i < n; i++) begin
+      for (int j = 0; j < 2; j++) begin
+        l_two: assert property (##1 q[i] == $past(a[i]) && (j < 2));
+        l_two_bad: assert property (a[i + j] == 1'b0);
+      end
+    end
+  end
+  always @(posedge clk) begin
+    for (int i = 0; i < n; i++) begin
+      x_cov: cover property (a[i]);
+    end
+    for (int i = 4; i < n[1:0]; i++) begin
+      l_never: assert property (1'b0);
+      l_never_cov: cover property (1'b1);
+    end
+    for (int i = 0; i < 4; i++) begin
+      i = i + 1;
+      x_writes: assert property (a[0] |-> a[0]);
+    end
+  end
+  // The condition takes what the assignments before it give.
+  always @(posedge clk) begin
+    en = x[0] & y[0];
+    if (en) c_en: assert property (x[0]);
+    if (en) c_en_bad: assert property (x[1]);
+    if (!en) c_not: assert property (!x[0] || !y[0]);
+  end
+  // Before the assignment the variable has what the tick before left in it.
+  always @(posedge clk) begin
+    if (t) c_old: assert property (seen);
+    if (t) c_old_bad: assert property (x[2]);
+    t = x[2];
+    if (t) c_new: assert property (x[2]);
+    if (t) c_new_bad: assert property (seen);
+  end
+  always @(posedge clk) begin
+    u = x[1:0];
+    if (x[3]) u = u + 2'd1;
+    case (u)
+      2'd0: c_case: assert property (x[3] ? x[1:0] == 2'd3 : x[1:0] == 2'd0);
+      default: c_def_bad: assert property (x[1:0] != 2'd0);
+    endcase
+  end
+  // A `const'` cast reads the variable as the block has left it; without
+  // the cast the property reads it as sampled at the tick.
+  always @(posedge clk) begin
+    w = x + y;
+    c_const: assert property (##1 sum_q == const'(w));
+    c_sampled_bad: assert property (##1 sum_q == w);
+    w = 4'd0;
+    c_const0: assert property (##1 const'(w) == 4'd0);
+  end
+  // An automatic variable is kept with the attempt.
+  always @(posedge clk) begin
+    automatic logic [3:0] v = x & y;
+    and_r <= v;
+    c_auto: assert property (##1 and_q == v);
+    c_auto_bad: assert property (##1 and_q == ~v);
+    c_cov: cover property (v == 4'hf ##1 and_q == 4'hf);
+    x_past: assert property (##1 $past(v) == and_q);
+  end
+  // The reset edge of the block does not reach the assertion.
+  always @(posedge clk or negedge rst_n) begin
+    if (!rst_n) acc <= 4'd0;
+    else begin
+      en2 = x[3];
+      if (en2) c_edge: assert property (x[3]);
+      acc <= x;
+    end
+  end
+  // In a loop on constants, each turn has its own assertion.
+  always @(posedge clk) begin
+    for (int i = 0; i < 4; i++) begin
+      en3 = x[i] & y[i];
+      if (en3) c_turn: assert property (x[i]);
+      if (en3) c_turn_bad: assert property (y[(i + 1) % 4]);
+    end
+  end
+  // An assignment that is not followed.
+  always @(posedge clk) begin
+    {t1, t2} = x[1:0];
+    if (t1) x_follow: assert property (x[1]);
+  end
+endmodule
+)sv";
+
+// IEEE 1800-2017, 16.14.6.1.
+TEST_F(PropertyCheckTests, ConcurrentAssertionsReachedThroughTheStatementsOfTheirBlock) {
+  const auto outcomes = check(kFollowedBlocks, resetBy("rst", true, 1));
+  EXPECT_EQ(40u, outcomes.size());
+  const std::string writes = "a loop whose turns are not given by constants in its header";
+  expectByName(
+      outcomes,
+      {{"x_cov", "a cover inside a loop whose turns are not given by constants in its header"},
+       {"x_writes_0", writes},
+       {"x_writes_1", writes},
+       {"x_writes_2", writes},
+       {"x_writes_3", writes},
+       {"x_past", "an automatic variable of a block inside a sampled value function"},
+       {"x_follow", "a concurrent assertion in a block that cannot be followed to it"}},
+      {{"l_never_cov", kUnreachable},
+       {"c_cov", kCovered},
+       // The turns of the last loop.
+       {"c_turn_bad_0", kFailed},
+       {"c_turn_bad_1", kFailed},
+       {"c_turn_bad_2", kFailed},
+       {"c_turn_bad_3", kFailed}});
 }
