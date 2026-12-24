@@ -44,6 +44,7 @@
 #include "slang/ast/statements/LoopStatements.h"
 #include "slang/ast/statements/MiscStatements.h"
 #include "slang/ast/symbols/BlockSymbols.h"
+#include "slang/ast/symbols/CheckerSymbols.h"
 #include "slang/ast/symbols/MemberSymbols.h"
 #include "slang/ast/symbols/SubroutineSymbols.h"
 #include "slang/ast/symbols/VariableSymbols.h"
@@ -396,32 +397,519 @@ class ExpressionCompiler {
   const std::vector<Exchanged>* exchanged = nullptr;
 
   Bits compile(const Expression& expr) {
-    if (exchanged != nullptr) {
+    if (checked_.count(&expr) == 0) {
+      noteArguments(expr);
+    }
+    const auto found = contexts_.find(&expr);
+    const std::optional<Context> in =
+        found == contexts_.end() ? std::nullopt : std::optional<Context>(found->second);
+    // A simple operand is converted to the type of its context.
+    const auto fitted = [&](Bits bits) {
+      return in ? resize(std::move(bits), in->width, in->isSigned) : bits;
+    };
+    const bool through = in && in->through;
+    if (exchanged != nullptr && !(through && expr.kind == ExpressionKind::Conversion)) {
       for (const auto& entry : *exchanged) {
         if (entry.at != expr.sourceRange) {
           continue;
         }
-        if (expr.isEquivalentTo(*entry.bound)) {
-          // The argument given now stands for itself.
-          const struct Itself {
-            const std::vector<Exchanged>*& slot;
-            const std::vector<Exchanged>* outer;
-            ~Itself() { slot = outer; }
-          } itself{exchanged, std::exchange(exchanged, nullptr)};
-          return compile(*entry.given);
-        }
-        if (expr.kind != ExpressionKind::Conversion) {
+        const bool given = expr.isEquivalentTo(*entry.bound);
+        if (through || (!given && expr.kind != ExpressionKind::Conversion)) {
           // The frontend gave the argument the type of the operator around
           // it, so it is no longer the expression that was given.
           throw Unsupported{"a recursive property whose instances exchange "
                             "arguments, where the operator around one of "
                             "them widens it"};
         }
+        if (given) {
+          // The argument given now stands for itself.
+          const struct Itself {
+            const std::vector<Exchanged>*& slot;
+            const std::vector<Exchanged>* outer;
+            ~Itself() { slot = outer; }
+          } itself{exchanged, std::exchange(exchanged, nullptr)};
+          return fitted(compile(*entry.given));
+        }
         // A cast around the reference, to the type of the formal argument
         // or of the operator around it.
-        break;
+        return fitted(byItself(expr, true));
       }
     }
+    if (!in) {
+      return byItself(expr, false);
+    }
+    if (through) {
+      if (expr.kind == ExpressionKind::Conversion) {
+        // The cast of a simple operand to the type of its context.
+        return resize(compile(expr.as<slang::ast::ConversionExpression>().operand()),
+                      in->width, in->isSigned);
+      }
+      // The operator is applied at the width of its context.
+      return compileNonConstant(expr, in->width);
+    }
+    if (const Reference* reference = readFrom(expr)) {
+      return fitted(own(expr, *reference));
+    }
+    Bits bits = byItself(expr, false);
+    return expr.kind == ExpressionKind::UnbasedUnsizedIntegerLiteral
+               ? Bits(in->width, bits.front())
+               : fitted(std::move(bits));
+  }
+
+  // What a reference to a formal argument stands for (IEEE 1800-2017): in a
+  // named sequence or property, the actual argument cast to its own type for
+  // an untyped formal argument and to the type of the formal argument for a
+  // typed one (Annex F.4.1.1, steps 3 and 4); the same in a checker (Annex
+  // F.4.2.1); in a `let`, the cast for a typed formal argument and the
+  // actual argument as it is written for an untyped one (11.12). A cast
+  // gives the value that a variable of its type has after the expression is
+  // assigned to it (6.24.1), so the actual argument is evaluated in a context
+  // as wide as the wider of the two (11.6.1, 11.8.3), and the cast is a
+  // simple operand of the operator around the reference (11.8.2).
+  //
+  // The frontend puts a copy of the actual argument at each reference and
+  // reads it as an operand written there: an operator around the reference
+  // gives its type to the operators of the copy, and a cast to a wider type
+  // of the formal argument does not reach them. The references of `node` are
+  // noted here, each with what its value is read from.
+  template <typename Node>
+  void noteArguments(const Node& node) const {
+    using Instance = slang::ast::AssertionInstanceExpression;
+    using Port = slang::ast::AssertionPortSymbol;
+    using Places = std::vector<std::pair<slang::SourceRange, const Port*>>;
+    // Something with formal arguments around what is read: its declaration,
+    // where its arguments are written, and those that are expressions.
+    struct Owner {
+      const slang::ast::Symbol* declared = nullptr;
+      const slang::syntax::SyntaxNode* written = nullptr;
+      std::vector<std::pair<std::string_view, const Expression*>> actuals;
+    };
+    std::vector<Owner> within;
+    std::vector<const Expression*> around;
+    // The places where the name of a formal argument is written in a
+    // declaration.
+    const auto placesOf = [&](const slang::ast::Symbol& symbol) -> const Places& {
+      const auto [places, added] = named_.try_emplace(&symbol);
+      const auto* declaration = symbol.getSyntax();
+      std::span<const Port* const> ports;
+      switch (symbol.kind) {
+        case SymbolKind::Sequence:
+          ports = symbol.as<slang::ast::SequenceSymbol>().ports;
+          break;
+        case SymbolKind::Property:
+          ports = symbol.as<slang::ast::PropertySymbol>().ports;
+          break;
+        case SymbolKind::LetDecl:
+          ports = symbol.as<slang::ast::LetDeclSymbol>().ports;
+          break;
+        case SymbolKind::Checker:
+          ports = symbol.as<slang::ast::CheckerSymbol>().ports;
+          break;
+        default:
+          break;  // LCOV_EXCL_LINE
+      }
+      if (!added || declaration == nullptr) {
+        return places->second;
+      }
+      const auto collect = [&](const auto& self,
+                               const slang::syntax::SyntaxNode& node) -> void {
+        for (size_t i = 0; i < node.getChildCount(); ++i) {
+          if (const auto* child = node.childNode(i)) {
+            self(self, *child);
+            continue;
+          }
+          const auto token = node.childToken(i);
+          if (token.kind != slang::parsing::TokenKind::Identifier) {
+            continue;
+          }
+          for (const auto* port : ports) {
+            // A local variable formal argument is a variable of the body
+            // (Annex F.4.1.1, step 6), and so is an output of a checker
+            // (17.2): its name is no copy of the argument. Neither is an
+            // untyped formal argument of a `let` a cast.
+            const bool variable =
+                symbol.kind == SymbolKind::Checker
+                    ? port->direction == slang::ast::ArgumentDirection::Out
+                    : port->isLocalVar();
+            const bool untyped = port->declaredType.getType().getCanonicalType().kind ==
+                                 SymbolKind::UntypedType;
+            if (token.valueText() == port->name && !variable &&
+                !(untyped && symbol.kind == SymbolKind::LetDecl)) {
+              places->second.emplace_back(token.range(), port);
+            }
+          }
+        }
+      };
+      collect(collect, *declaration);
+      return places->second;
+    };
+    // The `let` declarations that can be named from a scope: those of the
+    // scopes around it, of the packages, and of the scopes inside the module,
+    // checker, package or compilation unit that it is in.
+    const auto inside = [&](const auto& self, const slang::ast::Scope& scope,
+                            bool below) -> void {
+      for (const auto& member : scope.members()) {
+        if (member.kind == SymbolKind::LetDecl) {
+          const Places& places = placesOf(member);
+          letPlaces_.insert(letPlaces_.end(), places.begin(), places.end());
+        } else if (below && member.isScope() &&
+                   !(member.kind == SymbolKind::GenerateBlock &&
+                     member.as<slang::ast::GenerateBlockSymbol>().isUninstantiated)) {
+          self(self, member.as<slang::ast::Scope>(), true);
+        }
+      }
+    };
+    const auto reach = [&](const slang::ast::Scope* scope) {
+      for (; scope != nullptr && reached_.insert(scope).second;
+           scope = scope->asSymbol().getParentScope()) {
+        const auto kind = scope->asSymbol().kind;
+        if (kind == SymbolKind::Root) {
+          break;
+        }
+        inside(inside, *scope,
+               kind == SymbolKind::InstanceBody || kind == SymbolKind::CheckerInstanceBody ||
+                   kind == SymbolKind::Package || kind == SymbolKind::CompilationUnit);
+      }
+    };
+    const auto read = [&](const Expression& expr, Reference reference) {
+      if (reference.kind != Reference::Kind::Kept) {
+        // The frontend computes a constant with the copy as it reads it.
+        notConstant_.insert(around.begin(), around.end());
+      }
+      references_.emplace(&expr, reference);
+    };
+    const auto note = [&](const Expression& expr) {
+      if (!expr.type->isIntegral() || copies_.count(&expr) != 0) {
+        return;
+      }
+      if (expr.kind == ExpressionKind::Conversion) {
+        const auto& conversion = expr.as<slang::ast::ConversionExpression>();
+        if (conversion.operand().sourceRange != expr.sourceRange ||
+            conversion.conversionKind != slang::ast::ConversionKind::Explicit ||
+            !conversion.operand().type->isIntegral()) {
+          return;
+        }
+        // The cast that the frontend puts around the copy for a typed formal
+        // argument of another type: nothing around it reaches the copy.
+        copies_.insert(&conversion.operand());
+        if (expr.type->getBitWidth() > conversion.operand().type->getBitWidth()) {
+          read(expr, Reference{Reference::Kind::Cast, &conversion.operand(), 0, false});
+        }
+        return;
+      }
+      // The frontend gives another type to the copy of an operator or of an
+      // unsized single-bit literal only.
+      const bool retyped = takesContext(expr) ||
+                           expr.kind == ExpressionKind::UnbasedUnsizedIntegerLiteral;
+      for (auto owner = within.rbegin(); owner != within.rend(); ++owner) {
+        // What is written in the arguments of an instance is bound where the
+        // instance is written, not inside it.
+        if (owner->written != nullptr &&
+            owner->written->sourceRange().contains(expr.sourceRange.start())) {
+          continue;
+        }
+        const Port* formal = nullptr;
+        for (const auto& [range, port] : placesOf(*owner->declared)) {
+          if (range == expr.sourceRange) {
+            formal = port;
+          }
+        }
+        if (formal == nullptr) {
+          continue;
+        }
+        const Expression* actual = nullptr;
+        for (const auto& [name, bound] : owner->actuals) {
+          if (name == formal->name) {
+            actual = bound;
+          }
+        }
+        if (actual == nullptr || !actual->type->isIntegral()) {
+          return;
+        }
+        if (expr.type->isMatching(*actual->type)) {
+          read(expr, Reference{});
+        } else if (retyped && expr.kind == actual->kind) {
+          read(expr, Reference{Reference::Kind::Actual, actual, 0, false});
+        }
+        return;
+      }
+      // A `let` leaves no instance behind: a copy is told by a place that its
+      // syntax does not give.
+      if (!takesContext(expr) || expr.syntax == nullptr ||
+          (expr.syntax->kind != slang::syntax::SyntaxKind::IdentifierName &&
+           expr.syntax->sourceRange().contains(expr.sourceRange.start()))) {
+        return;
+      }
+      reach(astContext_.scope.get());
+      for (const auto& owner : within) {
+        reach(owner.declared->getParentScope());
+      }
+      if (!packagesReached_) {
+        packagesReached_ = true;
+        for (const auto* package : astContext_.getCompilation().getPackages()) {
+          reach(package);
+        }
+      }
+      for (const auto& [range, port] : letPlaces_) {
+        if (range != expr.sourceRange) {
+          continue;
+        }
+        // The argument has the type of the formal argument, or the frontend
+        // had put a cast around the copy.
+        const auto& type = port->declaredType.getType();
+        if (!type.isIntegral()) {
+          return;  // LCOV_EXCL_LINE
+        }
+        read(expr, expr.type->isMatching(type)
+                       ? Reference{}
+                       : Reference{Reference::Kind::Typed, nullptr, type.getBitWidth(),
+                                   type.isSigned()});
+        return;
+      }
+    };
+    auto visitor = slang::ast::makeVisitor([&](auto& self, const auto& item) {
+      using Item = std::decay_t<decltype(item)>;
+      if constexpr (std::is_base_of_v<Expression, Item>) {
+        checked_.insert(&item);
+        note(item);
+        around.push_back(&item);
+      }
+      if constexpr (std::is_same_v<Item, Instance>) {
+        Owner owner{&item.symbol, item.syntax, {}};
+        for (const auto& [formal, actual] : item.arguments) {
+          if (const auto* const* bound = std::get_if<const Expression*>(&actual)) {
+            owner.actuals.emplace_back(formal->name, *bound);
+          }
+          std::visit(
+              [&](const auto* argument) {
+                if (argument != nullptr) {
+                  argument->visit(self);
+                }
+              },
+              actual);
+        }
+        within.push_back(std::move(owner));
+        self.visitDefault(item);
+        within.pop_back();
+      } else {
+        self.visitDefault(item);
+      }
+      if constexpr (std::is_base_of_v<Expression, Item>) {
+        around.pop_back();
+      }
+    });
+    // The checkers that the assertion is in, from the outermost one in.
+    std::vector<const slang::ast::CheckerInstanceBodySymbol*> checkers;
+    for (const slang::ast::Scope* scope = astContext_.scope.get(); scope != nullptr;) {
+      const auto& symbol = scope->asSymbol();
+      if (symbol.kind == SymbolKind::CheckerInstanceBody) {
+        const auto& body = symbol.as<slang::ast::CheckerInstanceBodySymbol>();
+        checkers.push_back(&body);
+        scope = body.parentInstance != nullptr ? body.parentInstance->getParentScope()
+                                               : nullptr;
+      } else {
+        scope = symbol.getParentScope();
+      }
+    }
+    for (auto body = checkers.rbegin(); body != checkers.rend(); ++body) {
+      Owner owner{&(*body)->checker, nullptr, {}};
+      if ((*body)->parentInstance != nullptr) {
+        for (const auto& connection : (*body)->parentInstance->getPortConnections()) {
+          if (const auto* const* bound = std::get_if<const Expression*>(&connection.actual);
+              bound != nullptr && *bound != nullptr) {
+            owner.actuals.emplace_back(connection.formal.name, *bound);
+            if (checked_.count(*bound) == 0) {
+              (*bound)->visit(visitor);
+            }
+          }
+        }
+      }
+      within.push_back(std::move(owner));
+    }
+    node.visit(visitor);
+  }
+
+  // Whether an operator takes the type of its context, with the operands
+  // that take it too (IEEE 1800-2017, 11.6.1, Table 11-21). Every other
+  // expression is a simple operand there.
+  static bool takesContext(const Expression& expr,
+                           std::vector<const Expression*>* operands = nullptr) {
+    const auto with = [&](std::initializer_list<const Expression*> taking) {
+      if (operands != nullptr) {
+        operands->assign(taking);
+      }
+      return true;
+    };
+    switch (expr.kind) {
+      case ExpressionKind::BinaryOp: {
+        const auto& binary = expr.as<slang::ast::BinaryExpression>();
+        switch (binary.op) {
+          case BinaryOperator::Add:
+          case BinaryOperator::Subtract:
+          case BinaryOperator::Multiply:
+          case BinaryOperator::Divide:
+          case BinaryOperator::Mod:
+          case BinaryOperator::BinaryAnd:
+          case BinaryOperator::BinaryOr:
+          case BinaryOperator::BinaryXor:
+          case BinaryOperator::BinaryXnor:
+            return with({&binary.left(), &binary.right()});
+          case BinaryOperator::LogicalShiftLeft:
+          case BinaryOperator::LogicalShiftRight:
+          case BinaryOperator::ArithmeticShiftLeft:
+          case BinaryOperator::ArithmeticShiftRight:
+          case BinaryOperator::Power:
+            return with({&binary.left()});
+          default:
+            return false;
+        }
+      }
+      case ExpressionKind::UnaryOp: {
+        const auto& unary = expr.as<slang::ast::UnaryExpression>();
+        return (unary.op == UnaryOperator::Plus || unary.op == UnaryOperator::Minus ||
+                unary.op == UnaryOperator::BitwiseNot) &&
+               with({&unary.operand()});
+      }
+      case ExpressionKind::ConditionalOp: {
+        const auto& conditional = expr.as<slang::ast::ConditionalExpression>();
+        return with({&conditional.left(), &conditional.right()});
+      }
+      case ExpressionKind::Conversion:
+        // The cast of a simple operand to the type of its context.
+        return expr.as<slang::ast::ConversionExpression>().conversionKind ==
+                   slang::ast::ConversionKind::Propagated &&
+               with({});
+      default:
+        return false;
+    }
+  }
+
+ private:
+  // A reference to a formal argument, by what its value is read from.
+  struct Reference {
+    enum class Kind {
+      Kept,    // the copy, which the frontend left as the argument was bound
+      Actual,  // the actual argument as it was bound by itself
+      Cast,    // the copy inside the cast to a wider type of the formal argument
+      Typed,   // the copy, read in the type of the formal argument again
+    };
+    Kind kind = Kind::Kept;
+    const Expression* from = nullptr;
+    // The type of the formal argument, for `Typed`.
+    size_t width = 0;
+    bool isSigned = false;
+  };
+  mutable std::unordered_map<const Expression*, Reference> references_;
+  // The expressions that were looked at for references, the copies inside a
+  // cast of the frontend, and the expressions around a reference whose value
+  // is not the one of the copy.
+  mutable std::unordered_set<const Expression*> checked_;
+  mutable std::unordered_set<const Expression*> copies_;
+  mutable std::unordered_set<const Expression*> notConstant_;
+  // The places where the names of formal arguments are written, by
+  // declaration, and those of the typed formal arguments of the `let`
+  // declarations of the scopes that were reached.
+  mutable std::unordered_map<
+      const slang::ast::Symbol*,
+      std::vector<std::pair<slang::SourceRange, const slang::ast::AssertionPortSymbol*>>>
+      named_;
+  mutable std::vector<std::pair<slang::SourceRange, const slang::ast::AssertionPortSymbol*>>
+      letPlaces_;
+  mutable std::unordered_set<const slang::ast::Scope*> reached_;
+  mutable bool packagesReached_ = false;
+  // An operand that is evaluated in another context than the one it was
+  // bound in: the width and the sign of that context, and whether it is an
+  // operator that is applied at that width.
+  struct Context {
+    size_t width = 0;
+    bool isSigned = false;
+    bool through = false;
+  };
+  std::unordered_map<const Expression*, Context> contexts_;
+
+  // Gives a context of `width` bits to an expression and to its operands
+  // that take the type of their context, for as long as it lives.
+  class Sized {
+   public:
+    Sized(ExpressionCompiler& compiler, const Expression& expr, size_t width, bool isSigned,
+          bool root)
+        : compiler_(compiler) {
+      mark(expr, width, isSigned, root);
+    }
+    ~Sized() {
+      for (auto entry = before_.rbegin(); entry != before_.rend(); ++entry) {
+        if (entry->second) {
+          compiler_.contexts_[entry->first] = *entry->second;
+        } else {
+          compiler_.contexts_.erase(entry->first);
+        }
+      }
+    }
+    Sized(const Sized&) = delete;
+    Sized& operator=(const Sized&) = delete;
+
+   private:
+    void mark(const Expression& expr, size_t width, bool isSigned, bool root) {
+      if (expr.kind == ExpressionKind::MinTypMax) {
+        return mark(expr.as<slang::ast::MinTypMaxExpression>().selected(), width,
+                    isSigned, root);
+      }
+      if (!expr.type->isIntegral()) {
+        return;  // LCOV_EXCL_LINE
+      }
+      // A reference to a formal argument is a cast: a simple operand.
+      std::vector<const Expression*> operands;
+      const bool through = (root || compiler_.references_.count(&expr) == 0) &&
+                           takesContext(expr, &operands);
+      const auto found = compiler_.contexts_.find(&expr);
+      before_.emplace_back(&expr, found == compiler_.contexts_.end()
+                                      ? std::nullopt
+                                      : std::optional<Context>(found->second));
+      compiler_.contexts_[&expr] = Context{width, isSigned, through};
+      for (const Expression* operand : operands) {
+        mark(*operand, width, isSigned, false);
+      }
+    }
+
+    ExpressionCompiler& compiler_;
+    std::vector<std::pair<const Expression*, std::optional<Context>>> before_;
+  };
+
+  const Reference* readFrom(const Expression& expr) const {
+    const auto found = references_.find(&expr);
+    return found == references_.end() || found->second.kind == Reference::Kind::Kept
+               ? nullptr
+               : &found->second;
+  }
+
+  // The value of a reference to a formal argument, in the type of the cast
+  // that it stands for.
+  Bits own(const Expression& expr, const Reference& reference) {
+    switch (reference.kind) {
+      case Reference::Kind::Actual:
+        // type(af)'(af): the actual argument by itself.
+        return compile(*reference.from);
+      case Reference::Kind::Cast: {
+        // t'(af) for a wider type t: the argument as it is assigned to a
+        // variable of that type.
+        const Sized sized(*this, *reference.from, expr.type->getBitWidth(),
+                          reference.from->type->isSigned(), false);
+        return compile(*reference.from);
+      }
+      default: {
+        // t'(af) for the type t that the argument has: the copy, with its
+        // operators at the width of that type again.
+        const Sized sized(*this, expr, reference.width, reference.isSigned, true);
+        return compile(expr);
+      }
+    }
+  }
+
+ public:
+  // An expression as it stands, without another context. `exchangedHere`
+  // tells that it is a cast around a reference that is read as another
+  // argument.
+  Bits byItself(const Expression& expr, bool exchangedHere) {
     if (expr.kind == ExpressionKind::MinTypMax) {
       return compile(expr.as<slang::ast::MinTypMaxExpression>().selected());
     }
@@ -431,6 +919,10 @@ class ExpressionCompiler {
     const size_t width = expr.type->getBitWidth();
     if (width == 0 || width > kMaxWidth) {
       throw Unsupported{"an operand of unsupported width"};
+    }
+    if (const Reference* reference = exchangedHere ? nullptr : readFrom(expr)) {
+      // The cast is a simple operand of the operator around the reference.
+      return resize(own(expr, *reference), width, expr.type->isSigned());
     }
     if (const auto value = constant(expr)) {
       return fromConstant(*value, width);
@@ -485,6 +977,12 @@ class ExpressionCompiler {
  private:
   // The value of an expression that does not depend on any signal.
   std::optional<slang::SVInt> constant(const Expression& expr) const {
+    if (checked_.count(&expr) == 0) {
+      noteArguments(expr);
+    }
+    if (notConstant_.count(&expr) != 0) {
+      return std::nullopt;
+    }
     slang::ast::EvalContext context(astContext_);
     const auto value = expr.eval(context);
     if (!value.isInteger()) {
@@ -4717,7 +5215,7 @@ class Transcriber {
   // read as another one of its type. A constant is not exchanged: a delay
   // or a count that reads it was fixed when the body was bound. Neither is
   // an argument that is used in a clock or given on to another named
-  // sequence or property, which read it apart from the body.
+  // sequence or property or to a `let`, which read it apart from the body.
   std::string writtenFor(const slang::ast::AssertionInstanceExpression& call,
                          const std::vector<Actual>& actuals, const Locals& locals) {
     const auto& instance = *open_.back().instance;
@@ -4755,6 +5253,14 @@ class Transcriber {
           compiler_.isConstant(*now)) {
         throw Unsupported{kExchangedArguments};
       }
+      // The cast to a wider type of the formal argument evaluates the
+      // argument in that type, which the body does for the argument it was
+      // bound with only.
+      const auto& type = ports[i]->declaredType.getType();
+      if (type.isIntegral() && type.getBitWidth() > now->type->getBitWidth() &&
+          ExpressionCompiler::takesContext(*now)) {
+        throw Unsupported{kExchangedArguments};
+      }
       table.push_back({slang::SourceRange(), was, now});
       names.push_back(ports[i]->name);
     }
@@ -4763,13 +5269,15 @@ class Transcriber {
       throw Unsupported{kOtherArguments};  // LCOV_EXCL_LINE
     }
     // One entry for each place where the name of such a formal argument is
-    // written in the declaration.
+    // written in the body of the declaration.
     std::vector<ExpressionCompiler::Exchanged> places;
     const auto collect = [&](const auto& self,
                              const slang::syntax::SyntaxNode& node) -> void {
       for (size_t i = 0; i < node.getChildCount(); ++i) {
         if (const auto* child = node.childNode(i)) {
-          self(self, *child);
+          if (child->kind != slang::syntax::SyntaxKind::AssertionItemPortList) {
+            self(self, *child);
+          }
           continue;
         }
         const auto token = node.childToken(i);
@@ -4790,15 +5298,22 @@ class Transcriber {
     };
     // A reference that is given on to another named sequence or property is
     // bound again there, where its place is no longer the one of the name,
-    // and a clock is read where it comes into force.
+    // and a clock is read where it comes into force. One that is given to a
+    // `let` leaves no expression at the place of the name.
     bool apart = false;
     size_t outside = 0;
+    std::vector<slang::SourceRange> read;
+    std::vector<slang::SourceRange> given;
     auto reads = slang::ast::makeVisitor([&](auto& self, const auto& item) {
       using Item = std::decay_t<decltype(item)>;
       if constexpr (std::is_base_of_v<Expression, Item>) {
         apart = apart || (outside != 0 && at(item.sourceRange));
+        read.push_back(item.sourceRange);
       }
       if constexpr (std::is_same_v<Item, slang::ast::AssertionInstanceExpression>) {
+        if (item.syntax != nullptr) {
+          given.push_back(item.syntax->sourceRange());
+        }
         ++outside;
         for (const auto& [formal, actual] : item.arguments) {
           (void)formal;
@@ -4821,6 +5336,13 @@ class Transcriber {
       }
     });
     instance.body.visit(reads);
+    for (const auto& place : places) {
+      apart = apart ||
+              (std::find(read.begin(), read.end(), place.at) == read.end() &&
+               std::none_of(given.begin(), given.end(), [&](const auto& range) {
+                 return range.contains(place.at.start());
+               }));
+    }
     if (apart) {
       throw Unsupported{kExchangedArguments};
     }
@@ -4833,8 +5355,9 @@ class Transcriber {
   static constexpr const char* kExchangedArguments =
       "a recursive property whose instances exchange arguments that are not "
       "values of one type: a constant, a sequence, a property, an event, "
-      "values of different types, or an argument that is used in a clock or "
-      "given on to another named sequence or property";
+      "values of different types, an operator given to a wider formal "
+      "argument, or an argument that is used in a clock or given on to "
+      "another named sequence or property or to a `let`";
 
   static constexpr const char* kOtherArguments =
       "a recursive property whose innermost instance has arguments that no "
@@ -5715,6 +6238,7 @@ TranslatedProperty translate(const PropertyTranslationRequest& request) {
     }
     ExpressionCompiler compiler(*scope, std::move(bodyPrefix), std::move(signals),
                                 *link, request);
+    compiler.noteArguments(*bound->statement);
 
     if (bound->statement->kind == slang::ast::StatementKind::ImmediateAssertion) {
       if (bound->statement->as<slang::ast::ImmediateAssertionStatement>()

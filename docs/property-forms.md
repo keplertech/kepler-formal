@@ -1173,6 +1173,33 @@ assertion and in another `let`, and it can come from a package. With
 | `starts(go) \|=> run` | proved |
 | `starts(go) \|=> starts(go)` | failed at cycle 1 |
 
+An argument keeps its own width. A reference to a formal argument stands for
+the actual argument cast to its own type, or to the type of the formal
+argument when one is written (IEEE 1800, Annex F.4.1). So the operator around
+a reference does not widen the operators inside the argument, and a wider
+type of the formal argument does. With `x` and `y` of two bits each:
+
+```systemverilog
+property small(v);
+  (v + 4'd0) < 4'd4;
+endproperty
+
+property small4(logic [3:0] v);
+  v < 4'd4;
+endproperty
+```
+
+| Assertion | Result | Why |
+| --- | --- | --- |
+| `small(x + y)` | proved | The sum has two bits: its carry is dropped. |
+| `small4(x + y)` | failed at cycle 0 | The sum is computed in four bits: its carry is kept. |
+
+The arguments of a checker are read in the same way (Annex F.4.2), and so is
+a typed argument of a `let` (11.12). An untyped argument of a `let` is put in
+as it is written, so the operator around the reference reaches into it. An
+unsized single-bit literal such as `'1` that is given to an untyped argument
+of a property, a sequence or a checker has one bit.
+
 ### Local variables
 
 A local variable of a named sequence or property keeps a value from one step
@@ -1487,9 +1514,10 @@ These are `unsupported`, with the reason:
   it. A proof of such an assertion is reported without its vacuity;
 - a property whose arguments change places, when one of them is a constant,
   a sequence, a property or an event, when they are not of one type, when
-  one is used in a clock or given on to another named sequence or property,
-  or when the operator around one widens it: the body is read once, and
-  these uses are fixed by the arguments it was read with;
+  one is used in a clock or given on to another named sequence or property
+  or to a `let`, when an operator is given to a wider formal argument, or
+  when the operator around one widens it: the body is read once, and these
+  uses are fixed by the arguments it was read with;
 - a property whose arguments do not come back to an order they had within
   128 instances inside one another;
 - two properties that name each other with arguments that change places,

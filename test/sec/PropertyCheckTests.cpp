@@ -7145,6 +7145,16 @@ module top(input logic clk, input logic rst, output logic [2:0] one,
     (a, v = b) |=> ((v || !v) and p_own(b, c, a));
   endproperty
   x_own:       assert property (one[0] |-> p_own(one[0], one[1], one[2]));
+  // An argument that is given to a let leaves no place where it is read.
+  let as_given(v) = v;
+  property p_let(a, b, c); as_given(a) and nexttime p_let(b, c, a); endproperty
+  x_let:       assert property (one[0] |-> p_let(one[0], one[1], one[2]));
+  // A let with a wider formal argument around an exchanged argument: the sum
+  // is computed in four bits, of the argument that is given now.
+  let in_four(logic [3:0] v) = v;
+  property p_lift(a, b); (in_four(a + a) == 4'd4) and nexttime p_lift(b, a); endproperty
+  k_lift:      assert property (two[0] |-> p_lift({two[0], 1'b0}, {two[1], 1'b0}));
+  k_lift_bad:  assert property (two[0] |-> p_lift({two[0], 1'b0}, {two[0], 1'b0}));
   // Places of four, five and seven come back after 140 instances.
   property p_long(a0, a1, a2, a3, b0, b1, b2, b3, b4, c0, c1, c2, c3, c4, c5, c6);
     a0 and nexttime p_long(a1, a2, a3, a0, b1, b2, b3, b4, b0, c1, c2, c3, c4, c5, c6, c0);
@@ -7152,6 +7162,143 @@ module top(input logic clk, input logic rst, output logic [2:0] one,
   x_long:      assert property (p_long(any, t[0], t[1], t[2], t[3], one[0], one[1], one[2],
                                        two[0], two[1], four[0], four[1], four[2], four[3],
                                        some, rst));
+endmodule
+)sv";
+
+const char* kArgumentCasts = R"sv(
+// A reference to a formal argument of a named sequence or property stands
+// for the actual argument cast to its own type, or to the type of a typed
+// formal argument (IEEE 1800-2017, Annex F.4.1.1, steps 3 and 4). The same
+// holds in a checker (Annex F.4.2.1) and for a typed formal argument of a
+// let (11.12). A cast gives the value after an assignment to a variable of
+// its type (6.24.1): the operator around a reference does not widen the
+// operators of the argument (11.8.2), and a wider type of the formal
+// argument does (11.8.3).
+package lets;
+  let below(logic [3:0] a) = a < 4'd4;
+  let below_own(logic [1:0] a) = (a + 4'd0) < 4'd4;
+endpackage
+checker limits(a, logic [1:0] b, logic [3:0] c, event ck);
+  default clocking @ck; endclocking
+  q_own:      assert property ((a + 4'd0) < 4'd4);   // true: two bits
+  q_same:     assert property ((b + 4'd0) < 4'd4);   // true: two bits
+  q_wide_bad: assert property (c < 4'd4);            // false: four bits
+endchecker
+module top(input logic clk, input logic rst, input logic [1:0] x, input logic [1:0] y,
+           input logic [2:0] z, input logic c, input logic signed [1:0] sx,
+           input logic signed [1:0] sy, input logic signed [3:0] sw);
+  import lets::*;
+  default clocking cb @(posedge clk); endclocking
+  default disable iff (rst);
+
+  // An untyped formal argument: the argument in its own type.
+  property p_own(a, logic [5:0] b); (a + 6'd0) == b; endproperty
+  sequence s_own(a, logic [5:0] b); (a + 6'd0) == b; endsequence
+  o_add:       assert property (p_own(x + y, 6'(2'(x + y))));
+  o_mul:       assert property (p_own(x * y, 6'(2'(x * y))));
+  o_not:       assert property (p_own(~x, 6'(2'(~x))));
+  o_neg:       assert property (p_own(-x, 6'(2'(-x))));
+  o_cond:      assert property (p_own(c ? x + y : x, 6'(2'(c ? x + y : x))));
+  o_shift:     assert property (p_own(x << 1, 6'(2'(x << 1))));
+  o_plain:     assert property (p_own(x, 6'(x)));
+  o_seq:       assert property (s_own(x + y, 6'(2'(x + y))));
+  o_carry_bad: assert property (p_own(x + y, 6'(x + y)));          // false: two bits only
+  property p_signed(a, logic signed [5:0] b); (a + 6'sd0) == b; endproperty
+  o_signed:    assert property (p_signed(sx + sy, 6'($signed(2'(sx + sy)))));
+  property p_never(a); not ((a * 4'd1) == 4'd6); endproperty
+  o_never:     assert property (p_never(x + y));                   // true: at most 3
+  // An unsized single-bit literal has one bit by itself.
+  property p_one(a); (a + 4'd0) == 4'd1; endproperty
+  o_literal:   assert property (p_one('1));
+
+  // A typed formal argument of the type of the argument.
+  property p_same(logic [1:0] a, logic [5:0] b); (a + 6'd0) == b; endproperty
+  t_same:      assert property (p_same(x + y, 6'(2'(x + y))));
+  t_same_bad:  assert property (p_same(x + y, 6'(x + y)));
+
+  // A typed formal argument that is wider: the argument is computed in it.
+  property p_wide(logic [5:0] a, logic [5:0] b); a == b; endproperty
+  sequence s_wide(logic [5:0] a, logic [5:0] b); a == b; endsequence
+  w_add:       assert property (p_wide(x + y, 6'(x + y)));
+  w_sub:       assert property (p_wide(x - y, 6'(x - y)));
+  w_mul:       assert property (p_wide(x * y, 6'(x * y)));
+  w_and:       assert property (p_wide(x & y, 6'(x & y)));
+  w_or:        assert property (p_wide(x | y, 6'(x | y)));
+  w_xor:       assert property (p_wide(x ^ y, 6'(x ^ y)));
+  w_xnor:      assert property (p_wide(x ~^ y, 6'(x ~^ y)));
+  w_not:       assert property (p_wide(~x, 6'(~x)));
+  w_neg:       assert property (p_wide(-x, 6'(-x)));
+  w_cond:      assert property (p_wide(c ? x + y : x - y, 6'(c ? x + y : x - y)));
+  w_shl:       assert property (p_wide(x << y, 6'(x << y)));
+  w_shr:       assert property (p_wide(x >> 1, 6'(x >> 1)));
+  w_ashr:      assert property (p_wide(sx >>> 1, 6'(sx >>> 1)));
+  w_nest:      assert property (p_wide((x + y) + z, 6'((x + y) + z)));
+  w_sign:      assert property (p_wide(sx + sy, 6'(sx + sy)));
+  w_mixed:     assert property (p_wide(sx + x, 6'(sx + x)));
+  w_pow:       assert property (p_wide(x ** 2'd2, 6'(x ** 2'd2)));
+  w_fill:      assert property (p_wide(x + '1, 6'(x + '1)));
+  w_div:       assert property (p_wide(x / 2'd3, 6'(x / 2'd3)));
+  w_mod:       assert property (p_wide(x % 2'd3, 6'(x % 2'd3)));
+  w_cat:       assert property (p_wide({x, y} + {y, x}, 6'({x, y} + {y, x})));
+  w_cmp:       assert property (p_wide((x == y) + x, 6'((x == y) + x)));
+  w_plain:     assert property (p_wide(x, 6'(x)));
+  w_seq:       assert property (s_wide(x + y, 6'(x + y)));
+  w_carry_bad: assert property (p_wide(x + y, 6'(2'(x + y))));     // false: the carry is kept
+  property p_wide_signed(logic signed [5:0] a, logic signed [5:0] b); a == b; endproperty
+  w_signed:    assert property (p_wide_signed(sx + sy, $signed(6'(sx + sy))));
+  // Constant arguments.
+  k_own:       assert property (p_own(2'd3 + 2'd3, 6'd2));
+  k_wide:      assert property (p_wide(2'd3 + 2'd3, 6'd6));
+
+  // A reference inside the argument of another instance.
+  property p_in(a); p_wide(a + 2'd1, 6'(2'(x + y) + 2'd1)); endproperty
+  n_wide:      assert property (p_in(x + y));
+  property p_on(a); p_own(a, 6'(2'(x + y))); endproperty
+  n_own:       assert property (p_on(x + y));
+
+  // Where a reference is read: an end point, a disable condition, a
+  // sampled value and a local variable.
+  sequence s_small(a); (a + 4'd0) < 4'd4; endsequence
+  e_end:       assert property (s_small(x + y).triggered);
+  property p_off(a); disable iff ((a + 4'd0) >= 4'd4) 1'b0; endproperty
+  e_off_bad:   assert property (@(posedge clk) p_off(x + y));      // false: never disabled
+  sequence s_past(a); $past(a + 4'd0) < 4'd4; endsequence
+  e_past:      assert property (s_past(x + y));
+  property p_kept(a); logic [3:0] v; (1'b1, v = a + 4'd0) |-> v < 4'd4; endproperty
+  e_kept:      assert property (p_kept(x + y));
+
+  // A checker.
+  limits in_checker(x + y, x + y, x + y, posedge clk);
+
+  // A let: a typed formal argument is a cast, an untyped one is the
+  // argument as it is written.
+  let cut(logic [1:0] a) = a;
+  l_bare:      assert property ((cut(x + y) + 4'd0) < 4'd4);
+  let same(logic [1:0] a, logic [5:0] b) = (a + 6'd0) == b;
+  l_same:      assert property (same(x * y, 6'(2'(x * y))));
+  l_div:       assert property (same(x / 2'd3, 6'(2'(x / 2'd3))));
+  l_shr:       assert property (same(~x >> 1, 6'(2'(~x >> 1))));
+  l_cond:      assert property (same(x[0] ? x + y : x - y, 6'(2'(x[0] ? x + y : x - y))));
+  l_const:     assert property (same(2'd3 + 2'd3, 6'd2));
+  let wide(logic [5:0] a, logic [5:0] b) = a == b;
+  l_wide:      assert property (wide(x * y, 6'(x * y)));
+  l_wide_bad:  assert property (wide(x * y, 6'(2'(x * y))));
+  let same_signed(logic signed [3:0] a, logic [7:0] b) = (a + 8'd0) == b;
+  // The sum is signed: its narrow operand is sign-extended to four bits, and
+  // the cast is zero-extended by the unsigned operator around the reference.
+  l_signed:    assert property (same_signed(sx + sw, {4'b0000, 4'(sx + sw)}));
+  l_signed_bad: assert property (same_signed(sx + sw, {4'b0000, 4'({2'b00, sx} + sw)}));
+  l_package:   assert property (below_own(x + y));
+  l_package_bad: assert property (below(x + y));
+  let inner(logic [1:0] a) = cut(a) + 4'd0;
+  l_nested:    assert property (inner(x + y) < 4'd4);
+  let as_written(a) = (a + 4'd0) < 4'd4;
+  l_written_bad: assert property (as_written(x + y));              // false: computed in four bits
+  // The same in an immediate assertion.
+  always_comb begin
+    i_same: assert (same(x * y, 6'(2'(x * y))));
+    i_wide: assert (wide(x * y, 6'(x * y)));
+  end
 endmodule
 )sv";
 
@@ -10541,11 +10688,12 @@ TEST_F(PropertyCheckTests, RecursiveProperties) {
 
 TEST_F(PropertyCheckTests, RecursivePropertiesWithExchangedArguments) {
   const auto outcomes = check(kRecursiveExchange, resetBy("rst", true, 1));
-  EXPECT_EQ(38u, outcomes.size());
+  EXPECT_EQ(41u, outcomes.size());
   const char* fixed = "exchange arguments that are not values of one type";
   expectByName(
       outcomes,
       {{"x_const", fixed},
+       {"x_let", fixed},
        {"x_types", fixed},
        {"x_given", fixed},
        {"x_inside", fixed},
@@ -10556,6 +10704,12 @@ TEST_F(PropertyCheckTests, RecursivePropertiesWithExchangedArguments) {
        {"x_own", "local variables in a recursive property whose other arguments are not"},
        {"x_long", "more than 128 instances inside one another"}},
       {{"c_turn", kCovered}});
+}
+
+TEST_F(PropertyCheckTests, ArgumentsAreCasts) {
+  const auto outcomes = check(kArgumentCasts, resetBy("rst", true, 1));
+  EXPECT_EQ(67u, outcomes.size());
+  expectByName(outcomes, {});
 }
 
 TEST_F(PropertyCheckTests, SubroutineCallsOnAMatch) {
