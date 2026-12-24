@@ -93,8 +93,8 @@ clocks, the
 the
 [limits of recursive properties](property-forms.md#recursive-properties),
 a subroutine call on a match of a sequence other than a system task that
-only writes a message, an
-`assume` or a `restrict` on a free variable of a checker,
+only writes a message, the initial value of a free variable of a checker in
+a run with a reset window,
 and in expressions:
 `triggered` in a disable
 condition on a sequence without a clocking event of its own, `triggered` in
@@ -138,10 +138,9 @@ length, 1024 registers for a sequence on the right without an upper bound,
 [Property Forms](property-forms.md#limits).
 
 The frontend stops the whole run, with the source position, on what it
-cannot keep at all: an `expect` statement, a checker instance inside
-procedural code, a checker with an output port, an `always_latch`
-procedure, a `rand const` variable or a `rand` variable that has an initial
-value and no assignment, a block of the design that waits for the name of a
+cannot keep at all: an `expect` statement, a checker with an output port
+that an action block assigns, an `always_latch` procedure or an array of
+instances, a block of the design that waits for the name of a
 clocking block, as `always @(cb)`, and a block whose list of events has an
 `iff` condition. A block on one edge with a condition, as
 `always_ff @(posedge clk iff en)`, runs only at the edges where the

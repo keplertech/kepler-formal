@@ -2027,7 +2027,10 @@ block of that module (IEEE 1800, clause 17):
 | An argument | Put in the place of the port, as for a named property: a signal, an expression, a sequence, a property or a clocking event. |
 | A variable that an `always_ff` procedure assigns | A register of the module, with its initial value if it has one. |
 | A variable with `assign` or `always_comb` | Logic of the module. |
-| A `rand` variable, a *free variable* | An input of the proof, like a free signal: any value in every step. No assumption can limit it. |
+| A `rand` variable, a *free variable* | An input of the proof, like a free signal: any value in every step, within what the assumptions allow (IEEE 1800-2017, 17.7). |
+| A `rand const` variable | A free variable with one more assumption: it keeps its value from each step to the next. Its line in the results is named after the variable, with `_constant`. With an initial value it is that constant. |
+| A `rand` variable with an initial value that nothing assigns | A free variable with one more assumption: it has the value in the first step (IEEE 1800-2017, 17.7 and Annex F.3.4.6). Its line is named after the variable, with `_initial_value`. |
+| An output port | A variable of the checker, with the initial value written at the port. It drives the signal connected to it, as a continuous assignment does (IEEE 1800-2017, 17.2 and 17.3). |
 | Assertions, `default clocking`, `default disable iff`, functions, `let`, a checker instance inside | As in a module. |
 
 The name of a property of a checker is the path of the instance and the
@@ -2064,25 +2067,101 @@ timer:
 after the last one. `pick` is free: the cover and the last assertion choose
 it at 1 in a step that no run follows.
 
+An assumption limits a free variable, a constant one keeps its value, and an
+output is read in the module:
+
+```systemverilog
+checker window(logic start, logic busy, event clock,
+               output logic [2:0] runs = 3'd0);
+  default clocking @clock; endclocking
+  rand const bit [2:0] k;
+  rand bit pick;
+  always_ff @clock if (start) runs <= runs + 3'd1;
+  m_pick: assume property (pick |-> start);
+  a_pick: assert property (pick |=> busy);
+  a_same: assert property (##1 k == $past(k));
+  c_k: cover property (k == 3'd5 ##1 k == 3'd5);
+  c_k_bad: cover property (k == 3'd5 ##1 k == 3'd4);
+endchecker
+```
+
+With `logic [2:0] n;` and the instance
+`window u_win(launch, run, posedge clk, n);` in the timer, and the assertion
+`a_n: assert property (launch |=> n == $past(n) + 3'd1);` in the timer itself:
+
+| Statement | Result |
+| --- | --- |
+| `m_pick` | assumed |
+| `a_pick` | proved: `pick` is 1 only in a step with a launch |
+| `a_same` | proved |
+| `c_k` | covered at cycle 1 |
+| `c_k_bad` | unreachable |
+| `a_n` | proved: `n` is the output `runs` |
+| `timer_u_win_k_constant` | assumed |
+
+#### A checker instance inside a procedure
+
+What a checker instance holds exists in every step, inside a procedure as
+outside one: its variables, its procedures, its outputs and the assertions
+written inside its procedures. An assertion that the checker holds outside
+its own procedures is as if it stood where the instance stands (IEEE
+1800-2017, 17.3). It is tried each time the procedure reaches the instance:
+under the conditions around the instance, with the values that the procedure
+has there, once for each turn of a loop, and once in an `initial` block. The
+rules are those of an
+[assertion in procedural code](#assertions-in-procedural-code). An
+argument whose default value is `$inferred_clock` is the clock of the
+procedure (IEEE 1800-2017, 17.4).
+
+```systemverilog
+checker ends(logic busy, event clock);
+  a_idle: assert property (@clock !busy);
+  c_busy: cover property (@clock busy);
+endchecker
+```
+
+In the timer, with one instance outside a procedure and one inside:
+
+```systemverilog
+ends u_all(run, posedge clk);
+always_ff @(posedge clk) begin
+  if (t == 3'd0) begin
+    ends u_idle(run, posedge clk);
+  end
+end
+```
+
+| Statement | Result |
+| --- | --- |
+| `timer_u_all_a_idle` | failed at cycle 1 |
+| `timer_u_all_c_busy` | covered at cycle 1 |
+| `timer_u_idle_a_idle` | proved: tried only in a step with `t` at 0 |
+| `timer_u_idle_c_busy` | unreachable |
+
 Some parts of a checker have no such meaning in the model. These stop the
 run, with the reason:
 
-- an output port;
+- an output port that an action block assigns: an action block runs in a
+  simulation only;
+- an output port connected to what is not a packed variable or net of its
+  width;
 - an `always_latch` procedure;
-- a `rand const` variable, a free value that never changes;
-- a `rand` variable with an initial value that the checker never assigns:
-  it has that value in the first step only and is free after it (IEEE
-  1800-2017, 17.7), which the frontend does not build: it stops with
-  an error;
-- a checker instance inside procedural code, and an array of checker
-  instances;
+- a `rand const` variable that is not a packed value, or one with an initial
+  value that is not a constant;
+- an array of checker instances;
 - a covergroup.
 
 These are `unsupported`:
 
-- an immediate assertion that reads a free variable;
-- an `assume` that reads a free variable, or another variable of a checker
-  that has a free variable, which may carry its value;
+- the initial value of a `rand` variable in a run with a reset window: the
+  first step is inside the window, where nothing is assumed. The line of
+  the variable says so, and the variable is free in every step;
+- an assertion of a checker instance inside a procedure, where an assertion
+  written at the place of the instance is unsupported: in a block without a
+  clock, for one;
+- an assertion written inside a procedure of a checker, when it reads an
+  argument whose default value is `$inferred_clock` and the instance is
+  inside a procedure;
 - an assertion of a `final` block.
 
 ### Vacuity

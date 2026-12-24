@@ -2135,9 +2135,11 @@ class ExpressionCompiler {
   // The scope that instantiates the checker of which `call`, an inferred
   // value function, is the default value of an argument: the function is
   // read in the context of the instance (IEEE 1800-2017, 17.4). Null for a
-  // call of a property or of a sequence, and for a checker that is
-  // instantiated in procedural code, which takes the clock of its block.
-  const slang::ast::Scope* instantiating(const slang::ast::CallExpression& call) const {
+  // call of a property or of a sequence. `procedural` tells a checker that
+  // is instantiated in procedural code, which takes the clock of the
+  // procedure that holds it.
+  const slang::ast::Scope* instantiating(const slang::ast::CallExpression& call,
+                                         bool* procedural = nullptr) const {
     const auto* declared = &std::get<1>(call.subroutine).scope->asSymbol();
     for (const slang::ast::Scope* scope = astContext_.scope; scope != nullptr;
          scope = scope->asSymbol().getParentScope()) {
@@ -2147,7 +2149,10 @@ class ExpressionCompiler {
       }
       const auto& body = symbol.as<slang::ast::CheckerInstanceBodySymbol>();
       if (&symbol == declared || &body.checker == declared) {
-        return body.isProcedural || body.parentInstance == nullptr
+        if (procedural != nullptr) {
+          *procedural = body.isProcedural;
+        }
+        return body.parentInstance == nullptr
                    ? nullptr
                    : body.parentInstance->getParentScope();
       }
@@ -2161,9 +2166,12 @@ class ExpressionCompiler {
   // for an instance that is the whole property of the statement, and the one
   // that the clock flow gives at the instance elsewhere (IEEE 1800-2017,
   // 16.14.7). `statement` is the event at the statement: the clock inferred
-  // from its block, or else the default clocking.
+  // from its block, or else the default clocking. `holder` is the clock of
+  // the procedure that holds the checker instance of the assertion, for an
+  // assertion that is tried where that instance stands.
   void inferClocks(const AssertionExpr& property,
-                   const slang::ast::TimingControl* statement) {
+                   const slang::ast::TimingControl* statement,
+                   const slang::ast::TimingControl* holder) {
     const slang::ast::TimingControl* flowing = statement;
     // The instances around, innermost last, each with the event in force
     // where it is written.
@@ -2198,11 +2206,14 @@ class ExpressionCompiler {
               }
             }
             // As the default value of an argument of a checker, it is read
-            // where the checker is instantiated.
-            if (const auto* scope = instantiating(call)) {
+            // where the checker is instantiated: in a procedure, the clock
+            // of that procedure (IEEE 1800-2017, 17.4).
+            bool procedural = false;
+            if (const auto* scope = instantiating(call, &procedural)) {
               const auto* inherited =
                   scope->getCompilation().getDefaultClocking(*scope);
-              event = inherited != nullptr &&
+              event = procedural ? holder
+                      : inherited != nullptr &&
                               inherited->kind == SymbolKind::ClockingBlock
                           ? &inherited->as<slang::ast::ClockingBlockSymbol>().getEvent()
                           : nullptr;
@@ -2928,8 +2939,10 @@ class ExpressionCompiler {
         }
         return run(statement.as<slang::ast::BlockStatement>().body);
       case StatementKind::ConcurrentAssertion:
-        // It computes nothing. The one that is looked for is reached here,
-        // with the values that the block has by now.
+      case StatementKind::ProceduralChecker:
+        // It computes nothing: so does the statement of a checker instance,
+        // in the block that holds it. The one that is looked for is reached
+        // here, with the values that the block has by now.
         if (&statement == sought_) {
           arrivals_.push_back({here(), call.values});
         }
@@ -6036,49 +6049,6 @@ void collectNamed(const Node& node, Names& names, bool assertions = true) {
       }));
 }
 
-// Throws when an assumption reads a free variable of a checker, or another
-// variable of a checker that declares one, which may carry its value. A free
-// variable is an input of the proof; an assumption that limits it is not
-// supported.
-void noLimitOnFreeVariable(const slang::ast::Statement& assumption) {
-  const auto isFree = [](const slang::ast::Symbol& symbol) {
-    return symbol.kind == SymbolKind::Variable &&
-           symbol.as<slang::ast::VariableSymbol>().flags.has(
-               slang::ast::VariableFlags::CheckerFreeVariable);
-  };
-  Names read;
-  collectNamed(assumption, read);
-  for (const auto* name : read) {
-    if (name->kind != SymbolKind::Variable) {
-      continue;
-    }
-    if (isFree(*name)) {
-      throw Unsupported{"an assumption that reads the free variable `" +
-                        std::string(name->name) + "` of a checker"};
-    }
-    for (const auto* scope = name->getParentScope(); scope != nullptr;
-         scope = scope->asSymbol().getParentScope()) {
-      const auto kind = scope->asSymbol().kind;
-      if (kind == SymbolKind::InstanceBody) {
-        break;
-      }
-      if (kind != SymbolKind::CheckerInstanceBody) {
-        continue;
-      }
-      for (const auto& variable :
-           scope->membersOfType<slang::ast::VariableSymbol>()) {
-        if (isFree(variable)) {
-          throw Unsupported{"an assumption that reads `" +
-                            std::string(name->name) +
-                            "`, a variable of a checker with the free "
-                            "variable `" + std::string(variable.name) + "`"};
-        }
-      }
-      break;
-    }
-  }
-}
-
 // The variable of a left side, without the index or the member that selects
 // a part of it.
 const slang::ast::Expression& wholeOf(const slang::ast::Expression& left) {
@@ -6483,17 +6453,23 @@ BlockReach reachOf(const slang::ast::ProceduralBlockSymbol& block,
 // assertion stands in, when it is not a statement of the block itself. The
 // assertion is then checked each time a call of that statement reaches it,
 // with the values of that call.
+// `instance` is the statement of the checker instance that holds the
+// assertion, when a block holds that instance: the assertion is as if it
+// stood there.
 void translateImmediate(const slang::ast::ProceduralBlockSymbol& block,
                         const slang::ast::ImmediateAssertionStatement& assertion,
                         const slang::ast::Statement* caller,
+                        const slang::ast::Statement* instance,
                         const std::vector<const slang::ast::Statement*>& around,
                         ExpressionCompiler& compiler,
                         const PropertyTranslationRequest& request,
                         TranslatedProperty& result) {
   const auto& body = block.getBody();
   BlockReach reach = reachOf(block, around,
-                             caller != nullptr ? *caller : assertion, compiler,
-                             false);
+                             instance != nullptr ? *instance
+                             : caller != nullptr ? *caller
+                                                 : assertion,
+                             compiler, false);
   const auto* clockEvent = reach.clockEvent;
   BoolExpr* reached = reach.reached;
   const auto& later = reach.later;
@@ -6558,12 +6534,6 @@ void translateImmediate(const slang::ast::ProceduralBlockSymbol& block,
     collectAssigned(*statement, after, after);
   }
   for (const auto* name : read) {
-    if (name->kind == SymbolKind::Variable &&
-        name->as<slang::ast::VariableSymbol>().flags.has(
-            slang::ast::VariableFlags::CheckerFreeVariable)) {
-      throw Unsupported{"an immediate assertion that reads the free variable `" +
-                        std::string(name->name) + "` of a checker"};
-    }
     const char* how = nullptr;
     if (clockEvent != nullptr) {
       how = blocking.find(name) != blocking.end()
@@ -6601,6 +6571,62 @@ void translateImmediate(const slang::ast::ProceduralBlockSymbol& block,
   }
 }
 
+// What the declaration of a free variable of a checker says about its value,
+// which the frontend keeps as an assumption on the bits of the variable: the
+// data of the request. A constant one has any value, the same in every time
+// step (IEEE 1800-2017, 17.7): in each step the value of the step before.
+// The initial value of one that nothing assigns holds in the first time step,
+// and in every later step the variable has any value (17.7 and Annex
+// F.3.4.6).
+void translateFreeVariable(const slang::ast::VariableSymbol& variable,
+                           const PropertyTranslationRequest& request,
+                           TranslatedProperty& result) {
+  result.immediate = true;
+  result.disable = constFalse();
+  if (variable.flags.has(slang::ast::VariableFlags::Const)) {
+    if (!request.previous) {
+      throw Unsupported{"a constant free variable: the model keeps no past "
+                        "value"};  // LCOV_EXCL_LINE
+    }
+    BoolExpr* same = constTrue();
+    for (BoolExpr* bit : request.data) {
+      BoolExpr* before = request.previous(bit, constTrue());
+      same = andExpr(same, orExpr(andExpr(bit, before),
+                                  andExpr(notExpr(bit), notExpr(before))));
+    }
+    result.expression = "(leaf 0)";
+    result.leaves = {same};
+    return;
+  }
+  if (!request.firstStep) {
+    throw Unsupported{"the initial value of a free variable: the model does "
+                      "not show the start state"};  // LCOV_EXCL_LINE
+  }
+  slang::ast::EvalContext context(variable);
+  const auto value = variable.getInitializer() != nullptr
+                         ? variable.getInitializer()->eval(context)
+                         : slang::ConstantValue();
+  if (!value.isInteger() || value.integer().hasUnknown() ||
+      value.integer().getBitWidth() != request.data.size()) {
+    throw Unsupported{"a free variable whose initial value is not a constant "
+                      "of bits 0 and 1"};
+  }
+  std::string problem;
+  BoolExpr* first = request.firstStep(problem);
+  if (first == nullptr) {
+    // Without the first step the variable is free there as well: that is
+    // said, not left out in silence.
+    throw Unsupported{"the initial value of a free variable: " + problem};
+  }
+  BoolExpr* holds = constTrue();
+  for (size_t i = 0; i < request.data.size(); ++i) {
+    const bool one = value.integer()[static_cast<int32_t>(i)].value == 1;
+    holds = andExpr(holds, one ? request.data[i] : notExpr(request.data[i]));
+  }
+  result.expression = "(implies (leaf 0) (leaf 1))";
+  result.leaves = {first, holds};
+}
+
 TranslatedProperty translate(const PropertyTranslationRequest& request) {
   TranslatedProperty result;
   try {
@@ -6608,16 +6634,48 @@ TranslatedProperty translate(const PropertyTranslationRequest& request) {
     const auto* link = naja::NL::SNLSVLiveASTLinkRegistry::get(
         instance->getDesign()->getDB());
     const auto* symbol = link != nullptr ? link->getSymbol(instance) : nullptr;
+    if (symbol != nullptr && symbol->kind == SymbolKind::Variable) {
+      translateFreeVariable(symbol->as<slang::ast::VariableSymbol>(), request,
+                            result);
+      return result;
+    }
     if (symbol == nullptr || symbol->kind != SymbolKind::ProceduralBlock) {
       throw Unsupported{"the parsed assertion is not available: the design "
                         "must be loaded with keepASTLink"};
     }
-    const auto& block = symbol->as<slang::ast::ProceduralBlockSymbol>();
+    const auto& own = symbol->as<slang::ast::ProceduralBlockSymbol>();
     const auto* bound = link->getAssertion(instance);
-    const auto* scope = block.getParentScope();
+    const auto* scope = own.getParentScope();
     if (bound == nullptr || scope == nullptr) {
       throw Unsupported{"no assertion was found for the instance"};  // LCOV_EXCL_LINE
     }
+    // An assertion that a checker holds outside its own procedures is, for
+    // an instance of the checker inside a procedure, as if it stood where
+    // the instance stands: it is tried when that procedure reaches the
+    // instance (IEEE 1800-2017, 17.3). `block` is then that procedure, and
+    // the statement of the instance the place of the assertion in it.
+    const slang::ast::Statement* held =
+        bound->caller != nullptr &&
+                bound->caller->kind == slang::ast::StatementKind::ProceduralChecker
+            ? bound->caller
+            : nullptr;
+    const slang::ast::ProceduralBlockSymbol* holder = held == nullptr ? &own : nullptr;
+    for (const auto* outer = scope; holder == nullptr && outer != nullptr;
+         outer = outer->asSymbol().getHierarchicalParent()) {
+      for (const auto& candidate :
+           outer->membersOfType<slang::ast::ProceduralBlockSymbol>()) {
+        SiteVisitor inside{held};
+        inside.visit(candidate.getBody());
+        if (inside.found) {
+          holder = &candidate;
+          break;
+        }
+      }
+    }
+    if (holder == nullptr) {
+      throw Unsupported{"no procedure was found for the checker instance"};  // LCOV_EXCL_LINE
+    }
+    const auto& block = *holder;
     // The statement of the block: the assertion, or the one that calls the
     // function the assertion stands in.
     SiteVisitor site{bound->caller != nullptr ? bound->caller : bound->statement};
@@ -6654,14 +6712,11 @@ TranslatedProperty translate(const PropertyTranslationRequest& request) {
     compiler.noteArguments(*bound->statement);
 
     if (bound->statement->kind == slang::ast::StatementKind::ImmediateAssertion) {
-      if (bound->statement->as<slang::ast::ImmediateAssertionStatement>()
-              .assertionKind == slang::ast::AssertionKind::Assume) {
-        noLimitOnFreeVariable(*bound->statement);
-      }
       translateImmediate(
           block,
           bound->statement->as<slang::ast::ImmediateAssertionStatement>(),
-          bound->caller, site.around, compiler, request, result);
+          held == nullptr ? bound->caller : nullptr, held, site.around,
+          compiler, request, result);
       if (request.tick && result.clock != nullptr) {
         // With several clocks the assertion is checked at the edges of the
         // clock of its block only.
@@ -6683,12 +6738,8 @@ TranslatedProperty translate(const PropertyTranslationRequest& request) {
 
     const auto* assertion =
         &bound->statement->as<slang::ast::ConcurrentAssertionStatement>();
-    // A restriction limits the traces of a proof as an assumption does (IEEE
-    // 1800-2017, 16.14.4).
-    if (assertion->assertionKind == slang::ast::AssertionKind::Assume ||
-        assertion->assertionKind == slang::ast::AssertionKind::Restrict) {
-      noLimitOnFreeVariable(*assertion);
-    }
+    // The statement of the block where the assertion is tried.
+    const slang::ast::Statement& place = held != nullptr ? *held : *bound->statement;
     // In procedural code the assertion is tried when its block reaches it:
     // at the ticks of the clock of the block where the conditions around it
     // select it, once for each turn of a loop around it (IEEE 1800-2017,
@@ -6798,9 +6849,9 @@ TranslatedProperty translate(const PropertyTranslationRequest& request) {
         }
       }
       const BlockReach reach =
-          reachOf(block, site.around, *assertion, compiler, true, followed);
+          reachOf(block, site.around, place, compiler, true, followed);
       const auto reachedBy = [&] {
-        return compiler.arrivals(block.getBody(), *assertion, blocking,
+        return compiler.arrivals(block.getBody(), place, blocking,
                                  bound->loopValues);
       };
       if (followed) {
@@ -6820,7 +6871,7 @@ TranslatedProperty translate(const PropertyTranslationRequest& request) {
                        edge->edge == slang::ast::EdgeKind::PosEdge ? 1 : 0);
           ruledOut = followed
                          ? reachedBy().empty()
-                         : reachOf(block, site.around, *assertion, compiler, true)
+                         : reachOf(block, site.around, place, compiler, true)
                                    .reached == constFalse();
           compiler.unfix(*signal);
         }
@@ -6895,7 +6946,8 @@ TranslatedProperty translate(const PropertyTranslationRequest& request) {
             &inherited->as<slang::ast::ClockingBlockSymbol>().getEvent();
       }
     }
-    compiler.inferClocks(assertion->propertySpec, atStatement);
+    compiler.inferClocks(assertion->propertySpec, atStatement,
+                         held != nullptr ? blockClock : nullptr);
     if (clocking == nullptr) {
       clocking = atStatement;
     }

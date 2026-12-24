@@ -6828,12 +6828,12 @@ checker follows(logic x, logic y, sequence s, property p, event clock, logic off
   a_seq: assert property (s |=> y);
   a_prop: assert property (1'b1 |-> p);
   c_pick: cover property (pick && seen);
-  x_pick: assume property (pick |-> x);
-  x_carried: assume property (both |-> x);
-  bad_pick: assert property (pick |=> seen);
+  m_pick: assume property (pick |-> x);
+  m_carried: assume property (both |-> x);
+  a_pick: assert property (pick |=> seen);
   bad_free: assert property (pick == 1'b1);
   always_comb i_both: assert (both == (x & y));
-  always_comb x_free: assert (pick || !pick);
+  always_comb i_free: assert (!pick || x);
   final x_end: assert (seen);
   inner u_in(both, clock);
 endchecker
@@ -7388,6 +7388,161 @@ checker driven(logic x, event clock);
 endchecker
 module top(input logic clk, input logic rst, input logic a);
   driven u_driven(a, posedge clk);
+endmodule
+)sv";
+
+const char* kFreeVariablesOfACheckerThatKeepOrStart = R"sv(
+// Free variables of a checker (IEEE 1800-2017, 17.7). A constant one has any
+// value, the same in every step; with an initial value it is that constant.
+// One that is not constant, with an initial value that nothing assigns, has
+// the value in the first step and any value afterwards (Annex F.3.4.6).
+checker holds(logic x, event clock);
+  default clocking @clock; endclocking
+  rand const bit [2:0] k;
+  rand const bit [2:0] five = 3'd5;
+  rand bit [2:0] w = 3'd5;
+  rand bit u;
+  logic first = 1'b1;
+  always_ff @clock first <= 1'b0;
+  r_keep: assert property (##1 k == $past(k));
+  r_any: cover property (k == 3'd2);
+  bad_k: assert property (k != 3'd6);
+  r_five: assert property (five == 3'd5);
+  s_first: assert property (first |-> w == 3'd5);
+  s_later: cover property (!first && w == 3'd2);
+  bad_later: assert property (w == 3'd5);
+  m_u: assume property (u |-> x);
+  a_u: assert property (u |-> x);
+  always_comb i_u: assert (!u || x);
+endchecker
+module top(input logic clk, input logic rst, input logic a);
+  holds u_h(a, posedge clk);
+  holds u_g(!a, posedge clk);
+endmodule
+)sv";
+
+const char* kOutputsOfAChecker = R"sv(
+// An output of a checker is a variable of the checker, which starts with the
+// initial value written at the port and drives what is connected to it, as
+// a continuous assignment does (IEEE 1800-2017, 17.2 and 17.3).
+checker steps(logic in, logic en, event clock, output logic [2:0] total = 3'd2,
+              output logic now);
+  default clocking @clock; endclocking
+  always_ff @clock if (en && in) total <= total + 3'd1;
+  assign now = in & en;
+  a_in: assert property (now |=> total == $past(total) + 3'd1);
+endchecker
+module top(input logic clk, input logic rst, input logic a, input logic b);
+  logic [2:0] n;
+  logic h;
+  logic [2:0] n_q;
+  steps u_s(a, b, posedge clk, n, h);
+  logic first = 1'b1;
+  always_ff @(posedge clk) n_q <= n;
+  always_ff @(posedge clk) first <= 1'b0;
+  default clocking cb @(posedge clk); endclocking
+  o_first: assert property (first |-> n == 3'd2);
+  o_now: assert property (h == (a & b));
+  o_step: assert property ((a && b) |=> n == $past(n) + 3'd1);
+  o_hold: assert property (!(a && b) |=> n == $past(n));
+  o_late: assert property (##1 n_q == $past(n));
+  bad_o: assert property (n != 3'd5);
+  o_start: cover property (n == 3'd2 ##1 n == 3'd3);
+  o_other: cover property ($past(n) == 3'd2 && n == 3'd4);
+endmodule
+)sv";
+
+const char* kCheckersInsideProcedures = R"sv(
+// A checker instance inside a procedure (IEEE 1800-2017, 17.3). Its
+// variables, its procedures and its outputs exist in every step. An
+// assertion that the checker holds outside its own procedures is tried
+// each time the procedure reaches the instance, with the values that the
+// procedure has there: under the conditions around the instance, once for
+// each turn of a loop, and once in an initial block.
+checker inner(logic v, event clock);
+  n_v: assert property (@clock v);
+endchecker
+checker pair(logic [3:0] x, logic [3:0] y, event clock, output logic over);
+  logic [3:0] last;
+  always_ff @clock last <= x;
+  assign over = x > y;
+  p_le: assert property (@clock x <= y);
+  p_eq: cover property (@clock x == y);
+  p_9: cover property (@clock x == 4'd9);
+  p_last: assert property (@clock ##1 last == $past(x));
+  p_now: assert #0 (x <= y);
+  inner u_n(x != 4'd9, clock);
+endchecker
+checker under(logic [3:0] x, logic [3:0] y, event clock = $inferred_clock);
+  u_le: assert property (@clock x <= y);
+  bad_lt: assert property (@clock x < y);
+  u_8: cover property (@clock x == 4'd8);
+  u_plain: assert property (x <= y);
+endchecker
+checker once(logic v, event clock);
+  q_v: assert property (@clock v);
+  q_now: assert #0 (v);
+endchecker
+module top(input logic clk, input logic rst, input logic rst_n, input logic en,
+           input logic [3:0] a);
+  logic w;
+  logic o1;
+  logic o2;
+  pair u_out(a, 4'd8, posedge clk, w);
+  always_ff @(posedge clk) if (en && a <= 4'd8) pair u_plain(a, 4'd8, posedge clk, o1);
+  always @(posedge clk) begin
+    automatic logic [3:0] bound = 4'd3;
+    bound = bound + 4'd4;
+    if (a <= 4'd7) begin
+      under u_auto(a, bound);
+      pair u_two(a, 4'd7, posedge clk, o2);
+    end
+  end
+  always_ff @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin
+    end else if (a == 4'd2) begin
+      inner u_rst(a[1], posedge clk);
+    end
+  end
+  always @(posedge clk) begin
+    for (int i = 0; i < 3; i++) begin
+      if (a <= 4'd1 + i[3:0]) begin
+        under u_loop(a, 4'd1 + i[3:0], posedge clk);
+      end
+    end
+  end
+  always_comb begin
+    if (a[0]) begin
+      once u_comb(a[0], posedge clk);
+    end
+  end
+  initial begin
+    once u_init(a[0], posedge clk);
+  end
+  t_o1: assert property (@(posedge clk) o1 == (a > 4'd8));
+  t_o2: assert property (@(posedge clk) o2 == (a > 4'd7));
+endmodule
+)sv";
+
+const char* kInferredArgumentsOfACheckerInAProcedure = R"sv(
+// The default values of the arguments of a checker instance inside a
+// procedure: the clock is the clock of the procedure, and the disable
+// condition the default one in force there (IEEE 1800-2017, 17.4).
+checker ctx(logic v, logic w, event clock = $inferred_clock,
+            logic off = $inferred_disable);
+  x_v: assert property (@clock disable iff (off) v);
+  bad_w: assert property (@clock disable iff (off) w);
+  x_off: cover property (@clock disable iff (off) w);
+  x_on: cover property (@clock disable iff (off) !w);
+endchecker
+module top(input logic clk, input logic rst, input logic stop, input logic a,
+           input logic b);
+  default disable iff (stop);
+  always_ff @(posedge clk) begin
+    if (a) begin
+      ctx u_ctx(a | b, stop);
+    end
+  end
 endmodule
 )sv";
 
@@ -9605,23 +9760,15 @@ TEST_F(PropertyCheckTests, CheckerInstances) {
     // The property given to the second instance does not hold.
     EXPECT_EQ(instance == "top_u_one_" ? kProved : kFailed, status("a_prop")) << instance;
     EXPECT_EQ(kCovered, status("c_pick")) << instance;
-    // An assumption on a free variable, or on a variable that may carry its
-    // value, is not supported: the free variable stays any value.
-    EXPECT_EQ(kUnsupported, status("x_pick")) << instance;
-    EXPECT_NE(std::string::npos,
-              outcomes.at(instance + "x_pick")
-                  .detail.find("an assumption that reads the free variable `pick` of a checker"));
-    EXPECT_EQ(kUnsupported, status("x_carried")) << instance;
-    EXPECT_NE(std::string::npos,
-              outcomes.at(instance + "x_carried")
-                  .detail.find("a variable of a checker with the free variable `pick`"));
-    EXPECT_EQ(kFailed, status("bad_pick")) << instance;
+    // An assumption limits a free variable (IEEE 1800-2017, 17.7): `pick`
+    // is 1 only with `x`, in a concurrent assertion and in an immediate one.
+    EXPECT_EQ(kAssumed, status("m_pick")) << instance;
+    EXPECT_EQ(kAssumed, status("m_carried")) << instance;
+    EXPECT_EQ(kProved, status("a_pick")) << instance;
     EXPECT_EQ(kFailed, status("bad_free")) << instance;
     EXPECT_EQ(kProved, status("i_both")) << instance;
     EXPECT_EQ(kProved, status("u_in_a_in")) << instance;
-    EXPECT_EQ(kUnsupported, status("x_free")) << instance;
-    EXPECT_NE(std::string::npos, outcomes.at(instance + "x_free")
-                                     .detail.find("the free variable `pick` of a checker"));
+    EXPECT_EQ(kProved, status("i_free")) << instance;
     EXPECT_EQ(kUnsupported, status("x_end")) << instance;
   }
   // The default value of the clock argument is the default clocking where
@@ -10815,6 +10962,98 @@ TEST_F(PropertyCheckTests, AssignedFreeVariableOfAChecker) {
   expectStatuses(outcomes, {{"top_u_driven_a_same", kProved},
                             {"top_u_driven_c_other", kUnreachable},
                             {"top_u_driven_c_loose", kCovered}});
+}
+
+TEST_F(PropertyCheckTests, FreeVariablesOfACheckerThatKeepOrStart) {
+  const auto outcomes = check(kFreeVariablesOfACheckerThatKeepOrStart, SecResetSpec{});
+  EXPECT_EQ(24u, outcomes.size());
+  for (const std::string instance : {"top_u_h_", "top_u_g_"}) {
+    const auto status = [&](const char* name) {
+      const auto found = outcomes.find(instance + name);
+      EXPECT_NE(outcomes.end(), found) << instance << name;
+      return found == outcomes.end() ? kUnsupported : found->second.status;
+    };
+    EXPECT_EQ(kProved, status("r_keep")) << instance;
+    EXPECT_EQ(kCovered, status("r_any")) << instance;
+    EXPECT_EQ(kFailed, status("bad_k")) << instance;
+    EXPECT_EQ(kProved, status("r_five")) << instance;
+    EXPECT_EQ(kProved, status("s_first")) << instance;
+    EXPECT_EQ(kCovered, status("s_later")) << instance;
+    EXPECT_EQ(kFailed, status("bad_later")) << instance;
+    EXPECT_EQ(kAssumed, status("m_u")) << instance;
+    EXPECT_EQ(kProved, status("a_u")) << instance;
+    EXPECT_EQ(kProved, status("i_u")) << instance;
+    // What the declarations say about the values, as assumptions.
+    EXPECT_EQ(kAssumed, status("k_constant")) << instance;
+    EXPECT_EQ(kAssumed, status("w_initial_value")) << instance;
+  }
+
+  // Inside a reset window the first step is not checked: the initial value
+  // is named as not applied, and the variable is free in every step.
+  const auto window = check(kFreeVariablesOfACheckerThatKeepOrStart, resetBy("rst", true, 1));
+  EXPECT_EQ(24u, window.size());
+  for (const std::string instance : {"top_u_h_", "top_u_g_"}) {
+    const auto& start = window.at(instance + "w_initial_value");
+    EXPECT_EQ(kUnsupported, start.status) << instance;
+    EXPECT_NE(std::string::npos, start.detail.find("the initial value of a free variable"))
+        << start.detail;
+    EXPECT_EQ(kProved, window.at(instance + "r_keep").status) << instance;
+    EXPECT_EQ(kFailed, window.at(instance + "bad_k").status) << instance;
+    EXPECT_EQ(kProved, window.at(instance + "r_five").status) << instance;
+    EXPECT_EQ(kProved, window.at(instance + "a_u").status) << instance;
+  }
+}
+
+TEST_F(PropertyCheckTests, OutputsOfAChecker) {
+  const auto outcomes = check(kOutputsOfAChecker, SecResetSpec{});
+  expectStatuses(outcomes, {{"top_u_s_a_in", kProved},
+                            // The initial value written at the port.
+                            {"o_first", kProved},
+                            {"o_now", kProved},
+                            {"o_step", kProved},
+                            {"o_hold", kProved},
+                            {"o_late", kProved},
+                            {"bad_o", kFailed},
+                            {"o_start", kCovered},
+                            {"o_other", kUnreachable}});
+}
+
+TEST_F(PropertyCheckTests, CheckerInstancesInsideProcedures) {
+  const auto outcomes = check(kCheckersInsideProcedures, SecResetSpec{});
+  EXPECT_EQ(41u, outcomes.size());
+  expectByName(outcomes,
+               {{"top_u_comb_q_v", "a concurrent assertion in a block without a clock"}},
+               {// Outside a procedure every assertion is tried in every step.
+                {"top_u_out_p_le", kFailed},
+                {"top_u_out_p_eq", kCovered},
+                {"top_u_out_p_9", kCovered},
+                {"top_u_out_p_now", kFailed},
+                {"top_u_out_u_n_n_v", kFailed},
+                // Under the condition around the instance.
+                {"top_u_plain_p_eq", kCovered},
+                {"top_u_plain_p_9", kUnreachable},
+                {"top_u_auto_bad_lt", kFailed},
+                {"top_u_auto_u_8", kUnreachable},
+                {"top_u_two_p_eq", kCovered},
+                {"top_u_two_p_9", kUnreachable},
+                // One assertion for each turn of the loop.
+                {"top_u_loop_bad_lt_0", kFailed},
+                {"top_u_loop_bad_lt_1", kFailed},
+                {"top_u_loop_bad_lt_2", kFailed},
+                {"top_u_loop_u_8_0", kUnreachable},
+                {"top_u_loop_u_8_1", kUnreachable},
+                {"top_u_loop_u_8_2", kUnreachable},
+                // Tried once, in the first step.
+                {"top_u_init_q_v", kFailed},
+                {"top_u_init_q_now", kFailed}});
+}
+
+TEST_F(PropertyCheckTests, InferredArgumentsOfACheckerInAProcedure) {
+  const auto outcomes = check(kInferredArgumentsOfACheckerInAProcedure, SecResetSpec{});
+  expectStatuses(outcomes, {{"top_u_ctx_x_v", kProved},
+                            {"top_u_ctx_bad_w", kFailed},
+                            {"top_u_ctx_x_off", kUnreachable},
+                            {"top_u_ctx_x_on", kCovered}});
 }
 
 TEST_F(PropertyCheckTests, EndPointsInADisableCondition) {
