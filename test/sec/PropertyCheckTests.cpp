@@ -1523,8 +1523,8 @@ module top(input logic clk, input logic rst, input logic a, input logic b,
   tr_end_bad:          assert property (s_pair.triggered |-> a);            // false
   tr_cover:            cover property (s_pair.triggered ##1 s_pair.triggered); // covered
   tr_clocked:          assert property (s_clocked.triggered |-> $past(a));  // true: the clock of the property, written again
-  tr_falling:          assert property (s_falling.triggered |-> $past(a));  // true: it never ends at a rising edge
-  tr_events:           assert property (s_events.triggered |-> $past(a));   // true: the declared reset never rises after the reset window
+  tr_falling:          assert property (s_falling.triggered |-> $past(a));  // unsupported: not the clock of the property
+  tr_events:           assert property (s_events.triggered |-> $past(a));   // unsupported: the same, the declared reset never rises after the reset window
   tr_both:             assert property (s_both.triggered |-> b);            // true: a match of both ends on a b
   tr_var:              assert property (s_var.triggered |-> (b == $past(b))); // true: the value of the match that ends
   tr_var_bad:          assert property (s_var.triggered |-> b);             // false: b may be low twice
@@ -6209,7 +6209,9 @@ module top(input logic clk_a, input logic clk_b, input logic rst, input logic go
   sequence s_run; @(posedge clk_a) go && !rst; endsequence
   p_matched_ok:  assert property (@(posedge clk_b) disable iff (rst) s_run.matched |-> ##1 b_q);
   p_matched_bad: assert property (@(posedge clk_b) disable iff (rst) s_run.matched |-> b_q);
-  p_trig_ok:     assert property (@(posedge clk_b) disable iff (rst) s_go.triggered |-> ##2 b_q);
+  // `triggered` does not read an end point from another clock (IEEE
+  // 1800-2017, 16.13.5).
+  n_trig:        assert property (@(posedge clk_b) disable iff (rst) s_go.triggered |-> ##2 b_q);
   // Operands on two clocks.
   p_and_ok:      assert property (@(posedge clk_a) disable iff (rst) a_q |-> (a_q and @(posedge clk_b) ##1 b_q));
   p_nexttime_ok: assert property (@(posedge clk_a) disable iff (rst) a_q |-> nexttime (@(posedge clk_b) ##1 b_q));
@@ -7680,9 +7682,74 @@ module top(input logic clk, input logic rst, input logic a, input logic b,
   o_way_plain_bad: assert property (a |-> ##2 !pb);                                    // false
   o_early_bad:    assert property (disable iff (s_falling.triggered) a |-> ##1 !b);    // false: no end on the way
   o_over_bad:     assert property (disable iff (s_falling.triggered) !(ppa && pb));    // false: the end is over at the rising edge
-  o_never:        assert property (!s_falling.triggered);                              // true: no end at a rising edge
+  o_never:        assert property (!s_falling.triggered);                              // unsupported: not the clock of the property
   o_none:         cover property (disable iff (s_falling.triggered) a ##2 pb);         // unreachable
   o_cover:        cover property (disable iff (s_falling.triggered) a ##2 !pb);        // covered
+endmodule
+)sv";
+
+// `triggered` in the `iff` condition of a clocking event, on a sequence with
+// a clocking event of its own (IEEE 1800-2017, 16.13.6 with 16.9.3): the
+// event happens only where a match of the sequence ends (Annex F.3.1 and
+// F.6.1). q is a, one step later. With it, the places where the standard
+// does not let `triggered` stand, and those where it gives no step of a
+// proof.
+const char* kEndPointsInAClockCondition = R"sv(
+module top(input logic clk, input logic rst, input logic a, input logic b, input logic c,
+           output logic q);
+  always_ff @(posedge clk) q <= rst ? 1'b0 : a;
+  sequence s_ends; @(posedge clk) a ##1 b; endsequence
+  sequence s_plain; a ##1 b; endsequence
+  sequence s_falling; @(negedge clk) a ##1 b; endsequence
+  sequence s_any; @(edge clk) a ##1 b; endsequence
+  sequence s_gated; @(posedge clk iff c) a ##1 b; endsequence
+  sequence s_inner; @(posedge clk) c ##1 s_ends.triggered; endsequence
+  sequence s_mixed; @(posedge clk) c ##1 s_falling.triggered; endsequence
+  default clocking cb @(posedge clk); endclocking
+  default disable iff (rst);
+  g_end:        assert property (@(posedge clk iff s_ends.triggered) b);              // true: the last step of a match
+  g_first_bad:  assert property (@(posedge clk iff s_ends.triggered) a);              // false
+  g_none:       cover property (@(posedge clk iff s_ends.triggered) !b);              // unreachable
+  g_past:       assert property (@(posedge clk iff s_ends.triggered) ##1 $past(b));   // true: the tick before is the end before
+  g_body:       assert property (s_ends.triggered |-> b);                             // true: the same in the body
+  g_next_bad:   assert property (@(posedge clk iff s_ends.triggered) c |=> c);        // false: at the next end
+  g_two:        cover property (@(posedge clk iff s_ends.triggered) c ##1 !c);        // covered
+  g_both:       assert property (@(posedge clk iff (s_ends.triggered && c)) b && c);  // true
+  g_both_some:  cover property (@(posedge clk iff (s_ends.triggered && c)) 1'b1);     // covered
+  g_other:      cover property (@(posedge clk iff s_falling.triggered) 1'b1);         // unreachable: no end at a rising edge
+  x_no_clock:   assert property (@(posedge clk iff s_plain.triggered) b);
+  x_signal:     cover property (@(s_ends.triggered) c);
+  x_edge:       cover property (@(posedge s_ends.triggered) c);
+  // A disable condition under a clock with a condition.
+  d_ends:       assert property (@(posedge clk iff c) disable iff (s_ends.triggered) !(q && b));  // true
+  d_first_bad:  assert property (@(posedge clk iff c) disable iff (s_ends.triggered) !(q && a));  // false
+  d_none:       cover property (@(posedge clk iff c) disable iff (s_ends.triggered) q && b);      // unreachable
+  d_some:       cover property (@(posedge clk iff c) disable iff (s_ends.triggered) q && a);      // covered
+  // An abort condition does not read an end point (16.12.14).
+  x_accept:     assert property (accept_on (s_ends.triggered) c);
+  x_reject:     assert property (sync_reject_on (s_ends.triggered) c);
+  // In the body under a clock that is not one edge.
+  g_any:        assert property (@(edge clk) s_any.triggered |-> $past(a));           // true
+  g_any_plain:  assert property (@(edge clk) s_plain.triggered |-> $past(a));         // true
+  g_any_bad:    assert property (@(edge clk) s_any.triggered |-> a);                  // false
+  // The clock of the sequence is the one in force (16.13.5); `matched` reads
+  // an end point from another clock.
+  x_other:      assert property (s_falling.triggered |-> b);
+  g_cross:      cover property (s_falling.matched);                                   // covered
+  g_same:       assert property (@(posedge clk iff c) s_gated.triggered |-> b);       // true: one clock on both sides
+  g_same_bad:   assert property (@(posedge clk iff c) s_gated.triggered |-> a);       // false
+  // The rule also holds for what a sequence with a clock of its own reads.
+  g_inner:      assert property (@(posedge clk iff s_inner.triggered) b);             // true
+  x_mixed:      cover property (@(posedge clk iff s_mixed.triggered) 1'b1);
+  x_mixed_off:  assert property (disable iff (s_mixed.triggered) c);
+  // A block runs before the end points of its time step are set, and a
+  // block that waits for a sequence is a process of a simulation.
+  always @(posedge clk) begin
+    x_block: assert (!s_ends.triggered);
+  end
+  always @(s_ends) begin
+    x_waits: assert (c);
+  end
 endmodule
 )sv";
 
@@ -8989,6 +9056,10 @@ TEST_F(PropertyCheckTests, AbortsOpenRepetitionsUntilAndEndPoints) {
   const auto outcomes = check(kMoreForms, resetBy("rst", true, 1));
   const std::map<std::string, std::string> refused = {
       {"tr_disable", "`triggered` outside the body of the property"},
+      // IEEE 1800-2017, 16.13.5: the clock of the sequence is the one in
+      // force where `triggered` is read.
+      {"tr_falling", "not the one in force where it is read"},
+      {"tr_events", "not the one in force where it is read"},
       {"tr_assumed", "liveness assumption"}};
   const std::map<std::string, PropertyStatus> covers = {{"tr_cover", kCovered},
                                                         {"cv_impl", kCovered},
@@ -9259,9 +9330,13 @@ TEST_F(PropertyCheckTests, PropertiesWithPartsOnTwoClocks) {
                             {"p_past_ok", kProved},     {"p_past_bad", kFailed},
                             {"p_rose_ok", kProved},     {"p_rose_bad", kFailed},
                             {"p_matched_ok", kProved},  {"p_matched_bad", kFailed},
-                            {"p_trig_ok", kProved},     {"p_and_ok", kProved},
+                            {"n_trig", kUnsupported},   {"p_and_ok", kProved},
                             {"p_nexttime_ok", kProved}, {"p_twice_ok", kProved},
                             {"c_cross", kCovered}});
+  ASSERT_EQ(1u, outcomes.count("n_trig"));
+  EXPECT_NE(std::string::npos,
+            outcomes.at("n_trig").detail.find("`matched` reads an end point from another clock"))
+      << outcomes.at("n_trig").detail;
 }
 
 TEST_F(PropertyCheckTests, PropertiesAcrossClocksFollowedAsAWhole) {
@@ -11070,7 +11145,32 @@ TEST_F(PropertyCheckTests, EndPointsInADisableCondition) {
 
   const auto otherEdge = check(kEndPointsOnTheOtherEdge, resetBy("rst", true, 1));
   EXPECT_EQ(7u, otherEdge.size());
-  expectByName(otherEdge, {}, {{"o_none", kUnreachable}, {"o_cover", kCovered}});
+  expectByName(otherEdge, {{"o_never", "not the one in force where it is read"}},
+               {{"o_none", kUnreachable}, {"o_cover", kCovered}});
+}
+
+TEST_F(PropertyCheckTests, EndPointsInTheConditionOfAClock) {
+  const std::map<std::string, std::string> refused = {
+      {"x_no_clock", "on a sequence without a clocking event of its own, which the standard "
+                     "asks for there (IEEE 1800-2017, 16.9.3)"},
+      {"x_signal", "`triggered` as the signal of a clocking event"},
+      {"x_edge", "`triggered` as the signal of a clocking event"},
+      {"x_accept", "`triggered` in the condition of `accept_on`"},
+      {"x_reject", "`triggered` in the condition of `sync_reject_on`"},
+      {"x_other", "not the one in force where it is read"},
+      {"x_mixed", "not the one in force where it is read"},
+      {"x_mixed_off", "not the one in force where it is read"},
+      {"x_block", "a block reads it as it runs"},
+      {"x_waits", "a block that waits for a sequence or for a named event"}};
+  const std::map<std::string, PropertyStatus> covers = {
+      {"g_none", kUnreachable}, {"g_two", kCovered},   {"g_both_some", kCovered},
+      {"g_other", kUnreachable}, {"d_none", kUnreachable}, {"d_some", kCovered},
+      {"g_cross", kCovered}};
+  for (const SecEngine engine : {SecEngine::Pdr, SecEngine::KInduction}) {
+    const auto outcomes = check(kEndPointsInAClockCondition, resetBy("rst", true, 1), engine);
+    EXPECT_EQ(31u, outcomes.size());
+    expectByName(outcomes, refused, covers);
+  }
 }
 
 TEST_F(PropertyCheckTests, CaseExpressionsOfDifferentWidths) {

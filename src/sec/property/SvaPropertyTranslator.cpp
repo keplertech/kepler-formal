@@ -287,6 +287,53 @@ class ExpressionCompiler {
   void enterBody(const slang::ast::SignalEventControl* event, BoolExpr* gate) {
     event_ = event;
     gate_ = gate;
+    inBody_ = true;
+  }
+
+  // Why `triggered` cannot be read where the compiler stands, outside the
+  // body of a property.
+  void outside(std::string why) { outside_ = std::move(why); }
+
+  // The `iff` condition of a clocking event, whose edge is `event` in a
+  // model of one clock. Nothing in it takes the clock of the property, but
+  // it can read `triggered` of a sequence that has a clocking event of its
+  // own (IEEE 1800-2017, 16.13.6 with 16.9.3). The event then happens only
+  // where a match of that sequence ends: the condition of an event is a
+  // Boolean of the same time step (Annex F, F.3.1), and so is the end point
+  // (F.6.1).
+  BoolExpr* clockCondition(const Expression& condition,
+                           const slang::ast::SignalEventControl* event) {
+    const bool outer = std::exchange(conditioning_, true);
+    const auto* const outerClock = std::exchange(disableClock_, event);
+    BoolExpr* value = truth(condition);
+    conditioning_ = outer;
+    disableClock_ = outerClock;
+    return value;
+  }
+
+  // Whether the expression reads the end point of a sequence.
+  static bool readsEndPoint(const Expression& expr) {
+    bool found = false;
+    expr.visit(slang::ast::makeVisitor(
+        [&](auto& self, const slang::ast::CallExpression& call) {
+          const auto name = call.getSubroutineName();
+          found = found ||
+                  (call.isSystemCall() && (name == "triggered" || name == "matched"));
+          self.visitDefault(call);
+        }));
+    return found;
+  }
+
+  // The signal of a clocking event. Annex F.3.1 reads an edge from the value
+  // of the signal in the next time slot, and the end point of a sequence is
+  // set inside its own time step (IEEE 1800-2017, 16.13.6): the two give the
+  // edge of `triggered` different steps, so it is not read as a signal.
+  Bits clockSignal(const Expression& signal) {
+    if (readsEndPoint(signal)) {
+      throw Unsupported{"`triggered` as the signal of a clocking event; the "
+                        "`iff` condition of a clocking event can read it"};
+    }
+    return compile(signal);
   }
 
   // The disable condition of a property whose clocking event is `event`. It
@@ -2251,7 +2298,7 @@ class ExpressionCompiler {
     }
     // An edge of a vector is the edge of its least significant bit (IEEE
     // 1800-2017, 9.4.2); any change of a vector is a change of any bit.
-    const Bits level = compile(event.expr);
+    const Bits level = clockSignal(event.expr);
     std::string problem;
     const auto rising = [&](BoolExpr* value, bool& keeps) {
       BoolExpr* ticks = tick_(value, keeps, problem);
@@ -2283,7 +2330,7 @@ class ExpressionCompiler {
       }
     }
     if (event.iffCondition != nullptr) {
-      ticks = andExpr(ticks, truth(*event.iffCondition));
+      ticks = andExpr(ticks, clockCondition(*event.iffCondition, nullptr));
       endless = false;
     }
     return ticks;
@@ -2529,12 +2576,12 @@ class ExpressionCompiler {
       // A match that ended before this tick of the property clock and not
       // before the last one, on the clock of the sequence (IEEE 1800-2017,
       // 16.13.5 and Annex F.6.1).
-      return bit(sinceLastTick(endpoint(argument)));
+      return bit(sinceLastTick(endpoint(argument, true)));
     }
     throw Unsupported{"the system function `" + name + "`"};
   }
 
-  BoolExpr* endpoint(const Expression& sequence);
+  BoolExpr* endpoint(const Expression& sequence, bool crossing = false);
 
   // Whether `clocking` is the clocking event of the property, written again.
   // A value that is the same at every step: a constant, or inside a function
@@ -3414,11 +3461,13 @@ class ExpressionCompiler {
 
   // The end points of a named sequence, on its clock. `ways` gets the
   // instance, its body without that clock, and what gives the detector of
-  // a sequence written with `transcriber`.
+  // a sequence written with `transcriber`. `crossing` is for `matched`,
+  // which reads the end point from another clock.
   using Detect = std::function<BoolExpr*(const std::string&)>;
   using Ways = std::function<void(const slang::ast::AssertionInstanceExpression&,
                                   const AssertionExpr&, const Detect&)>;
-  void endpoints(const Expression& sequence, Transcriber& transcriber, const Ways& ways);
+  void endpoints(const Expression& sequence, Transcriber& transcriber, const Ways& ways,
+                 bool crossing = false);
 
   // What a variable holds once it is given `value`.
   Bits valueFor(const slang::ast::ValueSymbol& variable, const Expression& value) {
@@ -3438,7 +3487,10 @@ class ExpressionCompiler {
     return bits;
   }
 
-  bool isPropertyClock(const slang::ast::TimingControl& given) {
+  // `edgeOnly` is for a sequence that is followed on a clock of its own:
+  // every step of a model of one clock is a tick of that edge, whatever
+  // condition the clock of the property has.
+  bool isPropertyClock(const slang::ast::TimingControl& given, bool edgeOnly = false) {
     const auto& clocking = resolved(given);
     if (event_ == nullptr ||
         clocking.kind != slang::ast::TimingControlKind::SignalEvent) {
@@ -3446,7 +3498,7 @@ class ExpressionCompiler {
     }
     const auto& event = clocking.as<slang::ast::SignalEventControl>();
     return event.edge == event_->edge && event.iffCondition == nullptr &&
-           event_->iffCondition == nullptr &&
+           (edgeOnly || event_->iffCondition == nullptr) &&
            compile(event.expr) == compile(event_->expr);
   }
  private:
@@ -3505,6 +3557,12 @@ class ExpressionCompiler {
   bool disabling_ = false;
   const slang::ast::SignalEventControl* disableClock_ = nullptr;
   bool ownClock_ = false;
+  // Set while the `iff` condition of a clocking event is compiled.
+  bool conditioning_ = false;
+  // Set once the body of the property is being compiled, and what to say of
+  // `triggered` before that.
+  bool inBody_ = false;
+  std::string outside_;
 };
 
 std::string formatRange(const slang::ast::SequenceRange& range) {
@@ -3981,6 +4039,13 @@ class Transcriber {
         name += abort.action == slang::ast::AbortAssertionExpr::Accept
                     ? "accept_on"
                     : "reject_on";
+        // IEEE 1800-2017, 16.12.14: an abort condition does not read the
+        // end point of a sequence.
+        if (ExpressionCompiler::readsEndPoint(abort.condition)) {
+          throw Unsupported{"`triggered` in the condition of `" + name +
+                            "`, which the standard does not allow (IEEE "
+                            "1800-2017, 16.12.14)"};
+        }
         // The condition is read in every tick of what it is around.
         Locals all = locals;
         lose(all, Loss{nullptr, true});
@@ -5406,7 +5471,8 @@ class Transcriber {
               match.span = 0;
               matches.push_back(std::move(match));
             }
-          });
+          },
+          matched);
     } catch (...) {
       leaves = std::move(around);
       throw;
@@ -5908,42 +5974,47 @@ class Transcriber {
 // began (IEEE 1800-2017, Annex F, F.6.1). The sequence is followed from
 // every tick of the property clock on, as a sequence in the conditional mode
 // of M. Boule and Z. Zilic, ASP-DAC 2007 (definition 2).
-BoolExpr* ExpressionCompiler::endpoint(const Expression& sequence) {
+BoolExpr* ExpressionCompiler::endpoint(const Expression& sequence, bool crossing) {
   Transcriber transcriber(*this);
   BoolExpr* value = nullptr;
   endpoints(sequence, transcriber,
             [&](const slang::ast::AssertionInstanceExpression& instance,
                 const AssertionExpr& body, const Detect& detect) {
               value = detect(transcriber.ended(instance, body));
-            });
+            },
+            crossing);
   return value;
 }
 
 void ExpressionCompiler::endpoints(const Expression& sequence, Transcriber& transcriber,
-                                   const Ways& ways) {
-  if (disabling_) {
-    // A disable condition does not take the clock of the property, so the
-    // sequence is followed on its own clocking event, in every step as in
-    // the body. Where a step of the model is a tick of the clock of the
-    // property, the clock of the sequence can be that one.
+                                   const Ways& ways, bool crossing) {
+  if (disabling_ || conditioning_) {
+    // Neither a disable condition nor the condition of a clocking event
+    // takes the clock of the property: the standard asks for a sequence
+    // with a clocking event of its own there (IEEE 1800-2017, 16.13.6 with
+    // 16.9.3). It is followed on that event, in every step as in the body.
+    // Where a step of the model is a tick of the clock of the property, the
+    // clock of the sequence can be that one.
     if (sequence.kind != ExpressionKind::AssertionInstance ||
         sequence.as<slang::ast::AssertionInstanceExpression>().body.kind !=
             AssertionExprKind::Clocking) {
       throw Unsupported{"`triggered` outside the body of the property, on a "
-                        "sequence without a clocking event of its own"};
+                        "sequence without a clocking event of its own, which "
+                        "the standard asks for there (IEEE 1800-2017, 16.9.3)"};
     }
-    disabling_ = false;
+    const bool disabling = std::exchange(disabling_, false);
+    const bool conditioning = std::exchange(conditioning_, false);
+    const auto* const event = std::exchange(event_, tick_ ? nullptr : disableClock_);
     ownClock_ = true;
-    event_ = tick_ ? nullptr : disableClock_;
-    endpoints(sequence, transcriber, ways);
-    event_ = nullptr;
+    endpoints(sequence, transcriber, ways, crossing);
     ownClock_ = false;
-    disabling_ = true;
+    event_ = event;
+    disabling_ = disabling;
+    conditioning_ = conditioning;
     return;
   }
-  if (event_ == nullptr && !ownClock_) {
-    // A clock does not take the clock of the property.
-    throw Unsupported{"`triggered` outside the body of the property"};
+  if (!inBody_ && !ownClock_) {
+    throw Unsupported{"`triggered` outside the body of the property" + outside_};
   }
   if (sequence.kind != ExpressionKind::AssertionInstance) {
     throw Unsupported{"`triggered` on something else than a named sequence"};  // LCOV_EXCL_LINE
@@ -5964,12 +6035,33 @@ void ExpressionCompiler::endpoints(const Expression& sequence, Transcriber& tran
     }
     return value;
   };
+  // What the sequence reads is read in its body and on its clock: the clock
+  // of its own is for this instance only.
+  const bool own = std::exchange(ownClock_, false);
+  const bool inBody = std::exchange(inBody_, true);
+  const auto* const event = event_;
+  const auto leave = [&] {
+    ownClock_ = own;
+    inBody_ = inBody;
+    event_ = event;
+  };
   const AssertionExpr* body = &instance.body;
   if (body->kind == AssertionExprKind::Clocking) {
     const auto& clocked = body->as<slang::ast::ClockingAssertionExpr>();
-    if (!isPropertyClock(clocked.clocking)) {
-      // The sequence is followed on its own clock.
+    if (!isPropertyClock(clocked.clocking, own)) {
+      // The sequence is followed on its own clock. In the body of a
+      // property that clock is the one in force where `triggered` is read
+      // (IEEE 1800-2017, 16.9.11 and 16.13.5): `matched` is what reads an
+      // end point from another clock.
+      const bool same = !crossing && !own;
+      BoolExpr* const inForce = gate_;
       underClock(clocked.clocking, [&](BoolExpr* ticks, bool endless) {
+        if (same && ticks != inForce) {
+          throw Unsupported{"`triggered` on a sequence whose clocking event is "
+                            "not the one in force where it is read, which the "
+                            "standard does not allow (IEEE 1800-2017, 16.13.5); "
+                            "`matched` reads an end point from another clock"};
+        }
         ways(instance, clocked.expr, [&](const std::string& written) {
           return detect(std::string(endless ? "(clock_edge " : "(clock_iff ") +
                             transcriber.leaf(ticks) + " ",
@@ -5977,9 +6069,13 @@ void ExpressionCompiler::endpoints(const Expression& sequence, Transcriber& tran
         });
         return 0;
       });
+      leave();
       return;
     }
     body = &clocked.expr;
+    if (own) {
+      event_ = &resolved(clocked.clocking).as<slang::ast::SignalEventControl>();
+    }
   }
   ways(instance, *body, [&](const std::string& written) {
     return detect(gate_ != constTrue()
@@ -5988,6 +6084,7 @@ void ExpressionCompiler::endpoints(const Expression& sequence, Transcriber& tran
                       : std::string(),
                   written);
   });
+  leave();
 }
 
 // Finds a statement of a procedural block, with the statements around it
@@ -6204,6 +6301,13 @@ BlockReach reachOf(const slang::ast::ProceduralBlockSymbol& block,
   const auto& body = block.getBody();
   const std::string what =
       concurrent ? "a concurrent assertion" : "an immediate assertion";
+  // The end points of a time step are set in its Observed region, after the
+  // blocks of the design have run in it (IEEE 1800-2017, 4.4.2 and 16.13.6):
+  // what a statement of a block reads depends on the order of the events
+  // inside the time step, which a step of the model does not show.
+  compiler.outside(": a block reads it as it runs, and the end points of a "
+                   "time step are set after its blocks have run (IEEE "
+                   "1800-2017, 16.13.6)");
 
   // The clock of the block: the one edge of its event control. With more
   // edges, as in `@(posedge clk or negedge rst_n)`, the clock is the one that
@@ -6224,6 +6328,14 @@ BlockReach reachOf(const slang::ast::ProceduralBlockSymbol& block,
       if (event.edge == slang::ast::EdgeKind::PosEdge ||
           event.edge == slang::ast::EdgeKind::NegEdge) {
         edges.push_back(&event);
+      } else if (event.expr.kind == ExpressionKind::AssertionInstance ||
+                 event.expr.type->isEvent()) {
+        // IEEE 1800-2017, 9.4.2.4: the block waits for the end of a match
+        // and goes on after the Observed region, which no step of a proof
+        // stands for.
+        throw Unsupported{what + " in a block that waits for a sequence or "
+                          "for a named event, which controls a process of a "
+                          "simulation (IEEE 1800-2017, 9.4.2.4)"};
       } else if (event.edge == slang::ast::EdgeKind::None) {
         // Such a block runs when a listed signal changes, not whenever what
         // the assertion reads does.
@@ -6982,7 +7094,7 @@ TranslatedProperty translate(const PropertyTranslationRequest& request) {
     if (event != nullptr) {
       // The edge of a vector is the edge of its least significant bit
       // (IEEE 1800-2017, 9.4.2).
-      const Bits clock = compiler.compile(event->expr);
+      const Bits clock = compiler.clockSignal(event->expr);
       // The property advances on the rising edge of this signal.
       result.clock = event->edge == slang::ast::EdgeKind::PosEdge
                          ? clock.front()
@@ -6990,7 +7102,7 @@ TranslatedProperty translate(const PropertyTranslationRequest& request) {
       // With `iff` the clock ticks only in the steps where the condition
       // holds.
       if (event->iffCondition != nullptr) {
-        gate = compiler.truth(*event->iffCondition);
+        gate = compiler.clockCondition(*event->iffCondition, event);
       }
     }
 

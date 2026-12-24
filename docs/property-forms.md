@@ -702,7 +702,7 @@ launch on: in cycle 2, where `t` is 2, and in cycle 3, where it is 3.
 | `not (p1 or p2)`, for sequences `p1` and `p2` with a strength written | Same as `not p1 and not p2`. | The monitors of both. Either one fails it. |
 | `eventually [M:N] b` | Same as the sequence `##[M:N] b` as a property: `b` is 1 in one of the steps `M` to `N` after the `start` step. | The monitor of that window. It fails at the deadline, when `b` was 0 in every step of the window. |
 | `eventually [M:N] s`, for a sequence `s` whose matches all have one length | A match of `s` begins in one of the steps `M` to `N` after the `start` step. | One chain of registers follows the matches of `s` that are under way, whichever step they began in. A second chain follows the attempt for as long as a match begun in its range is possible. It fails in the first step, from the end of the range on, where none is left. |
-| `s.triggered`, for a named sequence `s` | A Boolean: 1 in a step where a match of `s` ends, whichever step it began in. | The match detector of `s`, started in every step. A clocking event written in `s` must be the one of the property. A sequence with [local variables](#local-variables) has one detector for each way they tell its matches apart. |
+| `s.triggered`, for a named sequence `s` | A Boolean: 1 in a step where a match of `s` ends, whichever step it began in. | The match detector of `s`, started in every step. A clocking event written in `s` must be the one in force where `triggered` is read (IEEE 1800, 16.13.5); with another one the property is `unsupported`, and `s.matched` is the form that reads an end point from another clock. A sequence with [local variables](#local-variables) has one detector for each way they tell its matches apart. |
 | `(s, f(x))`, `(s, $display(...))`: a subroutine call on a match of `s` | The sequence `s`. The call runs when `s` matches and gives nothing back to the property (IEEE 1800, 16.11). | A system task that only writes a message (`$display`, `$write`, `$strobe`, `$info`, `$warning`, `$error`, with arguments that change nothing) is passed over, as an action block is: the run names it in a warning. With any other call the property is `unsupported`. An assignment to a local variable in that place is followed: see [Local variables](#local-variables). |
 
 A sequence can wait without a bound when it has an open delay `##[M:$]`, a
@@ -822,6 +822,7 @@ for.
 | `@(negedge clk)`, also with `iff` | The steps of the property are the falling edges of `clk`. | No register. A step of the model is one clock period, read just before its rising edge. The falling edge comes half a period later. There, a register that the rising edge updates is read with the value it takes at that edge, and every other signal with its value of the step. |
 | `@(posedge clk iff c)` | The steps of the property are the rising edges where `c` is 1: its *ticks*. An attempt begins at every tick, a delay of one step is the next tick, and a past value is the value at the tick before. | `c` is one more Boolean of the property. In a step where it is 0, the output is 0, and the monitor registers and the history registers of the property keep their value. |
 | `disable iff (c)`, in the property or from `default disable iff` | A step where `c` is 1 makes no claim, and the attempts that are not decided yet are dropped. A failure of an earlier step stands. | `c` is one more Boolean of the property. In a step where it is 1, the output is forced to 0 and the monitor registers are cleared. |
+| `@(posedge clk iff s.triggered)`, also inside a larger condition | The ticks are the rising edges where a match of `s` ends. The condition does not take the clock of the property, so `s` must be written with a clocking event of its own (IEEE 1800, 16.13.6 and 16.9.3). | The match detector of `s` on that clock, started in every step. Its output is the condition `c` of the row above. Without a clocking event in `s` the property is `unsupported`. |
 | `disable iff (s.triggered)`, also inside a larger condition | The same, with `c` at 1 in a step where a match of `s` ends. The condition does not take the clock of the property, so `s` must be written with a clocking event of its own, as in `sequence s; @(posedge clk) a ##1 b; endsequence`. | The match detector of `s` on that clock, started in every step. Without a clocking event in `s` the property is `unsupported`. |
 
 | Assertion | Result | Registers |
@@ -845,6 +846,22 @@ endsequence
 | --- | --- | --- |
 | `disable iff (rst \|\| whole_clocked.triggered) t != 3'd4` | proved | 0 |
 | `disable iff (rst \|\| whole_clocked.triggered) t != 3'd3` | failed at cycle 3 | 0 |
+
+The same end point in the condition of a clock leaves one tick for each run,
+in its last step:
+
+| Assertion | Result | Registers |
+| --- | --- | --- |
+| `@(posedge clk iff whole_clocked.triggered) t == 3'd4` | proved | 0 |
+| `@(posedge clk iff whole_clocked.triggered) go` | failed at cycle 4 | 0 |
+| `@(posedge clk iff whole_clocked.triggered) 1'b1 \|=> $past(t) == 3'd4` | proved | 1 |
+
+The third row waits from the end of one run to the end of the next one, and
+its past value is the one at the tick before. A proof reads the condition as
+the formal semantics of the standard do: a Boolean of the same step as the
+edge (IEEE 1800, Annex F.3.1), which the end point is (F.6.1). A simulator
+reads the condition as the edge happens, before the end points of that time
+step are set, so it can see no tick where the proof sees one.
 
 | Assertion | Result | Registers |
 | --- | --- | --- |
@@ -890,7 +907,9 @@ waits, a tick must come. A trace where the ticks stop then fails them with a
 loop. `not strong(s)` asks nothing more: where the ticks stop, no match
 comes. `s_eventually always b` also fails when the ticks stop and `b` was 0 at
 the last one. `accept_on` and `reject_on` see their condition also between two
-ticks; `sync_accept_on` and `sync_reject_on` at the ticks only. A past value
+ticks; `sync_accept_on` and `sync_reject_on` at the ticks only. None of the
+four conditions can read `triggered` or `matched`: the standard does not allow
+it (IEEE 1800, 16.12.14), and the property is `unsupported`. A past value
 cannot be read in the `iff` condition itself, nor in a `disable iff` condition
 under such a clock: the standard gives such a value at the ticks only, and
 these conditions are read in every step.
@@ -905,7 +924,16 @@ A clocking event that is the name of a sequence, as in `@(s) a |=> b`, is
 edge of a signal`. For a statement of a procedure the standard gives such an
 event a meaning: the statement waits for the end of a match (IEEE 1800,
 9.4.2.4). For the clock of a property it defines the ticks of a signal or of
-an expression only.
+an expression only. The same holds for `@(s.triggered)` and for an edge of
+it: the end point is set inside its time step, and the standard reads an edge
+from the values of two steps. The `iff` condition of a clocking event is
+where an end point can gate a clock.
+
+A block gives `triggered` no step of a proof either. An immediate assertion
+reads it as its block runs, and the end points of a time step are set after
+its blocks have run (IEEE 1800, 16.13.6). A block that waits for a sequence,
+as in `always @(s)`, is a process of a simulation (IEEE 1800, 9.4.2.4). Both
+are `unsupported`, with that reason.
 
 ### Signals of a clocking block
 
