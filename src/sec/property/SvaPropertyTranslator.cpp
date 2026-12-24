@@ -5,8 +5,10 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <filesystem>
 #include <functional>
 #include <map>
+#include <memory>
 #include <optional>
 #include <set>
 #include <span>
@@ -6515,10 +6517,153 @@ TranslatedProperty translate(const PropertyTranslationRequest& request) {
   return result;
 }
 
+// A typed formal argument of a `let` in the code of the design, outside the
+// assertions. A reference to it stands for the actual argument cast to the
+// type of the formal argument (IEEE 1800-2017, 11.12), and a cast gives the
+// value that a variable of its type has after the expression is assigned to
+// it (6.24.1). The frontend reads the reference in another way (see
+// ExpressionCompiler::noteArguments): an operator around it gives its type to
+// the operators of the argument, and a wider type of the formal argument does
+// not reach them. In an assertion the translator reads the reference as the
+// cast. In the code of the design the frontend has built the logic from its
+// own reading, so a design with such an argument is refused. Returns the
+// reason, with the place of the first such argument, or an empty string.
+std::string letArgumentOfTheDesign(slang::ast::Compilation& compilation) {
+  // The places where the name of a typed formal argument is written in the
+  // declaration of a `let`: a copy of the argument is read at each of them.
+  struct Place {
+    slang::SourceRange at;
+    const slang::ast::Type* type;
+  };
+  std::vector<Place> places;
+  // What can be such a copy: the expression, whether the frontend has put a
+  // cast to a wider type around it, and where the argument is written.
+  struct Found {
+    const Expression* read;
+    bool cast;
+    slang::SourceLocation at;
+  };
+  std::vector<Found> found;
+  std::unordered_set<const Expression*> inside;
+  // The frontend gives another type to the copy of an operator or of an
+  // unsized single-bit literal only.
+  const auto retyped = [](const Expression& expr) {
+    return ExpressionCompiler::takesContext(expr) ||
+           expr.kind == ExpressionKind::UnbasedUnsizedIntegerLiteral;
+  };
+  // The first operand of the argument is read where the argument is written.
+  const auto writtenAt = [](const Expression& expr) {
+    std::vector<const Expression*> operands;
+    ExpressionCompiler::takesContext(expr, &operands);
+    return (operands.empty() ? expr : *operands.front()).sourceRange.start();
+  };
+  auto visitor = slang::ast::makeVisitor(
+      [&](auto&, const slang::ast::LetDeclSymbol& let) {
+        const auto collect = [&](const auto& self,
+                                 const slang::syntax::SyntaxNode& node) -> void {
+          for (size_t i = 0; i < node.getChildCount(); ++i) {
+            if (const auto* child = node.childNode(i)) {
+              self(self, *child);
+              continue;
+            }
+            const auto token = node.childToken(i);
+            if (token.kind != slang::parsing::TokenKind::Identifier) {
+              continue;
+            }
+            for (const auto* port : let.ports) {
+              // An untyped formal argument is put in as it is written.
+              const auto& type = port->declaredType.getType();
+              if (token.valueText() == port->name && type.isIntegral()) {
+                places.push_back(Place{token.range(), &type});
+              }
+            }
+          }
+        };
+        if (const auto* declaration = let.getSyntax()) {
+          collect(collect, *declaration);
+        }
+      },
+      // An assertion is read by the translator.
+      [](auto&, const slang::ast::ConcurrentAssertionStatement&) {},
+      [](auto&, const slang::ast::ImmediateAssertionStatement&) {},
+      [&](auto& self, const std::derived_from<Expression> auto& expr) {
+        const Expression& read = expr;
+        if (!read.type->isIntegral()) {
+          // Nothing of it has a width.
+        } else if (read.kind == ExpressionKind::Conversion) {
+          const auto& conversion = read.as<slang::ast::ConversionExpression>();
+          const Expression& operand = conversion.operand();
+          if (conversion.conversionKind == slang::ast::ConversionKind::Explicit &&
+              operand.sourceRange == read.sourceRange && operand.type->isIntegral()) {
+            // The cast that the frontend puts around a copy of another type:
+            // nothing around it reaches the copy.
+            inside.insert(&operand);
+            if (read.type->getBitWidth() > operand.type->getBitWidth() && retyped(operand)) {
+              found.push_back(Found{&read, true, writtenAt(operand)});
+            }
+          }
+        } else if (inside.count(&read) == 0 && retyped(read) && read.syntax != nullptr &&
+                   (read.syntax->kind == slang::syntax::SyntaxKind::IdentifierName ||
+                    !read.syntax->sourceRange().contains(read.sourceRange.start()))) {
+          // A copy is told by a place that its syntax does not give.
+          found.push_back(Found{&read, false, writtenAt(read)});
+        }
+        self.visitDefault(expr);
+      });
+  compilation.getRoot().visit(visitor);
+  for (const auto* package : compilation.getPackages()) {
+    package->visit(visitor);
+  }
+  for (const auto* unit : compilation.getCompilationUnits()) {
+    unit->visit(visitor);
+  }
+  for (const Found& copy : found) {
+    for (const Place& place : places) {
+      // A copy that still has the type of the formal argument was left as it
+      // was bound.
+      if (place.at != copy.read->sourceRange ||
+          (!copy.cast && copy.read->type->isMatching(*place.type))) {
+        continue;
+      }
+      std::string where;
+      if (const auto* sources = compilation.getSourceManager()) {
+        const auto at = sources->getFullyOriginalLoc(copy.at);
+        where = " (" +
+                std::filesystem::path(std::string(sources->getFileName(at))).filename().string() +
+                ":" + std::to_string(sources->getLineNumber(at)) + ")";
+      }
+      return "an expression given to a typed argument of a `let` in the code of the design" +
+             where +
+             ": the frontend builds its logic with another width than IEEE 1800-2017, "
+             "11.12 gives it";
+    }
+  }
+  return {};
+}
+
 }  // namespace
 
 PropertyTranslator makeSvaPropertyTranslator() {
-  return translate;
+  // A translator looks once at the code of the design that it is given.
+  struct Looked {
+    const slang::ast::Compilation* design = nullptr;
+    std::string refused;
+  };
+  return [looked = std::make_shared<Looked>()](const PropertyTranslationRequest& request) {
+    const auto* link =
+        naja::NL::SNLSVLiveASTLinkRegistry::get(request.instance->getDesign()->getDB());
+    auto* design = link != nullptr ? link->getCompilation() : nullptr;
+    if (design != nullptr && design != looked->design) {
+      looked->design = design;
+      looked->refused = letArgumentOfTheDesign(*design);
+    }
+    if (design != nullptr && !looked->refused.empty()) {
+      TranslatedProperty result;
+      result.unsupportedReason = looked->refused;
+      return result;
+    }
+    return translate(request);
+  };
 }
 
 }  // namespace KEPLER_FORMAL::SEC

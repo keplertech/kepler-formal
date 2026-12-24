@@ -1200,6 +1200,14 @@ as it is written, so the operator around the reference reaches into it. An
 unsized single-bit literal such as `'1` that is given to an untyped argument
 of a property, a sequence or a checker has one bit.
 
+This holds inside assertions. In the code of the design the logic is built by
+the frontend, which gives an expression such as `x + y` another width when it
+is passed to a typed argument of a `let`. A design that does so is not
+checked: each of its properties is reported as unsupported, with the place of
+the `let` call. A plain signal as the argument is accepted, and so is an
+expression that already has the width of the formal argument and of its
+receiver.
+
 ### Local variables
 
 A local variable of a named sequence or property keeps a value from one step

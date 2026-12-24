@@ -10712,6 +10712,73 @@ TEST_F(PropertyCheckTests, ArgumentsAreCasts) {
   expectByName(outcomes, {});
 }
 
+// A typed argument of a `let` in the code of the design, where the frontend
+// builds the logic: it is accepted when the frontend reads it as IEEE
+// 1800-2017, 11.12 does.
+const char* kLetArgumentsOfTheDesign = R"sv(
+package lets;
+  let twice(logic [3:0] a) = a + a;
+endpackage
+module top(input logic clk, input logic rst, input logic [1:0] x, input logic [1:0] y);
+  default clocking cb @(posedge clk); endclocking
+  default disable iff (rst);
+  let low2(logic [1:0] a) = a;
+  let add0(logic [1:0] a) = a + 4'd0;
+  let w4(logic [3:0] a) = a;
+  let one(logic a) = a + 4'd0;
+  // A plain signal, a receiver as wide as the argument, an argument as wide
+  // as the formal argument, a single bit.
+  wire [3:0] plain = add0(x);
+  wire [1:0] same = low2(x + y);
+  wire [3:0] wide = w4({2'b00, x} + {2'b00, y});
+  wire [3:0] pkg = lets::twice({2'b00, x});
+  wire [3:0] bit1 = one('1);
+  // An untyped argument is put in as it is written.
+  let any(a) = a;
+  wire [3:0] pasted = any(x + y);
+  // An assertion is read by the translator.
+  let under4(logic [1:0] a) = (a + 4'd0) < 4'd4;
+  h_plain: assert property (plain == {2'b00, x});
+  h_same: assert property (same == 2'(x + y));
+  h_wide: assert property (wide == 4'(x + y));
+  h_pkg: assert property (pkg == 4'({2'b00, x} + {2'b00, x}));
+  h_bit1: assert property (bit1 == 4'd1);
+  h_pasted: assert property (pasted == 4'(x + y));
+  h_inside: assert property (under4(x + y));
+  always_comb h_now: assert (under4(x + y));
+endmodule
+)sv";
+
+TEST_F(PropertyCheckTests, LetArgumentsInTheCodeOfTheDesign) {
+  const auto outcomes = check(kLetArgumentsOfTheDesign, resetBy("rst", true, 1));
+  EXPECT_EQ(8u, outcomes.size());
+  expectByName(outcomes, {});
+
+  // Refused where the frontend gives the argument another width: the sum is
+  // not cut to the formal argument, or it is cut before it is put into a
+  // wider one. No property of such a design gets a verdict.
+  const char* reason =
+      "an expression given to a typed argument of a `let` in the code of the design (";
+  for (const std::string use :
+       {"let low2(logic [1:0] a) = a; wire [3:0] v = low2(x + y);",
+        "let add0(logic [1:0] a) = a + 4'd0; wire [3:0] v = add0(x + y);",
+        "let w4(logic [3:0] a) = a; wire [3:0] v = w4(x + y);",
+        "let w4(logic [3:0] a) = a; wire [3:0] v = w4('1);",
+        "let low2(logic [1:0] a) = a; logic [3:0] v; always_comb v = low2(x - y);"}) {
+    const auto refused = check(
+        "module top(input logic clk, input logic rst,\n"
+        "           input logic [1:0] x, input logic [1:0] y);\n"
+        "  default clocking cb @(posedge clk); endclocking\n  " +
+            use +
+            "\n  r_reads: assert property (v == v);\n"
+            "  r_other: assert property (x == x);\n"
+            "endmodule\n",
+        resetBy("rst", true, 1));
+    EXPECT_EQ(2u, refused.size()) << use;
+    expectByName(refused, {{"r_reads", reason}, {"r_other", reason}});
+  }
+}
+
 TEST_F(PropertyCheckTests, SubroutineCallsOnAMatch) {
   const auto outcomes = check(kCallsOnAMatch, resetBy("rst", true, 1));
   EXPECT_EQ(9u, outcomes.size());
