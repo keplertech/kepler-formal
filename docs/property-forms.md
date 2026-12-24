@@ -108,27 +108,33 @@ true or false in one step. Every other form on this page is built from atoms.
 
 A Boolean becomes combinational logic over the signals that the property
 reads, bit by bit. It adds no register, except for the functions that look at
-earlier steps. Values are two-valued: no bit is `x` or `z`.
+earlier steps. A bit of a signal is 0 or 1. A bit that the expression makes
+`x` or `z` is followed as such ([Unknown values](#unknown-values)).
 
 | Form | Meaning | Logic |
 | --- | --- | --- |
 | A value used as a condition | True when the value is not zero. | The OR of its bits. |
 | `!`, `&&`, `\|\|`, `->`, `<->` | Not, and, or, "if then" and "if and only if" of conditions. | One gate on the conditions. |
 | `~`, `&`, `\|`, `^`, `~^` and the reduction operators | The same operators bit by bit, or over all the bits of one value. | One gate per bit, or one chain of gates over the bits. |
-| `==`, `!=` | The two values are equal on every bit, or not. `===` and `!==` say the same, since values are two-valued. | One comparison per bit, then the AND of all. |
-| A constant with `x` or `z` bits, as in `4'b1x00` | Not supported as a value: a condition with an unknown bit is false in the standard (IEEE 1800-2017, 16.6), which a value of 0 or 1 cannot give. With `===` or `!==` the bit is compared as written, and no bit of a signal is `x` or `z`: `===` is false and `!==` is true. On the right of `==?`, in a set of `inside` and in an item of `casez` or `casex` it is a wildcard. A bit written `x`, `z` or `?` inside an operand that is not a whole constant is not supported there. | For `===` and `!==`, a constant. For a wildcard, a comparison without that bit. |
-| `==?`, `!=?` | Equal, or not, on the bits where the constant on the right is not `x`, `z` or `?`. | The comparison of `==`, without those bits. |
+| `==`, `!=` | The two values are equal on every bit, or not. Unknown when an `x` or `z` bit decides. | One comparison per bit, then the AND of all. |
+| `===`, `!==` | Every bit is the same one of 0, 1, `x` and `z`, or not. The result is always 0 or 1. | The comparison of `==`, and one more for each bit that can be unknown. |
+| A constant with `x` or `z` bits, as in `4'b1x00` | An unknown value in those bits. On the right of `==?`, in a set of `inside` and in an item of `casez` or `casex` they are wildcards. | No logic. For a wildcard, a comparison without that bit. |
+| `==?`, `!=?` | Equal, or not, on the bits where the value on the right is not `x`, `z` or `?`. | The comparison of `==`, without those bits. |
 | `<`, `<=`, `>`, `>=` | The order of the two values. It is signed when both operands are signed. | A comparator, built from the low bit up. |
 | `+`, `-`, unary `-` and unary `+` | Sum, difference and negation, at the width of the expression. Unary `+` is the value itself. | A ripple-carry adder. A subtraction adds the inverted operand with a carry of 1. |
 | `*` | The product, at the width of the expression. | A shift-and-add multiplier: one adder for each bit of the right operand that is not a constant 0. |
-| `**` | The product of as many copies of the left operand as the exponent says. The exponent 0 gives 1. The width is the one of the left operand in its context. The exponent can be a signal. A negative exponent gives 1 for the base 1, 1 or -1 for the base -1 by the low bit of the exponent, 0 for a base above 1 or below -1. The base 0 gives an unknown value then: a base that can be 0 with an exponent that can be negative is not supported. | A chain of multipliers: one squaring for each bit of the exponent above its lowest, and one product for each bit that is 1 or that is a signal, which then chooses between the value before and after that product. For a signed exponent, a choice by its sign bit between that chain and the values of the negative case. |
-| `/`, `%` | The quotient, cut toward zero, and the remainder, which has the sign of the left operand. The divisor can be a signal that cannot be zero, such as `{1'b1, d}`. By zero both are unknown (IEEE 1800-2017, 11.4.3), and a condition with an unknown value is false (16.6), which a value of 0 or 1 cannot give: a divisor that can be zero is not supported. | A divider: one comparison and one subtraction per bit, from the top bit down. Signed operands are divided as magnitudes. |
+| `**` | The product of as many copies of the left operand as the exponent says. The exponent 0 gives 1. The width is the one of the left operand in its context. The exponent can be a signal. A negative exponent gives 1 for the base 1, 1 or -1 for the base -1 by the low bit of the exponent, 0 for a base above 1 or below -1, and an unknown value for the base 0 (IEEE 1800-2017, 11.4.3). | A chain of multipliers: one squaring for each bit of the exponent above its lowest, and one product for each bit that is 1 or that is a signal, which then chooses between the value before and after that product. For a signed exponent, a choice by its sign bit between that chain and the values of the negative case. |
+| `/`, `%` | The quotient, cut toward zero, and the remainder, which has the sign of the left operand. By zero both are unknown (IEEE 1800-2017, 11.4.3). | One test for a divisor of zero, and a divider: one comparison and one subtraction per bit, from the top bit down. Signed operands are divided as magnitudes. |
 | `<<`, `>>`, `<<<`, `>>>` | The bits moved left or right by the amount. The emptied positions are filled with 0; `>>>` of a signed value fills them with the sign bit. | A constant amount only moves the bits. A variable amount takes one multiplexer stage per bit of the amount. |
-| `?:` | The second operand when the condition is true, the third when it is false. | One multiplexer per bit. |
-| `x matches pattern` as the condition of `?:`, also with `&&& condition` | `x` has the value of the pattern: a constant, `.*` for any value, or `'{member: pattern, ...}` with a pattern for each member of a packed structure. `&&&` adds a condition that must hold as well, and that is evaluated only when what comes before it holds (IEEE 1800-2017, 12.6.2). A pattern that names a variable, `.v`, is not supported. | One equality per constant, then the AND of all. |
+| `?:` | The second operand when the condition is true, the third when it is false. When it is unknown, each bit that both operands agree on, and `x` for the others (IEEE 1800-2017, 11.4.11). | One multiplexer per bit. |
+| `x matches pattern` as the condition of `?:`, also with `&&& condition` | `x` has the value of the pattern: a constant, `.*` for any value, `.v` for any value, which the name `v` then stands for, `'{member: pattern, ...}` with a pattern for each member of a packed structure, or `tagged Member pattern` for a packed tagged union that holds that member. `&&&` adds a condition that must hold as well, and that is evaluated only when what comes before it holds (IEEE 1800-2017, 12.6.2). | One equality per constant and one for the tag, then the AND of all. |
 | `inside` | The value is equal to one of the listed values, or lies in one of the listed ranges. A listed value with `x`, `z` or `?` bits is compared like `==?`. Each listed value is compared apart, with the size and the sign of that pair (IEEE 1800-2017, 11.4.13). Two forms where that could differ from one size for the whole set are not supported: an operator, as in `a + b`, as the value or in a list of more than one plain value; and a signed value with a list of signed and unsigned values. | One equality per value and two comparisons per range, then the OR of all. |
 | `x dist {a := 2, [b:c] :/ 1}` | Same as `x inside {a, [b:c]}`: a weight says how often a simulator draws a value, which has no meaning in a proof. | The logic of `inside`. |
-| Concatenation, replication, constant bit and part selects, fields of a packed structure | The chosen bits, in the order written. A constant index or part select that leaves a vector of two-state bits reads 0 for the bits outside. In a four-state vector those bits are unknown, which is not supported. | A choice of bits: no logic. |
+| Concatenation, replication, constant bit and part selects, fields of a packed structure | The chosen bits, in the order written. The bits outside the vector are 0 for a vector of two-state bits and `x` for a four-state one (IEEE 1800-2017, 11.5.1). | A choice of bits: no logic. |
+| A streaming concatenation under a cast, `T'({<<n{a, b}})`, or assigned to a variable of a function | `>>` keeps the order of the bits. `<<` cuts them into blocks of `n` bits from the right and reverses the order of the blocks (IEEE 1800-2017, 11.4.14). In a variable that is wider the stream is on the left, with zeros after it. | A choice of bits: no logic. |
+| `tagged Member value` | The tag of the member in the top bits of the packed union and the value in the low bits (IEEE 1800-2017, 7.3.2). The bits between them have no defined value: a member that leaves some, as a `void` one does, is not supported. | A choice of bits: no logic. |
+| `e.next(n)`, `e.prev(n)` | The member of the enumeration `n` places after or before the value of `e`, from the last back to the first. The default value of the type when `e` is none of the members (IEEE 1800-2017, 6.19.5). | One equality per member. |
+| `$clog2(x)` | The base 2 logarithm of `x`, rounded up, and 0 for 0 (IEEE 1800-2017, 20.8.1). A value that can be unknown is not supported. | A subtraction, and one choice per bit from the top one down. |
 | An assignment pattern of a packed type: `t'{a, b}`, `t'{hi: a, lo: b}`, `t'{default: a}`, `t'{2{a}}` | The members in the order of the type, the first one in the highest bits. | A choice of bits: no logic. |
 | A cast to a size, to a sign or to a packed type: `4'(x)`, `signed'(x)`, `unsigned'(x)`, `int'(x)` | The value of `x`, cut or extended to the new width and read with the new sign. An extension copies the sign bit when `x` is signed, and adds zeros when it is not. | A choice of bits: no logic. |
 | A `min:typ:max` expression, `(a:b:c)` | The middle value, `b`. | The logic of `b`. |
@@ -143,8 +149,8 @@ earlier steps. Values are two-valued: no bit is `x` or `z`.
 | `$stable(x)`, `$changed(x)` | Same as `x == $past(x)`, and as `x != $past(x)`. | One history register per bit. |
 | `$onehot(x)`, `$onehot0(x)` | Exactly one bit of `x` is 1, or at most one. | One chain over the bits, which records that a 1 was met and that a second one was. |
 | `$countones(x)` | The number of bits of `x` that are 1. | The sum of the bits, made with adders. |
-| `$countbits(x, c1, c2, ...)` | The number of bits of `x` that are equal to the low bit of one of the controls. A control that is `x` or `z` counts nothing, since no bit of a signal has that value. | One equality per bit and control, then the sum, made with adders. |
-| `$isunknown(x)` | A bit of `x` is `x` or `z`. That is never so for a signal, since values are two-valued. | The constant 0. |
+| `$countbits(x, c1, c2, ...)` | The number of bits of `x` that are equal to the low bit of one of the controls. A control that is `x` or `z` counts the bits with that value. | One equality per bit and control, then the sum, made with adders. |
+| `$isunknown(x)` | A bit of `x` is `x` or `z`. That is never so for a signal. | The OR of the unknown marks of the bits, a constant 0 for a signal. |
 | `$sampled(x)`, `$signed(x)`, `$unsigned(x)` | The value of `x`, read as signed or as unsigned for the last two. | The value itself. |
 | `$past(x, n, e, @(c))`, `$rose(x, @(c))` and the others with a clocking event | The same, at the ticks of that event instead of the steps of the property. | History registers that move at those ticks only. |
 | `$past_gclk(x)`, `$rose_gclk(x)`, `$fell_gclk(x)`, `$stable_gclk(x)`, `$changed_gclk(x)` | Same as `$past(x, 1, 1, @$global_clock)` and the others on the global clock: the clock of the `global clocking` declaration. | The history registers of that clock. |
@@ -156,8 +162,8 @@ arbitrary value. Inside one property, a bit that is read twice has one history
 register.
 
 A function can hold variables, assignments to a variable or to a part of it,
-`if`, also with a pattern, `case`, `casez`, `casex` and `case inside`,
-`return`, calls of other functions, also as statements, immediate assertions,
+`if`, also with a pattern, `case`, `casez`, `casex`, `case inside` and
+`case ... matches`, `return`, a `disable` of a named block around it, calls of other functions, also as statements, immediate assertions,
 which only choose the action that runs, and the loops `for`, `while`,
 `do while`, `repeat`, `foreach` and `forever` with `break` and `continue`. A
 print or a stop of the simulation inside it is ignored. An argument is an
@@ -170,30 +176,24 @@ input or a `const ref`.
 - A write to an element or a part that a signal chooses changes the place
   that the signal names. A write outside the vector changes nothing.
 - A variable of an automatic function starts each call from the default of
-  its type: 0 for a two-state type. A four-state one is unknown until it is
-  set: reading it before that, or ending such a function without a value, is
-  not supported.
+  its type: 0 for a two-state type and `x` for a four-state one. So does the
+  value of a function that ends without one.
+- An `if` with an unknown condition takes the `else` branch (IEEE 1800-2017,
+  12.4). A `repeat` with an unknown count makes no turn (12.7.2). A write at
+  an unknown index changes nothing (11.5.1).
 - In `casez` a `z` or `?` bit of an item is a wildcard, in `casex` an `x` bit
-  as well. Any other item with an `x` or `z` bit is never selected.
-- A read at an index that a signal can put outside a four-state vector is
-  unknown, which is 0 or 1 here. `===`, `!==`, `$isunknown`, `$countbits`
-  with an `x` or `z` control, `casex`, `==?` with a right side that is not a
-  constant, and an item written with `x` tell an unknown from 0 and 1, and no
-  value of two does that for them. Such an operator is not supported on a
-  value that holds such a read, nor inside a function in a property that has
-  such a read anywhere. Every other unknown value is not
-  supported where it is made: a division by a value that can be zero, 0 to a
-  negative power, a constant with `x` used as a value, a four-state variable
-  that is not set.
+  as well, and so is such a bit of the value that is compared. Any other item
+  is selected when every bit is the same one of 0, 1, `x` and `z`.
 
 The call is not supported when the function has an output, inout or `ref`
 argument, a static variable with a start value, a static variable that is
 read before it is set or a static function that ends without a value (it
 would return what an earlier call left), a write to a signal of the module,
 a system call that can write its arguments (`$cast`, `$sscanf`,
-`std::randomize`), a `case ... matches`, a streaming concatenation, a
-variable that is not packed, a read of an unpacked value of the module, or calls nested more than
-16 deep, as in a function that calls itself.
+`std::randomize`), a `disable` of anything but a named block of the function
+around it, a variable that is not packed, a read of an unpacked value of the
+module, or calls nested more than 16 deep, as in a function that calls
+itself.
 
 The examples use `|->` and `|=>`, from classes 2 and 3, to choose the step
 where the Boolean is read.
@@ -224,6 +224,53 @@ The two rows that begin with `run |-> $past` differ by the gate. With `!run`
 as its gate, `$past` reads `t` in the last step before the run, where it is 0.
 Without a gate it reads the step before, which is inside the run from its
 second step on.
+
+### Unknown values
+
+A bit that can be `x` or `z` is two bits of logic: its value, and a mark that
+it is unknown. This is the two-bit code of the programming interface of the
+standard (IEEE 1800-2017, 38.15). A bit of a signal has no mark, and an
+expression over signals that makes no unknown value has none either.
+
+These make an unknown value:
+
+- a bit written `x`, `z` or `?` in a constant that is used as a value;
+- `/` and `%` by zero, and 0 to a negative power;
+- a read outside a four-state vector, or at an unknown index;
+- a four-state variable of an automatic function that is not set, and the
+  value of a function that ends without one.
+
+Each operator then follows its table in the standard:
+
+| Operator | With an unknown bit |
+| --- | --- |
+| A value used as a condition | True only when some bit is 1: `x` and `z` are not true (16.6). |
+| `!`, `&&`, `\|\|`, `->`, `<->`, `~`, `&`, `\|`, `^`, reductions | Unknown, unless the other operand decides: `0 && x` is 0 and `1 \|\| x` is 1 (11.4.7 to 11.4.9). |
+| `+`, `-`, `*`, `/`, `%`, `**`, `<`, `<=`, `>`, `>=` | The whole result is `x` (11.4.3, 11.4.4). |
+| `==`, `!=`, `==?`, `!=?` | Known when two known bits differ, `x` otherwise (11.4.5, 11.4.6). |
+| `inside` | 1 when an item matches, `x` when none does and one comparison is unknown (11.4.13). |
+| `===`, `!==`, `$isunknown`, `$countbits`, `$stable`, `$changed`, `case` | Compare `x` and `z` as values. Never unknown. |
+| `$countones`, `$onehot`, `$onehot0` | Count the bits that are 1 (20.9). |
+| Shifts | An unknown amount gives `x` in every bit (11.4.10). |
+| `?:` | See the table above. |
+| A cast or an assignment to a two-state type, a read of a two-state member of a structure | `x` and `z` become 0 (6.11.2, 7.2.1). |
+| `$past` and the other functions of earlier steps, a local variable | Keep `x` and `z`: one more history register for the mark. |
+
+So a failure can come from the unknown value alone, as in a simulation. A
+condition and its opposite can both be not true:
+
+| Assertion | Result | Why |
+| --- | --- | --- |
+| `go \|-> t / go == t` | proved | The divisor is 1. |
+| `t / go == t` | failed at cycle 0 | `go` is 0: the quotient is `x`. |
+| `$isunknown(t / go) == !go` | proved | |
+| `(t ^ 3'bx01) != 3'd0` | failed at cycle 1 | `t` is 1: only the unknown bit could differ. |
+| `!((t ^ 3'bx01) == 3'd0)` | failed at cycle 1 | The same: `!x` is `x`. |
+| `t[t] === 1'bx \|-> t >= 3'd3` | proved | `t` has the bits 0 to 2. |
+
+An unknown value is not supported in a clocking event, in `$clog2`, and in a
+[local variable](#local-variables) for which the property is written once for
+each value.
 
 ## Class 2: First building blocks
 

@@ -1186,8 +1186,8 @@ module top(input logic clk, input logic en,
       ($signed(b) % $signed({s[3:1], 1'b1})) >= 0);                         // true: the sign of the left side
   x_mod_odd_sign_bad: assert property (($signed(b) % $signed({s[3:1], 1'b1})) >= 0); // false: -7 % 3 is -1
   x_div_high:   assert property ((w / {1'b1, b}) <= 8'd15 && (w % {1'b1, b}) < {1'b1, b}); // true
-  // By a divisor that can be zero the result is unknown then: not translated,
-  // also when the property rules the zero out.
+  // By zero the result is unknown on every bit (IEEE 1800-2017, 11.4.3): a
+  // comparison with it does not hold.
   x_div_var:    assert property ((a / b) <= a);
   x_div_var_ok: assert property (b != 4'd0 |-> ((a / b) * b + (a % b)) == a && (a % b) < b);
   x_mod_var_bad: assert property (b != 4'd0 |-> (a % b) != 4'd1);
@@ -1227,8 +1227,7 @@ module top(input logic clk, input logic en,
       (sh == 2'd0 ? 4'sd1 : sh == 2'd1 ? $signed({s[3:1], 1'b1}) :
        $signed({s[3:1], 1'b1}) == 4'sd1 ? 4'sd1 :
        $signed({s[3:1], 1'b1}) == -4'sd1 ? (sh[0] ? -4'sd1 : 4'sd1) : 4'sd0)); // true: sh is -2 or -1 at 2 and 3
-  // A base that can be 0 with an exponent that can be negative: the result
-  // is unknown then, and the power is not translated.
+  // The base 0 with a negative exponent gives an unknown result too.
   x_pow_neg:    assert property ((a ** -1) != 4'd2);
   x_pow_neg_ok: assert property (a != 4'd0 |-> (a ** -1) == (a == 4'd1 ? 4'd1 : 4'd0));
   x_pow_neg_signed: assert property (s != 4'sd0 |->
@@ -1275,20 +1274,19 @@ module top(input logic clk, input logic en,
   y_gated_bad: assert property ($past(a, 1, en) == a);         // false: a is free
   y_past_clock_bad: assert property ($past(a, 1, en, @(posedge clk)) == a); // the clock of the property, written again
   y_own_clock_bad:  assert property ($rose(en, @(posedge clk)) || !en);    // false: en may stay high
-  // A read outside the vector at an index that varies is unknown: two reads
-  // of it may differ.
+  // A read outside the vector is unknown, and so is a comparison with it
+  // (IEEE 1800-2017, 11.5.1 and 11.4.5).
   y_var_part_bad:  assert property (a[sh +: 2] == a[sh +: 2]); // sh = 3 leaves the vector
   y_neg_base_bad:  assert property (a[s +: 1] == a[s +: 1]);   // a signed base may be negative
   y_base_wrap_bad: assert property (a[sh - 1 +: 1] == a[sh - 1 +: 1]); // sh = 0 wraps to a huge base
-  // A constant index outside a logic vector is not translated, also when the
-  // bits it reads outside are masked.
+  // The same at a constant index. A bit that is read outside and masked is 0.
   y_const_index_bad: assert property (a[5] || !a[5]);
   y_const_part_bad:  assert property (a[6:5] == a[6:5]);
   y_const_part:      assert property ((a[5:2] & 4'b0011) == {2'b00, a[3:2]});
   y_x_index_bad:     assert property (a[1'bx] == a[1'bx]);     // an index with an x reads outside
-  // A constant with a bit that is x or z is not translated as a value, also
-  // when the bit is masked. `===` and `!==` compare it as it is written, and
-  // no bit of the design is x or z.
+  // A constant with a bit that is x or z: `==` and `!=` with it hold only by
+  // bits that are known, a mask makes the bit 0, and `===` and `!==` compare
+  // it as it is written.
   y_unknown_bad:  assert property (a != 4'b1x00);
   y_unknown_eq_bad: assert property (a == 4'b1x00);
   y_unknown_mask: assert property ((a & 4'b00xx & 4'b1100) == 4'd0);
@@ -5353,9 +5351,10 @@ module top(input logic clk, input logic [3:0] a, input logic [3:0] b, output log
   x_listed: assert property (@(posedge clk) listed(a) == a);
   x_branch: assert property (@(posedge clk) branch(a) == a);
   x_whole: assert property (@(posedge clk) whole(a) == a);
-  x_named: assert property (@(posedge clk) named(a) == a[3:2]);
-  x_cases: assert property (@(posedge clk) by_cases(a) <= 4'd1);
-  x_mirrored: assert property (@(posedge clk) mirrored(a) == {a[0], a[1], a[2], a[3]});
+  // A pattern that names a part, `case ... matches` and a stream are read.
+  p_named: assert property (@(posedge clk) named(a) == a[3:2]);
+  p_cases: assert property (@(posedge clk) by_cases(a) == {3'd0, a == 4'd1});
+  p_mirrored: assert property (@(posedge clk) mirrored(a) == {a[0], a[1], a[2], a[3]});
   x_output: assert property (@(posedge clk) through(a) == a);
   x_leaks: assert property (@(posedge clk) leaks(a) == a);
 endmodule
@@ -5432,8 +5431,8 @@ endmodule
 )sv";
 
 const char* kUnknownTests = R"sv(
-// An unknown value made in the property, under an operator that tells an
-// unknown from 0 and 1: no value of two does that.
+// An unknown value made in the property, under the operators that tell an
+// unknown from 0 and 1 (IEEE 1800-2017, 11.4.5 and 20.9).
 module top(input logic clk, input logic [3:0] a, input logic [3:0] b,
            input logic [2:0] j);
   function automatic logic unset_is_x(logic [3:0] x);
@@ -5444,33 +5443,30 @@ module top(input logic clk, input logic [3:0] a, input logic [3:0] b,
     return x === 1'b0;
   endfunction
   default clocking cb @(posedge clk); endclocking
-  // The unknown value that a property can read: a bit of a logic vector at an
-  // index that can be outside it.
-  k_index:    assert property (!$isunknown(a[j]));         // unsupported
-  k_index_eq: assert property (a[j] === a[j]);             // unsupported
-  k_index_any: assert property ((a[j] | 1'b1) == 1'b1);    // proved for any value
-  // Such an operator reads it through other operators and through the
-  // variables of a function. One that reads other values does not.
-  k_through:  assert property (((a[j] & b[0]) === 1'b0) || b[0]);   // unsupported
-  k_call:     assert property (is_zero(a[j]) || b[0]);              // unsupported
+  // A bit of a logic vector at an index that can be outside it.
+  k_index_bad: assert property (!$isunknown(a[j]));        // false: j = 4
+  k_index:    assert property ($isunknown(a[j]) == (j > 3'd3));
+  k_index_eq: assert property (a[j] === a[j]);
+  k_index_any: assert property ((a[j] | 1'b1) == 1'b1);    // 1 decides the |
+  // Through other operators and through the variables of a function.
+  k_through:  assert property (((a[j] & b[0]) === 1'b0) || b[0]);
+  k_call:     assert property (is_zero(a[j]) == (j < 3'd4 && !a[j[1:0]]));
   k_disable:  assert property (disable iff (b[0] !== 1'b0) (a[j] | 1'b1) == 1'b1);
   k_beside:   assert property ((a === a) && (a[j] | 1'b1) == 1'b1);
-  k_plain:   assert property (!$isunknown(a));             // proved: no unknown is made
-  k_same:    assert property (a === a);                    // proved
-  // Any other unknown value is refused where it is made, with or without
-  // such an operator.
-  k_concat:  assert property (!({a[0], 1'bx} === 2'b1x));  // unsupported
-  k_unset:   assert property (!unset_is_x(a));             // unsupported
-  k_divide:  assert property (!$isunknown(a / b));         // unsupported
-  k_any:     assert property ((a / b) <= 4'd15);           // unsupported
+  k_plain:   assert property (!$isunknown(a));             // no unknown is made
+  k_same:    assert property (a === a);
+  // A constant with x, a variable that is not set and a division by zero.
+  k_concat:  assert property (({a[0], 1'bx} === 2'b1x) == a[0]);
+  k_unset:   assert property (unset_is_x(a));
+  k_divide:  assert property ($isunknown(a / b) == (b == 4'd0));
+  k_any_bad: assert property ((a / b) <= 4'd15);           // false: b = 0
 endmodule
 )sv";
 
 const char* kWildcardsOutsideConstants = R"sv(
 // A bit written x, z or ? is a wildcard on the right of ==?, in a set and in
-// casez and casex. Inside an operand that is not a constant it would be read
-// as an unknown value, so the form is refused. A constant with such a bit in
-// the selector is refused as the constant it is.
+// casez and casex, also inside an operand that is not a constant and in the
+// selector (IEEE 1800-2017, 11.4.6, 11.4.13 and 12.5.1).
 module top(input logic clk, input logic [3:0] a, input logic [3:0] b);
   function automatic logic by_item(logic [3:0] x);
     casez (x)
@@ -5492,10 +5488,11 @@ module top(input logic clk, input logic [3:0] a, input logic [3:0] b);
   endfunction
   f_item: assert property (@(posedge clk) by_item(a) == (a[3] && !a[0]));
   f_constant: assert property (@(posedge clk) (a ==? 4'b1?0?) == (a[3] && !a[1]));
-  x_selector: assert property (@(posedge clk) by_selector(a) == (a[3:1] == 3'd0));
-  x_signal: assert property (@(posedge clk) by_signal(a, b) == (a[2:0] == b[2:0]));
-  x_equal: assert property (@(posedge clk) (a ==? {1'b?, b[2:0]}) == (a[2:0] == b[2:0]));
-  x_set: assert property (@(posedge clk) (a inside {{b[3:1], 1'bz}}) == (a[3:1] == b[3:1]));
+  f_selector: assert property (@(posedge clk) by_selector(a) == (a[3:1] == 3'd0));
+  f_signal: assert property (@(posedge clk) by_signal(a, b) == (a[2:0] == b[2:0]));
+  f_equal: assert property (@(posedge clk) (a ==? {1'b?, b[2:0]}) == (a[2:0] == b[2:0]));
+  f_set: assert property (@(posedge clk) (a inside {{b[3:1], 1'bz}}) == (a[3:1] == b[3:1]));
+  bad_equal: assert property (@(posedge clk) (a ==? {1'b?, b[2:0]}) == (a == b));
 endmodule
 )sv";
 
@@ -5568,10 +5565,8 @@ module top(input logic clk, input logic [3:0] a, input logic [3:0] b,
   f_forever:    assert property (ones(a) == $countones(a));
 
   // An automatic variable starts each call from the default of its type: 0
-  // for a two-state type. For a four-state type it is unknown: a function
-  // that can read the variable before it is set is not translated, also when
-  // the property rules that path out. The same for the value of a function
-  // that can end without one.
+  // for a two-state type and x for a four-state one (IEEE 1800-2017, Table
+  // 6-7). The same for the value of a function that ends without one.
   function automatic logic [3:0] unset(logic [3:0] x);
     logic [3:0] work;
     if (x[0]) work = x;
@@ -8525,18 +8520,18 @@ TEST_F(PropertyCheckTests, OperandExpressions) {
                             {"x_mod_odd_sign", kProved},
                             {"x_mod_odd_sign_bad", kFailed},
                             {"x_div_high", kProved},
-                            {"x_div_var", kUnsupported},
-                            {"x_div_var_ok", kUnsupported},
-                            {"x_mod_var_bad", kUnsupported},
-                            {"x_div_zero_bad", kUnsupported},
-                            {"x_div_var_signed", kUnsupported},
-                            {"x_mod_var_sign", kUnsupported},
-                            {"x_mod_var_sign_bad", kUnsupported},
+                            {"x_div_var", kFailed},
+                            {"x_div_var_ok", kProved},
+                            {"x_mod_var_bad", kFailed},
+                            {"x_div_zero_bad", kFailed},
+                            {"x_div_var_signed", kProved},
+                            {"x_mod_var_sign", kProved},
+                            {"x_mod_var_sign_bad", kFailed},
                             {"x_mul_wide", kProved},
                             {"x_mul_wide_sum", kProved},
                             {"x_mul_wide_bad", kFailed},
                             {"x_div_wide_odd", kProved},
-                            {"x_div_wide", kUnsupported},
+                            {"x_div_wide", kProved},
                             {"x_div_wide_bad", kFailed},
                             {"x_pow", kProved},
                             {"x_pow3", kProved},
@@ -8550,31 +8545,13 @@ TEST_F(PropertyCheckTests, OperandExpressions) {
                             {"x_pow_neg_odd_bad", kFailed},
                             {"x_pow_neg_odd_signed", kProved},
                             {"x_pow_neg_odd_var", kProved},
-                            {"x_pow_neg", kUnsupported},
-                            {"x_pow_neg_ok", kUnsupported},
-                            {"x_pow_neg_signed", kUnsupported},
-                            {"x_pow_neg_var", kUnsupported},
+                            {"x_pow_neg", kFailed},
+                            {"x_pow_neg_ok", kProved},
+                            {"x_pow_neg_signed", kProved},
+                            {"x_pow_neg_var", kProved},
                             {"x_pow_wide", kProved},
                             {"x_pow_wide_mul", kProved},
                             {"x_index_wide_bad", kFailed}});
-  // The reason names what makes the result unknown.
-  for (const char* name :
-       {"x_div_var", "x_div_var_ok", "x_mod_var_bad", "x_div_zero_bad", "x_div_var_signed",
-        "x_mod_var_sign", "x_mod_var_sign_bad", "x_div_wide"}) {
-    ASSERT_EQ(1u, outcomes.count(name)) << name;
-    EXPECT_NE(std::string::npos,
-              outcomes.at(name).detail.find("a division or a modulo by a value that can be "
-                                            "zero: its result is unknown then"))
-        << name << ": " << outcomes.at(name).detail;
-  }
-  for (const char* name : {"x_pow_neg", "x_pow_neg_ok", "x_pow_neg_signed", "x_pow_neg_var"}) {
-    ASSERT_EQ(1u, outcomes.count(name)) << name;
-    EXPECT_NE(std::string::npos,
-              outcomes.at(name).detail.find("a power of a base that can be zero with an "
-                                            "exponent that can be negative: its result is "
-                                            "unknown then"))
-        << name << ": " << outcomes.at(name).detail;
-  }
 }
 
 // The multiplier, the divider and the power of the translator against the
@@ -8616,11 +8593,6 @@ TEST_F(PropertyCheckTests, ArithmeticAgreesWithCppOperators) {
     }
     return text + "}";
   };
-  const char* byZero = "a division or a modulo by a value that can be zero: its result is "
-                       "unknown then";
-  const char* zeroToNegative = "a power of a base that can be zero with an exponent that can "
-                               "be negative: its result is unknown then";
-
   // Every pair of 4-bit operands, unsigned and signed.
   std::vector<uint64_t> uMul, uDiv, uMod, uPow, sMul, sDiv, sMod, sPow;
   // A power with one signed operand only.
@@ -8717,9 +8689,9 @@ TEST_F(PropertyCheckTests, ArithmeticAgreesWithCppOperators) {
   bad_pow:      assert property ({a ** b} == U_POW_WRONG[{a, b, 2'b00} +: 4]);
   bad_div_tied: assert property ({s / $signed({t[3:1], 1'b1})} ==
                                  S_DIV_WRONG[{s, t[3:1], 1'b1, 2'b00} +: 4]);
-  // By zero the quotient is unknown, and so is 0 to a negative power: with
-  // a divisor or a base that can be zero these are not translated, also
-  // when the property rules the zero out.
+  // By zero the quotient is unknown, and so is 0 to a negative power (IEEE
+  // 1800-2017, 11.4.3): a property that rules these out holds, and one that
+  // does not fails there.
   u_div: assert property (b != 4'd0 |-> {a / b} == U_DIV[{a, b, 2'b00} +: 4]);
   u_mod: assert property (b != 4'd0 |-> {a % b} == U_MOD[{a, b, 2'b00} +: 4]);
   s_div: assert property (t != 4'sd0 |-> {s / t} == S_DIV[{s, t, 2'b00} +: 4]);
@@ -8736,18 +8708,9 @@ TEST_F(PropertyCheckTests, ArithmeticAgreesWithCppOperators) {
       "endmodule\n";
   auto outcomes = check(small, SecResetSpec{});
   EXPECT_EQ(42u, outcomes.size());
-  expectProvedExcept(outcomes,
-                     {{"u_div", byZero},
-                      {"u_mod", byZero},
-                      {"s_div", byZero},
-                      {"s_mod", byZero},
-                      {"s_pow", zeroToNegative},
-                      {"u_pow_s", zeroToNegative},
-                      {"bad_div_zero", byZero},
-                      {"bad_mod_zero", byZero},
-                      {"bad_pow_zero", zeroToNegative},
-                      {"bad_div", byZero}},
-                     {"bad_pow", "bad_div_tied"});
+  expectProvedExcept(outcomes, {},
+                     {"bad_pow", "bad_div_tied", "bad_div_zero", "bad_mod_zero",
+                      "bad_pow_zero", "bad_div"});
 
   // 64 pairs of 64-bit operands: the corners, then fixed pseudo-random ones
   // with divisors of every length.
@@ -8775,10 +8738,11 @@ TEST_F(PropertyCheckTests, ArithmeticAgreesWithCppOperators) {
   // every divisor of the list as it is.
   std::string tables;
   std::string tiedDivisions;
-  for (const int bit : {0, 1, 63}) {
+  // And the divisors as they are, under the name ANY: none of them is zero.
+  for (const int bit : {-1, 0, 1, 63}) {
     std::vector<uint64_t> div, mod, signedDiv, signedMod;
     for (size_t i = 0; i < x.size(); ++i) {
-      const uint64_t divisor = y[i] | (1ull << bit);
+      const uint64_t divisor = bit < 0 ? y[i] : y[i] | (1ull << bit);
       div.push_back(x[i] / divisor);
       mod.push_back(x[i] % divisor);
       const auto sx = static_cast<int64_t>(x[i]);
@@ -8789,11 +8753,14 @@ TEST_F(PropertyCheckTests, ArithmeticAgreesWithCppOperators) {
       signedDiv.push_back(overflow ? x[i] : static_cast<uint64_t>(sx / sy));
       signedMod.push_back(overflow ? 0 : static_cast<uint64_t>(sx % sy));
     }
-    const std::string n = std::to_string(bit);
-    const std::string divisor = tied("y", bit, 64);
-    const std::string signedDivisor = "$signed(" + divisor + ")";
+    const std::string n = bit < 0 ? "ANY" : std::to_string(bit);
     tables += parameter("DIV_" + n, div, 16) + parameter("MOD_" + n, mod, 16) +
               parameter("S_DIV_" + n, signedDiv, 16) + parameter("S_MOD_" + n, signedMod, 16);
+    if (bit < 0) {
+      continue;
+    }
+    const std::string divisor = tied("y", bit, 64);
+    const std::string signedDivisor = "$signed(" + divisor + ")";
     tiedDivisions +=
         "  w_div_" + n + ": assert property ({x / " + divisor + "} == DIV_" + n +
         "[{k, 6'd0} +: 64] && {x % " + divisor + "} == MOD_" + n + "[{k, 6'd0} +: 64]);\n"
@@ -8823,18 +8790,18 @@ TEST_F(PropertyCheckTests, ArithmeticAgreesWithCppOperators) {
   w_pow:   assert property ({x ** y[3:0]} == POW[{k, 6'd0} +: 64]);
   bad_mul: assert property ({x * y} == MUL_WRONG[{k, 6'd0} +: 64]);
   bad_div_tied: assert property ({x / {y[63:1], 1'b1}} == DIV_WRONG[{k, 6'd0} +: 64]);
-  // The divisor as it is: a signal of the design can be zero.
-  w_div:   assert property ({x / y} == DIV_0[{k, 6'd0} +: 64] &&
-                            {x % y} == MOD_0[{k, 6'd0} +: 64]);
-  w_sdiv:  assert property ({sx / sy} == S_DIV_0[{k, 6'd0} +: 64] &&
-                            {sx % sy} == S_MOD_0[{k, 6'd0} +: 64]);
+  // The divisor as it is: a signal, which the property does not know to be
+  // other than zero.
+  w_div:   assert property ({x / y} == DIV_ANY[{k, 6'd0} +: 64] &&
+                            {x % y} == MOD_ANY[{k, 6'd0} +: 64]);
+  w_sdiv:  assert property ({sx / sy} == S_DIV_ANY[{k, 6'd0} +: 64] &&
+                            {sx % sy} == S_MOD_ANY[{k, 6'd0} +: 64]);
   bad_div: assert property ({x / y} == DIV_WRONG[{k, 6'd0} +: 64]);
 )sv" + tiedDivisions +
       "endmodule\n";
   outcomes = check(wide, SecResetSpec{});
   EXPECT_EQ(13u, outcomes.size());
-  expectProvedExcept(outcomes, {{"w_div", byZero}, {"w_sdiv", byZero}, {"bad_div", byZero}},
-                     {"bad_mul", "bad_div_tied"});
+  expectProvedExcept(outcomes, {}, {"bad_mul", "bad_div_tied", "bad_div"});
 }
 
 // Operands of 128 bits. C++ has no operator that wide: the product of two
@@ -9133,16 +9100,11 @@ TEST_F(PropertyCheckTests, MoreOperandFormsAndTheirLimits) {
   EXPECT_EQ(38u, outcomes.size());
   expectProvedExcept(outcomes, {{"n_far", "number of ticks"},
                                 {"n_wide", "unsupported width"},
-                                {"n_bare_call", "without an argument"},
-                                {"y_const_index_bad", "an index outside its vector"},
-                                {"y_const_part_bad", "an index outside its vector"},
-                                {"y_const_part", "an index outside its vector"},
-                                {"y_x_index_bad", "an index outside its vector"},
-                                {"y_unknown_bad", "a constant with unknown bits"},
-                                {"y_unknown_eq_bad", "a constant with unknown bits"},
-                                {"y_unknown_mask", "a constant with unknown bits"}},
+                                {"n_bare_call", "without an argument"}},
                      {"y_gated_bad", "y_var_part_bad", "y_neg_base_bad",
-                      "y_base_wrap_bad", "y_past_clock_bad", "y_own_clock_bad"});
+                      "y_base_wrap_bad", "y_past_clock_bad", "y_own_clock_bad",
+                      "y_const_index_bad", "y_const_part_bad", "y_x_index_bad",
+                      "y_unknown_bad", "y_unknown_eq_bad"});
 }
 
 TEST_F(PropertyCheckTests, ReadsOutsideAVector) {
@@ -9153,7 +9115,7 @@ module top(input logic tick, input logic [2:0] j, input logic [31:0] k,
   o_range:         assume property (k < 4);
   o_kept:          assert property (a[k] == a[k[1:0]]);   // the assumption keeps k inside
   o_two_state:     assert property (j >= 4 |-> !b[j]);    // a bit vector reads 0 outside
-  o_four_state_bad: assert property (j >= 4 |-> !a[j]);   // a logic vector reads anything
+  o_four_state_bad: assert property (j >= 4 |-> !a[j]);   // a logic vector reads x
   o_part_edge:     assert property (j == 3 |-> (a[j +: 2] & 2'b01) == {1'b0, a[3]});
   o_part_up:       assert property (j == 1 |-> u[j +: 2] == u[1:2]);
   o_part_up_edge:  assert property (j == 3 |-> (u[j +: 2] & 2'b10) == {u[3], 1'b0});
@@ -9161,7 +9123,7 @@ module top(input logic tick, input logic [2:0] j, input logic [31:0] k,
   // A constant index or part select outside a bit vector reads 0 too.
   o_const_two_state:  assert property (!b[5] && b[6:5] == 2'd0);
   o_const_part:       assert property (b[5:2] == {2'b00, b[3:2]} && b[1 -: 4] == {b[1:0], 2'b00});
-  // Outside a logic vector it is not translated.
+  // Outside a logic vector it reads x (IEEE 1800-2017, 11.5.1).
   o_const_up:         assert property (u[2:5] == {u[2:3], 2'b00} || u[2:5] != {u[2:3], 2'b00});
   o_const_four_state_bad: assert property (!a[5]);
   o_const_part_bad:   assert property (a[5:2] == {2'b00, a[3:2]});
@@ -9171,10 +9133,10 @@ endmodule
                               SecResetSpec{});
   expectStatuses(outcomes, {{"o_const_two_state", kProved},
                             {"o_const_part", kProved},
-                            {"o_const_up", kUnsupported},
-                            {"o_const_four_state_bad", kUnsupported},
-                            {"o_const_part_bad", kUnsupported},
-                            {"o_const_cover", kUnsupported},
+                            {"o_const_up", kFailed},
+                            {"o_const_four_state_bad", kFailed},
+                            {"o_const_part_bad", kFailed},
+                            {"o_const_cover", kUnreachable},
                             {"o_range", kAssumed},
                             {"o_kept", kProved},
                             {"o_two_state", kProved},
@@ -9183,12 +9145,6 @@ endmodule
                             {"o_part_up", kProved},
                             {"o_part_up_edge", kProved},
                             {"o_part_up_bad", kFailed}});
-  for (const char* name :
-       {"o_const_up", "o_const_four_state_bad", "o_const_part_bad", "o_const_cover"}) {
-    ASSERT_EQ(1u, outcomes.count(name)) << name;
-    EXPECT_NE(std::string::npos, outcomes.at(name).detail.find("an index outside its vector"))
-        << name << ": " << outcomes.at(name).detail;
-  }
 }
 
 TEST_F(PropertyCheckTests, TemporalFormsAndClockingEvents) {
@@ -10128,9 +10084,6 @@ TEST_F(PropertyCheckTests, FunctionsCalledFromProperties) {
        {"x_listed", "a function variable that is not a packed value"},
        {"x_branch", "an element select on a value that is not packed"},
        {"x_whole", "a function statement that is not supported yet"},
-       {"x_named", "a pattern that names a variable or a tagged union"},
-       {"x_cases", "a function statement that is not supported yet"},
-       {"x_mirrored", "a conversion from a value that is not packed"},
        {"x_output", "`with_output` with an argument that is not an input"},
        {"x_leaks", "a function that writes outside its own variables"}});
 }
@@ -10138,15 +10091,10 @@ TEST_F(PropertyCheckTests, FunctionsCalledFromProperties) {
 TEST_F(PropertyCheckTests, LoopsDefaultsAndWritesInFunctions) {
   const auto outcomes = check(kFunctionStatements, SecResetSpec{});
   EXPECT_EQ(36u, outcomes.size());
-  const char* unset = "function variable `work` read before it is set";
-  const char* noValue = "function `no_value` can end without a value";
-  expectProvedExcept(outcomes,
-                     {{"f_unset", unset},
-                      {"bad_unset", unset},
-                      {"f_value", noValue},
-                      {"bad_value", noValue}},
+  expectProvedExcept(outcomes, {},
                      {"bad_loop", "bad_while", "bad_do", "bad_first", "bad_place", "bad_far",
-                      "bad_wild", "bad_inside", "bad_calls", "bad_reference"});
+                      "bad_wild", "bad_inside", "bad_calls", "bad_reference", "bad_unset",
+                      "bad_value"});
 }
 
 // A `for` loop or a variable inside a branch that ends with `break` or
@@ -10165,30 +10113,16 @@ TEST_F(PropertyCheckTests, SystemCallsThatWriteAnArgumentAreRefused) {
                       {"x_random", "a system call that can write its arguments"}});
 }
 
-TEST_F(PropertyCheckTests, WildcardBitsOutsideAConstantAreRefused) {
+TEST_F(PropertyCheckTests, WildcardBitsOutsideAConstant) {
   const auto outcomes = check(kWildcardsOutsideConstants, SecResetSpec{});
-  EXPECT_EQ(6u, outcomes.size());
-  expectProvedExcept(outcomes, {{"x_selector", "a constant with unknown bits"},
-                                {"x_signal", "a wildcard bit outside a constant"},
-                                {"x_equal", "a wildcard bit outside a constant"},
-                                {"x_set", "a wildcard bit outside a constant"}});
+  EXPECT_EQ(7u, outcomes.size());
+  expectProvedExcept(outcomes, {}, {"bad_equal"});
 }
 
-TEST_F(PropertyCheckTests, TestsForUnknownOnAnUnknownValueAreRefused) {
+TEST_F(PropertyCheckTests, TestsForUnknownOnAnUnknownValue) {
   const auto outcomes = check(kUnknownTests, SecResetSpec{});
-  EXPECT_EQ(13u, outcomes.size());
-  const char* const reason = "on a value that can be unknown";
-  const char* const byZero = "a division or a modulo by a value that can be zero: its result "
-                             "is unknown then";
-  expectProvedExcept(outcomes,
-                     {{"k_index", reason},
-                      {"k_index_eq", reason},
-                      {"k_through", reason},
-                      {"k_call", "a property that also reads a value that can be unknown"},
-                      {"k_concat", "a constant with unknown bits"},
-                      {"k_unset", "function variable `v` read before it is set"},
-                      {"k_divide", byZero},
-                      {"k_any", byZero}});
+  EXPECT_EQ(14u, outcomes.size());
+  expectProvedExcept(outcomes, {}, {"k_index_bad", "k_any_bad"});
 }
 
 // The compiler computes a function of constants by itself, statement by
@@ -11733,9 +11667,9 @@ TEST_F(PropertyCheckTests, NotVacuousOnAClockOfThePart) {
   EXPECT_EQ(std::optional<bool>(false), clocks.at("v_some").vacuous);
 }
 
-// An unknown value is refused where the property makes it. The one that a
-// property can still read is a bit of a logic vector at an index that varies
-// and can be outside the vector.
+// The values that a property makes unknown: an operator that reads one gives
+// what its table says (IEEE 1800-2017, 11.4), and a condition that is unknown
+// does not hold (16.6).
 const char* kUnknownValuesWhereTheyAreMade = R"sv(
 module top(input logic clk, input logic [3:0] a, input logic [3:0] b,
            input logic signed [3:0] s, input logic [2:0] j, output logic q);
@@ -11755,12 +11689,12 @@ module top(input logic clk, input logic [3:0] a, input logic [3:0] b,
     endcase
   endfunction
   default clocking cb @(posedge clk); endclocking
-  // Not translated, also when the property rules the unknown value out.
+  // A property that rules the unknown value out holds.
   x_constant: assert property ((a & 4'b00xx) == 4'd0 || a != 4'd0);
   x_divide:   assert property (b != 4'd0 |-> (a / b) <= a);
   x_modulo:   assert property (b != 4'd0 |-> (a % b) < b);
   x_power:    assert property (s != 4'sd0 |-> (s ** s) != 4'sd2);
-  x_index:    assert property (a[5] || !a[5]);
+  x_index_bad: assert property (a[5] || !a[5]);
   x_unset:    assert property (a[0] |-> unset(a) == a);
   x_value:    assert property (a[0] |-> no_value(a) == a);
   // A divisor, or the base of a power, with a bit that is the constant 1 is
@@ -11769,19 +11703,17 @@ module top(input logic clk, input logic [3:0] a, input logic [3:0] b,
   d_low:      assert property ((a / {b[3:1], 1'b1}) <= a);
   d_low_bad:  assert property ((a / {b[3:1], 1'b1}) < a);       // false: a / 1
   d_power:    assert property (({s[3:1], 1'b1} ** -1) <= 4'd1);
-  // A read at an index that varies, outside a logic vector: any value, a new
-  // one at each read.
+  // A read at an index that varies, outside a logic vector, is x.
   r_twice_bad: assert property (a[j] == a[j]);
   r_inside:   assert property (j < 3'd4 |-> a[j] == a[j[1:0]]);
-  // Next to such a read, $countbits with x or z among its controls, casex,
-  // and ==? with a right side that is not a constant tell an unknown from 0
-  // and 1, as === does.
+  // $countbits with x or z among its controls, casex, and ==? with a right
+  // side that is not a constant tell an unknown from 0 and 1, as === does.
   x_case_eq:   assert property (a[j] === a[j]);
-  x_countbits: assert property ($countbits(a[j], 1'bx, 1'bz) == 0);
+  x_countbits_bad: assert property ($countbits(a[j], 1'bx, 1'bz) == 0);
+  x_countbits: assert property ($countbits(a[j], 1'bx, 1'bz) == (j > 3'd3));
   x_casex:     assert property (by_casex(a[j]) || !a[j] || j > 3'd3);
   x_wild:      assert property ((b[0] ==? a[j]) || (b[0] != a[j]) || j > 3'd3);
-  // Without such a read they are translated, and so is $countbits of 0 and
-  // 1 next to one.
+  // The same on values that are never unknown.
   t_countbits: assert property ($countbits(a, 1'bx, 1'bz) == 0);
   t_casex:     assert property (by_casex(a[0]) == a[0]);
   t_wild:      assert property ((a ==? b) == (a == b));
@@ -11791,25 +11723,394 @@ module top(input logic clk, input logic [3:0] a, input logic [3:0] b,
 endmodule
 )sv";
 
-TEST_F(PropertyCheckTests, UnknownValuesAreRefusedWhereTheyAreMade) {
+TEST_F(PropertyCheckTests, UnknownValuesWhereTheyAreMade) {
   const auto outcomes = check(kUnknownValuesWhereTheyAreMade, SecResetSpec{});
-  EXPECT_EQ(22u, outcomes.size());
-  const char* byZero = "a division or a modulo by a value that can be zero: its result is "
-                       "unknown then";
-  const char* tells = "on a value that can be unknown";
+  EXPECT_EQ(23u, outcomes.size());
+  expectByName(outcomes, {});
+}
+
+// Each operator on a value with bits that are x or z gives what its table in
+// the standard says (IEEE 1800-2017, 11.4.3 to 11.4.13 and 11.5.1). The
+// expected value of each line is worked out by hand from those tables, with
+// the constant M, whose two low bits are x and z.
+const char* kOperatorTablesOnUnknownValues = R"sv(
+module top(input logic clk, input logic [3:0] a, input logic [3:0] b, input logic c,
+           input logic [2:0] j, output logic q);
+  always_ff @(posedge clk) q <= a[0];
+  default clocking cb @(posedge clk); endclocking
+  localparam logic [3:0] M = 4'b10xz;
+  function automatic logic [3:0] hold(logic [3:0] v);
+    return v;
+  endfunction
+  function automatic bit [3:0] hold_bit(bit [3:0] v);
+    return v;
+  endfunction
+  function automatic logic [1:0] branch(logic v);
+    if (v) return 2'd1;
+    else return 2'd2;
+  endfunction
+  function automatic logic [1:0] by_case(logic v);
+    case (v)
+      1'b0: return 2'd0;
+      1'bx: return 2'd3;
+      default: return 2'd1;
+    endcase
+  endfunction
+  // Bit by bit: a 0 decides `&` and a 1 decides `|`.
+  u_and:   assert property ((a & M) === {a[3], 1'b0, (a[1] ? 1'bx : 1'b0), (a[0] ? 1'bx : 1'b0)});
+  u_or:    assert property ((a | M) === {1'b1, a[2], (a[1] ? 1'b1 : 1'bx), (a[0] ? 1'b1 : 1'bx)});
+  u_xor:   assert property ((a ^ M) === {!a[3], a[2], 2'bxx});
+  u_not:   assert property ((~(a | M)) ===
+                            {1'b0, !a[2], (a[1] ? 1'b0 : 1'bx), (a[0] ? 1'b0 : 1'bx)});
+  // An arithmetic operator gives x on every bit, and a relational one x.
+  u_add:   assert property ((a + M) === 4'bxxxx);
+  u_minus: assert property ((-(a & M)) === (a[1:0] == 2'd0 ? -(a & 4'b1000) : 4'bxxxx));
+  u_less:  assert property ((a < M) === 1'bx);
+  u_less_bad: assert property (a < M || a >= M);
+  u_divide: assert property ((a / b) === (b == 4'd0 ? 4'bxxxx : a / (b | {3'd0, b == 4'd0})));
+  // An equality is decided by two known bits that differ, and is x otherwise.
+  u_equal: assert property ((a == M) === (a[3:2] == 2'b10 ? 1'bx : 1'b0));
+  u_differ: assert property ((a != M) === (a[3:2] == 2'b10 ? 1'bx : 1'b1));
+  u_same:  assert property (!(a === M) && ({a[3], M[2:0]} === {a[3], 3'b0xz}));
+  // On the right of ==? an x or a z is a wildcard, and on the left it is not.
+  u_wild:  assert property ((a ==? M) == (a[3:2] == 2'b10));
+  u_wild_left: assert property (((a & M) ==? 4'b1000) ===
+                                (!a[3] ? 1'b0 : a[1:0] == 2'd0 ? 1'b1 : 1'bx));
+  // The logical operators.
+  u_land:  assert property (((a[0] & 1'bx) && c) === (a[0] && c ? 1'bx : 1'b0));
+  u_lor:   assert property (((a[0] & 1'bx) || c) === (c ? 1'b1 : a[0] ? 1'bx : 1'b0));
+  u_lnot:  assert property ((!(a[0] & 1'bx)) === (a[0] ? 1'bx : 1'b1));
+  u_implies: assert property (((a[0] & 1'bx) -> c) === (c || !a[0] ? 1'b1 : 1'bx));
+  u_equivalent: assert property (((a[0] & 1'bx) <-> c) === (a[0] ? 1'bx : !c));
+  // The reductions.
+  u_all:   assert property ((&(a | M)) === (!a[2] ? 1'b0 : a[1] && a[0] ? 1'b1 : 1'bx));
+  u_any:   assert property ((|(a & M)) === (a[3] ? 1'b1 : a[1:0] != 2'd0 ? 1'bx : 1'b0));
+  u_parity: assert property ((^(a & M)) === (a[1:0] != 2'd0 ? 1'bx : a[3]));
+  // A shift moves the bits as they are. An amount with an x gives x.
+  u_shift: assert property (((a & M) << 2) === {(a[1] ? 1'bx : 1'b0), (a[0] ? 1'bx : 1'b0), 2'b00});
+  u_amount: assert property ((a << (b & M)) ===
+                             (b[1:0] != 2'd0 ? 4'bxxxx : b[3] ? 4'd0 : a));
+  // A condition that is x combines the two values bit by bit.
+  u_choice: assert property (((a[0] & 1'bx) ? b : 4'b1100) ===
+      (!a[0] ? 4'b1100 : {(b[3] ? 1'b1 : 1'bx), (b[2] ? 1'b1 : 1'bx),
+                          (b[1] ? 1'bx : 1'b0), (b[0] ? 1'bx : 1'b0)}));
+  // A set: a value of it with x is a wildcard, and x in the value is not.
+  u_inside: assert property ((a inside {4'b1x0z, 4'd3}) == ((a[3] && !a[1]) || a == 4'd3));
+  u_inside_left: assert property (({a & M} inside {4'd0, 4'd8}) ===
+                                  (a[1:0] == 2'd0 ? 1'b1 : 1'bx));
+  // A read outside its vector, and at an index with an x.
+  u_index: assert property (a[j] === (j > 3'd3 ? 1'bx : a[j[1:0]]));
+  u_index_x: assert property (a[j[0] & 1'bx] === (j[0] ? 1'bx : a[0]));
+  u_part:  assert property (a[5:2] === {2'bxx, a[3:2]});
+  // A condition that is x does not hold (16.6): in a property, in a sequence
+  // and in the `if` of a function, where a case finds the item written x.
+  u_holds_bad: assert property ((a[0] & 1'bx) | !a[0]);
+  u_holds: assert property (!a[0] |-> ((a[0] & 1'bx) === 1'b0));
+  u_step_cover: cover property ((a[0] & 1'bx) ##1 1'b1);
+  u_if:    assert property (branch(a[0] & 1'bx) == 2'd2);
+  u_case:  assert property (by_case(a[0] & 1'bx) == (a[0] ? 2'd3 : 2'd0));
+  // A variable of a four-state type keeps the value, and one of a two-state
+  // type takes 0 for a bit that is x or z (6.11.2). So does a cast.
+  u_keeps: assert property (hold(a & M) === (a & M));
+  u_two_state: assert property (hold_bit(a & M) === (a & 4'b1000));
+  u_cast:  assert property (bit'(a[0] & 1'bx) === 1'b0);
+  // The bit counts (20.9).
+  u_count: assert property ($countbits(a & M, 1'bx) == $countones(a[1:0]) &&
+                            $countones(a & M) == a[3]);
+  u_onehot: assert property ($onehot(a | M) == (a[2:0] == 3'd0));
+  u_unknown: assert property ($isunknown(a & M) == (a[1:0] != 2'd0));
+  // The values of the tick before (16.9.3): x is a value of its own there.
+  u_past:  assert property (##1 1'b1 |-> $past(a[1:0] & 2'bxx) === ($past(a[1:0]) & 2'bxx));
+  u_rose:  assert property (##1 1'b1 |-> $rose(a[0] | 1'bx) == (a[0] && !$past(a[0])));
+  u_fell:  assert property (##1 1'b1 |-> $fell(a[0] & 1'bx) == (!a[0] && $past(a[0])));
+  u_stable: assert property (##1 1'b1 |-> $stable(a[0] & 1'bx) == (a[0] == $past(a[0])));
+  // A local variable keeps the value too (16.10).
+  sequence kept;
+    logic [1:0] v;
+    (1'b1, v = a[1:0] & 2'bxx) ##1 (v === ($past(a[1:0]) & 2'bxx));
+  endsequence
+  u_local: assert property (kept);
+  // Not followed: a clocking event on a value that can be x, and a local
+  // variable with such a value where the property is written once for each
+  // of its values.
+  sequence grown;
+    logic [3:0] v;
+    (1'b1, v = a & M) ##1 (c, v = v | 4'd1)[*1:$] ##1 (v[2] === 1'b0);
+  endsequence
+  x_clock: assert property (@(posedge (clk & (c | 1'bx))) 1'b1);
+  x_local: cover property (grown);
+endmodule
+)sv";
+
+TEST_F(PropertyCheckTests, OperatorTablesOnUnknownValues) {
+  const auto outcomes = check(kOperatorTablesOnUnknownValues, SecResetSpec{});
+  EXPECT_EQ(48u, outcomes.size());
   expectByName(outcomes,
-               {{"x_constant", "a constant with unknown bits"},
-                {"x_divide", byZero},
-                {"x_modulo", byZero},
-                {"x_power", "a power of a base that can be zero with an exponent that can be "
-                            "negative: its result is unknown then"},
-                {"x_index", "an index outside its vector"},
-                {"x_unset", "function variable `v` read before it is set"},
-                {"x_value", "function `no_value` can end without a value"},
-                {"x_case_eq", tells},
-                {"x_countbits", tells},
-                {"x_casex", "a property that also reads a value that can be unknown"},
-                {"x_wild", tells}});
+               {{"x_clock", "a clocking event on a value that can be unknown"},
+                {"x_local", "with a value that can be unknown, read at a distance from its "
+                            "assignment that is not fixed"}},
+               {{"u_step_cover", kUnreachable}});
+}
+
+// The right side of a logical operator, and the first value of `?:`, are
+// evaluated after a left side that is x, which does not decide the result
+// (IEEE 1800-2017, 11.4.7 and 11.4.11): the assertion of a function called
+// there is checked.
+const char* kCallsAfterAnUnknownValue = R"sv(
+module top(input logic clk, input logic a, input logic b, input logic c,
+           output logic [3:0] q);
+  function automatic logic seen(logic v);
+    r_and_bad: assert (v);
+    return 1'b1;
+  endfunction
+  function automatic logic decided(logic v);
+    r_and: assert (v);
+    return 1'b1;
+  endfunction
+  function automatic logic either(logic v);
+    r_or: assert (v);
+    return 1'b1;
+  endfunction
+  function automatic logic given(logic v);
+    r_if_bad: assert (v);
+    return 1'b1;
+  endfunction
+  always_ff @(posedge clk) begin
+    q[0] <= ((a & 1'bx) && seen(b)) === 1'bx;
+    q[1] <= ((a & 1'bx) && decided(a)) === 1'bx;
+    q[2] <= ((a | 1'bx) || either(!a)) === 1'b1;
+    q[3] <= ((a & 1'bx) ? given(c) : 1'b0) === 1'b0;
+  end
+endmodule
+)sv";
+
+TEST_F(PropertyCheckTests, CallsAfterAnUnknownValue) {
+  const auto outcomes = check(kCallsAfterAnUnknownValue, SecResetSpec{});
+  EXPECT_EQ(4u, outcomes.size());
+  expectByName(outcomes, {});
+}
+
+// A pattern that names a part gives the name the value of that part (IEEE
+// 1800-2017, 12.6). A packed tagged union has its tag in its highest bits,
+// the first member being 0, and its member in the lowest ones (7.3.2).
+const char* kPatternNamesAndTaggedUnions = R"sv(
+typedef union tagged packed { logic [3:0] Low; logic [3:0] High; } side_t;
+typedef union tagged packed { void None; logic [3:0] Some; } maybe_t;
+module top(input logic clk, input logic [3:0] a, input logic [3:0] b, input side_t s,
+           input maybe_t m, output logic q);
+  typedef struct packed { logic [1:0] hi; logic [1:0] lo; } pair_t;
+  always_ff @(posedge clk) q <= a[0];
+  default clocking cb @(posedge clk); endclocking
+  pair_t p;
+  assign p = a;
+  function automatic side_t make(logic high, logic [3:0] v);
+    side_t made;
+    if (high) made = tagged High (v);
+    else made = tagged Low (v);
+    return made;
+  endfunction
+  function automatic maybe_t nothing(logic v);
+    maybe_t made;
+    made = tagged None;
+    return made;
+  endfunction
+  function automatic logic [3:0] kind(side_t v);
+    case (v) matches
+      tagged Low 4'd0: return 4'd1;
+      tagged Low .n &&& (n > 4'd9): return 4'd2;
+      tagged High .n: return n;
+      default: return 4'd3;
+    endcase
+  endfunction
+  function automatic logic wild(logic [3:0] v);
+    casez (v) matches
+      4'b1??0: return 1'b1;
+      default: return 1'b0;
+    endcase
+  endfunction
+  p_name:   assert property ((p matches '{hi: .h, lo: 2'd0} ? h : 2'd3) ==
+                             (a[1:0] == 2'd0 ? a[3:2] : 2'd3));
+  p_filter: assert property ((a matches .v &&& v > 4'd9 ? v : 4'd0) == (a > 4'd9 ? a : 4'd0));
+  p_both_bad: assert property ((p matches '{hi: .h, lo: .l} ? h == l : 1'b1));
+  p_low:    assert property ((s matches tagged Low .v ? {1'b0, v} : 5'd16) ==
+                             (s[4] ? 5'd16 : {1'b0, s[3:0]}));
+  p_high:   assert property ((s matches tagged High .v ? v : 4'd0) == (s[4] ? s[3:0] : 4'd0));
+  p_none:   assert property ((m matches tagged None &&& 1'b1 ? 1'b1 : 1'b0) == !m[4]);
+  p_some:   assert property ((m matches tagged Some .v &&& v != 4'd0 ? v : 4'd0) ==
+                             (m[4] ? m[3:0] : 4'd0));
+  p_make:   assert property (make(b[0], a) == {b[0], a});
+  p_cases:  assert property (kind(s) == (s[4] ? s[3:0] : s[3:0] == 4'd0 ? 4'd1 :
+                                         s[3:0] > 4'd9 ? 4'd2 : 4'd3));
+  p_cases_bad: assert property (kind(s) != 4'd2);
+  // `casez ... matches` leaves a z of the pattern out (12.6.1). A condition
+  // compares it as it is written, and no bit of the design is z.
+  p_wild:   assert property (wild(a) == (a[3] && !a[0]));
+  p_exact:  assert property ((a matches 4'b1??0 ? 1'b1 : 1'b0) == 1'b0);
+  // A name of a pattern belongs to one call of its function.
+  function automatic logic [3:0] nested(logic [3:0] v, int turns);
+    if (v matches .mine &&& turns > 0) begin
+      logic [3:0] inner;
+      inner = nested(4'd0, turns - 1);
+      return mine | inner;
+    end
+    return 4'd0;
+  endfunction
+  p_nested: assert property (nested(a, 2) == a);
+  // Reading a member of two-state bits gives 0 for an unknown bit, also when
+  // another member makes the structure a four-state one (7.2.1 and 7.3.1).
+  typedef struct packed { logic [1:0] four; bit [1:0] two; } mixed_t;
+  typedef union packed { logic [1:0] four; bit [1:0] two; } either_t;
+  function automatic logic [3:0] members(logic [3:0] v);
+    mixed_t mixed;
+    mixed = v;
+    return {mixed.four, mixed.two};
+  endfunction
+  function automatic logic [1:0] matched(logic [3:0] v);
+    mixed_t mixed;
+    mixed = v;
+    if (mixed matches '{four: .*, two: .t}) return t;
+    return 2'b11;
+  endfunction
+  function automatic logic [1:0] either(logic [1:0] v);
+    either_t e;
+    e.four = v;
+    return e.two;
+  endfunction
+  p_members: assert property (members({a[3], a[2] | 1'bx, a[1] | 1'bx, a[0]}) ===
+                              {a[3], a[2] ? 1'b1 : 1'bx, a[1], a[0]});
+  p_matched: assert property (matched({a[3:1], a[0] & 1'bx}) === {a[1], 1'b0});
+  p_either:  assert property (either({a[1] & 1'bx, a[0]}) === {1'b0, a[0]});
+  // The bits between the tag and a member that is narrower are not defined.
+  x_none:   assert property ((nothing(a[0]) matches tagged Some .v ? v : 4'd0) == 4'd0);
+endmodule
+)sv";
+
+TEST_F(PropertyCheckTests, PatternNamesAndTaggedUnions) {
+  const auto outcomes = check(kPatternNamesAndTaggedUnions, SecResetSpec{});
+  EXPECT_EQ(17u, outcomes.size());
+  expectByName(outcomes, {{"x_none", "a `tagged` value of a member that does not fill the "
+                                     "union"}});
+}
+
+// A stream under a cast or as the source of an assignment (IEEE 1800-2017,
+// 11.4.14), `next` and `prev` of an enumeration (6.19.5), `$clog2` of a
+// signal (20.8.1) and a `disable` of a named block of a function (9.6.2).
+const char* kStreamsEnumStepsAndDisable = R"sv(
+module top(input logic clk, input logic [7:0] a, input logic [7:0] b, input logic [1:0] n,
+           output logic q);
+  typedef logic [3:0] nibble_t;
+  typedef logic [5:0] six_t;
+  typedef logic [7:0] byte_t;
+  typedef logic [15:0] word_t;
+  typedef enum logic [1:0] {RED, GREEN, BLUE} color_t;
+  typedef enum bit [2:0] {ONE = 3'd1, TWO = 3'd2, FOUR = 3'd4} power_t;
+  always_ff @(posedge clk) q <= a[0];
+  default clocking cb @(posedge clk); endclocking
+  color_t col;
+  power_t pw;
+  assign col = color_t'(a[1:0]);
+  assign pw = power_t'(a[4:2]);
+  // `>>` keeps the order of a concatenation. `<<` reverses the blocks of the
+  // slice size, which are cut from the right: the leftmost one can be short.
+  s_reverse: assert property (byte_t'({<<{a}}) ==
+                              {a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]});
+  s_plain:   assert property (word_t'({>>{a, b}}) == {a, b});
+  s_bytes:   assert property (word_t'({<<8{a, b}}) == {b, a});
+  s_short:   assert property (six_t'({<<4{a[5:0]}}) == {a[3:0], a[5:4]});
+  s_nested:  assert property (nibble_t'({<<2{{<<{a[3:0]}}}}) == {a[2], a[3], a[0], a[1]});
+  s_blocks_bad: assert property (byte_t'({<<4{a}}) == a);
+  // In a variable that is wider the stream is on the left, with zeros after.
+  function automatic logic [7:0] aligned(logic [3:0] v);
+    logic [7:0] wide;
+    wide = {<<{v}};
+    return wide;
+  endfunction
+  s_aligned: assert property (aligned(a[3:0]) == {a[0], a[1], a[2], a[3], 4'd0});
+  // The member after or before, around the ends. A value that is no member
+  // gives the default of the type: x, or 0 for a two-state type.
+  e_next:    assert property (col.next() === (a[1:0] == 2'd0 ? 2'd1 : a[1:0] == 2'd1 ? 2'd2 :
+                                              a[1:0] == 2'd2 ? 2'd0 : 2'bxx));
+  e_prev:    assert property (col.prev() === (a[1:0] == 2'd0 ? 2'd2 : a[1:0] == 2'd1 ? 2'd0 :
+                                              a[1:0] == 2'd2 ? 2'd1 : 2'bxx));
+  e_twice:   assert property (a[1:0] != 2'd3 |-> col.next(2) == col.prev());
+  e_count:   assert property (a[1:0] != 2'd3 |-> col.next(n) ==
+      (n == 2'd1 ? col.next() : n == 2'd2 ? col.prev() : col));
+  e_two_state: assert property (pw.next() == (a[4:2] == 3'd1 ? 3'd2 : a[4:2] == 3'd2 ? 3'd4 :
+                                              a[4:2] == 3'd4 ? 3'd1 : 3'd0));
+  e_next_bad: assert property (col.next() != RED);
+  // The number of bits that hold the values below the argument.
+  l_log:     assert property ($clog2(a) ==
+      (a <= 8'd1 ? 0 : a <= 8'd2 ? 1 : a <= 8'd4 ? 2 : a <= 8'd8 ? 3 : a <= 8'd16 ? 4 :
+       a <= 8'd32 ? 5 : a <= 8'd64 ? 6 : a <= 8'd128 ? 7 : 8));
+  l_log_bad: assert property ($clog2(a) != 7);
+  x_log:     assert property ($clog2(a / b) < 9);
+  // The function goes on after the block that a `disable` names.
+  function automatic logic [3:0] lowest(logic [7:0] v);
+    logic [3:0] at = 4'd8;
+    begin : scan
+      for (int i = 0; i < 8; i++) begin
+        if (v[i]) begin
+          at = i[3:0];
+          disable scan;
+        end
+      end
+      at = 4'd9;
+    end
+    return at;
+  endfunction
+  function automatic logic [3:0] skips(logic [1:0] v);
+    logic [3:0] sum = '0;
+    begin : outer
+      begin : inner
+        if (v[0]) disable inner;
+        if (v[1]) disable outer;
+        sum = sum + 4'd1;
+      end
+      sum = sum + 4'd2;
+    end
+    return sum + 4'd4;
+  endfunction
+  function automatic logic [3:0] other(logic [3:0] v);
+    begin : first
+      other = v;
+    end
+    begin : second
+      disable first;
+    end
+  endfunction
+  d_lowest:  assert property (lowest(a) ==
+      (a[0] ? 4'd0 : a[1] ? 4'd1 : a[2] ? 4'd2 : a[3] ? 4'd3 : a[4] ? 4'd4 : a[5] ? 4'd5 :
+       a[6] ? 4'd6 : a[7] ? 4'd7 : 4'd9));
+  d_skips:   assert property (skips(a[1:0]) == (a[0] ? 4'd6 : a[1] ? 4'd4 : 4'd7));
+  d_skips_bad: assert property (skips(a[1:0]) != 4'd4);
+  x_other:   assert property (other(a[3:0]) == a[3:0]);
+  // Not followed: a stream over an unpacked array, and an unpacked union.
+  logic [3:0] parts [0:1];
+  assign parts[0] = a[3:0];
+  assign parts[1] = b[3:0];
+  typedef union tagged { logic [3:0] Low; logic [3:0] High; } loose_t;
+  function automatic logic [3:0] loose(logic [3:0] v);
+    loose_t made;
+    made = tagged High (v);
+    if (made matches tagged High .part) return part;
+    return 4'd0;
+  endfunction
+  x_unpacked: assert property (byte_t'({<<4{parts}}) == {b[3:0], a[3:0]});
+  x_with:     assert property (nibble_t'({>>{parts with [0:0]}}) == a[3:0]);
+  x_loose:    assert property (loose(a[3:0]) == a[3:0]);
+endmodule
+)sv";
+
+TEST_F(PropertyCheckTests, StreamsEnumStepsLogarithmAndDisable) {
+  const auto outcomes = check(kStreamsEnumStepsAndDisable, SecResetSpec{});
+  EXPECT_EQ(23u, outcomes.size());
+  expectByName(outcomes,
+               {{"x_log", "`$clog2` of a value that can be unknown"},
+                {"x_unpacked", "a stream item that is not a packed value"},
+                {"x_with", "a stream item with a `with` range"},
+                {"x_loose", "a function variable that is not a packed value"},
+                {"x_other", "a `disable` of anything but a named block of the function that "
+                            "the statement is in"}});
 }
 
 // `inside` compares its value with each item of the set apart (IEEE

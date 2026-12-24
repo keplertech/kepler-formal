@@ -14,6 +14,7 @@
 #include <set>
 #include <span>
 #include <string>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -32,6 +33,7 @@
 #include "slang/ast/Compilation.h"
 #include "slang/ast/EvalContext.h"
 #include "slang/ast/Expression.h"
+#include "slang/ast/Patterns.h"
 #include "slang/ast/Scope.h"
 #include "slang/ast/Statement.h"
 #include "slang/ast/TimingControl.h"
@@ -51,6 +53,7 @@
 #include "slang/ast/symbols/MemberSymbols.h"
 #include "slang/ast/symbols/SubroutineSymbols.h"
 #include "slang/ast/symbols/VariableSymbols.h"
+#include "slang/ast/types/AllTypes.h"
 #include "slang/ast/types/Type.h"
 #include "slang/numeric/ConstantValue.h"
 #include "slang/numeric/SVInt.h"
@@ -70,12 +73,49 @@ using slang::ast::ExpressionKind;
 using slang::ast::SymbolKind;
 using slang::ast::UnaryOperator;
 
-// A packed value in the current step, least significant bit first.
-using Bits = std::vector<BoolExpr*>;
-
 struct Unsupported {
   std::string reason;
 };
+
+// One bit of a packed value in the current step. A signal of the design is
+// 0 or 1. A bit that a constant or an operator of the property makes unknown
+// has `unknown` set in the steps where it is, and `value` then tells x, as 1,
+// from z, as 0: the two parts of the code that the standard gives a
+// four-state bit (IEEE 1800-2017, 38.15: 00 is 0, 10 is 1, 11 is x, 01 is
+// z). A null `unknown` is a bit that is never unknown.
+struct Bit {
+  BoolExpr* value = nullptr;
+  BoolExpr* unknown = nullptr;
+
+  Bit() = default;
+  Bit(BoolExpr* bit) : value(bit) {}
+  Bit(BoolExpr* bit, BoolExpr* isUnknown)
+      : value(bit), unknown(isUnknown == constFalse() ? nullptr : isUnknown) {}
+
+  // The bit where only 0 and 1 are followed.
+  operator BoolExpr*() const {
+    if (unknown != nullptr) {
+      throw Unsupported{"a value that can be unknown (x or z), in a place "
+                        "where only 0 and 1 are followed"};
+    }
+    return value;
+  }
+
+  // Two bits are the same when both of their parts are, and a bit is a
+  // given constant or signal only when it is never unknown.
+  friend bool operator==(const Bit& a, const Bit& b) {
+    return a.value == b.value && a.unknown == b.unknown;
+  }
+  friend bool operator==(const Bit& a, BoolExpr* b) {
+    return a.unknown == nullptr && a.value == b;
+  }
+  friend bool operator<(const Bit& a, const Bit& b) {
+    return std::tie(a.value, a.unknown) < std::tie(b.value, b.unknown);
+  }
+};
+
+// A packed value in the current step, least significant bit first.
+using Bits = std::vector<Bit>;
 
 // A property that reads the ticks of another clock than its own, in a model
 // whose steps are the cycles of one clock.
@@ -99,7 +139,7 @@ constexpr size_t kMaxLoopTurns = 4096;
 
 BoolExpr* orReduce(const Bits& bits) {
   BoolExpr* result = constFalse();
-  for (auto* bit : bits) {
+  for (BoolExpr* bit : bits) {
     result = orExpr(result, bit);
   }
   return result;
@@ -107,7 +147,7 @@ BoolExpr* orReduce(const Bits& bits) {
 
 BoolExpr* andReduce(const Bits& bits) {
   BoolExpr* result = constTrue();
-  for (auto* bit : bits) {
+  for (BoolExpr* bit : bits) {
     result = andExpr(result, bit);
   }
   return result;
@@ -115,7 +155,7 @@ BoolExpr* andReduce(const Bits& bits) {
 
 BoolExpr* xorReduce(const Bits& bits) {
   BoolExpr* result = constFalse();
-  for (auto* bit : bits) {
+  for (BoolExpr* bit : bits) {
     result = xorExpr(result, bit);
   }
   return result;
@@ -128,9 +168,169 @@ BoolExpr* muxBit(BoolExpr* select, BoolExpr* whenTrue, BoolExpr* whenFalse) {
   return orExpr(andExpr(select, whenTrue), andExpr(notExpr(select), whenFalse));
 }
 
-// Truncates, or extends with the sign bit or with zeros.
+// The steps where a bit is unknown, where it is 1 and where it is 0.
+BoolExpr* isUnknown(const Bit& bit) {
+  return bit.unknown != nullptr ? bit.unknown : constFalse();
+}
+
+BoolExpr* isOne(const Bit& bit) {
+  return bit.unknown != nullptr ? andExpr(bit.value, notExpr(bit.unknown))
+                                : bit.value;
+}
+
+BoolExpr* isZero(const Bit& bit) {
+  return bit.unknown != nullptr
+             ? andExpr(notExpr(bit.value), notExpr(bit.unknown))
+             : notExpr(bit.value);
+}
+
+bool canBeUnknown(const Bits& bits) {
+  return std::any_of(bits.begin(), bits.end(),
+                     [](const Bit& bit) { return bit.unknown != nullptr; });
+}
+
+BoolExpr* anyUnknown(const Bits& bits) {
+  BoolExpr* result = constFalse();
+  for (const Bit& bit : bits) {
+    result = orExpr(result, isUnknown(bit));
+  }
+  return result;
+}
+
+// The value where none of its bits is unknown: each bit as 0 or 1.
+Bits valuesOf(Bits bits) {
+  for (Bit& bit : bits) {
+    bit.unknown = nullptr;
+  }
+  return bits;
+}
+
+// `known`, or x in the steps where `unknown` holds.
+Bit orUnknown(BoolExpr* known, BoolExpr* unknown) {
+  return unknown == constFalse() ? Bit(known)
+                                 : Bit(orExpr(known, unknown), unknown);
+}
+
+// The value, or x on every bit in the steps where `unknown` holds.
+Bits unknownWhere(Bits bits, BoolExpr* unknown) {
+  if (unknown == constFalse()) {
+    return bits;
+  }
+  for (Bit& bit : bits) {
+    bit = Bit(orExpr(bit.value, unknown), orExpr(isUnknown(bit), unknown));
+  }
+  return bits;
+}
+
+// A value that is x on every bit.
+Bits allUnknown(size_t width) {
+  return Bits(width, Bit(constTrue(), constTrue()));
+}
+
+// What a variable of two-state bits holds once it is given the value: an
+// unknown bit becomes 0 (IEEE 1800-2017, 6.11.2).
+Bits asTwoState(Bits bits) {
+  for (Bit& bit : bits) {
+    if (bit.unknown != nullptr) {
+      bit = Bit(isOne(bit));
+    }
+  }
+  return bits;
+}
+
+Bit muxOf(BoolExpr* select, const Bit& whenTrue, const Bit& whenFalse) {
+  if (whenTrue.unknown == nullptr && whenFalse.unknown == nullptr) {
+    return muxBit(select, whenTrue.value, whenFalse.value);
+  }
+  return Bit(muxBit(select, whenTrue.value, whenFalse.value),
+             muxBit(select, isUnknown(whenTrue), isUnknown(whenFalse)));
+}
+
+// The bitwise operators on one bit (IEEE 1800-2017, 11.4.8): a 0 decides an
+// `&` and a 1 decides an `|` whatever the other bit is; an unknown bit that
+// is not decided so gives x, and z counts as x.
+Bit notOf(const Bit& bit) {
+  return bit.unknown != nullptr ? orUnknown(notExpr(bit.value), bit.unknown)
+                                : Bit(notExpr(bit.value));
+}
+
+Bit andOf(const Bit& a, const Bit& b) {
+  if (a.unknown == nullptr && b.unknown == nullptr) {
+    return andExpr(a.value, b.value);
+  }
+  BoolExpr* unknown = andExpr(orExpr(isUnknown(a), isUnknown(b)),
+                              andExpr(notExpr(isZero(a)), notExpr(isZero(b))));
+  return Bit(orExpr(unknown, andExpr(a.value, b.value)), unknown);
+}
+
+Bit orOf(const Bit& a, const Bit& b) {
+  if (a.unknown == nullptr && b.unknown == nullptr) {
+    return orExpr(a.value, b.value);
+  }
+  BoolExpr* one = orExpr(isOne(a), isOne(b));
+  BoolExpr* unknown = andExpr(orExpr(isUnknown(a), isUnknown(b)), notExpr(one));
+  return Bit(orExpr(unknown, one), unknown);
+}
+
+Bit xorOf(const Bit& a, const Bit& b) {
+  if (a.unknown == nullptr && b.unknown == nullptr) {
+    return xorExpr(a.value, b.value);
+  }
+  return orUnknown(xorExpr(a.value, b.value),
+                   orExpr(isUnknown(a), isUnknown(b)));
+}
+
+// The truth of a value as a condition or as an operand of a logical operator
+// (IEEE 1800-2017, 11.4.7): true with a bit that is 1, false with every bit
+// 0, and ambiguous otherwise. `exact` tells that it is never ambiguous, and
+// `no` is then the complement of `yes`.
+struct Truth {
+  BoolExpr* yes = constFalse();
+  BoolExpr* no = constTrue();
+  bool exact = true;
+
+  BoolExpr* ambiguous() const {
+    return exact ? constFalse() : andExpr(notExpr(yes), notExpr(no));
+  }
+  // True or ambiguous.
+  BoolExpr* notFalse() const { return exact ? yes : notExpr(no); }
+  // As one bit: x where it is ambiguous.
+  Bit bit() const { return exact ? Bit(yes) : orUnknown(yes, ambiguous()); }
+};
+
+Truth exactly(BoolExpr* yes) {
+  return {yes, notExpr(yes), true};
+}
+
+Truth truthOf(const Bits& bits) {
+  if (!canBeUnknown(bits)) {
+    return exactly(orReduce(bits));
+  }
+  Truth truth{constFalse(), constTrue(), false};
+  for (const Bit& bit : bits) {
+    truth.yes = orExpr(truth.yes, isOne(bit));
+    truth.no = andExpr(truth.no, isZero(bit));
+  }
+  return truth;
+}
+
+// The logical operators on such truths (IEEE 1800-2017, 11.4.7).
+Truth notOf(const Truth& a) {
+  return {a.no, a.yes, a.exact};
+}
+
+Truth andOf(const Truth& a, const Truth& b) {
+  return {andExpr(a.yes, b.yes), orExpr(a.no, b.no), a.exact && b.exact};
+}
+
+Truth orOf(const Truth& a, const Truth& b) {
+  return {orExpr(a.yes, b.yes), andExpr(a.no, b.no), a.exact && b.exact};
+}
+
+// Truncates, or extends with the sign bit or with zeros. A sign bit that is
+// x or z fills with x or with z (IEEE 1800-2017, 11.8.4).
 Bits resize(Bits bits, size_t width, bool signExtend) {
-  BoolExpr* fill = signExtend && !bits.empty() ? bits.back() : constFalse();
+  const Bit fill = signExtend && !bits.empty() ? bits.back() : Bit(constFalse());
   bits.resize(width, fill);
   return bits;
 }
@@ -147,7 +347,7 @@ Bits addBits(const Bits& a, const Bits& b, BoolExpr* carry) {
 
 Bits invert(Bits bits) {
   for (auto& bit : bits) {
-    bit = notExpr(bit);
+    bit = notOf(bit);
   }
   return bits;
 }
@@ -158,6 +358,56 @@ BoolExpr* equalBits(const Bits& a, const Bits& b) {
     result = andExpr(result, notExpr(xorExpr(a[i], b[i])));
   }
   return result;
+}
+
+// a === b (IEEE 1800-2017, 11.4.5): bit by bit, with x and z as values of
+// their own. It is never ambiguous.
+BoolExpr* sameBits(const Bits& a, const Bits& b) {
+  BoolExpr* result = constTrue();
+  for (size_t i = 0; i < a.size(); ++i) {
+    BoolExpr* same = notExpr(xorExpr(a[i].value, b[i].value));
+    if (a[i].unknown != nullptr || b[i].unknown != nullptr) {
+      same = andExpr(same, notExpr(xorExpr(isUnknown(a[i]), isUnknown(b[i]))));
+    }
+    result = andExpr(result, same);
+  }
+  return result;
+}
+
+// a == b (IEEE 1800-2017, 11.4.5): false with a pair of bits that are known
+// and differ; without such a pair, ambiguous when a bit is unknown.
+Truth equalOf(const Bits& a, const Bits& b) {
+  if (!canBeUnknown(a) && !canBeUnknown(b)) {
+    return exactly(equalBits(a, b));
+  }
+  BoolExpr* differ = constFalse();
+  BoolExpr* unknown = constFalse();
+  for (size_t i = 0; i < a.size(); ++i) {
+    BoolExpr* either = orExpr(isUnknown(a[i]), isUnknown(b[i]));
+    differ = orExpr(differ, andExpr(notExpr(either),
+                                    xorExpr(a[i].value, b[i].value)));
+    unknown = orExpr(unknown, either);
+  }
+  return {andExpr(notExpr(differ), notExpr(unknown)), differ, false};
+}
+
+// a ==? b (IEEE 1800-2017, 11.4.6): a bit of b that is x or z matches any
+// bit of a. An unknown bit of a that meets no such bit makes the result
+// ambiguous, unless a pair of known bits differs.
+Truth wildcardEqualOf(const Bits& a, const Bits& b) {
+  Truth truth{constTrue(), constFalse(), !canBeUnknown(a)};
+  for (size_t i = 0; i < a.size(); ++i) {
+    BoolExpr* wild = isUnknown(b[i]);
+    BoolExpr* known = notExpr(isUnknown(a[i]));
+    BoolExpr* same = notExpr(xorExpr(a[i].value, b[i].value));
+    truth.yes = andExpr(truth.yes, orExpr(wild, andExpr(known, same)));
+    truth.no = orExpr(truth.no,
+                      andExpr(notExpr(wild), andExpr(known, notExpr(same))));
+  }
+  if (truth.exact) {
+    truth.no = notExpr(truth.yes);
+  }
+  return truth;
 }
 
 // a < b. For signed operands the sign bits swap roles: a negative value is
@@ -222,8 +472,8 @@ Bits negateIf(Bits bits, BoolExpr* negative) {
 // SystemVerilog defines them (IEEE 1800-2017, 11.4.3).
 Bits divideBits(Bits a, Bits b, bool isSigned, bool remainder, size_t& cells) {
   spend(3 * a.size() * (a.size() + 1), cells);
-  BoolExpr* negativeA = isSigned ? a.back() : constFalse();
-  BoolExpr* negativeB = isSigned ? b.back() : constFalse();
+  BoolExpr* negativeA = isSigned ? a.back().value : constFalse();
+  BoolExpr* negativeB = isSigned ? b.back().value : constFalse();
   a = negateIf(std::move(a), negativeA);
   b = negateIf(std::move(b), negativeB);
   const size_t width = a.size();
@@ -245,7 +495,7 @@ Bits divideBits(Bits a, Bits b, bool isSigned, bool remainder, size_t& cells) {
                    : negateIf(std::move(quotient), xorExpr(negativeA, negativeB));
 }
 
-Bits shiftBy(const Bits& value, size_t distance, bool left, BoolExpr* fill) {
+Bits shiftBy(const Bits& value, size_t distance, bool left, const Bit& fill) {
   Bits shifted(value.size(), fill);
   for (size_t i = 0; i < value.size(); ++i) {
     if (left) {
@@ -276,7 +526,6 @@ class ExpressionCompiler {
         signals_(std::move(signals)),
         link_(link),
         previous_(request.previous),
-        unknown_(request.unknown),
         endpoint_(request.endpoint),
         tick_(request.tick),
         align_(request.align),
@@ -339,7 +588,13 @@ class ExpressionCompiler {
       throw Unsupported{"`triggered` as the signal of a clocking event; the "
                         "`iff` condition of a clocking event can read it"};
     }
-    return compile(signal);
+    Bits level = compile(signal);
+    // A change to or from x or z is an edge too (IEEE 1800-2017, 9.4.2,
+    // Table 9-2). The ticks of a clock are made here from 0 and 1 only.
+    if (canBeUnknown(level)) {
+      throw Unsupported{"a clocking event on a value that can be unknown"};
+    }
+    return level;
   }
 
   // The disable condition of a property whose clocking event is `event`. It
@@ -1021,7 +1276,11 @@ class ExpressionCompiler {
       // The cast is a simple operand of the operator around the reference.
       return resize(own(expr, *reference), width, expr.type->isSigned());
     }
-    if (const auto value = constant(expr)) {
+    // A `tagged` value is laid out here, where its bits that the standard
+    // leaves undefined are seen, also when it is a constant.
+    if (const auto value = expr.kind != ExpressionKind::TaggedUnion
+                               ? constant(expr)
+                               : std::nullopt) {
       return fromConstant(*value, width);
     }
     Bits bits = compileNonConstant(expr, width);
@@ -1031,41 +1290,21 @@ class ExpressionCompiler {
     return bits;
   }
 
-  // A Boolean operand is true when its value is not zero.
-  BoolExpr* truth(const Expression& expr) { return orReduce(compile(expr)); }
+  // A Boolean operand is true when its value is known and not zero: one that
+  // is x or z is false (IEEE 1800-2017, 16.6).
+  BoolExpr* truth(const Expression& expr) { return truthOf(compile(expr)).yes; }
 
   // The system tasks that come with a match of a sequence of the property
   // and are not run.
   std::set<std::string> callsNotRun;
 
-  // Why the property is refused when an operator that tells an unknown value
-  // from 0 and 1 can read one, and null otherwise: its own operands made one,
-  // or it reads the variables of a function call in a property that made one
-  // anywhere.
-  const char* unknownProblem() const {
-    if (toldUnknown_) {
-      return "`===`, `!==`, `$isunknown` or an item written with x, on a "
-             "value that can be unknown";
-    }
-    if (tellsAnyUnknown_ && madeUnknown_ != 0) {
-      return "`===`, `!==`, `$isunknown` or an item written with x, in a "
-             "property that also reads a value that can be unknown";
-    }
-    return nullptr;
-  }
-
   // a == b as a case compares them, with both operands brought to `width`
-  // bits, extended by their sign only when `isSigned`. A bit of the design is
-  // never x or z, so a constant with such a bit is equal to no value (IEEE
-  // 1800-2017, 12.5).
+  // bits, extended by their sign only when `isSigned`: a bit that is x or z
+  // is equal to a bit that is the same (IEEE 1800-2017, 12.5).
   BoolExpr* equalAt(const Expression& a, const Expression& b, size_t width,
                     bool isSigned) {
-    if (hasUnknownBits(a) || hasUnknownBits(b)) {
-      readForUnknown(a, &b);
-      return constFalse();
-    }
-    return equalBits(resize(compile(a), width, isSigned),
-                     resize(compile(b), width, isSigned));
+    return sameBits(resize(compile(a), width, isSigned),
+                    resize(compile(b), width, isSigned));
   }
 
   // Whether the value of an expression depends on no signal.
@@ -1096,46 +1335,91 @@ class ExpressionCompiler {
     return value->as<int64_t>();
   }
 
-  // The unknown value of a read outside a vector is any value here: 0 or 1.
-  // `===`, `!==`, `$isunknown` and an item written with x tell an unknown
-  // from 0 and 1, which no value of two does for them: such an operator on a
-  // value that can be unknown is refused. Every other unknown value is
-  // refused where it is made: a Boolean that is x or z is false (IEEE
-  // 1800-2017, 16.6), which a value of two does not give.
-  BoolExpr* unknown() const {
-    ++madeUnknown_;
-    return unknown_();
+  // The number `value` at `width` bits.
+  Bits number(uint64_t value, size_t width) const {
+    return fromConstant(
+        slang::SVInt(static_cast<slang::bitwidth_t>(width), value, false), width);
   }
 
-  // Where the reading of the operands of such an operator starts.
-  struct Operands {
-    size_t madeUnknown;
-    size_t calls;
-  };
-  Operands operands() const { return {madeUnknown_, callsRun_}; }
-
-  // Such an operator, with its operands read since `read`. A variable of a
-  // function call can hold an unknown value made before: with one in reach
-  // the whole property counts.
-  void tellsUnknown(const Operands& read) {
-    toldUnknown_ = toldUnknown_ || madeUnknown_ != read.madeUnknown;
-    tellsAnyUnknown_ =
-        tellsAnyUnknown_ || !calls_.empty() || callsRun_ != read.calls;
+  // The bits of a streaming concatenation (IEEE 1800-2017, 11.4.14): its
+  // items from left to right, as a concatenation has them, and for `<<` the
+  // blocks of the slice size in the reverse order. The blocks are cut from
+  // the right, so the one that can be shorter is the leftmost.
+  Bits streamOf(const slang::ast::StreamingConcatenationExpression& stream) {
+    Bits bits;
+    for (const auto& item : stream.streams()) {
+      const Expression& operand = *item.operand;
+      if (item.withExpr != nullptr) {
+        throw Unsupported{"a stream item with a `with` range"};
+      }
+      Bits part;
+      if (operand.kind == ExpressionKind::Streaming) {
+        part = streamOf(operand.as<slang::ast::StreamingConcatenationExpression>());
+      } else if (operand.type->isIntegral()) {
+        part = compile(operand);
+      } else {
+        throw Unsupported{"a stream item that is not a packed value"};
+      }
+      bits.insert(bits.begin(), part.begin(), part.end());
+    }
+    const size_t slice = stream.getSliceSize();
+    if (slice == 0) {
+      return bits;
+    }
+    Bits reordered;
+    for (size_t start = 0; start < bits.size(); start += slice) {
+      reordered.insert(reordered.begin(), bits.begin() + start,
+                       bits.begin() + std::min(start + slice, bits.size()));
+    }
+    return reordered;
   }
 
-  // The operands of such an operator whose result is known without them:
-  // each one that is not a constant with x is still read, to see whether it
-  // makes an unknown value.
-  void readForUnknown(const Expression& a, const Expression* b = nullptr) {
-    const Operands read = operands();
-    for (const Expression* operand : {&a, b}) {
-      if (operand != nullptr && !hasUnknownBits(*operand)) {
-        (void)compile(*operand);
+  // `next` and `prev` of an enumeration (IEEE 1800-2017, 6.19.5.3 and
+  // 6.19.5.4): the member that many places after or before the value, going
+  // around at the ends. For a value that is no member it is the default
+  // initial value of the type: x for a four-state one, else 0 (Table 6-7).
+  Bits enumStep(const Expression& value, const Expression* count, bool forward,
+                size_t width) {
+    const auto& type = value.type->getCanonicalType().as<slang::ast::EnumType>();
+    std::vector<Bits> members;
+    for (const auto& member : type.values()) {
+      members.push_back(fromConstant(member.getValue().integer(), width));
+    }
+    const size_t total = members.size();
+    const Bits now = resize(compile(value), width, value.type->isSigned());
+    // by[k]: the count leaves k when divided by the number of members. The
+    // count is an argument of a two-state type, 1 when it is not given.
+    std::vector<BoolExpr*> by(total, constFalse());
+    if (count == nullptr) {
+      by[1 % total] = constTrue();
+    } else {
+      const Bits steps = resize(asTwoState(compile(*count)), 32, false);
+      size_t cells = kMaxArithmeticCells;
+      const Bits rest = divideBits(steps, number(total, 32), false, true, cells);
+      for (size_t k = 0; k < total; ++k) {
+        by[k] = equalsConstant(rest, static_cast<int64_t>(k), false);
       }
     }
-    tellsUnknown(read);
+    // to[j]: the result is member j.
+    std::vector<BoolExpr*> to(total, constFalse());
+    for (size_t i = 0; i < total; ++i) {
+      BoolExpr* is = sameBits(now, members[i]);
+      for (size_t k = 0; k < total; ++k) {
+        const size_t target = forward ? (i + k) % total : (i + total - k) % total;
+        to[target] = orExpr(to[target], andExpr(is, by[k]));
+      }
+    }
+    Bits result =
+        value.type->isFourState() ? allUnknown(width) : Bits(width, constFalse());
+    for (size_t j = 0; j < total; ++j) {
+      for (size_t bit = 0; bit < width; ++bit) {
+        result[bit] = muxOf(to[j], members[j][bit], result[bit]);
+      }
+    }
+    return result;
   }
 
+  // A constant, with its bits that are written x or z.
   Bits fromConstant(const slang::SVInt& value, size_t width) const {
     Bits bits;
     bits.reserve(width);
@@ -1143,9 +1427,12 @@ class ExpressionCompiler {
     for (size_t i = 0; i < width && i < valueWidth; ++i) {
       const slang::logic_t bit = value[static_cast<int32_t>(i)];
       if (bit.isUnknown()) {
-        throw Unsupported{"a constant with unknown bits"};
+        bits.push_back(Bit(bit.value == slang::logic_t::z.value ? constFalse()
+                                                                : constTrue(),
+                           constTrue()));
+      } else {
+        bits.push_back(bit.value == 1 ? constTrue() : constFalse());
       }
-      bits.push_back(bit.value == 1 ? constTrue() : constFalse());
     }
     return resize(std::move(bits), width, value.isSigned());
   }
@@ -1154,27 +1441,6 @@ class ExpressionCompiler {
   bool hasUnknownBits(const Expression& expr) const {
     const auto value = constant(expr);
     return value && value->hasUnknown();
-  }
-
-  // A bit written x or z is a wildcard on the right of ==?, in a set and in
-  // the expression and the items of casez and casex (IEEE 1800-2017, 11.4.6,
-  // 11.4.13 and 12.5.1). Only a constant shows which bits those are: inside
-  // an operand that is not one, such a bit would be read as an unknown value.
-  void refuseWildcard(const Expression& expr) const {
-    bool found = false;
-    expr.visit(slang::ast::makeVisitor(
-        [&](auto&, const slang::ast::IntegerLiteral& literal) {
-          found = found || literal.getValue().hasUnknown();
-        },
-        [&](auto&, const slang::ast::UnbasedUnsizedIntegerLiteral& literal) {
-          found = found || literal.getLiteralValue().isUnknown();
-        },
-        [&](auto&, const slang::ast::NamedValueExpression& value) {
-          found = found || hasUnknownBits(value);
-        }));
-    if (found) {
-      throw Unsupported{"a wildcard bit outside a constant"};
-    }
   }
 
   Bits compileNonConstant(const Expression& expr, size_t width) {
@@ -1220,6 +1486,18 @@ class ExpressionCompiler {
       case ExpressionKind::Conversion: {
         const auto& conversion = expr.as<slang::ast::ConversionExpression>();
         const auto& operand = conversion.operand();
+        if (operand.kind == ExpressionKind::Streaming) {
+          // A stream is left-aligned in a value that is wider, with zeros
+          // on its right (IEEE 1800-2017, 11.4.14).
+          const Bits stream =
+              streamOf(operand.as<slang::ast::StreamingConcatenationExpression>());
+          if (stream.size() > width) {
+            throw Unsupported{"a stream wider than its target"};  // LCOV_EXCL_LINE
+          }
+          Bits bits(width - stream.size(), constFalse());
+          bits.insert(bits.end(), stream.begin(), stream.end());
+          return heldBy(*expr.type, std::move(bits));
+        }
         if (!operand.type->isIntegral()) {
           throw Unsupported{"a conversion from a value that is not packed"};
         }
@@ -1239,8 +1517,11 @@ class ExpressionCompiler {
           // 1800-2017, 16.5.1): the value after the clock edge. A constant
           // has one value.
           const Bits bits = compile(operand);
-          if (std::any_of(bits.begin(), bits.end(), [](BoolExpr* bit) {
-                return bit != constTrue() && bit != constFalse();
+          const auto varies = [](BoolExpr* part) {
+            return part != nullptr && part != constTrue() && part != constFalse();
+          };
+          if (std::any_of(bits.begin(), bits.end(), [&](const Bit& bit) {
+                return varies(bit.value) || varies(bit.unknown);
               })) {
             throw Unsupported{"a `const'` cast outside procedural code on a "
                               "value that is not a constant"};
@@ -1252,7 +1533,16 @@ class ExpressionCompiler {
             conversion.conversionKind == slang::ast::ConversionKind::Propagated
                 ? expr.type->isSigned()
                 : operand.type->isSigned();
-        return resize(compile(operand), width, signExtend);
+        Bits bits = resize(compile(operand), width, signExtend);
+        // A cast to a type of two-state bits, like an assignment to a
+        // variable of that type, gives 0 for an unknown bit (IEEE 1800-2017,
+        // 6.11.2 and 6.24.1). The operand of an operator keeps it, whatever
+        // its type is (11.3.4).
+        if (conversion.conversionKind != slang::ast::ConversionKind::Propagated &&
+            !expr.type->isFourState()) {
+          bits = asTwoState(std::move(bits));
+        }
+        return bits;
       }
       case ExpressionKind::UnaryOp:
         return unary(expr.as<slang::ast::UnaryExpression>(), width);
@@ -1260,26 +1550,39 @@ class ExpressionCompiler {
         return binary(expr.as<slang::ast::BinaryExpression>(), width);
       case ExpressionKind::ConditionalOp: {
         const auto& conditional = expr.as<slang::ast::ConditionalExpression>();
-        BoolExpr* select = predicate(conditional.conditions);
-        // Only the side that is selected is evaluated (IEEE 1800-2017,
-        // 11.4.11).
+        const Truth select = predicateOf(conditional.conditions);
+        // Only the side that is selected is evaluated, and both are with a
+        // condition that is ambiguous (IEEE 1800-2017, 11.4.11).
         const Bits whenTrue = [&] {
-          Reach narrowed(*this, andExpr(reach_, select));
+          Reach narrowed(*this, andExpr(reach_, select.notFalse()));
           return compile(conditional.left());
         }();
         const Bits whenFalse = [&] {
-          Reach narrowed(*this, andExpr(reach_, notExpr(select)));
+          Reach narrowed(*this, andExpr(reach_, notExpr(select.yes)));
           return compile(conditional.right());
         }();
         Bits result(width);
         for (size_t i = 0; i < width; ++i) {
-          result[i] = muxBit(select, whenTrue[i], whenFalse[i]);
+          result[i] = muxOf(select.yes, whenTrue[i], whenFalse[i]);
+        }
+        // With an ambiguous condition the two values are combined bit by bit:
+        // a bit that is the same known bit in both is kept, every other bit
+        // is x (IEEE 1800-2017, 11.4.11, Table 11-20).
+        BoolExpr* ambiguous = select.ambiguous();
+        for (size_t i = 0; i < width && ambiguous != constFalse(); ++i) {
+          BoolExpr* differs =
+              orExpr(orExpr(isUnknown(whenTrue[i]), isUnknown(whenFalse[i])),
+                     xorExpr(whenTrue[i].value, whenFalse[i].value));
+          BoolExpr* unknown = andExpr(ambiguous, differs);
+          result[i] = Bit(orExpr(result[i].value, unknown),
+                          orExpr(isUnknown(result[i]), unknown));
         }
         return result;
       }
       case ExpressionKind::Inside: {
         const auto& inside = expr.as<slang::ast::InsideExpression>();
-        return resize({isInside(inside.left(), inside.rangeList())}, width, false);
+        return resize({isInside(inside.left(), inside.rangeList()).bit()}, width,
+                      false);
       }
       case ExpressionKind::Dist: {
         // A property checker draws no values: the weights say nothing here
@@ -1289,7 +1592,7 @@ class ExpressionCompiler {
         for (const auto& item : dist.items()) {
           values.push_back(&item.value);
         }
-        return resize({isInside(dist.left(), values)}, width, false);
+        return resize({isInside(dist.left(), values).bit()}, width, false);
       }
       case ExpressionKind::SimpleAssignmentPattern:
       case ExpressionKind::StructuredAssignmentPattern:
@@ -1364,7 +1667,32 @@ class ExpressionCompiler {
         if (offset + width > value.size()) {
           throw Unsupported{"a member access outside its structure"};  // LCOV_EXCL_LINE
         }
-        return Bits(value.begin() + offset, value.begin() + offset + width);
+        // Reading a member of two-state bits is a conversion to them, also
+        // when the structure is a four-state one for another member (IEEE
+        // 1800-2017, 7.2.1 and 7.3.1).
+        return heldBy(*expr.type,
+                      Bits(value.begin() + offset, value.begin() + offset + width));
+      }
+      case ExpressionKind::TaggedUnion: {
+        // A value of a packed tagged union: its tag in the highest bits and
+        // its member in the lowest ones (IEEE 1800-2017, 7.3.2 and 11.9).
+        // The bits between the two have no value that the standard defines.
+        const auto& tagged = expr.as<slang::ast::TaggedUnionExpression>();
+        const size_t tagBits = tagWidth(tagged.member, width);
+        const auto& field = tagged.member.as<slang::ast::FieldSymbol>();
+        const size_t memberWidth = field.getType().getBitWidth();
+        if (tagBits + memberWidth != width) {
+          throw Unsupported{"a `tagged` value of a member that does not fill the "
+                            "union: the bits between its tag and its value are "
+                            "not defined"};
+        }
+        Bits bits = tagged.valueExpr != nullptr
+                        ? resize(compile(*tagged.valueExpr), memberWidth,
+                                 tagged.valueExpr->type->isSigned())
+                        : Bits();
+        const Bits tag = number(field.fieldIndex, tagBits);
+        bits.insert(bits.end(), tag.begin(), tag.end());
+        return bits;
       }
       case ExpressionKind::Call:
         return call(expr.as<slang::ast::CallExpression>(), width);
@@ -1385,6 +1713,11 @@ class ExpressionCompiler {
         fixed != fixed_.end() && fixed->second.size() == width) {
       return fixed->second;
     }
+    // A name of a pattern, with the value that the match gave it.
+    if (const auto named = patternValues_.find(&symbol);
+        named != patternValues_.end() && named->second.size() == width) {
+      return named->second;
+    }
     // An argument or a variable of the function being run. Below it, a
     // variable of the block that is followed, as the block has left it.
     const Call* frames[] = {
@@ -1398,10 +1731,13 @@ class ExpressionCompiler {
       if (const auto local = values.find(&symbol); local != values.end()) {
         Bits bits = local->second;
         for (auto& bit : bits) {
-          bit = bit != nullptr ? bit : unset(symbol);
+          if (bit.value == nullptr) {
+            bit = unset(symbol);
+          }
         }
         if (bits.size() != width ||
-            std::find(bits.begin(), bits.end(), nullptr) != bits.end()) {
+            std::any_of(bits.begin(), bits.end(),
+                        [](const Bit& bit) { return bit.value == nullptr; })) {
           throw Unsupported{"function variable `" + std::string(symbol.name) +
                             "` read before it is set"};
         }
@@ -1425,57 +1761,84 @@ class ExpressionCompiler {
 
   Bits unary(const slang::ast::UnaryExpression& expr, size_t width) {
     const Bits operand = compile(expr.operand());
+    const auto bit = [&](const Bit& value) { return resize({value}, width, false); };
+    // A reduction (IEEE 1800-2017, 11.4.9): a 0 decides `&` and a 1 decides
+    // `|`; an unknown bit that is not decided so gives x.
+    const auto andReduced = [&]() -> Bit {
+      if (!canBeUnknown(operand)) {
+        return andReduce(operand);
+      }
+      BoolExpr* zero = constFalse();
+      for (const Bit& part : operand) {
+        zero = orExpr(zero, isZero(part));
+      }
+      return orUnknown(notExpr(zero), andExpr(notExpr(zero), anyUnknown(operand)));
+    };
+    const auto xorReduced = [&]() -> Bit {
+      return orUnknown(xorReduce(valuesOf(operand)), anyUnknown(operand));
+    };
     switch (expr.op) {
+      // An arithmetic operator gives x on every bit when a bit of its
+      // operand is unknown (IEEE 1800-2017, 11.4.3).
       case UnaryOperator::Plus:
-        return operand;
+        return unknownWhere(operand, anyUnknown(operand));
       case UnaryOperator::Minus:
-        return addBits(invert(operand), Bits(operand.size(), constFalse()),
-                       constTrue());
+        return unknownWhere(addBits(invert(valuesOf(operand)),
+                                    Bits(operand.size(), constFalse()),
+                                    constTrue()),
+                            anyUnknown(operand));
       case UnaryOperator::BitwiseNot:
         return invert(operand);
       case UnaryOperator::LogicalNot:
-        return resize({notExpr(orReduce(operand))}, width, false);
+        return bit(notOf(truthOf(operand)).bit());
       case UnaryOperator::BitwiseAnd:
-        return resize({andReduce(operand)}, width, false);
+        return bit(andReduced());
       case UnaryOperator::BitwiseNand:
-        return resize({notExpr(andReduce(operand))}, width, false);
+        return bit(notOf(andReduced()));
       case UnaryOperator::BitwiseOr:
-        return resize({orReduce(operand)}, width, false);
+        return bit(truthOf(operand).bit());
       case UnaryOperator::BitwiseNor:
-        return resize({notExpr(orReduce(operand))}, width, false);
+        return bit(notOf(truthOf(operand)).bit());
       case UnaryOperator::BitwiseXor:
-        return resize({xorReduce(operand)}, width, false);
+        return bit(xorReduced());
       case UnaryOperator::BitwiseXnor:
-        return resize({notExpr(xorReduce(operand))}, width, false);
+        return bit(notOf(xorReduced()));
       default:
         throw Unsupported{"an increment or decrement operator"};
     }
   }
 
   Bits binary(const slang::ast::BinaryExpression& expr, size_t width) {
-    const auto bit = [&](BoolExpr* value) { return resize({value}, width, false); };
-    const Operands read = operands();
-    bool tells = false;
+    const auto bit = [&](const Bit& value) { return resize({value}, width, false); };
     switch (expr.op) {
       // The right side of `&&`, `||` and `->` is evaluated only when the
-      // left side does not decide the result (IEEE 1800-2017, 11.3.5).
+      // left side does not decide the result, which one that is ambiguous
+      // does not. The result is then x, unless the right side decides it
+      // (IEEE 1800-2017, 11.3.5 and 11.4.7).
       case BinaryOperator::LogicalAnd: {
-        BoolExpr* left = truth(expr.left());
-        Reach narrowed(*this, andExpr(reach_, left));
-        return bit(andExpr(left, truth(expr.right())));
+        const Truth left = truthOf(compile(expr.left()));
+        Reach narrowed(*this, andExpr(reach_, left.notFalse()));
+        return bit(andOf(left, truthOf(compile(expr.right()))).bit());
       }
       case BinaryOperator::LogicalOr: {
-        BoolExpr* left = truth(expr.left());
-        Reach narrowed(*this, andExpr(reach_, notExpr(left)));
-        return bit(orExpr(left, truth(expr.right())));
+        const Truth left = truthOf(compile(expr.left()));
+        Reach narrowed(*this, andExpr(reach_, notExpr(left.yes)));
+        return bit(orOf(left, truthOf(compile(expr.right()))).bit());
       }
       case BinaryOperator::LogicalImplication: {
-        BoolExpr* left = truth(expr.left());
-        Reach narrowed(*this, andExpr(reach_, left));
-        return bit(orExpr(notExpr(left), truth(expr.right())));
+        const Truth left = truthOf(compile(expr.left()));
+        Reach narrowed(*this, andExpr(reach_, left.notFalse()));
+        return bit(orOf(notOf(left), truthOf(compile(expr.right()))).bit());
       }
-      case BinaryOperator::LogicalEquivalence:
-        return bit(notExpr(xorExpr(truth(expr.left()), truth(expr.right()))));
+      case BinaryOperator::LogicalEquivalence: {
+        const Truth left = truthOf(compile(expr.left()));
+        const Truth right = truthOf(compile(expr.right()));
+        if (left.exact && right.exact) {
+          return bit(notExpr(xorExpr(left.yes, right.yes)));
+        }
+        // (a -> b) && (b -> a).
+        return bit(andOf(orOf(notOf(left), right), orOf(notOf(right), left)).bit());
+      }
       case BinaryOperator::LogicalShiftLeft:
       case BinaryOperator::ArithmeticShiftLeft:
         return shift(expr, true, constFalse());
@@ -1484,37 +1847,22 @@ class ExpressionCompiler {
       case BinaryOperator::ArithmeticShiftRight: {
         const Bits value = compile(expr.left());
         return shift(expr, false,
-                     expr.type->isSigned() ? value.back() : constFalse());
+                     expr.type->isSigned() ? value.back() : Bit(constFalse()));
       }
       case BinaryOperator::Power:
         return power(expr, width);
       case BinaryOperator::WildcardEquality:
       case BinaryOperator::WildcardInequality:
-        // An unknown bit of a constant right side matches anything. Without
-        // one the comparison is the plain one below.
+        // An unknown bit of a constant right side matches anything.
         if (const auto pattern = constant(expr.right());
             pattern && pattern->hasUnknown()) {
-          BoolExpr* matched = matchesPattern(compile(expr.left()), *pattern);
-          return bit(expr.op == BinaryOperator::WildcardEquality
-                         ? matched
-                         : notExpr(matched));
-        } else if (!pattern) {
-          // An unknown bit of a right side that is not a constant is a
-          // wildcard too.
-          tells = true;
-        }
-        refuseWildcard(expr.right());
-        break;
-      case BinaryOperator::CaseEquality:
-      case BinaryOperator::CaseInequality:
-        // === compares x and z as values (IEEE 1800-2017, 11.4.5), and a bit
-        // of the design is neither: a constant with such a bit is equal to no
-        // value.
-        tells = true;
-        if (hasUnknownBits(expr.left()) || hasUnknownBits(expr.right())) {
-          readForUnknown(expr.left(), &expr.right());
-          return bit(expr.op == BinaryOperator::CaseEquality ? constFalse()
-                                                             : constTrue());
+          const Bits value = compile(expr.left());
+          if (!canBeUnknown(value)) {
+            BoolExpr* matched = matchesPattern(value, *pattern);
+            return bit(expr.op == BinaryOperator::WildcardEquality
+                           ? matched
+                           : notExpr(matched));
+          }
         }
         break;
       default:
@@ -1527,17 +1875,10 @@ class ExpressionCompiler {
         expr.left().type->isSigned() && expr.right().type->isSigned();
     Bits left = compile(expr.left());
     Bits right = compile(expr.right());
-    if (tells) {
-      tellsUnknown(read);
-    }
     const size_t common = std::max(left.size(), right.size());
     left = resize(std::move(left), common, isSigned);
     right = resize(std::move(right), common, isSigned);
     switch (expr.op) {
-      case BinaryOperator::Add:
-        return resize(addBits(left, right, constFalse()), width, isSigned);
-      case BinaryOperator::Subtract:
-        return resize(addBits(left, invert(right), constTrue()), width, isSigned);
       case BinaryOperator::BinaryAnd:
       case BinaryOperator::BinaryOr:
       case BinaryOperator::BinaryXor:
@@ -1546,54 +1887,78 @@ class ExpressionCompiler {
         for (size_t i = 0; i < common; ++i) {
           switch (expr.op) {
             case BinaryOperator::BinaryAnd:
-              result[i] = andExpr(left[i], right[i]);
+              result[i] = andOf(left[i], right[i]);
               break;
             case BinaryOperator::BinaryOr:
-              result[i] = orExpr(left[i], right[i]);
+              result[i] = orOf(left[i], right[i]);
               break;
             case BinaryOperator::BinaryXor:
-              result[i] = xorExpr(left[i], right[i]);
+              result[i] = xorOf(left[i], right[i]);
               break;
             default:
-              result[i] = notExpr(xorExpr(left[i], right[i]));
+              result[i] = notOf(xorOf(left[i], right[i]));
               break;
           }
         }
         return resize(std::move(result), width, isSigned);
       }
-      // Values are two-valued, so case equality is plain equality.
+      // An equality is ambiguous when an unknown bit leaves it open; `===`
+      // compares x and z as values; on the right of `==?` they are wildcards
+      // (IEEE 1800-2017, 11.4.5 and 11.4.6).
       case BinaryOperator::Equality:
-      case BinaryOperator::CaseEquality:
-      case BinaryOperator::WildcardEquality:
-        return bit(equalBits(left, right));
+        return bit(equalOf(left, right).bit());
       case BinaryOperator::Inequality:
+        return bit(notOf(equalOf(left, right)).bit());
+      case BinaryOperator::CaseEquality:
+        return bit(sameBits(left, right));
       case BinaryOperator::CaseInequality:
+        return bit(notExpr(sameBits(left, right)));
+      case BinaryOperator::WildcardEquality:
+        return bit(wildcardEqualOf(left, right).bit());
       case BinaryOperator::WildcardInequality:
-        return bit(notExpr(equalBits(left, right)));
+        return bit(notOf(wildcardEqualOf(left, right)).bit());
+      default:
+        break;
+    }
+
+    // An arithmetic or a relational operator with an unknown bit in an
+    // operand gives x: on every bit, or as its one bit (IEEE 1800-2017,
+    // 11.4.3 and 11.4.4).
+    BoolExpr* unknown = orExpr(anyUnknown(left), anyUnknown(right));
+    left = valuesOf(std::move(left));
+    right = valuesOf(std::move(right));
+    switch (expr.op) {
+      case BinaryOperator::Add:
+        return unknownWhere(resize(addBits(left, right, constFalse()), width, isSigned),
+                            unknown);
+      case BinaryOperator::Subtract:
+        return unknownWhere(
+            resize(addBits(left, invert(right), constTrue()), width, isSigned),
+            unknown);
       case BinaryOperator::LessThan:
-        return bit(lessThan(left, right, isSigned));
+        return bit(orUnknown(lessThan(left, right, isSigned), unknown));
       case BinaryOperator::GreaterThan:
-        return bit(lessThan(right, left, isSigned));
+        return bit(orUnknown(lessThan(right, left, isSigned), unknown));
       case BinaryOperator::LessThanEqual:
-        return bit(notExpr(lessThan(right, left, isSigned)));
+        return bit(orUnknown(notExpr(lessThan(right, left, isSigned)), unknown));
       case BinaryOperator::GreaterThanEqual:
-        return bit(notExpr(lessThan(left, right, isSigned)));
+        return bit(orUnknown(notExpr(lessThan(left, right, isSigned)), unknown));
       case BinaryOperator::Multiply:
       case BinaryOperator::Divide:
       case BinaryOperator::Mod: {
         size_t cells = kMaxArithmeticCells;
         if (expr.op == BinaryOperator::Multiply) {
-          return resize(multiplyBits(left, right, cells), width, isSigned);
+          return unknownWhere(resize(multiplyBits(left, right, cells), width, isSigned),
+                              unknown);
         }
         // A division or a modulo by zero gives a value that is unknown on
         // every bit (IEEE 1800-2017, 11.4.3).
-        if (orReduce(right) != constTrue()) {
-          throw Unsupported{"a division or a modulo by a value that can be "
-                            "zero: its result is unknown then"};
-        }
-        return resize(divideBits(std::move(left), std::move(right), isSigned,
-                                 expr.op == BinaryOperator::Mod, cells),
-                      width, isSigned);
+        unknown = orExpr(unknown, notExpr(orReduce(right)));
+        return unknownWhere(
+            resize(divideBits(std::move(left), std::move(right), isSigned,
+                              expr.op == BinaryOperator::Mod, cells),
+                   width, isSigned),
+            unknown);
       }
       default:
         throw Unsupported{"a binary operator that is not supported yet"};  // LCOV_EXCL_LINE
@@ -1611,12 +1976,17 @@ class ExpressionCompiler {
   // the base 0, and 0 for every other base.
   Bits power(const slang::ast::BinaryExpression& expr, size_t width) {
     const bool baseSigned = expr.type->isSigned();
-    const Bits base = resize(compile(expr.left()), width, baseSigned);
+    const Bits givenBase = resize(compile(expr.left()), width, baseSigned);
+    const Bits givenExponent = compile(expr.right());
+    // An arithmetic operator: an unknown bit of an operand gives x on every
+    // bit (IEEE 1800-2017, 11.4.3).
+    BoolExpr* unknown = orExpr(anyUnknown(givenBase), anyUnknown(givenExponent));
+    const Bits base = valuesOf(givenBase);
     // The exponent has its own width and sign. The sign bit of an exponent
     // that is not negative is 0.
-    const Bits whole = compile(expr.right());
+    const Bits whole = valuesOf(givenExponent);
     const bool exponentSigned = expr.right().type->isSigned();
-    BoolExpr* negative = exponentSigned ? whole.back() : constFalse();
+    BoolExpr* negative = exponentSigned ? whole.back().value : constFalse();
     Bits exponent(whole.begin(), whole.end() - (exponentSigned ? 1 : 0));
     while (!exponent.empty() && exponent.back() == constFalse()) {
       exponent.pop_back();
@@ -1637,22 +2007,20 @@ class ExpressionCompiler {
       }
     }
     if (negative == constFalse()) {
-      return result;
+      return unknownWhere(std::move(result), unknown);
     }
     Bits one(width, constFalse());
     one.front() = constTrue();
-    BoolExpr* isOne = equalBits(base, one);
+    BoolExpr* baseIsOne = equalBits(base, one);
     BoolExpr* isMinusOne = baseSigned ? andReduce(base) : constFalse();
-    if (orReduce(base) != constTrue()) {
-      throw Unsupported{"a power of a base that can be zero with an exponent "
-                        "that can be negative: its result is unknown then"};
-    }
     for (size_t bit = 0; bit < width; ++bit) {
-      BoolExpr* value = bit == 0 ? orExpr(isOne, isMinusOne)
+      BoolExpr* value = bit == 0 ? orExpr(baseIsOne, isMinusOne)
                                  : andExpr(isMinusOne, whole.front());
       result[bit] = muxBit(negative, value, result[bit]);
     }
-    return result;
+    // The base 0 with a negative exponent.
+    unknown = orExpr(unknown, andExpr(negative, notExpr(orReduce(base))));
+    return unknownWhere(std::move(result), unknown);
   }
 
   // value ==? pattern: an unknown bit of the constant matches anything. Both
@@ -1665,13 +2033,14 @@ class ExpressionCompiler {
     for (size_t i = 0; i < value.size(); ++i) {
       const slang::logic_t bit = pattern[static_cast<int32_t>(i)];
       if (!bit.isUnknown()) {
-        result = andExpr(result, bit.value == 1 ? value[i] : notExpr(value[i]));
+        BoolExpr* known = value[i];
+        result = andExpr(result, bit.value == 1 ? known : notExpr(known));
       }
     }
     return result;
   }
 
-  Bits shift(const slang::ast::BinaryExpression& expr, bool left, BoolExpr* fill) {
+  Bits shift(const slang::ast::BinaryExpression& expr, bool left, const Bit& fill) {
     Bits value = compile(expr.left());
     if (const auto amount = constantInt(expr.right())) {
       if (*amount < 0) {
@@ -1683,18 +2052,20 @@ class ExpressionCompiler {
                  : shiftBy(value, static_cast<size_t>(distance), left, fill);
     }
     // One stage per bit of the amount: stage k shifts by 2^k when that bit is
-    // set, or shifts everything out once 2^k reaches the width.
-    const Bits amount = compile(expr.right());
+    // set, or shifts everything out once 2^k reaches the width. An amount
+    // with an unknown bit gives an unknown result (IEEE 1800-2017, 11.4.10).
+    const Bits given = compile(expr.right());
+    const Bits amount = valuesOf(given);
     for (size_t stage = 0; stage < amount.size(); ++stage) {
       const bool beyond = stage >= 63 || (uint64_t{1} << stage) >= value.size();
       const Bits shifted =
           beyond ? Bits(value.size(), fill)
                  : shiftBy(value, size_t{1} << stage, left, fill);
       for (size_t i = 0; i < value.size(); ++i) {
-        value[i] = muxBit(amount[stage], shifted[i], value[i]);
+        value[i] = muxOf(amount[stage], shifted[i], value[i]);
       }
     }
-    return value;
+    return unknownWhere(std::move(value), anyUnknown(given));
   }
 
   // Whether the expression is signed as it is written, before the frontend
@@ -1738,9 +2109,10 @@ class ExpressionCompiler {
   // `<=` do for a range. The frontend gives the value and all the items one
   // type. The two readings give one result when no operator takes its size
   // from the set, and when no pair is signed in a set that is not: the other
-  // forms are refused.
-  BoolExpr* isInside(const Expression& value,
-                     std::span<const Expression* const> items) {
+  // forms are refused. Without a match the result is ambiguous when one of
+  // the comparisons is.
+  Truth isInside(const Expression& value,
+                 std::span<const Expression* const> items) {
     const auto sizedBySet = [](const Expression& expr) {
       return expr.kind == ExpressionKind::UnaryOp ||
              expr.kind == ExpressionKind::BinaryOp ||
@@ -1785,18 +2157,26 @@ class ExpressionCompiler {
       return Pair{resize(left, common, isSigned), resize(bits, common, isSigned),
                   isSigned};
     };
-    BoolExpr* result = constFalse();
+    // a >= b for the two values of a pair: ambiguous with an unknown bit.
+    const auto atLeast = [](const Bits& a, const Bits& b, bool isSigned) {
+      BoolExpr* holds = notExpr(lessThan(valuesOf(a), valuesOf(b), isSigned));
+      BoolExpr* unknown = orExpr(anyUnknown(a), anyUnknown(b));
+      return unknown == constFalse()
+                 ? exactly(holds)
+                 : Truth{andExpr(holds, notExpr(unknown)),
+                         andExpr(notExpr(holds), notExpr(unknown)), false};
+    };
+    Truth result = exactly(constFalse());
     for (const auto* item : items) {
       if (item->kind != ExpressionKind::ValueRange) {
         // A set value is compared as by ==?.
         if (const auto pattern = constant(*item);
-            pattern && pattern->hasUnknown()) {
-          result = orExpr(result, matchesPattern(left, *pattern));
+            pattern && pattern->hasUnknown() && !canBeUnknown(left)) {
+          result = orOf(result, exactly(matchesPattern(left, *pattern)));
           continue;
         }
-        refuseWildcard(*item);
         const Pair pair = widen(*item);
-        result = orExpr(result, equalBits(pair.value, pair.other));
+        result = orOf(result, wildcardEqualOf(pair.value, pair.other));
         continue;
       }
       const auto& range = item->as<slang::ast::ValueRangeExpression>();
@@ -1805,69 +2185,136 @@ class ExpressionCompiler {
       }
       const Pair low = widen(range.left());
       const Pair high = widen(range.right());
-      result = orExpr(
-          result,
-          andExpr(notExpr(lessThan(low.value, low.other, low.isSigned)),
-                  notExpr(lessThan(high.other, high.value, high.isSigned))));
+      result = orOf(result,
+                    andOf(atLeast(low.value, low.other, low.isSigned),
+                          atLeast(high.other, high.value, high.isSigned)));
+    }
+    return result;
+  }
+
+  // a == b as a case statement compares them: bit by bit, a bit that is x
+  // or z being equal to the same bit (IEEE 1800-2017, 12.5). In `casez` a bit
+  // that is z in either value is left out, and in `casex` one that is x or z
+  // (12.5.1).
+  static BoolExpr* sameUnder(const Bits& a, const Bits& b,
+                             slang::ast::CaseStatementCondition condition) {
+    using slang::ast::CaseStatementCondition;
+    if (condition != CaseStatementCondition::WildcardJustZ &&
+        condition != CaseStatementCondition::WildcardXOrZ) {
+      return sameBits(a, b);
+    }
+    const auto leftOut = [&](const Bit& bit) {
+      return condition == CaseStatementCondition::WildcardXOrZ
+                 ? isUnknown(bit)
+                 : andExpr(isUnknown(bit), notExpr(bit.value));
+    };
+    BoolExpr* result = constTrue();
+    for (size_t i = 0; i < a.size(); ++i) {
+      result = andExpr(result, orExpr(orExpr(leftOut(a[i]), leftOut(b[i])),
+                                      sameBits({a[i]}, {b[i]})));
     }
     return result;
   }
 
   // `value matches pattern` for a packed value (IEEE 1800-2017, 12.6): a
-  // constant, the wildcard `.*`, or a pattern for each member of a packed
-  // structure. A constant is compared as a case compares it.
-  BoolExpr* matches(const slang::ast::Pattern& pattern, const Bits& value) {
+  // constant, the wildcard `.*`, a name, which is given the value, a member
+  // of a tagged union, or a pattern for each member of a packed structure.
+  // The result is never ambiguous: a constant is compared as a case compares
+  // it, in the kind of case that `condition` is (12.6.1).
+  BoolExpr* matches(const slang::ast::Pattern& pattern, const Bits& value,
+                    slang::ast::CaseStatementCondition condition =
+                        slang::ast::CaseStatementCondition::Normal) {
+    // The member of this type that starts at `offset`, read as such.
+    const auto part = [&](size_t offset, const slang::ast::Type& type) {
+      const size_t width = type.getBitWidth();
+      if (offset + width > value.size()) {
+        throw Unsupported{"a pattern of unresolved width"};  // LCOV_EXCL_LINE
+      }
+      return heldBy(type,
+                    Bits(value.begin() + offset, value.begin() + offset + width));
+    };
     switch (pattern.kind) {
       case slang::ast::PatternKind::Wildcard:
         return constTrue();
+      case slang::ast::PatternKind::Variable:
+        patternValues_[&pattern.as<slang::ast::VariablePattern>().variable] = value;
+        return constTrue();
       case slang::ast::PatternKind::Constant: {
-        const auto& expected = pattern.as<slang::ast::ConstantPattern>().expr;
-        if (hasUnknownBits(expected)) {
-          tellsAnyUnknown_ = true;
-          return constFalse();
-        }
-        const Bits bits = compile(expected);
+        const Bits bits = compile(pattern.as<slang::ast::ConstantPattern>().expr);
         if (bits.size() != value.size()) {
           throw Unsupported{"a pattern of unresolved width"};  // LCOV_EXCL_LINE
         }
-        return equalBits(value, bits);
+        return sameUnder(value, bits, condition);
+      }
+      case slang::ast::PatternKind::Tagged: {
+        // A packed tagged union has its tag in the highest bits, and the
+        // bits of each member in the lowest ones (IEEE 1800-2017, 7.3.2).
+        const auto& tagged = pattern.as<slang::ast::TaggedPattern>();
+        const size_t tagBits = tagWidth(tagged.member, value.size());
+        BoolExpr* all = sameUnder(Bits(value.end() - tagBits, value.end()),
+                                  number(tagged.member.fieldIndex, tagBits),
+                                  condition);
+        if (tagged.valuePattern != nullptr) {
+          all = andExpr(all, matches(*tagged.valuePattern,
+                                     part(0, tagged.member.getType()),
+                                     condition));
+        }
+        return all;
       }
       case slang::ast::PatternKind::Structure: {
         BoolExpr* all = constTrue();
         for (const auto& member :
              pattern.as<slang::ast::StructurePattern>().patterns) {
-          const auto offset = static_cast<size_t>(member.field->bitOffset);
-          const size_t width = member.field->getType().getBitWidth();
-          if (offset + width > value.size()) {
-            throw Unsupported{"a pattern of unresolved width"};  // LCOV_EXCL_LINE
-          }
           all = andExpr(all, matches(*member.pattern,
-                                     Bits(value.begin() + offset,
-                                          value.begin() + offset + width)));
+                                     part(static_cast<size_t>(member.field->bitOffset),
+                                          member.field->getType()),
+                                     condition));
         }
         return all;
       }
       default:
-        throw Unsupported{"a pattern that names a variable or a tagged union"};
+        throw Unsupported{"a pattern that is not supported yet"};  // LCOV_EXCL_LINE
     }
+  }
+
+  // The width of the tag of the packed tagged union that `member` belongs
+  // to, as a value of `width` bits.
+  static size_t tagWidth(const slang::ast::Symbol& member, size_t width) {
+    const auto* scope = member.getParentScope();
+    const auto* type = scope != nullptr ? &scope->asSymbol() : nullptr;
+    if (type == nullptr || type->kind != SymbolKind::PackedUnionType) {
+      throw Unsupported{"a tagged union that is not packed"};  // LCOV_EXCL_LINE
+    }
+    const size_t tagBits = type->as<slang::ast::PackedUnionType>().tagBits;
+    if (tagBits == 0 || tagBits > width) {
+      throw Unsupported{"a tagged union of unresolved width"};  // LCOV_EXCL_LINE
+    }
+    return tagBits;
   }
 
  public:
   // The condition of an `if` or of a conditional operator: each of its parts,
   // joined by `&&&`, holds. A part is a Boolean or `value matches pattern`.
   template <typename Conditions>
-  BoolExpr* predicate(const Conditions& conditions) {
-    BoolExpr* all = constTrue();
+  Truth predicateOf(const Conditions& conditions) {
+    Truth all = exactly(constTrue());
     for (const auto& condition : conditions) {
-      // A clause is evaluated only when those before it hold (IEEE
-      // 1800-2017, 12.6.2).
-      Reach narrowed(*this, andExpr(reach_, all));
-      all = andExpr(all, condition.pattern == nullptr
-                             ? truth(*condition.expr)
-                             : matches(*condition.pattern,
-                                       compile(*condition.expr)));
+      // A clause is evaluated only when none before it fails (IEEE
+      // 1800-2017, 12.6.2). A match is never ambiguous; a Boolean can be.
+      Reach narrowed(*this, andExpr(reach_, all.notFalse()));
+      all = andOf(all, condition.pattern == nullptr
+                           ? truthOf(compile(*condition.expr))
+                           : exactly(matches(*condition.pattern,
+                                             compile(*condition.expr))));
     }
     return all;
+  }
+
+  // The same for a statement, which takes its first branch only when the
+  // condition is known and not zero (IEEE 1800-2017, 12.4 and 12.6.2).
+  template <typename Conditions>
+  BoolExpr* predicate(const Conditions& conditions) {
+    return predicateOf(conditions).yes;
   }
 
   // Whether `item` selects the case expression of `choice` (IEEE 1800-2017,
@@ -1879,25 +2326,18 @@ class ExpressionCompiler {
                      bool itemSigned) {
     using slang::ast::CaseStatementCondition;
     if (choice.condition == CaseStatementCondition::Inside) {
+      // An item is selected when the membership holds, not when it is
+      // ambiguous.
       const Expression* const items[] = {&item};
-      return isInside(choice.expr, items);
+      return isInside(choice.expr, items).yes;
     }
     const auto pattern = constant(item);
-    if (choice.condition != CaseStatementCondition::Normal) {
-      // `casex` takes an unknown bit of the case expression as a wildcard.
-      tellsAnyUnknown_ = tellsAnyUnknown_ ||
-                         choice.condition == CaseStatementCondition::WildcardXOrZ;
-      refuseWildcard(choice.expr);
-      if (!pattern) {
-        refuseWildcard(item);
-      }
+    if (canBeUnknown(selector) || !pattern || !pattern->hasUnknown()) {
+      return sameUnder(resize(selector, width, selectorSigned),
+                       resize(compile(item), width, itemSigned), choice.condition);
     }
-    if (!pattern || !pattern->hasUnknown()) {
-      return equalBits(resize(selector, width, selectorSigned),
-                       resize(compile(item), width, itemSigned));
-    }
-    // A bit of the design is never x or z: it is equal to no such bit that
-    // is compared.
+    // A case expression without an unknown bit is equal to no bit written x
+    // or z that is compared.
     if (pattern->getBitWidth() != selector.size()) {
       throw Unsupported{"a case item of unresolved width"};  // LCOV_EXCL_LINE
     }
@@ -1905,11 +2345,11 @@ class ExpressionCompiler {
     for (size_t i = 0; i < selector.size(); ++i) {
       const slang::logic_t bit = (*pattern)[static_cast<int32_t>(i)];
       if (!bit.isUnknown()) {
-        result = andExpr(result, bit.value == 1 ? selector[i] : notExpr(selector[i]));
+        result = andExpr(result, bit.value == 1 ? selector[i].value
+                                                : notExpr(selector[i].value));
       } else if (choice.condition == CaseStatementCondition::Normal ||
                  (choice.condition == CaseStatementCondition::WildcardJustZ &&
                   bit.value != slang::logic_t::z.value)) {
-        tellsAnyUnknown_ = true;
         return constFalse();
       }
     }
@@ -1946,12 +2386,10 @@ class ExpressionCompiler {
     if (const auto index = fixedInt(expr.selector())) {
       return element(*index);
     }
-    if (const auto index = constant(expr.selector());
-        index && index->hasUnknown()) {
-      // An index with an unknown bit reads like one outside the vector.
-      return outside(width, valueType);
-    }
-    const Bits selector = compile(expr.selector());
+    // An index with an unknown bit reads like one outside the vector (IEEE
+    // 1800-2017, 11.5.1).
+    const Bits givenIndex = compile(expr.selector());
+    const Bits selector = valuesOf(givenIndex);
     const bool selectorSigned = expr.selector().type->isSigned();
     const size_t indexBits = selector.size();
     const bool canLeave =
@@ -1968,32 +2406,56 @@ class ExpressionCompiler {
       }
       const Bits bits = element(index);
       for (size_t i = 0; i < width; ++i) {
-        result[i] = orExpr(result[i], andExpr(selected, bits[i]));
+        result[i] = orWhen(result[i], selected, bits[i]);
         inside[i] = orExpr(inside[i], selected);
       }
     }
-    return canLeave ? unknownOutside(std::move(result), inside, valueType)
-                    : result;
+    if (canLeave) {
+      result = unknownOutside(std::move(result), inside, valueType);
+    }
+    return outsideWhere(std::move(result), anyUnknown(givenIndex), valueType);
   }
 
-  // A bit read outside its vector has no value of the design. In a vector of
-  // two-state bits it is 0, as `bits` has it. Otherwise it is unknown, which
-  // is any value here: "The Dangers of Living with an X", M. Turpin (2003).
-  Bits unknownOutside(Bits bits, const Bits& inside,
-                      const slang::ast::Type& vector) {
+  // One more value of a read that a signal selects: the bits of `bit` in
+  // the steps where it is the one selected.
+  static Bit orWhen(const Bit& sum, BoolExpr* selected, const Bit& bit) {
+    return Bit(orExpr(sum.value, andExpr(selected, bit.value)),
+               orExpr(isUnknown(sum), andExpr(selected, isUnknown(bit))));
+  }
+
+  // A bit read outside its vector has no value of the design: in a vector of
+  // two-state bits it is 0, as `bits` has it, and otherwise it is x (IEEE
+  // 1800-2017, 11.5.1). `inside` tells for each bit the steps where it is
+  // read inside.
+  static Bits unknownOutside(Bits bits, const Bits& inside,
+                             const slang::ast::Type& vector) {
     for (size_t i = 0; vector.isFourState() && i < bits.size(); ++i) {
-      bits[i] = orExpr(bits[i], andExpr(notExpr(inside[i]), unknown()));
+      BoolExpr* outside = notExpr(inside[i]);
+      bits[i] = Bit(orExpr(bits[i].value, outside),
+                    orExpr(isUnknown(bits[i]), outside));
     }
     return bits;
   }
 
-  // The bits of a read that a constant index puts outside its vector (IEEE
-  // 1800-2017, 11.5.1).
-  Bits outside(size_t width, const slang::ast::Type& vector) {
-    if (vector.isFourState()) {
-      throw Unsupported{"an index outside its vector"};
+  // The same for a read that is outside as a whole in the steps `outside`.
+  static Bits outsideWhere(Bits bits, BoolExpr* outside,
+                           const slang::ast::Type& vector) {
+    if (outside == constFalse()) {
+      return bits;
     }
-    return Bits(width, constFalse());
+    if (vector.isFourState()) {
+      return unknownWhere(std::move(bits), outside);
+    }
+    for (Bit& bit : bits) {
+      bit = Bit(andExpr(bit.value, notExpr(outside)),
+                andExpr(isUnknown(bit), notExpr(outside)));
+    }
+    return bits;
+  }
+
+  // The bits of a read that a constant index puts outside its vector.
+  static Bits outside(size_t width, const slang::ast::Type& vector) {
+    return vector.isFourState() ? allUnknown(width) : Bits(width, constFalse());
   }
 
   static BoolExpr* equalsConstant(const Bits& bits, int64_t value, bool isSigned) {
@@ -2011,7 +2473,8 @@ class ExpressionCompiler {
     BoolExpr* result = constTrue();
     for (size_t i = 0; i < width; ++i) {
       const bool one = i < 63 ? ((value >> i) & 1) != 0 : value < 0;
-      result = andExpr(result, one ? bits[i] : notExpr(bits[i]));
+      BoolExpr* known = bits[i];
+      result = andExpr(result, one ? known : notExpr(known));
     }
     return result;
   }
@@ -2071,7 +2534,8 @@ class ExpressionCompiler {
       }
       return result;
     }
-    const Bits base = compile(expr.left());
+    const Bits givenBase = compile(expr.left());
+    const Bits base = valuesOf(givenBase);
     const bool baseSigned = expr.left().type->isSigned();
     const auto reached = reach(base, baseSigned);
     const bool canLeave =
@@ -2089,13 +2553,15 @@ class ExpressionCompiler {
       for (size_t i = 0; i < width; ++i) {
         const int64_t position = lowest(start) + static_cast<int64_t>(i);
         if (position >= 0 && position < static_cast<int64_t>(value.size())) {
-          result[i] = orExpr(result[i], andExpr(selected, value[position]));
+          result[i] = orWhen(result[i], selected, value[position]);
           inside[i] = orExpr(inside[i], selected);
         }
       }
     }
-    return canLeave ? unknownOutside(std::move(result), inside, valueType)
-                    : result;
+    if (canLeave) {
+      result = unknownOutside(std::move(result), inside, valueType);
+    }
+    return outsideWhere(std::move(result), anyUnknown(givenBase), valueType);
   }
 
   // The least and the greatest value an index can take, read from its
@@ -2402,6 +2868,18 @@ class ExpressionCompiler {
              arguments[index]->kind != ExpressionKind::EmptyArgument;
     };
     const auto bit = [&](BoolExpr* value) { return resize({value}, width, false); };
+    // Both parts of a bit, each through `read`.
+    const auto both = [](const Bit& part, const auto& read) {
+      return part.unknown != nullptr ? Bit(read(part.value), read(part.unknown))
+                                     : Bit(read(part.value));
+    };
+    // A bit that changed to 1, or to 0, from one sample to the next (IEEE
+    // 1800-2017, 16.9.3): it has that value now and did not have it before,
+    // when it could be x or z as well.
+    const auto changedTo = [](bool one, const Bit& before, const Bit& now) {
+      return one ? andExpr(isOne(now), notExpr(isOne(before)))
+                 : andExpr(isZero(now), notExpr(isZero(before)));
+    };
     if (name == "$inferred_disable") {
       // The condition of the default disable declaration in force where the
       // property is instantiated, or 0 without one (IEEE 1800-2017, 16.14.7).
@@ -2478,23 +2956,29 @@ class ExpressionCompiler {
       const Bits now = compile(argument);
       Bits next = now;
       for (auto& value : next) {
-        std::string problem;
-        value = future_(value, global, problem);
-        if (value == nullptr) {
-          throw Unsupported{problem};
-        }
+        value = both(value, [&](BoolExpr* part) {
+          std::string problem;
+          BoolExpr* later = future_(part, global, problem);
+          if (later == nullptr) {
+            throw Unsupported{problem};
+          }
+          return later;
+        });
       }
       if (name == "$future_gclk") {
         return resize(std::move(next), width, argument.type->isSigned());
       }
       // $rising_gclk and $falling_gclk look at the least significant bit.
+      const bool known = !canBeUnknown(now) && !canBeUnknown(next);
       if (name == "$rising_gclk") {
-        return bit(andExpr(notExpr(now.front()), next.front()));
+        return bit(known ? andExpr(notExpr(now.front()), next.front())
+                         : changedTo(true, now.front(), next.front()));
       }
       if (name == "$falling_gclk") {
-        return bit(andExpr(now.front(), notExpr(next.front())));
+        return bit(known ? andExpr(now.front(), notExpr(next.front()))
+                         : changedTo(false, now.front(), next.front()));
       }
-      BoolExpr* steady = equalBits(now, next);
+      BoolExpr* steady = sameBits(now, next);
       return bit(name == "$steady_gclk" ? steady : notExpr(steady));
     }
     // The past values of the global clock are those of its clocking event
@@ -2532,8 +3016,10 @@ class ExpressionCompiler {
       Bits bits = compile(argument);
       for (int64_t tick = 0; tick < ticks; ++tick) {
         for (auto& value : bits) {
-          value = own != nullptr ? previousAt(value, andExpr(enable, own))
-                                 : previous(value, enable);
+          value = both(value, [&](BoolExpr* part) {
+            return own != nullptr ? previousAt(part, andExpr(enable, own))
+                                  : previous(part, enable);
+          });
         }
       }
       return resize(std::move(bits), width, argument.type->isSigned());
@@ -2543,29 +3029,38 @@ class ExpressionCompiler {
       BoolExpr* own = global       ? globalTicks
                       : present(1) ? argumentTicks(*arguments[1])
                                    : nullptr;
-      const auto before = [&](BoolExpr* value) {
-        return own != nullptr ? previousAt(value, own) : previous(value);
+      const auto before = [&](const Bit& value) {
+        return both(value, [&](BoolExpr* part) {
+          return own != nullptr ? previousAt(part, own) : previous(part);
+        });
       };
       const Bits now = compile(argument);
       // $rose and $fell look at the least significant bit only.
       if (name == "$rose" || name == "$rose_gclk") {
-        return bit(andExpr(now.front(), notExpr(before(now.front()))));
+        return bit(canBeUnknown(now)
+                       ? changedTo(true, before(now.front()), now.front())
+                       : andExpr(now.front(), notExpr(before(now.front()))));
       }
       if (name == "$fell" || name == "$fell_gclk") {
-        return bit(andExpr(notExpr(now.front()), before(now.front())));
+        return bit(canBeUnknown(now)
+                       ? changedTo(false, before(now.front()), now.front())
+                       : andExpr(notExpr(now.front()), before(now.front())));
       }
       Bits earlier = now;
       for (auto& value : earlier) {
         value = before(value);
       }
-      BoolExpr* stable = equalBits(now, earlier);
+      // A value that did not change: x and z are values of their own here.
+      BoolExpr* stable = sameBits(now, earlier);
       return bit(name == "$stable" || name == "$stable_gclk" ? stable
                                                              : notExpr(stable));
     }
     if (name == "$onehot" || name == "$onehot0") {
+      // The bits that are 1 are counted (IEEE 1800-2017, 20.9).
       BoolExpr* one = constFalse();
       BoolExpr* several = constFalse();
-      for (auto* value : compile(argument)) {
+      for (const Bit& part : compile(argument)) {
+        BoolExpr* value = isOne(part);
         several = orExpr(several, andExpr(one, value));
         one = orExpr(one, value);
       }
@@ -2574,51 +3069,66 @@ class ExpressionCompiler {
     }
     if (name == "$countones") {
       Bits count(width, constFalse());
-      for (auto* value : compile(argument)) {
+      for (const Bit& part : compile(argument)) {
         Bits addend(width, constFalse());
-        addend.front() = value;
+        addend.front() = isOne(part);
         count = addBits(count, addend, constFalse());
       }
       return count;
     }
     if (name == "$countbits") {
       // The bits that are equal to the low bit of one of the control
-      // arguments (IEEE 1800-2017, 20.9). A bit of the design is never x or
-      // z, so a control that is one of them counts nothing.
-      std::vector<BoolExpr*> controls;
-      bool tells = false;
+      // arguments, which can be x or z (IEEE 1800-2017, 20.9).
+      Bits controls;
       for (size_t i = 1; i < arguments.size(); ++i) {
-        if (const auto control = constant(*arguments[i]);
-            !control || !(*control)[0].isUnknown()) {
-          controls.push_back(compile(*arguments[i]).front());
-        } else {
-          tells = true;
-        }
+        controls.push_back(compile(*arguments[i]).front());
       }
-      const Operands read = operands();
       const Bits counted = compile(argument);
-      if (tells) {
-        tellsUnknown(read);
-      }
       Bits count(width, constFalse());
-      for (auto* value : counted) {
+      for (const Bit& value : counted) {
         Bits addend(width, constFalse());
-        for (auto* control : controls) {
+        for (const Bit& control : controls) {
           addend.front() =
-              orExpr(addend.front(), notExpr(xorExpr(value, control)));
+              orExpr(addend.front().value, sameBits({value}, {control}));
         }
         count = addBits(count, addend, constFalse());
       }
       return count;
     }
     if (name == "$isunknown") {
-      // Values are two-valued: nothing is ever unknown.
-      readForUnknown(argument);
-      return bit(constFalse());
+      // A bit of the value is x or z (IEEE 1800-2017, 20.9).
+      return bit(anyUnknown(compile(argument)));
     }
     // In a concurrent assertion every value is already the sampled one.
     if (name == "$signed" || name == "$unsigned" || name == "$sampled") {
       return resize(compile(argument), width, argument.type->isSigned());
+    }
+    if ((name == "next" || name == "prev") &&
+        argument.type->getCanonicalType().kind == SymbolKind::EnumType) {
+      return enumStep(argument, present(1) ? arguments[1] : nullptr, name == "next",
+                      width);
+    }
+    if (name == "$clog2") {
+      // The ceiling of the base 2 logarithm of the argument, read as an
+      // unsigned value, and 0 for 0 (IEEE 1800-2017, 20.8.1): the place of
+      // its highest 1, and one more when a bit below is 1 too. The clause
+      // does not say what an unknown argument gives.
+      const Bits value = compile(argument);
+      if (canBeUnknown(value)) {
+        throw Unsupported{"`$clog2` of a value that can be unknown"};
+      }
+      Bits result(width, constFalse());
+      BoolExpr* below = constFalse();
+      for (size_t i = 0; i < value.size(); ++i) {
+        const Bits exact = number(i, width);
+        const Bits above = number(i + 1, width);
+        for (size_t at = 0; at < width; ++at) {
+          result[at] = muxBit(value[i], muxBit(below, above[at], exact[at]),
+                              result[at]);
+        }
+        below = orExpr(below, value[i]);
+      }
+      return result;
     }
     if (name == "triggered") {
       return bit(endpoint(argument));
@@ -2645,6 +3155,9 @@ class ExpressionCompiler {
       return std::nullopt;
     }
     const Bits bits = compile(expr);
+    if (canBeUnknown(bits)) {
+      return std::nullopt;
+    }
     int64_t value = 0;
     for (size_t i = 0; i < bits.size(); ++i) {
       if (bits[i] == constFalse()) {
@@ -2727,11 +3240,14 @@ class ExpressionCompiler {
     BoolExpr* when;
     bool again;
     Call with;
+    // The named block that a `disable` ended, where the paths come back.
+    const slang::ast::Symbol* block = nullptr;
   };
 
-  static void leave(Call& call, BoolExpr* when, bool again, Call with) {
+  static void leave(Call& call, BoolExpr* when, bool again, Call with,
+                    const slang::ast::Symbol* block = nullptr) {
     if (when != constFalse()) {
-      call.away.push_back({when, again, std::move(with)});
+      call.away.push_back({when, again, std::move(with), block});
     }
   }
 
@@ -2746,35 +3262,47 @@ class ExpressionCompiler {
 
   // What a bit of a variable of a function holds before a statement of the
   // call sets it. An automatic variable starts each call from the default of
-  // its type (IEEE 1800-2017, 6.8 and 6.21): 0, or for a four-state type an
-  // unknown value, which is no value of two: null. A static one holds what
-  // an earlier call left, which is no value of the step: null.
-  BoolExpr* unset(const slang::ast::Symbol& symbol) const {
+  // its type (IEEE 1800-2017, 6.8 and 6.21): 0, or x for a four-state type.
+  // A static one holds what an earlier call left, which is no value of the
+  // step: a bit without a value.
+  Bit unset(const slang::ast::Symbol& symbol) const {
     if (!slang::ast::VariableSymbol::isKind(symbol.kind)) {
-      return nullptr;  // LCOV_EXCL_LINE
+      return Bit();  // LCOV_EXCL_LINE
     }
     const auto& variable = symbol.as<slang::ast::VariableSymbol>();
     if (variable.lifetime != slang::ast::VariableLifetime::Automatic) {
-      return nullptr;
+      return Bit();
     }
-    return variable.getType().isFourState() ? nullptr : constFalse();
+    return variable.getType().isFourState() ? Bit(constTrue(), constTrue())
+                                            : Bit(constFalse());
   }
 
-  // `whenTrue` or `whenFalse` of a variable, where null is a bit that no
-  // statement has set.
-  BoolExpr* choice(BoolExpr* select, BoolExpr* whenTrue, BoolExpr* whenFalse,
-                   const slang::ast::Symbol& symbol) const {
-    if (select == constTrue() || whenTrue == whenFalse) {
+  // `whenTrue` or `whenFalse` of a variable, where a bit without a value is
+  // one that no statement has set.
+  Bit choice(BoolExpr* select, Bit whenTrue, Bit whenFalse,
+             const slang::ast::Symbol& symbol) const {
+    if (select == constTrue() || (whenTrue.value == whenFalse.value &&
+                                  whenTrue.unknown == whenFalse.unknown)) {
       return whenTrue;
     }
     if (select == constFalse()) {
       return whenFalse;
     }
-    whenTrue = whenTrue != nullptr ? whenTrue : unset(symbol);
-    whenFalse = whenFalse != nullptr ? whenFalse : unset(symbol);
-    return whenTrue != nullptr && whenFalse != nullptr
-               ? muxBit(select, whenTrue, whenFalse)
-               : nullptr;
+    if (whenTrue.value == nullptr) {
+      whenTrue = unset(symbol);
+    }
+    if (whenFalse.value == nullptr) {
+      whenFalse = unset(symbol);
+    }
+    return whenTrue.value != nullptr && whenFalse.value != nullptr
+               ? muxOf(select, whenTrue, whenFalse)
+               : Bit();
+  }
+
+  // What a variable of this type holds once it is given the value: the
+  // unknown bits are 0 in a type of two-state bits (IEEE 1800-2017, 6.11.2).
+  static Bits heldBy(const slang::ast::Type& type, Bits bits) {
+    return type.isFourState() ? bits : asTwoState(std::move(bits));
   }
 
   // Runs a function for these arguments. Its statements run in order on
@@ -2811,16 +3339,18 @@ class ExpressionCompiler {
                           "` with an argument that is not an input"};
       }
       // The arguments are values of the caller.
-      call.values[formals[i]] =
+      call.values[formals[i]] = heldBy(
+          formals[i]->getType(),
           resize(compile(*actuals[i]), variableWidth(*formals[i]),
-                 actuals[i]->type->isSigned());
+                 actuals[i]->type->isSigned()));
     }
     if (function->returnValVar != nullptr) {
       call.values[function->returnValVar] =
           Bits(variableWidth(*function->returnValVar), nullptr);
     }
     Reach entered(*this, here());
-    ++callsRun_;
+    // The names of the patterns of the caller are its own.
+    auto names = patternValues_;
     calls_.push_back(&call);
     try {
       run(function->getBody());
@@ -2829,22 +3359,24 @@ class ExpressionCompiler {
       throw;
     }
     calls_.pop_back();
+    patternValues_ = std::move(names);
     if (!width) {
       return {};
     }
     // A path that did not return gives what was assigned to the function name.
     Bits result = call.values[function->returnValVar];
     for (size_t i = 0; i < result.size(); ++i) {
-      BoolExpr* given = i < call.result.size() ? call.result[i] : nullptr;
+      const Bit given = i < call.result.size() ? call.result[i] : Bit();
       result[i] = choice(call.returned, given, result[i], *function->returnValVar);
-      if (result[i] == nullptr) {
+      if (result[i].value == nullptr) {
         result[i] = unset(*function->returnValVar);
       }
-      if (result[i] == nullptr) {
+      if (result[i].value == nullptr) {
         throw Unsupported{"function `" + name + "` can end without a value"};
       }
     }
-    return resize(std::move(result), *width, function->getReturnType().isSigned());
+    return resize(heldBy(function->getReturnType(), std::move(result)), *width,
+                  function->getReturnType().isSigned());
   }
 
   // The values after a branch on `condition`, for the variables of `before`:
@@ -2864,17 +3396,18 @@ class ExpressionCompiler {
       Bits& merged = joined.values[symbol];
       merged.resize(bits.size());
       for (size_t i = 0; i < bits.size(); ++i) {
-        BoolExpr* x = yes.done() ? b[i] : a[i];
-        BoolExpr* y = no.done() ? a[i] : b[i];
+        const Bit x = yes.done() ? b[i] : a[i];
+        const Bit y = no.done() ? a[i] : b[i];
         merged[i] = choice(condition, x, y, *symbol);
       }
     }
     joined.result.resize(std::max(yes.result.size(), no.result.size()), nullptr);
     for (size_t i = 0; i < joined.result.size(); ++i) {
-      BoolExpr* x = i < yes.result.size() ? yes.result[i] : nullptr;
-      BoolExpr* y = i < no.result.size() ? no.result[i] : nullptr;
-      joined.result[i] = x != nullptr && y != nullptr ? muxBit(condition, x, y)
-                                                      : x != nullptr ? x : y;
+      const Bit x = i < yes.result.size() ? yes.result[i] : Bit();
+      const Bit y = i < no.result.size() ? no.result[i] : Bit();
+      joined.result[i] = x.value != nullptr && y.value != nullptr
+                             ? muxOf(condition, x, y)
+                             : x.value != nullptr ? x : y;
     }
     joined.returned = muxBit(condition, yes.returned, no.returned);
     // No path stays in the turn when one side left it and the other left it
@@ -2887,9 +3420,12 @@ class ExpressionCompiler {
   // `continue` took, or all of them when the loop is over. Each bit is that
   // of the first path that left, or else of the ones that stay. A path that
   // stays away did not leave earlier with one that is back.
-  void rejoin(Call& call, bool all) const {
-    if (!all && std::none_of(call.away.begin(), call.away.end(),
-                             [](const Left& left) { return left.again; })) {
+  // The paths that a `disable` took come back at the end of its block only.
+  void rejoin(Call& call, bool all, const slang::ast::Symbol* block = nullptr) const {
+    const auto isBack = [&](const Left& left) {
+      return left.block == block && (all || left.again);
+    };
+    if (std::none_of(call.away.begin(), call.away.end(), isBack)) {
       return;
     }
     std::vector<Left> away = std::move(call.away);
@@ -2897,11 +3433,12 @@ class ExpressionCompiler {
     std::vector<Left> back;
     BoolExpr* notBack = constTrue();
     for (auto& left : away) {
-      if (all || left.again) {
+      if (isBack(left)) {
         notBack = andExpr(notBack, notExpr(left.when));
         back.push_back(std::move(left));
       } else {
-        leave(call, andExpr(notBack, left.when), false, std::move(left.with));
+        leave(call, andExpr(notBack, left.when), left.again, std::move(left.with),
+              left.block);
       }
     }
     for (auto it = back.rbegin(); it != back.rend(); ++it) {
@@ -2948,11 +3485,12 @@ class ExpressionCompiler {
     outer->left = joined.left;
     // The paths that left on a side left under the condition of that side.
     for (auto& left : yes.away) {
-      leave(*outer, andExpr(condition, left.when), left.again, std::move(left.with));
+      leave(*outer, andExpr(condition, left.when), left.again, std::move(left.with),
+            left.block);
     }
     for (auto& left : no.away) {
       leave(*outer, andExpr(notExpr(condition), left.when), left.again,
-            std::move(left.with));
+            std::move(left.with), left.block);
     }
   }
 
@@ -2976,6 +3514,27 @@ class ExpressionCompiler {
     }
     choose(match, [&] { run(*item.stmt); },
            [&] { caseFrom(choice, selector, index + 1); });
+  }
+
+  // The items of a `case ... matches` from `index` on: the first whose
+  // pattern matches and whose filter, when it has one, holds (IEEE
+  // 1800-2017, 12.6.1).
+  void patternCaseFrom(const slang::ast::PatternCaseStatement& choice,
+                       const Bits& value, size_t index) {
+    if (index == choice.items.size()) {
+      if (choice.defaultCase != nullptr) {
+        run(*choice.defaultCase);
+      }
+      return;
+    }
+    const auto& item = choice.items[index];
+    BoolExpr* match = matches(*item.pattern, value, choice.condition);
+    if (item.filter != nullptr) {
+      Reach narrowed(*this, andExpr(reach_, match));
+      match = andExpr(match, truth(*item.filter));
+    }
+    choose(match, [&] { run(*item.stmt); },
+           [&] { patternCaseFrom(choice, value, index + 1); });
   }
 
   // Runs a loop turn by turn. `more` tells, before each turn, whether the
@@ -3014,6 +3573,11 @@ class ExpressionCompiler {
     outer->values = std::move(values.values);
     outer->result = std::move(values.result);
     outer->returned = values.returned;
+    // The paths that a `disable` took to a block around the loop stay away.
+    outer->left = values.left;
+    for (auto& left : values.away) {
+      leave(*outer, left.when, left.again, std::move(left.with), left.block);
+    }
   }
 
   void run(const slang::ast::Statement& statement) {
@@ -3030,12 +3594,45 @@ class ExpressionCompiler {
           run(*item);
         }
         return;
-      case StatementKind::Block:
-        if (statement.as<slang::ast::BlockStatement>().blockKind !=
-            slang::ast::StatementBlockKind::Sequential) {
+      case StatementKind::Block: {
+        const auto& block = statement.as<slang::ast::BlockStatement>();
+        if (block.blockKind != slang::ast::StatementBlockKind::Sequential) {
           throw Unsupported{"a fork"};  // LCOV_EXCL_LINE
         }
-        return run(statement.as<slang::ast::BlockStatement>().body);
+        if (block.blockSymbol == nullptr || block.blockSymbol->name.empty()) {
+          return run(block.body);
+        }
+        // A `disable` of the block ends it: what follows the block runs next
+        // (IEEE 1800-2017, 9.6.2).
+        blocks_.push_back({calls_.size(), block.blockSymbol});
+        try {
+          run(block.body);
+        } catch (...) {
+          blocks_.pop_back();
+          throw;
+        }
+        blocks_.pop_back();
+        return rejoin(*calls_.back(), true, block.blockSymbol);
+      }
+      case StatementKind::Disable: {
+        const auto* target =
+            statement.as<slang::ast::DisableStatement>().target.getSymbolReference();
+        const auto open =
+            std::find_if(blocks_.begin(), blocks_.end(), [&](const auto& entry) {
+              return entry.first == calls_.size() && entry.second == target;
+            });
+        if (target == nullptr || open == blocks_.end()) {
+          throw Unsupported{"a `disable` of anything but a named block of the "
+                            "function that the statement is in"};
+        }
+        leave(call, constTrue(), false, call.alone(), target);
+        call.left = true;
+        return;
+      }
+      case StatementKind::PatternCase: {
+        const auto& choice = statement.as<slang::ast::PatternCaseStatement>();
+        return patternCaseFrom(choice, compile(choice.expr), 0);
+      }
       case StatementKind::ConcurrentAssertion:
       case StatementKind::ProceduralChecker:
         // It computes nothing: so does the statement of a checker instance,
@@ -3130,7 +3727,10 @@ class ExpressionCompiler {
         // The count is read once. A count that is not positive runs nothing
         // (IEEE 1800-2017, 12.7.2).
         const auto& loop = statement.as<slang::ast::RepeatLoopStatement>();
-        const Bits count = compile(loop.count);
+        // A count with an unknown bit is taken as zero.
+        const Bits given = compile(loop.count);
+        const Bits count = valuesOf(given);
+        BoolExpr* known = notExpr(anyUnknown(given));
         const bool isSigned = loop.count.type->isSigned();
         return this->loop(
             [&](size_t turns) {
@@ -3142,7 +3742,7 @@ class ExpressionCompiler {
               const size_t bits = count.size() - (isSigned ? 1 : 0);
               return bits < 63 && (turns >> bits) != 0
                          ? constFalse()
-                         : lessThan(done, count, isSigned);
+                         : andExpr(known, lessThan(done, count, isSigned));
             },
             [&](size_t) { run(loop.body); });
       }
@@ -3199,7 +3799,7 @@ class ExpressionCompiler {
         // The paths that returned earlier keep what they returned.
         Bits bits = compile(*value);
         for (size_t i = 0; i < bits.size() && i < call.result.size(); ++i) {
-          bits[i] = muxBit(call.returned, call.result[i], bits[i]);
+          bits[i] = muxOf(call.returned, call.result[i], bits[i]);
         }
         call.result = std::move(bits);
         call.returned = constTrue();
@@ -3221,7 +3821,8 @@ class ExpressionCompiler {
     }
     calls_.back()->values[&variable] =
         initializer != nullptr
-            ? resize(compile(*initializer), width, initializer->type->isSigned())
+            ? heldBy(variable.getType(), resize(compile(*initializer), width,
+                                                initializer->type->isSigned()))
             : Bits(width, nullptr);
   }
 
@@ -3276,11 +3877,14 @@ class ExpressionCompiler {
                       step.op == UnaryOperator::Postincrement;
       if (up || step.op == UnaryOperator::Predecrement ||
           step.op == UnaryOperator::Postdecrement) {
-        const Bits old = compile(step.operand());
+        const Bits given = compile(step.operand());
+        const Bits old = valuesOf(given);
         Bits one(old.size(), constFalse());
         one[0] = constTrue();
-        return store(step.operand(), up ? addBits(old, one, constFalse())
-                                        : addBits(old, invert(one), constTrue()));
+        return store(step.operand(),
+                     unknownWhere(up ? addBits(old, one, constFalse())
+                                     : addBits(old, invert(one), constTrue()),
+                                  anyUnknown(given)));
       }
     }
     throw Unsupported{"a function statement that is not supported yet"};
@@ -3331,13 +3935,17 @@ class ExpressionCompiler {
         const auto& symbol = places(select.value(), around);
         const auto range = type.getFixedRange();
         const auto index = fixedInt(select.selector());
-        const Bits selector = index ? Bits() : compile(select.selector());
+        const Bits given = index ? Bits() : compile(select.selector());
+        // An index with an unknown bit writes nothing.
+        const Bits selector = valuesOf(given);
+        BoolExpr* known = notExpr(anyUnknown(given));
         const bool isSigned = select.selector().type->isSigned();
         for (const auto& place : around) {
           for (int64_t value = range.lower(); value <= range.upper(); ++value) {
             if (index ? value == *index : true) {
               add(place,
-                  index ? constTrue() : equalsConstant(selector, value, isSigned),
+                  index ? constTrue()
+                        : andExpr(known, equalsConstant(selector, value, isSigned)),
                   static_cast<int64_t>(*elementOffset(range, value)) * width);
             }
           }
@@ -3358,12 +3966,16 @@ class ExpressionCompiler {
         const auto elementWidth =
             static_cast<int64_t>(type.getBitWidth() / range.width());
         const int64_t span = width / elementWidth;
-        const Bits base = first ? Bits() : compile(select.left());
+        const Bits given = first ? Bits() : compile(select.left());
+        const Bits base = valuesOf(given);
+        BoolExpr* known = notExpr(anyUnknown(given));
         const bool isSigned = select.left().type->isSigned();
         for (const auto& place : around) {
           for (int64_t start = first ? *first : range.lower() - span + 1;
                start <= (first ? *first : range.upper() + span - 1); ++start) {
-            add(place, first ? constTrue() : equalsConstant(base, start, isSigned),
+            add(place,
+                first ? constTrue()
+                      : andExpr(known, equalsConstant(base, start, isSigned)),
                 partOffset(range, kind, start, *second) * elementWidth);
           }
         }
@@ -3386,9 +3998,10 @@ class ExpressionCompiler {
   }
 
   // Writes a variable of the function: all of it, or a part.
-  void store(const Expression& target, const Bits& value) {
+  void store(const Expression& target, const Bits& given) {
     std::vector<Place> found;
     const auto& symbol = places(target, found);
+    const Bits value = heldBy(*target.type, given);
     Bits& bits = calls_.back()->values[&symbol];
     for (const auto& place : found) {
       for (int64_t position = place.low; position < place.high; ++position) {
@@ -3522,18 +4135,24 @@ class ExpressionCompiler {
 
   // What a variable holds once it is given `value`.
   Bits valueFor(const slang::ast::ValueSymbol& variable, const Expression& value) {
-    return resize(compile(value), variable.getType().getBitWidth(),
-                  value.type->isSigned());
+    return heldBy(variable.getType(),
+                  resize(compile(value), variable.getType().getBitWidth(),
+                         value.type->isSigned()));
   }
 
   // The value that `bits` had `ticks` ticks of the property clock earlier,
   // on the registers of `$past`. A constant needs none.
   Bits earlier(Bits bits, size_t ticks) {
-    for (auto& bit : bits) {
+    const auto back = [&](BoolExpr* part) {
       for (size_t tick = 0;
-           tick < ticks && bit != constTrue() && bit != constFalse(); ++tick) {
-        bit = previous(bit);
+           tick < ticks && part != constTrue() && part != constFalse(); ++tick) {
+        part = previous(part);
       }
+      return part;
+    };
+    for (auto& bit : bits) {
+      bit = bit.unknown != nullptr ? Bit(back(bit.value), back(bit.unknown))
+                                   : Bit(back(bit.value));
     }
     return bits;
   }
@@ -3609,12 +4228,10 @@ class ExpressionCompiler {
   BoolExpr* reach_ = constTrue();
   std::unordered_map<const slang::ast::Symbol*, Bits> fixed_;
   const std::function<BoolExpr*(BoolExpr*, BoolExpr*)>& previous_;
-  const std::function<BoolExpr*()>& unknown_;
-  // Unknown values made and function calls run so far.
-  mutable size_t madeUnknown_ = 0;
-  size_t callsRun_ = 0;
-  bool toldUnknown_ = false;
-  bool tellsAnyUnknown_ = false;
+  // The value that each name of a pattern was given by the last match.
+  std::unordered_map<const slang::ast::Symbol*, Bits> patternValues_;
+  // The named blocks being run, each with the depth of its function call.
+  std::vector<std::pair<size_t, const slang::ast::Symbol*>> blocks_;
   bool procedural_ = false;
   bool static_ = false;
   // The variable that stands for each `const'` cast of a concurrent
@@ -3861,7 +4478,7 @@ class Transcriber {
     Matches starts{std::move(start)};
     for (const auto& [variable, site, bits] : casts) {
       Named named;
-      named.others = std::any_of(bits.begin(), bits.end(), [](BoolExpr* bit) {
+      named.others = std::any_of(bits.begin(), bits.end(), [](const Bit& bit) {
         return bit != constTrue() && bit != constFalse();
       });
       Matches next;
@@ -5330,6 +5947,12 @@ class Transcriber {
                         "values is more than " + std::to_string(kMaxCopies) +
                         " copies"};
     }
+    // A copy stands for a value of 0 and 1 bits.
+    if (canBeUnknown(bits)) {
+      throw Unsupported{"local variable `" + std::string(variable.name) +
+                        "` with a value that can be unknown, read at a distance "
+                        "from its assignment that is not fixed"};
+    }
     const size_t count = size_t{1} << width;
     grown(count - 1);
     given.constant = true;
@@ -5346,7 +5969,8 @@ class Transcriber {
         const bool one = ((number >> i) & 1) != 0;
         given.bits.push_back(one ? constTrue() : constFalse());
         if (!looking_) {
-          test = andExpr(test, one ? bits[i] : notExpr(bits[i]));
+          BoolExpr* known = bits[i];
+          test = andExpr(test, one ? known : notExpr(known));
         }
         const std::string bit = leaf(looking_ ? nullptr : bits[i]);
         tests.push_back(one ? bit : "(not " + bit + ")");
@@ -6759,9 +7383,10 @@ void translateImmediate(const slang::ast::ProceduralBlockSymbol& block,
     if (clock.size() != 1) {
       throw Unsupported{"a clock that is not a single bit"};  // LCOV_EXCL_LINE
     }
+    BoolExpr* level = clock.front();
     result.clock = clockEvent->edge == slang::ast::EdgeKind::PosEdge
-                       ? clock.front()
-                       : notExpr(clock.front());
+                       ? level
+                       : notExpr(level);
   }
   result.immediate = true;
   result.disable = constFalse();
@@ -7189,9 +7814,10 @@ TranslatedProperty translate(const PropertyTranslationRequest& request) {
       // (IEEE 1800-2017, 9.4.2).
       const Bits clock = compiler.clockSignal(event->expr);
       // The property advances on the rising edge of this signal.
+      BoolExpr* level = clock.front();
       result.clock = event->edge == slang::ast::EdgeKind::PosEdge
-                         ? clock.front()
-                         : notExpr(clock.front());
+                         ? level
+                         : notExpr(level);
       // With `iff` the clock ticks only in the steps where the condition
       // holds.
       if (event->iffCondition != nullptr) {
@@ -7284,7 +7910,7 @@ TranslatedProperty translate(const PropertyTranslationRequest& request) {
           continue;
         }
         const Bits& bits = value->second;
-        if (std::all_of(bits.begin(), bits.end(), [](BoolExpr* bit) {
+        if (std::all_of(bits.begin(), bits.end(), [](const Bit& bit) {
               return bit == nullptr || bit == constTrue() || bit == constFalse();
             })) {
           constants.emplace(variable, bits);
@@ -7354,9 +7980,6 @@ TranslatedProperty translate(const PropertyTranslationRequest& request) {
                           ")";
     }
     result.leaves = std::move(transcriber.leaves);
-    if (const char* problem = compiler.unknownProblem()) {
-      throw Unsupported{problem};
-    }
     result.actionWrites = actionWrites(*assertion);
     result.callsNotRun.assign(compiler.callsNotRun.begin(), compiler.callsNotRun.end());
   } catch (const Unsupported& unsupported) {

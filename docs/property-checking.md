@@ -75,7 +75,7 @@ open-source projects is described in
 | Statements | `assert property`, `assume property`, `restrict property`, `cover property` and `cover sequence`, written as module items, in an `always` block with a clock, in an `initial` block, or in a checker. Immediate assertions `assert (expr)`, `assume (expr)` and `cover (expr)` in an `always` block, in a function that a block calls and in an `initial` block, also deferred (`#0`, `final`) and as module items. The label is the property name; without a label the name is the kind and the line, for example `assert_line42`. An action block, as in `else $error(...)`, is not run: the assertion is checked as if it had none. |
 | Clock | `@(posedge c)`, `@(negedge c)` and `@(edge c)` of a signal or of an expression, `@(c)`, lists with `or` or a comma, a condition with `iff`, which can read `s.triggered` for a named sequence `s` that is written with a clocking event of its own, the name of a clocking block and `$global_clock`; written in the property or taken from `default clocking`, also several in one property; `$inferred_clock` as the default value of an argument. An immediate assertion has the clock of its block, and so has a concurrent assertion of a block that names no clock. |
 | Disable | `disable iff (expr)` and `default disable iff`; `$inferred_disable` as the default value of an argument. The condition can read `s.triggered` for a named sequence `s` that is written with a clocking event of its own. |
-| Expressions | Packed signals of the module, constants and parameters; a signal read through a clocking block, as `cb.a`, in a property on the clock of that block; a `let` declaration with its arguments; logical, bitwise and reduction operators; `==`, `!=`, `===`, `!==`, `==?`, `!=?`, `<`, `<=`, `>`, `>=`; `+`, `-`, `*`, `/`, `%` and `**` at any width, also by a signal that cannot be zero and to a power that is a signal or negative; constants with `x` or `z` bits as wildcards and under `===`; shifts; `?:`, also with `matches` on a constant or on the members of a packed structure and with `&&&`; `inside`, also with wildcard bits; `dist`, which is read as `inside`; concatenation and replication; assignment patterns of a packed type; casts to a size, a sign or a packed type; a `min:typ:max` expression, which takes its middle value; bit selects, part selects with constant bounds or with a variable base, and packed structure fields; `$past(x)`, `$past(x, n)`, `$past(x, n, enable)`, `$rose`, `$fell`, `$stable`, `$changed`, also with their own clocking event, `$onehot`, `$onehot0`, `$countones`, `$countbits`, `$isunknown`, `$sampled`, `$signed`, `$unsigned`; the functions of the global clock `$past_gclk`, `$rose_gclk`, `$fell_gclk`, `$stable_gclk`, `$changed_gclk`, `$future_gclk`, `$rising_gclk`, `$falling_gclk`, `$steady_gclk` and `$changing_gclk`; `s.triggered` and `s.matched` for a named sequence `s`. Widths and signs follow the SystemVerilog rules. |
+| Expressions | Packed signals of the module, constants and parameters; a signal read through a clocking block, as `cb.a`, in a property on the clock of that block; a `let` declaration with its arguments; logical, bitwise and reduction operators; `==`, `!=`, `===`, `!==`, `==?`, `!=?`, `<`, `<=`, `>`, `>=`; `+`, `-`, `*`, `/`, `%` and `**` at any width, also by a signal and to a power that is a signal or negative; constants with `x` or `z` bits, as a value and as wildcards; shifts; `?:`, also with `matches` on a constant, on a name, on the members of a packed structure or on a member of a packed tagged union, and with `&&&`; `inside`, also with wildcard bits; `dist`, which is read as `inside`; concatenation and replication; a streaming concatenation under a cast; assignment patterns of a packed type; a `tagged` value of a packed union whose member fills it; casts to a size, a sign or a packed type; a `min:typ:max` expression, which takes its middle value; bit selects, part selects with constant bounds or with a variable base, and packed structure fields; `$past(x)`, `$past(x, n)`, `$past(x, n, enable)`, `$rose`, `$fell`, `$stable`, `$changed`, also with their own clocking event, `$onehot`, `$onehot0`, `$countones`, `$countbits`, `$isunknown`, `$clog2`, `$sampled`, `$signed`, `$unsigned`; `next` and `prev` of an enumeration; the functions of the global clock `$past_gclk`, `$rose_gclk`, `$fell_gclk`, `$stable_gclk`, `$changed_gclk`, `$future_gclk`, `$rising_gclk`, `$falling_gclk`, `$steady_gclk` and `$changing_gclk`; `s.triggered` and `s.matched` for a named sequence `s`. Widths and signs follow the SystemVerilog rules. |
 | Sequences on the left of `\|->` or `\|=>` | Boolean, `##N`, `##[M:N]`, `##[M:$]`, `[*N]`, `[*M:N]`, `[*M:$]`, also on a sequence and with a count of zero, `[->N]`, `[->M:N]`, `[->M:$]`, `[=N]`, `[=M:N]`, `[=M:$]`, `or`, `throughout`, `intersect`, `and`, `within`, `first_match`. |
 | Sequences on the right | Boolean, `##N`, `[*N]`, and one final delay window `##[M:N] expr`. Any sequence of the row above whose matches have an upper bound on their length, with windows and repetition ranges in any place. Also inside `strong(...)` or `weak(...)`. Without such a bound, in either form: delays, `[*M:$]`, `[->N]`, `[=N]`, `or`, `throughout`, `intersect`, `and`, `within` and `first_match` in any place, as in `expr[->1] ##1 expr`. |
 | Properties | Boolean, `seq \|-> prop`, `seq \|=> prop`, `seq #-# prop`, `seq #=# prop`, `not`, `and`, `or`, `implies` and `iff` of any properties, `if`/`else`, `case`, `nexttime` and `s_nexttime`, also with `[N]`, `always`, `always [M:N]`, `always [M:$]`, `s_always [M:N]`, `eventually [M:N]` and `s_eventually [M:N]`, weak `until` and `until_with`, `weak(seq)`, `accept_on`, `reject_on`, `sync_accept_on` and `sync_reject_on`. Named `property` and `sequence` declarations with arguments, also a property that names itself, at once or through others ([recursive properties](property-forms.md#recursive-properties)). |
@@ -100,14 +100,12 @@ and in expressions:
 condition or in the condition of a clock on a sequence without a clocking
 event of its own, `triggered` as the signal of a clocking event, in an abort
 condition, in an immediate assertion or on a sequence whose clock is not the
-one in force where it is read, a pattern that names a
-variable or a member of a tagged union, a streaming concatenation, a system
-call that can write its arguments, a wildcard bit outside a whole constant,
-`===`, `!==` or `$isunknown` on a value that can be unknown,
-a value that is unknown by the standard (a division by a value
-that can be zero, 0 to a negative power, a constant with `x` or `z` bits
-used as a value, a constant index outside a four-state vector), and `$time`
-and the other functions of simulation time.
+one in force where it is read, a system call that can write its arguments,
+a `tagged` value whose member does not fill its union, a value that is not
+packed, `$clog2` of a value that can be unknown, a clocking event on such a
+value, a local variable with such a value that is read at a distance from its
+assignment that is not fixed, and `$time` and the other functions of
+simulation time.
 
 With several clocks, a property whose parts are on different clocks is
 followed with each part at the ticks of its own clock, also when it has a
@@ -207,18 +205,18 @@ A [free signal](#model) gets one added input per level in the same way.
   run lists these signals, and a counterexample shows their values.
 - **Nothing is assumed about any step.** In particular, the first step after
   reset is checked like every other one.
-- **Values are two-valued.** An unknown value is an arbitrary 0 or 1,
-  `!==`/`===` behave as `!=`/`==`, and `$isunknown` is always 0. A property
-  that reads a bit outside its vector, at an index that a signal gives,
-  reads such a value, a new one at each read. A vector of two-state bits
-  reads 0 there. A signal never has an `x` or `z` bit: `===` with a constant
-  that has one is 0, and a `case` item with one is never selected, unless
-  `casez` or `casex` makes the bit a wildcard. The standard is stricter:
-  there a condition that reads an unknown value is not true (IEEE 1800-2017,
-  16.6). So every other value that the standard makes unknown is not
-  supported: a quotient or a remainder by a value that can be zero, 0 to a
-  negative power, and a bit of a constant written `x` or `z` that is used
-  as a value.
+- **Signals are two-valued.** A bit of a signal is 0 or 1, never `x` or `z`.
+  A register without an initial value and a signal that nothing drives are an
+  arbitrary 0 or 1.
+- **Expressions follow unknown values.** A property can make a value that the
+  standard calls unknown: a constant with `x` or `z` bits, a division by zero,
+  0 to a negative power, a read outside a four-state vector, a four-state
+  variable of a function that is read before it is set. Such a bit stays `x`
+  or `z` through every operator, function and history register, by the tables
+  of the standard, and a condition that is `x` or `z` is not true (IEEE
+  1800-2017, 11.4 and 16.6): see
+  [Unknown values](property-forms.md#unknown-values). A read outside a vector
+  of two-state bits gives 0.
 - **Clock with `iff`.** The property advances only in the steps where the
   condition is 1. The design advances in every step.
 - **History.** `$past` and the other sampled-value functions keep their

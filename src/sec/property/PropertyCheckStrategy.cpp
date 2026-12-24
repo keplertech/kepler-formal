@@ -1773,17 +1773,6 @@ PropertyCheckResult PropertyCheckStrategy::check(
       property.history.push_back(std::move(state));
       return value;
     };
-    size_t unknownCount = 0;
-    request.unknown = [&]() {
-      InitialInput input;
-      input.key = propertyInitialKey(initialInputs.size());
-      input.var = nextVar++;
-      input.displayName = site.displayName + " unknown value " +
-                          std::to_string(unknownCount++);
-      BoolExpr* value = BoolExpr::Var(input.var);
-      initialInputs.push_back(std::move(input));
-      return value;
-    };
     // The detector of a sequence end point runs like a past value: its bits
     // start at zero and neither reset nor disable clears them.
     bool readsEndpoint = false;
@@ -1904,7 +1893,6 @@ PropertyCheckResult PropertyCheckStrategy::check(
     if (wantsDelay && !delayedProperty) {
       property.history.clear();
       initialInputs.resize(firstInitialInput);
-      unknownCount = 0;
       syntheticStateCount = firstState;
       readsEndpoint = false;
       fallingOf.reset();
@@ -1948,7 +1936,6 @@ PropertyCheckResult PropertyCheckStrategy::check(
       const auto onFallingEdge = [&] {
         property.history.clear();
         initialInputs.resize(firstInitialInput);
-        unknownCount = 0;
         syntheticStateCount = firstState;
         readsEndpoint = false;
         delayedValue.clear();
