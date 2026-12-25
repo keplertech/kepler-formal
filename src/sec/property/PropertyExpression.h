@@ -95,7 +95,8 @@ struct CompiledProperty {
 // as a whole, through the parts of an attempt that are still open.
 // `(recursive n body)` is an instance of a recursive property and
 // `(call n)` a later use of that instance: the attempts that reach a call
-// begin the body again. An assertion that an attempt can violate by waiting
+// begin the body again. `(any p q ...)`, for a cover only, is hit when one of
+// its properties is. An assertion that an attempt can violate by waiting
 // for ever, in a form the obligations above do not cover, is followed for
 // one attempt, chosen by a free variable. So is a cover of a property that
 // holds by lasting for ever.

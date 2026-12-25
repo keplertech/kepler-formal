@@ -1,6 +1,7 @@
 // Copyright 2024-2026 keplertech.io
 // SPDX-License-Identifier: Apache-2.0
 
+#include <cctype>
 #include <gtest/gtest.h>
 
 #include <unistd.h>
@@ -2190,20 +2191,20 @@ module top(input logic clk, input logic rst, input logic [3:0] a, input logic en
   logic [3:0] tmp;
   always_ff @(posedge clk) begin
     tmp = next(a);
-    x_blocking: assert (tmp != a);
+    i_blocking: assert (tmp != a);
   end
   logic [3:0] up;
   always_ff @(posedge clk) begin
     up = a;
     up++;
-    x_increment: assert (up != a);
+    i_increment: assert (up != a);
   end
   logic [3:0] far;
   logic [3:0] kept;
   always_ff @(posedge clk) begin
     top.far = a;                                      // the same variable, named with its path
     kept <= far;
-    x_path: assert (far == a);
+    i_path: assert (far == a);
   end
   always_comb begin
     x_before: assert (w != 4'd15);
@@ -2219,14 +2220,14 @@ module top(input logic clk, input logic rst, input logic [3:0] a, input logic en
   always_comb begin
     m = a & q;
     for (int i = 0; i < 4; i++) begin
-      x_loop: assert (!(m[i] && !a[i]));
+      i_loop: assert (!(m[i] && !a[i]));
     end
     casez (a)
       4'b1???: i_casez: assert (a[3]);                // true: a wildcard case selects like any case
       default: ;
     endcase
     x_outer: assert (m <= a) else begin               // true
-      x_action: assert (1'b0);
+      i_action: assert (1'b0);
     end
     if (a matches 4'd3) i_pattern: assert (a == 4'd3); // true: so does a pattern
   end
@@ -2246,20 +2247,20 @@ module top(input logic clk, input logic rst, input logic [3:0] a, input logic en
   end
   always_ff @(posedge clk) begin
     if (a inside {4'd1, 4'd2}) x_inside: assert (a < 4'd3);   // true
-    x_past: assert (q == $past(a) || 1'b1);
+    i_past: assert (q == $past(a) || 1'b1);
   end
   // Blocks without one clock edge to run on.
   always @(a or q) begin
-    x_list: assert (a == a);
+    i_list: assert (a == a);
   end
   always @(clk) begin
-    x_level: assert (a == a);
+    i_level: assert (a == a);
   end
   always @(edge clk) begin
-    x_edge: assert (a == a);
+    i_edge: assert (a == a);
   end
   always @(posedge clk or posedge en) begin
-    x_two: assert (a == a);
+    i_two: assert (a == a);
   end
   always begin
     @(posedge clk);
@@ -6822,19 +6823,19 @@ module top(input logic clk, input logic rst, input logic [3:0] a,
   end
   always @(posedge clk) begin
     q <= a;
-    x_other: assert property (@(negedge clk) a[0] |=> q[0]);
+    bad_other: assert property (@(negedge clk) a[0] |=> q[0]);
     for (int i = 0; i < n; i++) begin
       p_bound: assert property (a[0] |=> q[0]);
     end
     for (k = 0; k < 2; k++) begin
-      x_static: assert property (a[0] |=> q[0]);
+      p_static: assert property (a[0] |=> q[0]);
     end
     t = a[1];
     if (t) p_blocking: assert property (a[1]);
     if (a[2]) p_plain: assert property (a[2]);
   end
   always @(posedge clk or posedge rst) begin
-    x_two: assert property (a[3] |-> a[3]);
+    p_two: assert property (a[3] |-> a[3]);
   end
   always @(a) begin
     x_event: assert property (a[0] |-> a[0]);
@@ -9876,27 +9877,13 @@ TEST_F(PropertyCheckTests, ImmediateAssertionsInProceduralBlocks) {
 }
 
 TEST_F(PropertyCheckTests, ImmediateAssertionsOutsideTheSubset) {
-  const char* const reads = "an immediate assertion that reads `";
   expectProvedExcept(
       check(kImmediateRefused, resetBy("rst", true, 1)),
-      {{"x_blocking", std::string(reads) + "tmp`, which its block assigns with a blocking "
-                                           "assignment"},
-       {"x_increment", std::string(reads) + "up`, which its block assigns with a blocking "
-                                            "assignment"},
-       {"x_path", std::string(reads) + "far`, which its block assigns with a blocking "
-                                       "assignment"},
-       {"x_before", std::string(reads) + "w`, which its block assigns after it"},
-       {"x_nonblocking", std::string(reads) + "n`, which its block assigns with a "
-                                              "nonblocking assignment"},
-       {"x_loop", "an immediate assertion inside a loop"},
-       {"x_action", "an immediate assertion inside the action block of another assertion"},
+      {{"x_before", "variable `w` read before it is set"},
+       {"x_nonblocking", "an immediate assertion that reads `n`, which its block assigns "
+                         "with a nonblocking assignment"},
        {"x_fork", "an immediate assertion inside a fork"},
        {"x_side", "an increment or decrement operator"},
-       {"x_past", "a sampled value function in an immediate assertion"},
-       {"x_list", "a block that runs on a list of signals without an edge"},
-       {"x_level", "a block that runs on a list of signals without an edge"},
-       {"x_edge", "a block that runs on both edges of a signal"},
-       {"x_two", "a block whose clock cannot be told from its event control"},
        {"x_bare", "an always block without an event control"},
        {"x_delay", "a block whose event control is not a list of signals"}});
 }
@@ -9953,13 +9940,10 @@ TEST_F(PropertyCheckTests, ConcurrentAssertionsInProceduralCode) {
   expectProvedExcept(
       check(kProceduralRefused, resetBy("rst", true, 1)),
       {{"x_comb", "a concurrent assertion in a block without a clock"},
-       {"x_other", "a concurrent assertion whose clock is not the clock of its block"},
-       {"x_static", "a loop whose variable is not declared in its header"},
-       {"x_two", "a concurrent assertion in a block whose clock cannot be told from its "
-                 "event control"},
        {"x_event", "a concurrent assertion in a block that runs on a list of signals "
                    "without an edge"},
-       {"x_initial", "a concurrent assertion in an initial block"}});
+       {"x_initial", "a concurrent assertion in an initial block"}},
+      {"bad_other"});
 }
 
 TEST_F(PropertyCheckTests, RestrictPropertyAndCoverSequence) {
@@ -13205,7 +13189,7 @@ module top(input logic clk, input logic rst, input logic rst_n, input logic [2:0
   end
   always @(posedge clk) begin
     for (int i = 0; i < n; i++) begin
-      x_cov: cover property (a[i]);
+      l_cov: cover property (a[i]);
     end
     for (int i = 4; i < n[1:0]; i++) begin
       l_never: assert property (1'b0);
@@ -13213,7 +13197,7 @@ module top(input logic clk, input logic rst, input logic rst_n, input logic [2:0
     end
     for (int i = 0; i < 4; i++) begin
       i = i + 1;
-      x_writes: assert property (a[0] |-> a[0]);
+      l_writes: assert property (a[0] |-> a[0]);
     end
   end
   // The condition takes what the assignments before it give.
@@ -13289,18 +13273,13 @@ endmodule
 // IEEE 1800-2017, 16.14.6.1.
 TEST_F(PropertyCheckTests, ConcurrentAssertionsReachedThroughTheStatementsOfTheirBlock) {
   const auto outcomes = check(kFollowedBlocks, resetBy("rst", true, 1));
-  EXPECT_EQ(41u, outcomes.size());
-  const std::string writes = "a loop whose turns are not given by constants in its header";
+  EXPECT_EQ(38u, outcomes.size());
   expectByName(
       outcomes,
-      {{"x_cov", "a cover inside a loop whose turns are not given by constants in its header"},
-       {"x_writes_0", writes},
-       {"x_writes_1", writes},
-       {"x_writes_2", writes},
-       {"x_writes_3", writes},
-       {"x_past", "an automatic variable of a block inside a sampled value function"},
+      {{"x_past", "an automatic variable of a block inside a sampled value function"},
        {"x_follow", "a concurrent assertion in a block that cannot be followed to it"}},
-      {{"l_never_cov", kUnreachable},
+      {{"l_cov", kCovered},
+       {"l_never_cov", kUnreachable},
        {"c_cov", kCovered},
        // The turns of the last loop.
        {"c_turn_bad_0", kFailed},
@@ -13742,11 +13721,11 @@ module top(input logic clk, rst, input logic [3:0] v, output logic q);
   both_ok:    assert property (both == (v[1:0] == 3));
   always @(posedge clk) for (int i = 0; i < 2; i++) begin
     if (v[i]) break;
-    x_left: assert property (!v[i]);
+    left_ok: assert property (!v[i]);
   end
   always @(posedge clk) for (int i = 0; i < 2; i++) begin
     if (v[i]) continue;
-    x_skipped: assert property (!v[i]);
+    skipped_ok: assert property (!v[i]);
   end
 endmodule
 )sv";
@@ -13754,11 +13733,401 @@ endmodule
 TEST_F(PropertyCheckTests, DesignLoopsThatEndOnASignal) {
   const auto outcomes = check(kDesignLoopsThatEndOnASignal, resetBy("rst", true, 1));
   EXPECT_EQ(17u, outcomes.size());
-  const std::string turns = "a loop whose turns are not given by constants in its header";
-  expectByName(outcomes, {{"x_left_0", turns},
-                          {"x_left_1", turns},
-                          {"x_skipped_0", turns},
-                          {"x_skipped_1", turns}});
+  expectByName(outcomes, {});
+}
+
+// Every property has the verdict that the end of its name tells, in front of
+// the values of a loop: `_bad` fails, `_hit` is covered and `_never` is not
+// reached. One in `refused` is unsupported for that reason, one that begins
+// with `m_` is assumed, and any other is proved.
+void expectBySuffix(const std::map<std::string, Outcome>& outcomes,
+                    const std::map<std::string, std::string>& refused = {}) {
+  std::map<std::string, PropertyStatus> others;
+  for (const auto& [name, outcome] : outcomes) {
+    std::string stem = name;
+    while (stem.size() > 2 && std::isdigit(static_cast<unsigned char>(stem.back())) != 0 &&
+           stem.find_last_of('_') != std::string::npos &&
+           stem.find_first_not_of("0123456789", stem.find_last_of('_') + 1) ==
+               std::string::npos) {
+      stem.erase(stem.find_last_of('_'));
+    }
+    if (stem.ends_with("_bad")) {
+      others[name] = PropertyStatus::Failed;
+    } else if (stem.ends_with("_hit")) {
+      others[name] = PropertyStatus::Covered;
+    } else if (stem.ends_with("_never")) {
+      others[name] = PropertyStatus::Unreachable;
+    }
+  }
+  expectByName(outcomes, refused, others);
+}
+
+const char* kValuesInsideABlock = R"sv(
+// An immediate assertion reads what its block has given a variable by then.
+module top(input logic clk, clk2, a, b, c, input logic [2:0] s, input logic [3:0] v, w,
+           output logic q);
+  logic a1, a2, e1, up1 = 0, up2 = 0, held = 0;
+  logic [3:0] v1;
+  always_ff @(posedge clk) begin
+    q <= a; a1 <= a; a2 <= a1; v1 <= v; up1 <= 1; up2 <= up1;
+    if (b) begin e1 <= a; held <= 1; end
+  end
+
+  logic t;
+  logic [3:0] x;
+  always_ff @(posedge clk) begin
+    t = a;       first: assert (t == a);
+    t = b;       second: assert (t == b);
+                 second_bad: assert (t == a);
+    if (c) t = !t;
+                 merged: assert (t == (b ^ c));
+    if (t)       under: assert (b != c);
+    if (t)       under_bad: assert (b);
+    x = v + 1;
+    x[0] = 1'b0; part: assert (x == ((v + 4'd1) & 4'he));
+                 seen_hit: cover (t && !b);
+                 seen_never: cover (t && b && c);
+                 path: assert (top.t == t);
+  end
+  // The value before the first assignment is the one of the register.
+  logic r;
+  always_ff @(posedge clk) begin
+    if (up1) register: assert (r == a1);
+    r = a;       given: assert (r == a);
+  end
+  logic n;
+  always_ff @(posedge clk) begin
+    n <= a;      later: assert (n == $sampled(n));
+                 later_bad: assert (n == a);
+  end
+  always_ff @(posedge clk) begin
+    automatic logic [3:0] k = v;
+    automatic int zero;
+                 start: assert (k == v && zero == 0);
+    k = k + 1;   added: assert (k == v + 4'd1);
+                 added_bad: assert (k != 0);
+  end
+  // Without a clock.
+  logic z, z2;
+  always_comb begin
+    z = a;       comb: assert (z == a);
+    z = z & b;   comb2: assert (z == (a & b));
+                 comb_bad: assert (z == a);
+  end
+  always_comb begin
+    if (a) z2 = b;
+    x_unset: assert (z2 == b);
+    z2 = c;
+  end
+
+  // A function or a task of the block writes the variable, or holds the
+  // assertion.
+  logic g, o;
+  function automatic void put(input logic d);
+    if (d) g = b;
+    else begin g = c; if (b) return; g = !c; end
+    put_ok: assert (g == (d ? b : !c));
+  endfunction
+  function automatic logic seen(); return g; endfunction
+  always_ff @(posedge clk) begin
+    g = 0;
+    if (s[0]) put(a);
+    call: assert (g == (s[0] ? (a ? b : b ? c : !c) : 1'b0));
+    call_bad: assert (seen() == b);
+    g = s[1];
+    call2: assert (seen() == s[1]);
+  end
+  logic h;
+  function automatic logic also(input logic d); h = d; return d; endfunction
+  always_ff @(posedge clk) begin
+    o <= also(a);
+    x_also: assert (h == a);
+  end
+
+  // Sampled value functions: at the ticks of the clock of the block.
+  logic t2, tq;
+  always_ff @(posedge clk) begin
+    if (up1) begin
+      past: assert ($past(a) == a1);
+      past_bad: assert ($past(a) == a);
+      rose: assert ($rose(a) == (a && !a1));
+      fell: assert ($fell(a) == (!a && a1));
+      stable: assert ($stable(v) == (v == v1) && $changed(v) == (v != v1));
+      past_at: assert ($past(a, 1, , @(posedge clk)) == a1);
+      x_past_at: assert ($past(a, 1, , @(posedge clk2)) == a1);
+      rose_hit: cover ($rose(a));
+    end
+    if (up2) past2: assert ($past(a, 2) == a2);
+    if (held) gated: assert ($past(a, 1, b) == e1);
+    if (up1 && $rose(a)) under_rose: assert (a && !a1);
+  end
+  always_ff @(posedge clk) begin
+    t2 = a;
+    if (up1) sampled: assert ($sampled(t2) == tq);
+    sampled_bad: assert ($sampled(t2) == a);
+    if (up2) past_of: assert ($past(t2) == a2);
+    tq <= a;
+  end
+  logic an, upn = 0;
+  always_ff @(negedge clk) begin an <= a; upn <= 1; end
+  always_ff @(negedge clk) if (upn) falling: assert ($past(a) == an);
+  always_comb x_comb: assert ($sampled(a) == a);
+  x_final: assert #0 ($sampled(a) == a);
+  function logic old(input logic d); return $past(d); endfunction
+  always_ff @(posedge clk) x_old: assert (old(a) == a);
+
+  // In the action block of another immediate assertion.
+  always_ff @(posedge clk) begin
+    outer_bad: assert (a) inner_pass: assert (a);
+    else begin inner: assert (!a); inner_bad: assert (c); end
+  end
+  always_comb outer2_bad: assert (a) else inner2: assert (!a);
+  outer3_bad: assert property (@(posedge clk) a) else x_inner: assert (b);
+endmodule
+)sv";
+
+TEST_F(PropertyCheckTests, ImmediateAssertionsReadTheValuesInsideTheirBlock) {
+  const auto outcomes = check(kValuesInsideABlock, SecResetSpec{});
+  EXPECT_EQ(52u, outcomes.size());
+  const std::string function = "a sampled value function in ";
+  const std::string noClock = function + "an immediate assertion of a block without a clock";
+  expectBySuffix(
+      outcomes,
+      {{"x_unset", "variable `z2` read before it is set"},
+       {"x_also", "a nonblocking assignment that also writes another variable"},
+       {"x_past_at", function + "an immediate assertion, on another clock than the one of "
+                                "its block"},
+       {"x_comb", noClock},
+       {"x_final", noClock},
+       {"x_old", function + "a function that an immediate assertion calls"},
+       {"x_inner", "an immediate assertion inside the action block of another assertion"}});
+}
+
+const char* kClocksOfABlock = R"sv(
+module top(input logic clk, clk2, rst, a, b, c, input logic [1:0] v, output logic q);
+  logic up = 0, dn = 0, qn;
+  always_ff @(posedge clk) begin q <= a; up <= 1; end
+  always_ff @(negedge clk) begin qn <= a; dn <= 1; end
+
+  // The block runs at one clock and the assertion waits for a tick of
+  // another: q has what a had when the block ran.
+  always_ff @(posedge clk) if (a) begin
+    wait_edge: assert property (@(negedge clk) q);
+    wait_edge_bad: assert property (@(negedge clk) !q);
+    wait_edge2_bad: assert property (@(negedge clk) a);
+    wait_edge_hit: cover property (@(negedge clk) q);
+    wait_edge_never: cover property (@(negedge clk) !q);
+    goes_on: assert property (@(negedge clk) a |=> qn);
+    goes_on_bad: assert property (@(negedge clk) a |=> !qn);
+    off: assert property (@(negedge clk) disable iff (!q) q);
+    live_bad: assert property (@(negedge clk) s_eventually (b));
+    two: assert property (@(posedge clk2) 1'b1);
+    two_bad: assert property (@(posedge clk2) c);
+    two_hit: cover property (@(posedge clk2) c);
+  end
+  always_ff @(posedge clk) if (a && !b) gate_bad: assert property (@(posedge clk iff b) !c);
+  always_ff @(posedge clk) if (0) never: assert property (@(posedge clk2) c);
+  always_ff @(posedge clk) if (0) c_never: cover property (@(posedge clk2) c);
+  always_ff @(posedge clk) for (int i = 0; i < 2; i++)
+    if (v[i]) turn_bad: assert property (@(posedge clk2) c);
+  always_ff @(posedge clk) begin
+    automatic logic k = a;
+    x_kept: assert property (@(posedge clk2) k);
+    x_cast: assert property (@(posedge clk2) const'(a) == a);
+  end
+
+  // Blocks on more than one edge.
+  always @(posedge clk or negedge clk) begin
+    both: assert (a || !a);
+    both_bad: assert (a);
+  end
+  always @(edge clk) begin
+    if (clk) rise_hit: cover (a);
+    if (!clk) fall_hit: cover (a);
+    if (clk && !clk) edge_never: cover (a);
+    if (!clk && up && dn) past_fall: assert ($past(a) == q);
+    if (clk && up && dn) past_rise: assert ($past(a) == qn);
+    if (up && dn) past_any_bad: assert ($past(a) == q);
+  end
+  always @(edge clk) if (a) begin
+    at_edge: assert property (a);
+    at_edge_bad: assert property (b);
+  end
+  always @(clk) begin
+    level: assert (a || !a);
+    level_bad: assert (b);
+    if (clk) level_hit: cover (b);
+  end
+  always @(posedge clk) begin
+    after_edge: assert (clk && !$sampled(clk));
+    after_edge_bad: assert (!clk);
+  end
+  always @(posedge clk or negedge clk) begin
+    if (a) x_no_clock: assert property (a);
+    if (clk && a) own_clock: assert property (@(posedge clk) a);
+    if (!clk && a) own_clock_bad: assert property (@(posedge clk) a);
+  end
+  always @(posedge clk or posedge clk2) begin
+    either: assert (a || !a);
+    either_bad: assert (a);
+    x_either: assert ($past(a) == a);
+  end
+  always @(posedge clk or negedge rst) if (clk && rst) x_both: assert (a);
+endmodule
+)sv";
+
+TEST_F(PropertyCheckTests, AssertionsOnAnotherClockAndBlocksOnSeveralEdges) {
+  const auto outcomes = check(kClocksOfABlock, SecResetSpec{});
+  EXPECT_EQ(41u, outcomes.size());
+  const std::string kept = "a `const'` cast or an automatic variable in a concurrent "
+                           "assertion whose clock is not the clock of its block";
+  expectBySuffix(
+      outcomes,
+      {{"x_kept", kept},
+       {"x_cast", kept},
+       {"x_no_clock", "the property has no clocking event"},
+       {"x_either", "a sampled value function in an immediate assertion of a block whose "
+                    "clock cannot be told from its event control"},
+       {"x_both", "a block on the edges of two signals that it reads both"}});
+}
+
+const char* kBlocksOnListsOfSignals = R"sv(
+module top(input logic clk, a, b, output logic q);
+  always_ff @(posedge clk) q <= a;
+  always @(a or b) begin
+    automatic logic k = a ^ b;
+    list: assert (k == (a != b));
+    k = !k;
+    list_bad: assert (k);
+    list_hit: cover (a && b);
+  end
+  // `one` keeps its start value: the block runs in the first step only.
+  logic one = 1, z = 0;
+  always_ff @(posedge clk) begin one <= one | a; z <= 1; end
+  always @(one) kept: assert (one);
+  always @(z) first_bad: assert (z);
+  always @(a) x_left_out: assert (a == b);
+  always @(posedge clk or a) x_mixed: assert (a);
+  always @(a or b) x_property: assert property (@(posedge clk) a);
+endmodule
+)sv";
+
+TEST_F(PropertyCheckTests, ImmediateAssertionsInBlocksOnListsOfSignals) {
+  const auto outcomes = check(kBlocksOnListsOfSignals, SecResetSpec{});
+  EXPECT_EQ(8u, outcomes.size());
+  expectBySuffix(
+      outcomes,
+      {{"x_left_out", "a block whose list of signals leaves out `b`, which the block reads"},
+       {"x_mixed", "a block that runs on a list of signals without an edge and on an edge"},
+       {"x_property", "a concurrent assertion in a block that runs on a list of signals "
+                      "without an edge"}});
+}
+
+const char* kAssertionsInLoops = R"sv(
+module top(input logic clk, a, b, input logic [2:0] s, input logic [3:0] v, w,
+           output logic q);
+  always_ff @(posedge clk) q <= a;
+  // Turns given by constants: an assertion for each.
+  always_ff @(posedge clk) for (int i = 0; i < 2; i++) begin
+    each_bad: assert (v[i]);
+    each_hit: cover (v[i]);
+    for (int j = 0; j < 2; j++) pair: assert (i * 2 + j < 4);
+  end
+  always_comb for (int i = 0; i < 2; i++) comb: assert (v[i] || !v[i]);
+  always_ff @(posedge clk) foreach (v[i]) begin
+    element: assert ((v[i] & w[i]) <= v[i]);
+    element_bad: assert property (v[i] |=> $past(!v[i]));
+  end
+  // Turns given by a signal: one assertion, for every turn that is reached.
+  always_ff @(posedge clk) for (int i = 0; i < s; i++) begin
+    bound: assert (i < s && i < 7);
+    bound_bad: assert (i < 6);
+    bound_hit: cover (i == 6);
+    bound_never: cover (i == 7);
+    begun: assert property (i < 7);
+    begun_bad: assert property (v[i[1:0]]);
+    begun_hit: cover property (v[i[1:0]] ##1 a);
+    begun_never: cover property (i == 7 ##1 a);
+    live_hit: cover property (s_eventually (v[i[1:0]]));
+  end
+  logic [2:0] n;
+  always_ff @(posedge clk) begin
+    n = 0;
+    for (int i = 0; i < 4; i++) begin
+      if (v[i]) n++;
+      count: assert (n <= i + 1);
+      count_bad: assert (n <= i);
+    end
+    total: assert (n == v[0] + v[1] + v[2] + v[3]);
+  end
+  always_ff @(posedge clk) for (int i = 0; i < 4; i++) begin
+    if (v[i]) break;
+    if (i < 2) continue;
+    passed: assert (i >= 2 && v[1:0] == 0);
+  end
+  integer x;
+  always_ff @(posedge clk) for (x = 0; x < 2; x = x + 1) begin
+    counter: assert (x < 2);
+    counter_bad: assert (v[x]);
+    x_counter: assert property (v[x]);
+    cast_bad: assert property (v[const'(x)]);
+  end
+  // The other loops.
+  always_ff @(posedge clk) begin
+    automatic int i = 0;
+    while (i < 4 && !v[i]) begin
+      whiles: assert (!v[i]);
+      begun_while: assert property (!v[i]);
+      i++;
+    end
+    lowest: assert (i == 4 || v[i[1:0]]);
+    lowest_bad: assert (i != 2);
+  end
+  always_ff @(posedge clk) begin
+    automatic int k = 0;
+    repeat (s) begin
+      repeats: assert (k < s);
+      k++;
+      repeats_bad: assert (k < 7);
+    end
+    repeated: assert (k == s);
+  end
+  always_ff @(posedge clk) begin
+    automatic int k = 0;
+    do begin
+      dos: assert (k <= s);
+      k++;
+    end while (k < s);
+    dos_bad: assert (k == s);
+  end
+  always_ff @(posedge clk) begin
+    automatic int k = 0;
+    forever begin
+      if (k == s) break;
+      forever_hit: cover (k == 6);
+      forever_never: cover (k == 7);
+      k++;
+    end
+    forever_ok: assert (k == s);
+  end
+  always_ff @(posedge clk) begin
+    automatic int k = 0;
+    while (a) begin
+      x_endless: assert (k >= 0);
+      k++;
+    end
+  end
+endmodule
+)sv";
+
+TEST_F(PropertyCheckTests, AssertionsAndCoversInLoops) {
+  const auto outcomes = check(kAssertionsInLoops, SecResetSpec{});
+  EXPECT_EQ(57u, outcomes.size());
+  expectBySuffix(
+      outcomes,
+      {{"x_counter", "a concurrent assertion inside a loop that reads `x`, which counts the "
+                     "turns and is not declared in the header of the loop"},
+       {"x_endless", "a loop that is not known to end after 4096 turns"}});
 }
 
 // Blocks on two edges that write their reset in another way than an `if` around

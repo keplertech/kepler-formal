@@ -5912,6 +5912,36 @@ CompiledProperty PropertyCompiler::compileNotVacuous(const PropertyTerm& propert
 }
 
 CompiledProperty PropertyCompiler::compileCover(const PropertyTerm& property) {
+  // (any p1 p2 ...), under the clock of the property if it has one: a hit of
+  // any of them. Each is compiled on its own, with monitors of its own.
+  const PropertyTerm* several =
+      isOp(property, "clock_iff", 3) || isOp(property, "clock_edge", 3)
+          ? &property.items[2]
+          : &property;
+  if (!several->items.empty() && several->op() == "any") {
+    CompiledProperty hits;
+    hits.signal = constFalse();
+    for (size_t item = 1; item < several->items.size(); ++item) {
+      PropertyTerm one = several->items[item];
+      if (several != &property) {
+        PropertyTerm clocked;
+        clocked.items = {property.items[0], property.items[1], std::move(one)};
+        one = std::move(clocked);
+      }
+      CompiledProperty hit = compileCover(one);
+      if (!hit.supported()) {
+        return hit;
+      }
+      hits.signal = orExpr(hits.signal, hit.signal);
+      const auto append = [](auto& to, const auto& from) {
+        to.insert(to.end(), from.begin(), from.end());
+      };
+      append(hits.monitor, hit.monitor);
+      append(hits.obligations, hit.obligations);
+      append(hits.choices, hit.choices);
+    }
+    return hits;
+  }
   try {
     const PropertyTerm& body = begin(property);
     // A cover counts matches of a sequence. An implication also holds when

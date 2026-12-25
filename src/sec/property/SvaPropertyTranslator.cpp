@@ -646,6 +646,28 @@ class ExpressionCompiler {
     inBody_ = true;
   }
 
+  // From here on the operands are those of an immediate assertion, which its
+  // block evaluates as it runs (IEEE 1800-2017, 16.3). A sampled value
+  // function in it takes its clock from the block (16.9.3 and 16.14.6): the
+  // edge `event`, which ends the steps where `gate` holds. Without such a
+  // clock `why` tells the reason.
+  void enterBlock(const slang::ast::SignalEventControl* event, BoolExpr* gate,
+                  std::string why) {
+    immediate_ = true;
+    event_ = event;
+    gate_ = gate;
+    noSamples_ = std::move(why);
+  }
+
+  // The value that the signal of an event has once the event has happened, as
+  // a block that the event wakes reads it (IEEE 1800-2017, 9.4.2). A step of
+  // the model holds the values from just before the edge that ends it. None
+  // without a signal.
+  void afterEdge(const slang::ast::Symbol* signal, bool value = false) {
+    afterEdge_ = signal;
+    afterEdgeValue_ = value ? constTrue() : constFalse();
+  }
+
   // Why `triggered` cannot be read where the compiler stands, outside the
   // body of a property.
   void outside(std::string why) { outside_ = std::move(why); }
@@ -732,6 +754,12 @@ class ExpressionCompiler {
   }
   void unfix(const slang::ast::Symbol& variable) { fixed_.erase(&variable); }
 
+  static bool isAutomatic(const slang::ast::Symbol& symbol) {
+    return slang::ast::VariableSymbol::isKind(symbol.kind) &&
+           symbol.as<slang::ast::VariableSymbol>().lifetime ==
+               slang::ast::VariableLifetime::Automatic;
+  }
+
   // One time that a block reaches a statement as it runs: the condition to
   // be there, and the values that its variables have there.
   struct Arrival {
@@ -805,6 +833,13 @@ class ExpressionCompiler {
         return {&statement.as<slang::ast::CaseStatement>().expr};
       case StatementKind::ImmediateAssertion:
         return {&statement.as<slang::ast::ImmediateAssertionStatement>().cond};
+      case StatementKind::VariableDeclaration:
+        if (const auto* initializer = statement
+                                          .as<slang::ast::VariableDeclStatement>()
+                                          .symbol.getInitializer()) {
+          return {initializer};
+        }
+        return {};
       default:
         return {};
     }
@@ -1968,6 +2003,10 @@ class ExpressionCompiler {
 
   Bits signal(const Expression& expr, size_t width) const {
     const auto& symbol = expr.as<slang::ast::ValueExpressionBase>().symbol;
+    if (&symbol == afterEdge_ && !past_ && width == 1) {
+      // Sampled just before the edge, it is the other value.
+      return {Bit(sampling_ ? notExpr(afterEdgeValue_) : afterEdgeValue_)};
+    }
     if (const auto fixed = fixed_.find(&symbol);
         fixed != fixed_.end() && fixed->second.size() == width) {
       return fixed->second;
@@ -1982,8 +2021,15 @@ class ExpressionCompiler {
     const Call* frames[] = {
         calls_.empty() ? nullptr : calls_.back(),
         followed_ && *followed_ + 1 < calls_.size() ? calls_[*followed_] : nullptr};
+    const Call* const block = followed_ ? calls_[*followed_] : nullptr;
     for (const Call* frame : frames) {
       if (frame == nullptr) {
+        continue;
+      }
+      if (sampling_ && frame == block && !isAutomatic(symbol)) {
+        // What the block has assigned is not what its clock has sampled. The
+        // sampled value of an automatic variable is its current one (IEEE
+        // 1800-2017, 16.5.1).
         continue;
       }
       const auto& values = frame->values;
@@ -1997,7 +2043,8 @@ class ExpressionCompiler {
         if (bits.size() != width ||
             std::any_of(bits.begin(), bits.end(),
                         [](const Bit& bit) { return bit.value == nullptr; })) {
-          throw Unsupported{"function variable `" + std::string(symbol.name) +
+          throw Unsupported{std::string(frame == block ? "" : "function ") +
+                            "variable `" + std::string(symbol.name) +
                             "` read before it is set"};
         }
         return bits;
@@ -2015,7 +2062,104 @@ class ExpressionCompiler {
     if (found == signals_.end() || found->second.size() != width) {
       throw Unsupported{"signal `" + name + "` is not bound by the frontend"};
     }
-    return found->second;
+    if (!past_) {
+      return found->second;
+    }
+    Bits bits = found->second;
+    for (auto& bit : bits) {
+      bit = both(bit, past_);
+    }
+    return bits;
+  }
+
+  // Both parts of a bit, each through `read`.
+  template <typename Read>
+  static Bit both(const Bit& part, const Read& read) {
+    return part.unknown != nullptr ? Bit(read(part.value), read(part.unknown))
+                                   : Bit(read(part.value));
+  }
+
+  // The value that `argument` had where `back` gives the one that a bit had.
+  // In an immediate assertion an automatic variable of the block keeps its
+  // current value (IEEE 1800-2017, 16.5.1), so each signal below the argument
+  // is read in the past, not the value of the argument.
+  Bits pastOf(const Expression& argument,
+              const std::function<BoolExpr*(BoolExpr*)>& back,
+              bool lowestOnly = false) {
+    if (!immediate_) {
+      Bits bits = compile(argument);
+      for (auto& bit : bits) {
+        bit = both(bit, back);
+        if (lowestOnly) {
+          break;
+        }
+      }
+      return bits;
+    }
+    const auto outer = past_;
+    past_ = [&back, outer](BoolExpr* bit) {
+      bit = back(bit);
+      return outer ? outer(bit) : bit;
+    };
+    try {
+      Bits bits = compile(argument);
+      past_ = outer;
+      return bits;
+    } catch (...) {
+      past_ = outer;
+      throw;
+    }
+  }
+
+  // A sampled value function of an immediate assertion. The block evaluates
+  // it at a tick of its clock, and it reads what that clock samples there and
+  // at the ticks before (IEEE 1800-2017, 16.9.3), whatever the block has
+  // assigned by then. The registers are those of $past in a property: one
+  // shared history of each value (J. Long and A. Seawright, "Synthesizing SVA
+  // Local Variables for Formal Verification", DAC 2007).
+  Bits sampledInBlock(const slang::ast::CallExpression& expr,
+                      const std::string& name, size_t width) {
+    if (!noSamples_.empty()) {
+      throw Unsupported{noSamples_};
+    }
+    if (calls_.size() > (followed_ ? *followed_ + 1 : 0)) {
+      throw Unsupported{"a sampled value function in a function that an "
+                        "immediate assertion calls"};
+    }
+    const auto arguments = expr.arguments();
+    const slang::ast::TimingControl* own = nullptr;
+    if (name.ends_with("_gclk")) {
+      if (const auto* block = globalClocking()) {
+        own = &block->getEvent();
+      }
+    } else if (const size_t at = name == "$past" ? 3 : 1;
+               at < arguments.size() &&
+               arguments[at]->kind == ExpressionKind::ClockingEvent) {
+      own = &arguments[at]->as<slang::ast::ClockingEventExpression>().timingControl;
+    }
+    const struct Sampling {
+      explicit Sampling(ExpressionCompiler& of)
+          : compiler(of), outer(std::exchange(of.sampling_, true)) {}
+      ~Sampling() { compiler.sampling_ = outer; }
+      ExpressionCompiler& compiler;
+      bool outer;
+    } sampling(*this);
+    if (own != nullptr && !isPropertyClock(*own)) {
+      throw Unsupported{"a sampled value function in an immediate assertion, on "
+                        "another clock than the one of its block"};
+    }
+    return systemCall(expr, name, width);
+  }
+
+  // The functions that read a sampled value (IEEE 1800-2017, 16.9.3 and
+  // 16.9.4).
+  static bool readsSamples(const std::string& name) {
+    static const std::unordered_set<std::string> names{
+        "$sampled",     "$past",         "$rose",         "$fell",
+        "$stable",      "$changed",      "$past_gclk",    "$rose_gclk",
+        "$fell_gclk",   "$stable_gclk",  "$changed_gclk", "$future_gclk",
+        "$rising_gclk", "$falling_gclk", "$steady_gclk",  "$changing_gclk"};
+    return names.count(name) != 0;
   }
 
   Bits unary(const slang::ast::UnaryExpression& expr, size_t width) {
@@ -3116,6 +3260,13 @@ class ExpressionCompiler {
       throw Unsupported{"a clocking event that is not one posedge or negedge"};
     }
     const auto& event = clocking.as<slang::ast::SignalEventControl>();
+    return edgeTicks(event, event.edge, endless);
+  }
+
+  // The steps that end with the edge `edge` of the signal of `event`, where
+  // the `iff` condition of the event holds.
+  BoolExpr* edgeTicks(const slang::ast::SignalEventControl& event,
+                      slang::ast::EdgeKind edge, bool& endless) {
     if (!tick_) {
       throw NeedsSeveralClocks{};
     }
@@ -3131,11 +3282,11 @@ class ExpressionCompiler {
       return ticks;
     };
     BoolExpr* ticks = nullptr;
-    if (event.edge == slang::ast::EdgeKind::PosEdge) {
+    if (edge == slang::ast::EdgeKind::PosEdge) {
       ticks = rising(level.front(), endless);
-    } else if (event.edge == slang::ast::EdgeKind::NegEdge) {
+    } else if (edge == slang::ast::EdgeKind::NegEdge) {
       ticks = rising(notExpr(level.front()), endless);
-    } else if (event.edge == slang::ast::EdgeKind::BothEdges) {
+    } else if (edge == slang::ast::EdgeKind::BothEdges) {
       bool up = false;
       bool down = false;
       ticks = orExpr(rising(level.front(), up),
@@ -3213,17 +3364,18 @@ class ExpressionCompiler {
     if (!expr.isSystemCall()) {
       return callFunction(expr, width);
     }
+    return immediate_ && readsSamples(name) ? sampledInBlock(expr, name, width)
+                                            : systemCall(expr, name, width);
+  }
+
+  Bits systemCall(const slang::ast::CallExpression& expr, const std::string& name,
+                  size_t width) {
     const auto arguments = expr.arguments();
     const auto present = [&](size_t index) {
       return index < arguments.size() && arguments[index] != nullptr &&
              arguments[index]->kind != ExpressionKind::EmptyArgument;
     };
     const auto bit = [&](BoolExpr* value) { return resize({value}, width, false); };
-    // Both parts of a bit, each through `read`.
-    const auto both = [](const Bit& part, const auto& read) {
-      return part.unknown != nullptr ? Bit(read(part.value), read(part.unknown))
-                                     : Bit(read(part.value));
-    };
     // A bit that changed to 1, or to 0, from one sample to the next (IEEE
     // 1800-2017, 16.9.3): it has that value now and did not have it before,
     // when it could be x or z as well.
@@ -3415,44 +3567,45 @@ class ExpressionCompiler {
         }
         ticks = *count;
       }
-      // With a gating expression only the ticks where it holds count.
+      // With a gating expression only the ticks where it holds count. It is
+      // read at each of those ticks, not in the past of a function around
+      // this one.
+      const auto around = std::exchange(past_, nullptr);
       BoolExpr* enable = present(2) ? truth(*arguments[2]) : constTrue();
-      Bits bits = compile(argument);
-      for (int64_t tick = 0; tick < ticks; ++tick) {
-        for (auto& value : bits) {
-          value = both(value, [&](BoolExpr* part) {
-            return own != nullptr ? previousAt(part, andExpr(enable, own))
-                                  : previous(part, enable);
-          });
-        }
-      }
-      return resize(std::move(bits), width, argument.type->isSigned());
+      past_ = around;
+      return resize(pastOf(argument,
+                           [&](BoolExpr* part) {
+                             for (int64_t tick = 0; tick < ticks; ++tick) {
+                               part = own != nullptr
+                                          ? previousAt(part, andExpr(enable, own))
+                                          : previous(part, enable);
+                             }
+                             return part;
+                           }),
+                    width, argument.type->isSigned());
     }
     if (name == "$rose" || name == "$fell" || name == "$stable" ||
         name == "$changed" || global) {
       BoolExpr* own = global       ? globalTicks
                       : present(1) ? argumentTicks(*arguments[1])
                                    : nullptr;
-      const auto before = [&](const Bit& value) {
-        return both(value, [&](BoolExpr* part) {
-          return own != nullptr ? previousAt(part, own) : previous(part);
-        });
-      };
       const Bits now = compile(argument);
       // $rose and $fell look at the least significant bit only.
+      const Bits earlier = pastOf(
+          argument,
+          [&](BoolExpr* part) {
+            return own != nullptr ? previousAt(part, own) : previous(part);
+          },
+          name.starts_with("$rose") || name.starts_with("$fell"));
       if (name == "$rose" || name == "$rose_gclk") {
         return bit(canBeUnknown(now)
-                       ? changedTo(true, before(now.front()), now.front())
-                       : andExpr(now.front(), notExpr(before(now.front()))));
+                       ? changedTo(true, earlier.front(), now.front())
+                       : andExpr(now.front(), notExpr(earlier.front())));
       }
       if (name == "$fell" || name == "$fell_gclk") {
         return bit(canBeUnknown(now)
-                       ? changedTo(false, before(now.front()), now.front())
-                       : andExpr(notExpr(now.front()), before(now.front())));
-      }
-      Bits earlier = now;
-      for (auto& value : earlier) {
-        value = before(value);
+                       ? changedTo(false, earlier.front(), now.front())
+                       : andExpr(notExpr(now.front()), earlier.front()));
       }
       // A value that did not change: x and z are values of their own here.
       BoolExpr* stable = sameBits(now, earlier);
@@ -3673,6 +3826,11 @@ class ExpressionCompiler {
     std::vector<Left> away;
     // No path stays.
     bool left = false;
+    // The call is a statement of the block that is followed, or of a call
+    // that is one: what it writes outside its own variables, it writes in the
+    // block, as if its statements stood there (E. Clarke, D. Kroening, F.
+    // Lerda, "A Tool for Checking ANSI-C Programs", TACAS 2004).
+    bool ofBlock = false;
 
     // The values alone.
     Call alone() const {
@@ -3680,6 +3838,7 @@ class ExpressionCompiler {
       copy.values = values;
       copy.result = result;
       copy.returned = returned;
+      copy.ofBlock = ofBlock;
       return copy;
     }
     bool done() const { return left || returned == constTrue(); }
@@ -3798,6 +3957,8 @@ class ExpressionCompiler {
       throw Unsupported{"a call to `" + name + "`"};
     }
     Call call;
+    call.ofBlock = !width && followed_ &&
+                   (calls_.size() == *followed_ + 1 || calls_.back()->ofBlock);
     const auto formals = function->getArguments();
     const auto actuals = expr.arguments();
     for (size_t i = 0; i < formals.size(); ++i) {
@@ -4009,6 +4170,62 @@ class ExpressionCompiler {
            [&] { patternCaseFrom(choice, value, index + 1); });
   }
 
+  // Whether no values of what `condition` reads make it 1: tried out, for up
+  // to 12 bits. False when it reads more.
+  static bool neverHolds(BoolExpr* condition) {
+    const auto read = condition->getSupportVars();
+    if (read.size() > 12) {
+      return false;
+    }
+    // 64 assignments at a time: the first six bits run inside a word.
+    static constexpr uint64_t kInWord[] = {
+        0xaaaaaaaaaaaaaaaa, 0xcccccccccccccccc, 0xf0f0f0f0f0f0f0f0,
+        0xff00ff00ff00ff00, 0xffff0000ffff0000, 0xffffffff00000000};
+    const std::vector<size_t> vars(read.begin(), read.end());
+    for (uint64_t word = 0; word < (uint64_t{1} << (vars.size() > 6 ? vars.size() - 6 : 0));
+         ++word) {
+      std::unordered_map<const BoolExpr*, uint64_t> known;
+      for (size_t i = 0; i < vars.size(); ++i) {
+        known[BoolExpr::Var(vars[i])] =
+            i < 6 ? kInWord[i] : ((word >> (i - 6)) & 1) != 0 ? ~uint64_t{0} : 0;
+      }
+      known[constTrue()] = ~uint64_t{0};
+      known[constFalse()] = 0;
+      std::vector<const BoolExpr*> open{condition};
+      while (!open.empty()) {
+        const BoolExpr* node = open.back();
+        if (known.count(node) != 0) {
+          open.pop_back();
+          continue;
+        }
+        const BoolExpr* one = node->getLeft();
+        const BoolExpr* other = node->getOp() == Op::NOT ? one : node->getRight();
+        const auto a = known.find(one);
+        const auto b = known.find(other);
+        if (a == known.end() || b == known.end()) {
+          if (a == known.end()) {
+            open.push_back(one);
+          }
+          if (b == known.end()) {
+            open.push_back(other);
+          }
+          continue;
+        }
+        const uint64_t x = a->second;
+        const uint64_t y = b->second;
+        known[node] = node->getOp() == Op::NOT   ? ~x
+                      : node->getOp() == Op::AND ? x & y
+                      : node->getOp() == Op::OR  ? x | y
+                                                 : x ^ y;
+        open.pop_back();
+      }
+      if (known[condition] != 0) {
+        return false;
+      }
+    }
+    return true;
+  }
+
   // Runs a loop turn by turn. `more` tells, before each turn, whether the
   // loop goes on; `turn` runs the body. While `more` depends on a signal, the
   // paths that leave keep their values and the loop goes on for the others:
@@ -4025,6 +4242,18 @@ class ExpressionCompiler {
         BoolExpr* stays = more(turns);
         if (stays == constFalse()) {
           break;
+        }
+        // The bound of the loop is enough when no path can go on (the
+        // unwinding assertion of that paper). It is looked at after 8, 16, 32
+        // turns and so on.
+        if (turns >= 8 && (turns & (turns - 1)) == 0) {
+          BoolExpr* goesOn = andExpr(stays, notExpr(values.returned));
+          for (const auto& left : values.away) {
+            goesOn = andExpr(goesOn, notExpr(left.when));
+          }
+          if (neverHolds(goesOn)) {
+            break;
+          }
         }
         if (turns >= kMaxLoopTurns) {
           throw Unsupported{"a loop that is not known to end after " +
@@ -4057,6 +4286,10 @@ class ExpressionCompiler {
     Call& call = *calls_.back();
     if (call.done()) {
       return;
+    }
+    if (following_ && &statement == sought_) {
+      // Reached here, with the values that the block has by now.
+      arrivals_.push_back({here(), call.values});
     }
     switch (statement.kind) {
       case StatementKind::Empty:
@@ -4108,11 +4341,7 @@ class ExpressionCompiler {
       case StatementKind::ConcurrentAssertion:
       case StatementKind::ProceduralChecker:
         // It computes nothing: so does the statement of a checker instance,
-        // in the block that holds it. The one that is looked for is reached
-        // here, with the values that the block has by now.
-        if (&statement == sought_) {
-          arrivals_.push_back({here(), call.values});
-        }
+        // in the block that holds it.
         return;
       case StatementKind::VariableDeclaration:
         return declare(statement.as<slang::ast::VariableDeclStatement>().symbol);
@@ -4134,11 +4363,19 @@ class ExpressionCompiler {
       }
       case StatementKind::ImmediateAssertion: {
         // An assertion inside a function is a branch on its condition: it
-        // only chooses the action that runs.
+        // only chooses the action that runs. Without an action it computes
+        // nothing.
         const auto& assertion =
             statement.as<slang::ast::ImmediateAssertionStatement>();
-        if (&assertion == sought_) {
+        if (&assertion == sought_ && !following_) {
           hits_.emplace_back(here(), truth(assertion.cond));
+        }
+        const auto none = [](const slang::ast::Statement* action) {
+          return action == nullptr || action->kind == StatementKind::Empty;
+        };
+        if (none(assertion.ifTrue) && none(assertion.ifFalse) &&
+            !writes(assertion.cond)) {
+          return;
         }
         return choose(truth(assertion.cond),
                       [&] {
@@ -4282,7 +4519,47 @@ class ExpressionCompiler {
     }
   }
 
+  // Whether evaluating the expression changes a variable, as `i++` does, or a
+  // call of a function that writes a variable outside it.
+  static bool writes(const Expression& expr) {
+    bool found = false;
+    std::unordered_set<const slang::ast::Symbol*> called;
+    const auto written = [&](const Expression& target) {
+      const auto* symbol = target.getSymbolReference();
+      const auto* scope = symbol != nullptr ? symbol->getParentScope() : nullptr;
+      while (scope != nullptr && scope->asSymbol().kind != SymbolKind::Subroutine) {
+        scope = scope->asSymbol().getParentScope();
+      }
+      found = found || called.empty() || scope == nullptr;
+    };
+    expr.visit(slang::ast::makeVisitor(
+        [&](auto& self, const slang::ast::AssignmentExpression& assignment) {
+          written(assignment.left());
+          self.visitDefault(assignment);
+        },
+        [&](auto& self, const slang::ast::UnaryExpression& unary) {
+          if (slang::ast::OpInfo::isLValue(unary.op)) {
+            written(unary.operand());
+          }
+          self.visitDefault(unary);
+        },
+        [&](auto& self, const slang::ast::CallExpression& call) {
+          self.visitDefault(call);
+          if (!call.isSystemCall() &&
+              called.insert(std::get<0>(call.subroutine)).second) {
+            std::get<0>(call.subroutine)->getBody().visit(self);
+          }
+        }));
+    return found;
+  }
+
   void declare(const slang::ast::ValueSymbol& variable) {
+    if (following_ && calls_.size() == *followed_ + 1 && !isAutomatic(variable)) {
+      // A static variable of a block is one of the design: it keeps its value
+      // from one run of the block to the next, and is given its start value
+      // before any of them (IEEE 1800-2017, 6.21).
+      return;
+    }
     const size_t width = variableWidth(variable);
     const auto* initializer = variable.getInitializer();
     // A static variable takes its start value once, not at each call.
@@ -4306,8 +4583,8 @@ class ExpressionCompiler {
       return effect(expr.as<slang::ast::ConversionExpression>().operand());
     }
     if (expr.kind == ExpressionKind::Call) {
-      // A function can write its own variables only, so a call for its
-      // effect leaves the caller as it is.
+      // A function can write its own variables only, or those of the block
+      // that calls it, so a call for its effect leaves another caller as it is.
       const auto& call = expr.as<slang::ast::CallExpression>();
       if (!call.isSystemCall()) {
         callFunction(call, std::nullopt);
@@ -4332,6 +4609,10 @@ class ExpressionCompiler {
           assignment.timingControl == nullptr) {
         // It takes effect after the block has run (IEEE 1800-2017, 10.4.2):
         // nothing that the block reads changes.
+        if (writes(assignment.right()) || writes(assignment.left())) {
+          throw Unsupported{"a nonblocking assignment that also writes another "
+                            "variable, by a call or an increment in it"};
+        }
         return;
       }
       if (assignment.isNonBlocking() || assignment.timingControl != nullptr) {
@@ -4384,6 +4665,13 @@ class ExpressionCompiler {
     int64_t high;
   };
 
+  // The call that has the variable `symbol`: the one being run, or the block
+  // that runs it as a statement.
+  Call& holderOf(const slang::ast::Symbol& symbol) {
+    Call& call = *calls_.back();
+    return call.ofBlock && call.values.count(&symbol) == 0 ? *calls_[*followed_] : call;
+  }
+
   // The variable of the function that `target` writes, and where in it. A
   // select by a signal gives one place for each value that the signal can
   // take. A place outside the vector or the array is left out, so that the
@@ -4403,13 +4691,15 @@ class ExpressionCompiler {
         result.push_back({andExpr(place.when, when), offset, low, high});
       }
     };
-    if (target.kind == ExpressionKind::NamedValue) {
-      const auto& symbol = target.as<slang::ast::NamedValueExpression>().symbol;
-      const auto& values = calls_.back()->values;
+    if (slang::ast::ValueExpressionBase::isKind(target.kind)) {
+      const auto& symbol = target.as<slang::ast::ValueExpressionBase>().symbol;
+      const auto& values = holderOf(symbol).values;
       if (const auto variable = values.find(&symbol);
           variable != values.end() &&
           variable->second.size() == static_cast<size_t>(width)) {
-        result.push_back({constTrue(), 0, 0, width});
+        // Only the variables of a call have a copy for each branch in it.
+        result.push_back({&values == &calls_.back()->values ? constTrue() : here(),
+                          0, 0, width});
         return symbol;
       }
     } else if (target.kind == ExpressionKind::ElementSelect) {
@@ -4536,7 +4826,7 @@ class ExpressionCompiler {
 
   void store(const std::vector<Write>& writes) {
     for (const auto& write : writes) {
-      Bits& bits = calls_.back()->values[write.symbol];
+      Bits& bits = holderOf(*write.symbol).values[write.symbol];
       for (const auto& place : write.places) {
         for (int64_t position = place.low; position < place.high; ++position) {
           bits[position] = choice(place.when, write.value[position - place.offset],
@@ -4596,17 +4886,30 @@ class ExpressionCompiler {
  public:
   // Follows a block from its first statement, as a function call is run,
   // and gives the times that it reaches `statement`: one for each turn of a
-  // loop around it. The conditions of a procedural concurrent assertion are
-  // the values that the block has as it runs, not the sampled ones (IEEE
-  // 1800-2017, 16.14.6.1): a variable in `assigned`, which the block assigns
-  // with a blocking assignment, begins with the value that the tick samples
-  // and then has what the block gave it.
+  // loop around it. An immediate assertion, and the conditions of a
+  // procedural concurrent one, read the values that the block has as it runs,
+  // not the sampled ones (IEEE 1800-2017, 16.3 and 16.14.6.1). The paths
+  // through the block are its statements in order, with each loop unrolled
+  // (E. Clarke, D. Kroening, F. Lerda, "A Tool for Checking ANSI-C Programs",
+  // TACAS 2004). A variable in `assigned`, which the block assigns with a
+  // blocking assignment, begins with the value that the tick samples and then
+  // has what the block gave it. A block without a clock, not `clocked`, runs
+  // at a time that no step shows: such a variable then begins without a
+  // value.
   std::vector<Arrival> arrivals(
       const slang::ast::Statement& body, const slang::ast::Statement& statement,
       const std::unordered_set<const slang::ast::Symbol*>& assigned,
-      const std::vector<std::pair<const slang::ast::Symbol*, int64_t>>& turn) {
+      const std::vector<std::pair<const slang::ast::Symbol*, int64_t>>& turn,
+      const std::string& what, bool clocked) {
     Call block;
     for (const auto* variable : assigned) {
+      if (!clocked) {
+        if (slang::ast::ValueSymbol::isKind(variable->kind)) {
+          block.values[variable] =
+              Bits(variableWidth(variable->as<slang::ast::ValueSymbol>()), nullptr);
+        }
+        continue;
+      }
       std::string name = variable->getHierarchicalPath();
       if (name.starts_with(bodyPrefix_)) {
         name.erase(0, bodyPrefix_.size());
@@ -4634,8 +4937,8 @@ class ExpressionCompiler {
               : body);
     } catch (const Unsupported& unsupported) {
       leave();
-      throw Unsupported{"a concurrent assertion in a block that cannot be "
-                        "followed to it: " + unsupported.reason};
+      throw Unsupported{what + " in a block that cannot be followed to it: " +
+                        unsupported.reason};
     }
     leave();
     // Of the turns of the loops around the statement, the one that the
@@ -4772,6 +5075,38 @@ class ExpressionCompiler {
              ticksWithin(ticks->getRight(), global)));
   }
 
+  // Whether two clocking events are the same edge of the same signal, with no
+  // condition.
+  bool sameEvent(const slang::ast::TimingControl& one,
+                 const slang::ast::TimingControl& other) {
+    const auto& a = resolved(one);
+    const auto& b = resolved(other);
+    if (a.kind != slang::ast::TimingControlKind::SignalEvent ||
+        b.kind != slang::ast::TimingControlKind::SignalEvent) {
+      return false;
+    }
+    const auto& first = a.as<slang::ast::SignalEventControl>();
+    const auto& second = b.as<slang::ast::SignalEventControl>();
+    return first.edge == second.edge && first.iffCondition == nullptr &&
+           second.iffCondition == nullptr &&
+           compile(first.expr) == compile(second.expr);
+  }
+
+  // The bits of the value of `expr` that are not what they were in the step
+  // before: 1 when any of them is not.
+  BoolExpr* changed(const Expression& expr) {
+    BoolExpr* any = constFalse();
+    for (const auto& bit : compile(expr)) {
+      if (bit.unknown != nullptr) {
+        throw Unsupported{"a signal list with a value that can be unknown"};
+      }
+      BoolExpr* before = previousAt(bit.value, constTrue());
+      any = orExpr(any, orExpr(andExpr(bit.value, notExpr(before)),
+                               andExpr(notExpr(bit.value), before)));
+    }
+    return any;
+  }
+
   // `edgeOnly` is for a sequence that is followed on a clock of its own:
   // every step of a model of one clock is a tick of that edge, whatever
   // condition the clock of the property has.
@@ -4820,6 +5155,17 @@ class ExpressionCompiler {
   std::vector<std::pair<size_t, const slang::ast::Symbol*>> blocks_;
   bool procedural_ = false;
   bool static_ = false;
+  // Set for an immediate assertion, with the reason why its block gives no
+  // clock to a sampled value function, if it gives none.
+  bool immediate_ = false;
+  std::string noSamples_;
+  // Set while the argument of such a function is compiled, with what gives
+  // the past value of a bit of a signal in it.
+  bool sampling_ = false;
+  std::function<BoolExpr*(BoolExpr*)> past_;
+  // The signal of the event that woke the block, and its value after it.
+  const slang::ast::Symbol* afterEdge_ = nullptr;
+  BoolExpr* afterEdgeValue_ = nullptr;
   // The variable that stands for each `const'` cast of a concurrent
   // assertion of a block.
   std::deque<slang::ast::LocalAssertionVarSymbol> keptVariables_;
@@ -5086,6 +5432,18 @@ class Transcriber {
   // The property that holds when each of `attempts` does.
   static std::string every(std::vector<std::string> attempts) {
     return fold("and", std::move(attempts));
+  }
+
+  // A cover that any of the attempts hits.
+  static std::string any(std::vector<std::string> attempts) {
+    if (attempts.size() == 1) {
+      return std::move(attempts.front());
+    }
+    std::string text = "(any";
+    for (const auto& attempt : attempts) {
+      text += " " + attempt;
+    }
+    return text + ")";
   }
 
   // What `write` writes. With local variables it is first run without
@@ -7514,10 +7872,15 @@ std::vector<std::string> actionWrites(const Assertion& assertion) {
 // The variables that `statement` assigns: `blocking` gets those of a blocking
 // assignment, an increment, a decrement or an argument that a call may write,
 // and `nonblocking` those of a nonblocking assignment. A name inside an index
-// on the left counts too, which only refuses more.
+// on the left counts too, which only refuses more. So do the variables that a
+// function or task called by the statement assigns; `called` has the ones
+// already seen.
 void collectAssigned(const slang::ast::Statement& statement,
                      Names& blocking,
-                     Names& nonblocking) {
+                     Names& nonblocking,
+                     Names* called = nullptr) {
+  Names seen;
+  called = called != nullptr ? called : &seen;
   statement.visit(slang::ast::makeVisitor(
       [&](auto& visitor, const slang::ast::AssignmentExpression& assignment) {
         collectNamed(assignment.left(),
@@ -7535,6 +7898,9 @@ void collectAssigned(const slang::ast::Statement& statement,
           const auto* subroutine = call.subroutine.index() == 0
                                        ? std::get<0>(call.subroutine)
                                        : nullptr;
+          if (subroutine != nullptr && called->insert(subroutine).second) {
+            collectAssigned(subroutine->getBody(), blocking, nonblocking, called);
+          }
           const auto formals =
               subroutine != nullptr
                   ? subroutine->getArguments()
@@ -7563,24 +7929,272 @@ void collectAssigned(const slang::ast::Statement& statement,
 // The operands are read from the registers and wires of the design, which
 // hold what a variable has when the block is done and what a register had
 // before the clock edge. That is the value at the assertion unless the block
-// itself assigns the variable in between: such an assertion is refused.
+// itself assigns the variable in between: the block is then followed to the
+// assertion, statement by statement (ExpressionCompiler::arrivals).
 //
 // A concurrent assertion in a block is tried each time the block reaches it,
 // on the clock of the block (IEEE 1800-2017, 16.14.6): the conditions around
 // it are then the left side of an implication on top of its property.
 
-// How a block reaches one of its statements: the clock of the block, the
-// condition that the `if` and `case` statements around the statement select
-// it, what those conditions read, and what the block still runs after the
-// statement.
-struct BlockReach {
+// One event that wakes a block: the edge, and the signal of the edge when it
+// is a variable of one bit, which the block then reads as it is after the
+// edge.
+struct Wake {
+  const slang::ast::SignalEventControl* event = nullptr;
+  slang::ast::EdgeKind edge = slang::ast::EdgeKind::None;
+  const slang::ast::Symbol* signal = nullptr;
+};
+
+// What runs a block.
+struct BlockRun {
+  // The clock of the block, which an assertion in it takes: the one edge of
+  // its event control that it does not read. A clock on both edges of a signal
+  // is one event too. Null when the block has none.
   const slang::ast::SignalEventControl* clockEvent = nullptr;
+  // The edges at which the assertions of the block are checked: the one of
+  // that clock, or each edge of the event control when it gives no one clock.
+  std::vector<Wake> wakes;
   // The other edges that wake the block.
   std::vector<const slang::ast::SignalEventControl*> otherEdges;
+  // The signals of a list without an edge: the block runs when one changes.
+  std::vector<const slang::ast::SignalEventControl*> listed;
+
+  bool clocked() const { return !wakes.empty(); }
+};
+
+// Whether the module, interface or checker that holds the block has an event
+// control on an edge of `signal`: the signal is then one of its clocks.
+bool isClock(const slang::ast::Symbol& signal,
+             const slang::ast::ProceduralBlockSymbol& block) {
+  bool clock = false;
+  auto visitor = slang::ast::makeVisitor(
+      // The events of a module below are its own.
+      [](auto&, const slang::ast::InstanceSymbol&) {},
+      [&](auto&, const slang::ast::SignalEventControl& event) {
+        clock = clock ||
+                (event.edge != slang::ast::EdgeKind::None &&
+                 slang::ast::ValueExpressionBase::isKind(event.expr.kind) &&
+                 &event.expr.as<slang::ast::ValueExpressionBase>().symbol == &signal);
+      });
+  const auto* scope = block.getParentScope();
+  while (scope != nullptr && scope->asSymbol().kind != SymbolKind::InstanceBody &&
+         scope->asSymbol().kind != SymbolKind::CheckerInstanceBody) {
+    scope = scope->asSymbol().getParentScope();
+  }
+  if (scope != nullptr) {
+    scope->asSymbol().visit(visitor);
+  }
+  return clock;
+}
+
+BlockRun runOf(const slang::ast::ProceduralBlockSymbol& block, bool concurrent) {
+  using slang::ast::EdgeKind;
+  using slang::ast::StatementKind;
+  using slang::ast::TimingControlKind;
+  const auto& body = block.getBody();
+  const std::string what =
+      concurrent ? "a concurrent assertion" : "an immediate assertion";
+  // The clock of the block: the one edge of its event control. With more
+  // edges, as in `@(posedge clk or negedge rst_n)`, the clock is the one that
+  // the block does not read. Without an edge the block has no clock. For a
+  // concurrent assertion the edge is one that no statement of the block
+  // reads, assertions aside (IEEE 1800-2017, 16.14.6).
+  BlockRun run;
+  if (body.kind == StatementKind::Timed) {
+    const auto& timed = body.as<slang::ast::TimedStatement>();
+    // An event without an edge on a clock, as `@(clk)`, is each edge of it
+    // (IEEE 1800-2017, 9.4.2).
+    std::vector<const slang::ast::SignalEventControl*> edges;
+    const auto addEvent = [&](const slang::ast::TimingControl& control) {
+      if (control.kind != TimingControlKind::SignalEvent) {
+        throw Unsupported{what + " in a block whose event "
+                          "control is not a list of signals"};
+      }
+      const auto& event = control.as<slang::ast::SignalEventControl>();
+      if (event.expr.kind == ExpressionKind::AssertionInstance ||
+          event.expr.type->isEvent()) {
+        // IEEE 1800-2017, 9.4.2.4: the block waits for the end of a match
+        // and goes on after the Observed region, which no step of a proof
+        // stands for.
+        throw Unsupported{what + " in a block that waits for a sequence or "
+                          "for a named event, which controls a process of a "
+                          "simulation (IEEE 1800-2017, 9.4.2.4)"};
+      }
+      const bool listed =
+          event.edge == EdgeKind::None &&
+          !(event.expr.type->getBitWidth() == 1 &&
+            slang::ast::ValueExpressionBase::isKind(event.expr.kind) &&
+            isClock(event.expr.as<slang::ast::ValueExpressionBase>().symbol, block));
+      (listed ? run.listed : edges).push_back(&event);
+    };
+    if (timed.timing.kind == TimingControlKind::EventList) {
+      for (const auto* event :
+           timed.timing.as<slang::ast::EventListControl>().events) {
+        addEvent(*event);
+      }
+    } else if (timed.timing.kind != TimingControlKind::ImplicitEvent) {
+      addEvent(timed.timing);
+    }
+    if (!run.listed.empty() && (concurrent || !edges.empty())) {
+      throw Unsupported{what + " in a block that runs on a "
+                        "list of signals without an edge" +
+                        (edges.empty() ? "" : " and on an edge")};
+    }
+    Names read;
+    collectNamed(timed.stmt, read, !concurrent);
+    const auto isRead = [&](const slang::ast::SignalEventControl* edge) {
+      Names named;
+      collectNamed(edge->expr, named);
+      return std::any_of(named.begin(), named.end(), [&](const auto* name) {
+        return read.find(name) != read.end();
+      });
+    };
+    // The edges of a clock are those that the block does not read. A lone
+    // edge is the clock of an immediate assertion in any case.
+    std::vector<const slang::ast::SignalEventControl*> clocks;
+    for (const auto* edge : edges) {
+      (isRead(edge) && (concurrent || edges.size() > 1) ? run.otherEdges : clocks)
+          .push_back(edge);
+    }
+    if (clocks.size() == 1) {
+      // An assertion takes its clock from an event that names an edge (IEEE
+      // 1800-2017, 16.14.6).
+      run.clockEvent =
+          clocks.front()->edge != EdgeKind::None ? clocks.front() : nullptr;
+    } else if (clocks.empty()) {
+      // The block reads the signal of each edge. When it is one signal, its
+      // edge tells the value that the block reads. Of two signals only the one
+      // of the edge is known then: the other can change in the same time step.
+      clocks.swap(run.otherEdges);
+    }
+    const auto signalOf = [](const slang::ast::SignalEventControl& edge) {
+      return edge.expr.type->getBitWidth() == 1 &&
+                     slang::ast::ValueExpressionBase::isKind(edge.expr.kind)
+                 ? &edge.expr.as<slang::ast::ValueExpressionBase>().symbol
+                 : nullptr;
+    };
+    const auto bothEdges = [](const slang::ast::SignalEventControl& edge) {
+      return edge.edge == EdgeKind::BothEdges || edge.edge == EdgeKind::None;
+    };
+    const bool alone =
+        !concurrent && edges.size() == 1 && !bothEdges(*edges.front());
+    for (const auto* edge : clocks) {
+      const auto* signal = signalOf(*edge);
+      const bool readsEdge = isRead(edge);
+      if (readsEdge && signal == nullptr && !alone) {
+        throw Unsupported{what + " in a block that reads the signal of its edge, "
+                          "which is not a variable of one bit"};
+      }
+      if (readsEdge && std::any_of(clocks.begin(), clocks.end(), [&](const auto* other) {
+            return signalOf(*other) != signal;
+          })) {
+        throw Unsupported{what + " in a block on the edges of two signals that it "
+                          "reads both"};
+      }
+      if (bothEdges(*edge) && readsEdge) {
+        run.wakes.push_back({edge, EdgeKind::PosEdge, signal});
+        run.wakes.push_back({edge, EdgeKind::NegEdge, signal});
+      } else {
+        run.wakes.push_back(
+            {edge, edge->edge == EdgeKind::None ? EdgeKind::BothEdges : edge->edge,
+             readsEdge ? signal : nullptr});
+      }
+    }
+  } else if (block.procedureKind == slang::ast::ProceduralBlockKind::Always &&
+             !block.isFromAssertion) {
+    throw Unsupported{what + " in an always block without an "
+                      "event control"};
+  }
+  if (concurrent && !run.clocked() &&
+      block.procedureKind != slang::ast::ProceduralBlockKind::Initial) {
+    // Such a block runs when what it reads changes: its assertion is not
+    // tried at each tick of a clock.
+    throw Unsupported{"a concurrent assertion in a block without a clock"};
+  }
+  return run;
+}
+
+// How a block reaches one of its statements: the condition that the
+// statements around it select it, and what the block still runs after it.
+struct BlockReach {
   BoolExpr* reached = constTrue();
-  std::vector<const Expression*> conditions;
   std::vector<const slang::ast::Statement*> later;
 };
+
+bool isLoop(const slang::ast::Statement& statement) {
+  using slang::ast::StatementKind;
+  switch (statement.kind) {
+    case StatementKind::ForLoop:
+    case StatementKind::ForeachLoop:
+    case StatementKind::RepeatLoop:
+    case StatementKind::WhileLoop:
+    case StatementKind::DoWhileLoop:
+    case StatementKind::ForeverLoop:
+      return true;
+    default:
+      return false;
+  }
+}
+
+// What the block reads to reach a statement: the conditions of the statements
+// around it.
+std::vector<const Expression*> conditionsOf(
+    const std::vector<const slang::ast::Statement*>& around) {
+  std::vector<const Expression*> conditions;
+  for (const auto* outer : around) {
+    if (outer->kind == slang::ast::StatementKind::Conditional) {
+      for (const auto& condition :
+           outer->as<slang::ast::ConditionalStatement>().conditions) {
+        conditions.push_back(condition.expr);
+      }
+    } else if (outer->kind == slang::ast::StatementKind::Case) {
+      const auto& selection = outer->as<slang::ast::CaseStatement>();
+      conditions.push_back(&selection.expr);
+      for (const auto& group : selection.items) {
+        conditions.insert(conditions.end(), group.expressions.begin(),
+                          group.expressions.end());
+      }
+    } else if (outer->kind == slang::ast::StatementKind::ImmediateAssertion) {
+      conditions.push_back(
+          &outer->as<slang::ast::ImmediateAssertionStatement>().cond);
+    }
+  }
+  return conditions;
+}
+
+// Whether the turns of the loops around a statement, or a jump of the block,
+// ask to follow the block to it: a loop whose header alone does not give its
+// turns, or a statement that leaves a loop or a named block.
+bool jumps(const slang::ast::Statement& body,
+           const std::vector<const slang::ast::Statement*>& around,
+           bool constantTurns) {
+  bool leaves = false;
+  body.visit(slang::ast::makeVisitor(
+      [&](auto&, const slang::ast::DisableStatement&) { leaves = true; }));
+  for (const auto* outer : around) {
+    if (!isLoop(*outer)) {
+      continue;
+    }
+    leaves = leaves || !constantTurns;
+    outer->visit(slang::ast::makeVisitor(
+        [&](auto&, const slang::ast::BreakStatement&) { leaves = true; },
+        [&](auto&, const slang::ast::ContinueStatement&) { leaves = true; }));
+  }
+  return leaves;
+}
+
+// The automatic variables that a block declares as it runs: no signal of the
+// design holds them.
+Names declaredIn(const slang::ast::Statement& body) {
+  Names declared;
+  body.visit(slang::ast::makeVisitor(
+      [&](auto&, const slang::ast::VariableDeclStatement& variable) {
+        if (ExpressionCompiler::isAutomatic(variable.symbol)) {
+          declared.insert(&variable.symbol);
+        }
+      }));
+  return declared;
+}
 
 // With `followed` the block is run statement by statement to find when it
 // reaches the assertion (ExpressionCompiler::arrivals): the conditions
@@ -7592,7 +8206,6 @@ BlockReach reachOf(const slang::ast::ProceduralBlockSymbol& block,
                    bool concurrent,
                    bool followed = false) {
   using slang::ast::StatementKind;
-  using slang::ast::TimingControlKind;
   const auto& body = block.getBody();
   const std::string what =
       concurrent ? "a concurrent assertion" : "an immediate assertion";
@@ -7603,96 +8216,12 @@ BlockReach reachOf(const slang::ast::ProceduralBlockSymbol& block,
   compiler.outside(": a block reads it as it runs, and the end points of a "
                    "time step are set after its blocks have run (IEEE "
                    "1800-2017, 16.13.6)");
-
-  // The clock of the block: the one edge of its event control. With more
-  // edges, as in `@(posedge clk or negedge rst_n)`, the clock is the one that
-  // the block does not read. Without an edge the block has no clock. For a
-  // concurrent assertion the edge is one that no statement of the block
-  // reads, assertions aside (IEEE 1800-2017, 16.14.6).
   BlockReach reach;
-  const slang::ast::SignalEventControl*& clockEvent = reach.clockEvent;
-  if (body.kind == StatementKind::Timed) {
-    const auto& timed = body.as<slang::ast::TimedStatement>();
-    std::vector<const slang::ast::SignalEventControl*> edges;
-    const auto addEvent = [&](const slang::ast::TimingControl& control) {
-      if (control.kind != TimingControlKind::SignalEvent) {
-        throw Unsupported{what + " in a block whose event "
-                          "control is not a list of signals"};
-      }
-      const auto& event = control.as<slang::ast::SignalEventControl>();
-      if (event.edge == slang::ast::EdgeKind::PosEdge ||
-          event.edge == slang::ast::EdgeKind::NegEdge) {
-        edges.push_back(&event);
-      } else if (event.expr.kind == ExpressionKind::AssertionInstance ||
-                 event.expr.type->isEvent()) {
-        // IEEE 1800-2017, 9.4.2.4: the block waits for the end of a match
-        // and goes on after the Observed region, which no step of a proof
-        // stands for.
-        throw Unsupported{what + " in a block that waits for a sequence or "
-                          "for a named event, which controls a process of a "
-                          "simulation (IEEE 1800-2017, 9.4.2.4)"};
-      } else if (event.edge == slang::ast::EdgeKind::None) {
-        // Such a block runs when a listed signal changes, not whenever what
-        // the assertion reads does.
-        throw Unsupported{what + " in a block that runs on a "
-                          "list of signals without an edge"};
-      } else {
-        throw Unsupported{what + " in a block that runs on both "
-                          "edges of a signal"};
-      }
-    };
-    if (timed.timing.kind == TimingControlKind::EventList) {
-      for (const auto* event :
-           timed.timing.as<slang::ast::EventListControl>().events) {
-        addEvent(*event);
-      }
-    } else if (timed.timing.kind != TimingControlKind::ImplicitEvent) {
-      addEvent(timed.timing);
-    }
-    Names read;
-    if (concurrent || edges.size() > 1) {
-      collectNamed(timed.stmt, read, !concurrent);
-    }
-    for (const auto* edge : edges) {
-      Names named;
-      collectNamed(edge->expr, named);
-      if (std::none_of(named.begin(), named.end(), [&](const auto* name) {
-            return read.find(name) != read.end();
-          })) {
-        if (clockEvent != nullptr) {
-          clockEvent = nullptr;
-          break;
-        }
-        clockEvent = edge;
-      }
-    }
-    if (!edges.empty() && clockEvent == nullptr) {
-      throw Unsupported{what + " in a block whose clock cannot "
-                        "be told from its event control"};
-    }
-    for (const auto* edge : edges) {
-      if (edge != clockEvent) {
-        reach.otherEdges.push_back(edge);
-      }
-    }
-  } else if (block.procedureKind == slang::ast::ProceduralBlockKind::Always &&
-             !block.isFromAssertion) {
-    throw Unsupported{what + " in an always block without an "
-                      "event control"};
-  }
-  if (concurrent && clockEvent == nullptr &&
-      block.procedureKind != slang::ast::ProceduralBlockKind::Initial) {
-    // Such a block runs when what it reads changes: its assertion is not
-    // tried at each tick of a clock.
-    throw Unsupported{"a concurrent assertion in a block without a clock"};
-  }
 
   // reached: the conditions around the assertion select it.
   BoolExpr*& reached = reach.reached;
-  // What the block still runs after the assertion, and what it reads to
-  // reach it.
+  // What the block still runs after the assertion.
   auto& later = reach.later;
-  auto& conditions = reach.conditions;
   for (size_t i = 0; i < around.size(); ++i) {
     const auto* outer = around[i];
     const slang::ast::Statement* inner =
@@ -7718,9 +8247,6 @@ BlockReach reachOf(const slang::ast::ProceduralBlockSymbol& block,
         }
         const auto& conditional = outer->as<slang::ast::ConditionalStatement>();
         BoolExpr* taken = compiler.predicate(conditional.conditions);
-        for (const auto& condition : conditional.conditions) {
-          conditions.push_back(condition.expr);
-        }
         reached = andExpr(reached,
                           inner == &conditional.ifTrue ? taken : notExpr(taken));
         break;
@@ -7747,7 +8273,6 @@ BlockReach reachOf(const slang::ast::ProceduralBlockSymbol& block,
         // The expressions of a case statement come from slang with one
         // type, each evaluated at that width (IEEE 1800-2017, 12.5.1). Those
         // of `case inside` are each compared as `inside` compares them.
-        conditions.insert(conditions.end(), compared.begin(), compared.end());
         BoolExpr* earlier = constFalse();
         BoolExpr* selected = nullptr;
         const Bits selector = compiler.compile(selection.expr);
@@ -7768,79 +8293,38 @@ BlockReach reachOf(const slang::ast::ProceduralBlockSymbol& block,
             andExpr(reached, selected != nullptr ? selected : notExpr(earlier));
         break;
       }
-      case StatementKind::ImmediateAssertion:
+      case StatementKind::ImmediateAssertion: {
+        // The action block of an immediate assertion is a branch on its
+        // condition (IEEE 1800-2017, 16.3): the block goes on in the pass
+        // statement or in the one after `else`. That of a deferred one runs
+        // later in the time step (16.4), on values of its own.
+        const auto& checked =
+            outer->as<slang::ast::ImmediateAssertionStatement>();
+        if (concurrent || checked.isDeferred) {
+          throw Unsupported{what + " inside the action block of " +
+                            (concurrent ? "another assertion"
+                                        : "a deferred assertion")};
+        }
+        if (!followed) {
+          BoolExpr* holds = compiler.truth(checked.cond);
+          reached = andExpr(reached,
+                            inner == checked.ifTrue ? holds : notExpr(holds));
+        }
+        break;
+      }
       case StatementKind::ConcurrentAssertion:
         throw Unsupported{what + " inside the action block of "
                           "another assertion"};
       case StatementKind::ForLoop:
-        if (concurrent) {
-          // One assertion for each turn (IEEE 1800-2017, 16.14.6.1): this
-          // one has the values of the loop variables in its turn, when the
-          // loop header alone gives them.
-          const auto& loop = outer->as<slang::ast::ForLoopStatement>();
-          // What the body writes: the variable of each left side, not the
-          // index that selects a part of it.
-          Names blocking;
-          const auto written = [&](const slang::ast::Expression& left) {
-            collectNamed(wholeOf(left), blocking);
-          };
-          bool leaves = false;
-          loop.body.visit(slang::ast::makeVisitor(
-              [&](auto& visitor, const slang::ast::AssignmentExpression& assignment) {
-                written(assignment.left());
-                visitor.visitDefault(assignment);
-              },
-              [&](auto& visitor, const slang::ast::UnaryExpression& unary) {
-                if (slang::ast::OpInfo::isLValue(unary.op)) {
-                  written(unary.operand());
-                }
-                visitor.visitDefault(unary);
-              },
-              // The frontend refuses a clocked block with a call that writes an
-              // argument today.
-              // LCOV_EXCL_START
-              [&](auto& visitor, const slang::ast::CallExpression& call) {
-                if (!call.isSystemCall() && call.subroutine.index() == 0) {
-                  for (const auto* formal : std::get<0>(call.subroutine)->getArguments()) {
-                    leaves = leaves || formal->direction != slang::ast::ArgumentDirection::In;
-                  }
-                }
-                visitor.visitDefault(call);
-              },
-              // LCOV_EXCL_STOP
-              [&](auto&, const slang::ast::BreakStatement&) { leaves = true; },
-              [&](auto&, const slang::ast::ContinueStatement&) {
-                leaves = true;
-              }));
-          // A variable declared in the header is one of the turn, kept with
-          // the attempt. One declared outside is read by the property as
-          // any other variable is: as sampled at the tick (IEEE 1800-2017,
-          // 16.14.6.1).
-          if (followed && loop.loopVars.empty()) {
-            throw Unsupported{"a concurrent assertion inside a loop whose "
-                              "variable is not declared in its header"};
-          }
-          if (followed && !leaves) {
-            break;
-          }
-          if (leaves || loop.loopVars.empty() ||
-              std::any_of(loop.loopVars.begin(), loop.loopVars.end(),
-                          [&](const auto* variable) {
-                            return !compiler.isFixed(*variable) ||
-                                   blocking.find(variable) != blocking.end();
-                          })) {
-            throw Unsupported{"a concurrent assertion inside a loop whose "
-                              "turns are not given by constants in its header"};
-          }
-          break;
-        }
-        [[fallthrough]];
-      case StatementKind::RepeatLoop:
       case StatementKind::ForeachLoop:
+      case StatementKind::RepeatLoop:
       case StatementKind::WhileLoop:
       case StatementKind::DoWhileLoop:
       case StatementKind::ForeverLoop:
-        throw Unsupported{what + " inside a loop"};
+        // One assertion for each turn (IEEE 1800-2017, 16.14.6.1). It has the
+        // values of the loop variables in its turn when the header of the loop
+        // alone gives them; the block is followed through any other loop.
+        break;
       default:
         // The event control of the block. The frontend refuses a block with
         // any other statement that holds statements.
@@ -7856,6 +8340,119 @@ BlockReach reachOf(const slang::ast::ProceduralBlockSymbol& block,
   return reach;
 }
 
+// The steps in which a block on a list of signals runs, as `always @(a or b)`:
+// the first one, and each in which a listed signal is not what it was in the
+// step before. A process waits for a change of its signals and runs then,
+// after the change of time 0 for the first time (A. Lööw, "The Simulation
+// Semantics of Synthesisable Verilog", 2025, arXiv 2502.19348, section 3; IEEE
+// 1800-2017, 9.4.2). It then reads the values that the signals settle to. A
+// signal that the block reads and that the list leaves out can change without
+// a run, or in the same time step before it or after it, which no step shows:
+// such a block is refused.
+BoolExpr* whenListedChange(const BlockRun& run, const slang::ast::Statement& body,
+                           Names read, const Names& blocking,
+                           ExpressionCompiler& compiler,
+                           const PropertyTranslationRequest& request) {
+  Names listed;
+  for (const auto* event : run.listed) {
+    if (event->iffCondition != nullptr) {
+      throw Unsupported{"an immediate assertion in a block that runs on a list "
+                        "of signals with an `iff` condition"};
+    }
+    if (slang::ast::ValueExpressionBase::isKind(event->expr.kind)) {
+      listed.insert(&event->expr.as<slang::ast::ValueExpressionBase>().symbol);
+    }
+  }
+  collectNamed(body, read, false);
+  for (const auto* name : read) {
+    if ((name->kind != SymbolKind::Variable && name->kind != SymbolKind::Net &&
+         name->kind != SymbolKind::ModportPort) ||
+        listed.count(name) != 0 || blocking.count(name) != 0 ||
+        ExpressionCompiler::isAutomatic(*name)) {
+      continue;
+    }
+    bool ofFunction = false;
+    for (const auto* scope = name->getParentScope(); scope != nullptr;
+         scope = scope->asSymbol().getHierarchicalParent()) {
+      ofFunction = ofFunction || scope->asSymbol().kind == SymbolKind::Subroutine;
+    }
+    if (!ofFunction) {
+      throw Unsupported{"an immediate assertion in a block whose list of signals "
+                        "leaves out `" + std::string(name->name) +
+                        "`, which the block reads"};
+    }
+  }
+  std::string problem;
+  // No property is checked in the first step when it is not shown.
+  BoolExpr* first = request.firstStep ? request.firstStep(problem) : nullptr;
+  BoolExpr* runs = first != nullptr ? first : constFalse();
+  for (const auto* event : run.listed) {
+    runs = orExpr(runs, compiler.changed(event->expr));
+  }
+  return runs;
+}
+
+// A concurrent assertion in a loop reads a variable of the header of the loop
+// as the constant of its turn, and any other variable as sampled at the tick
+// (IEEE 1800-2017, 16.14.6.1). A variable that counts the turns and is
+// declared outside the header has then one sampled value for all of them,
+// which is not what such an assertion is written for: it is refused, unless
+// the variable is automatic or read through a const cast, which keep the
+// value of the turn.
+void loopVariableOutside(const std::vector<const slang::ast::Statement*>& around,
+                         const slang::ast::AssertionExpr& property) {
+  using slang::ast::StatementKind;
+  Names counted;
+  for (const auto* outer : around) {
+    if (!isLoop(*outer)) {
+      continue;
+    }
+    Names assigned;
+    Names nonblocking;
+    collectAssigned(*outer, assigned, nonblocking);
+    Names header;
+    if (outer->kind == StatementKind::ForLoop) {
+      const auto& loop = outer->as<slang::ast::ForLoopStatement>();
+      for (const auto* step : loop.steps) {
+        collectNamed(*step, header);
+      }
+      if (loop.stopExpr != nullptr) {
+        collectNamed(*loop.stopExpr, header);
+      }
+    } else if (outer->kind == StatementKind::WhileLoop) {
+      collectNamed(outer->as<slang::ast::WhileLoopStatement>().cond, header);
+    } else if (outer->kind == StatementKind::DoWhileLoop) {
+      collectNamed(outer->as<slang::ast::DoWhileLoopStatement>().cond, header);
+    } else if (outer->kind != StatementKind::ForeachLoop) {
+      header = assigned;
+    }
+    for (const auto* name : header) {
+      if (assigned.count(name) != 0 && !ExpressionCompiler::isAutomatic(*name)) {
+        counted.insert(name);
+      }
+    }
+  }
+  const auto check = [&](const slang::ast::ValueExpressionBase& value) {
+    if (counted.count(&value.symbol) != 0) {
+      throw Unsupported{"a concurrent assertion inside a loop that reads `" +
+                        std::string(value.symbol.name) +
+                        "`, which counts the turns and is not declared in the "
+                        "header of the loop"};
+    }
+  };
+  auto reads = slang::ast::makeVisitor(
+      [&](auto& visitor, const slang::ast::ConversionExpression& cast) {
+        if (!cast.isConstCast) {
+          visitor.visitDefault(cast);
+        }
+      },
+      [&](auto&, const slang::ast::NamedValueExpression& value) { check(value); },
+      [&](auto&, const slang::ast::HierarchicalValueExpression& value) {
+        check(value);
+      });
+  property.visit(reads);
+}
+
 // `caller` is the statement of the block that calls the function the
 // assertion stands in, when it is not a statement of the block itself. The
 // assertion is then checked each time a call of that statement reaches it,
@@ -7863,92 +8460,76 @@ BlockReach reachOf(const slang::ast::ProceduralBlockSymbol& block,
 // `instance` is the statement of the checker instance that holds the
 // assertion, when a block holds that instance: the assertion is as if it
 // stood there.
-void translateImmediate(const slang::ast::ProceduralBlockSymbol& block,
-                        const slang::ast::ImmediateAssertionStatement& assertion,
-                        const slang::ast::Statement* caller,
-                        const slang::ast::Statement* instance,
-                        const std::vector<const slang::ast::Statement*>& around,
-                        ExpressionCompiler& compiler,
-                        const PropertyTranslationRequest& request,
-                        TranslatedProperty& result) {
+void translateImmediate(
+    const slang::ast::ProceduralBlockSymbol& block,
+    const slang::ast::ImmediateAssertionStatement& assertion,
+    const slang::ast::Statement* caller,
+    const slang::ast::Statement* instance,
+    const std::vector<const slang::ast::Statement*>& around,
+    const std::vector<std::pair<const slang::ast::Symbol*, int64_t>>& turn,
+    ExpressionCompiler& compiler,
+    const PropertyTranslationRequest& request,
+    TranslatedProperty& result) {
+  using slang::ast::EdgeKind;
   const auto& body = block.getBody();
-  BlockReach reach = reachOf(block, around,
-                             instance != nullptr ? *instance
-                             : caller != nullptr ? *caller
-                                                 : assertion,
-                             compiler, false);
-  const auto* clockEvent = reach.clockEvent;
-  BoolExpr* reached = reach.reached;
-  const auto& later = reach.later;
-  const auto& conditions = reach.conditions;
-  if (block.procedureKind == slang::ast::ProceduralBlockKind::Initial) {
-    // An initial block runs once, on the start state of the design.
-    std::string problem = "the model does not show the start state";
-    BoolExpr* first = request.firstStep ? request.firstStep(problem) : nullptr;
-    if (first == nullptr) {
-      throw Unsupported{"an immediate assertion in an initial block: " +
-                        problem};
-    }
-    reached = andExpr(first, reached);
-  }
-  if (clockEvent != nullptr && clockEvent->iffCondition != nullptr) {
-    reached = andExpr(compiler.truth(*clockEvent->iffCondition), reached);
-  }
-  BoolExpr* holds = nullptr;
-  std::vector<const Expression*> evaluated{&assertion.cond};
-  if (caller != nullptr) {
-    evaluated = ExpressionCompiler::evaluatedBy(*caller);
-    const auto hits = compiler.reaches(*caller, assertion);
-    if (hits.empty()) {
-      throw Unsupported{"an immediate assertion of a function that no call "
-                        "of the statement around it reaches"};
-    }
-    // Reached by any of the calls. An assertion or an assumption asks its
-    // condition of each call that reaches it; a cover is hit by any of them.
-    const bool cover =
-        assertion.assertionKind == slang::ast::AssertionKind::CoverProperty;
-    BoolExpr* any = constFalse();
-    holds = cover ? constFalse() : constTrue();
-    for (const auto& [when, value] : hits) {
-      any = orExpr(any, when);
-      holds = cover ? orExpr(holds, andExpr(when, value))
-                    : andExpr(holds, orExpr(notExpr(when), value));
-    }
-    reached = andExpr(reached, any);
-  } else {
-    holds = compiler.truth(assertion.cond);
-  }
-  if (compiler.readsHistory()) {
-    throw Unsupported{"a sampled value function in an immediate assertion"};
-  }
+  const std::string what = "an immediate assertion";
+  const slang::ast::Statement& place = instance != nullptr ? *instance
+                                       : caller != nullptr ? *caller
+                                                           : assertion;
+  const bool initial =
+      block.procedureKind == slang::ast::ProceduralBlockKind::Initial;
+  const BlockRun run = runOf(block, false);
+  result.immediate = true;
+  result.disable = constFalse();
 
+  // What the assertion reads, and what the block reads to reach it.
+  Names read;
+  for (const auto* expression :
+       caller != nullptr
+           ? ExpressionCompiler::evaluatedBy(*caller)
+           : std::vector<const Expression*>{&assertion.cond}) {
+    collectNamed(*expression, read);
+  }
+  for (const auto* condition : conditionsOf(around)) {
+    collectNamed(*condition, read);
+  }
   // A variable the block assigns has, where the assertion reads it, a value
   // of its own: neither the one the wire settles to nor the one the register
   // held. With a clock that is any blocking assignment. Without one it is an
-  // assignment that runs after the assertion, or a nonblocking one.
-  Names read;
-  for (const auto* expression : evaluated) {
-    collectNamed(*expression, read);
-  }
-  for (const auto* condition : conditions) {
-    collectNamed(*condition, read);
-  }
+  // assignment that runs after the assertion. The block is then followed to
+  // the assertion.
   Names blocking;
   Names nonblocking;
   collectAssigned(body, blocking, nonblocking);
   Names after;
-  for (const auto* statement : later) {
-    collectAssigned(*statement, after, after);
+  if (!run.clocked()) {
+    Names none;
+    for (const auto* statement :
+         reachOf(block, around, place, compiler, false, true).later) {
+      collectAssigned(*statement, after, none);
+    }
+    const auto loop = std::find_if(around.begin(), around.end(),
+                                   [](const auto* outer) { return isLoop(*outer); });
+    if (loop != around.end()) {
+      collectAssigned(**loop, after, none);
+    }
+  }
+  const Names& changed = run.clocked() ? blocking : after;
+  const Names declared = declaredIn(body);
+  bool followed = jumps(body, around, !turn.empty());
+  for (const auto* name : read) {
+    if (std::any_of(turn.begin(), turn.end(),
+                    [&](const auto& one) { return one.first == name; })) {
+      continue;
+    }
+    followed = followed || changed.find(name) != changed.end() ||
+               declared.find(name) != declared.end();
   }
   for (const auto* name : read) {
     const char* how = nullptr;
-    if (clockEvent != nullptr) {
-      how = blocking.find(name) != blocking.end()
-                ? "with a blocking assignment"
-                : nullptr;
-    } else if (after.find(name) != after.end()) {
+    if (initial && after.find(name) != after.end()) {
       how = "after it";
-    } else if (nonblocking.find(name) != nonblocking.end()) {
+    } else if (!run.clocked() && nonblocking.find(name) != nonblocking.end()) {
       how = "with a nonblocking assignment";
     }
     if (how != nullptr) {
@@ -7957,25 +8538,157 @@ void translateImmediate(const slang::ast::ProceduralBlockSymbol& block,
                         how};
     }
   }
-
-  if (clockEvent != nullptr) {
-    const Bits clock = compiler.compile(clockEvent->expr);
-    if (clock.size() != 1) {
-      throw Unsupported{"a clock that is not a single bit"};  // LCOV_EXCL_LINE
-    }
-    BoolExpr* level = clock.front();
-    result.clock = clockEvent->edge == slang::ast::EdgeKind::PosEdge
-                       ? level
-                       : notExpr(level);
+  if (initial && followed) {
+    throw Unsupported{"an immediate assertion in an initial block that has to be "
+                      "followed to it, statement by statement"};
   }
-  result.immediate = true;
-  result.disable = constFalse();
+  if (!followed) {
+    for (const auto& [variable, value] : turn) {
+      compiler.fix(*variable, value);
+    }
+  }
+
+  // The steps in which the block runs, for a block without a clock.
+  BoolExpr* runs = constTrue();
+  if (initial) {
+    // An initial block runs once, on the start state of the design.
+    std::string problem = "the model does not show the start state";
+    BoolExpr* first = request.firstStep ? request.firstStep(problem) : nullptr;
+    if (first == nullptr) {
+      throw Unsupported{"an immediate assertion in an initial block: " +
+                        problem};
+    }
+    runs = first;
+  } else if (!run.listed.empty()) {
+    runs = whenListedChange(run, body, read, blocking, compiler, request);
+  }
+
+  // The clock of the block, and the steps that end with one of its ticks.
+  BoolExpr* gate = constTrue();
+  std::vector<BoolExpr*> ticks;
+  const bool oneEdge = run.wakes.size() == 1 && run.clockEvent != nullptr &&
+                       run.clockEvent->edge != EdgeKind::BothEdges;
+  bool endless = false;
+  if (oneEdge) {
+    const auto& event = *run.clockEvent;
+    const Bits clock = compiler.compile(event.expr);
+    // The edge of a vector is the edge of its least significant bit (IEEE
+    // 1800-2017, 9.4.2).
+    BoolExpr* level = clock.front();
+    result.clock = event.edge == EdgeKind::PosEdge ? level : notExpr(level);
+    if (event.iffCondition != nullptr) {
+      gate = compiler.truth(*event.iffCondition);
+    }
+    ticks.push_back(constTrue());
+    if (request.tick) {
+      // With several clocks the assertion is checked at the edges of the
+      // clock of its block only.
+      std::string problem;
+      BoolExpr* tick = request.tick(result.clock, endless, problem);
+      if (tick == nullptr) {
+        throw Unsupported{problem};
+      }
+      endless = endless && gate == constTrue();
+      gate = andExpr(tick, gate);
+    }
+  } else if (run.clocked()) {
+    // Each edge is a step of its own in the model of several clocks (M.
+    // Ganai, A. Gupta, "Efficient BMC for Multi-Clock Systems with Clocked
+    // Specifications", ASP-DAC 2007, section III.A).
+    gate = constFalse();
+    for (const Wake& wake : run.wakes) {
+      bool each = false;
+      ticks.push_back(compiler.edgeTicks(*wake.event, wake.edge, each));
+      gate = orExpr(gate, ticks.back());
+    }
+  }
+  if (run.clocked() && compiler.readsHistory()) {
+    throw Unsupported{"a sampled value function in the condition of the event "
+                      "control of a block"};
+  }
+  compiler.enterBlock(
+      run.clockEvent, gate,
+      run.clockEvent != nullptr
+          ? ""
+          : run.clocked()
+                // What $past counts are the ticks of one clock (IEEE
+                // 1800-2017, 16.9.3 and 16.14.6).
+                ? "a sampled value function in an immediate assertion of a block "
+                  "whose clock cannot be told from its event control"
+                // $sampled gives the value from the start of the time step
+                // (IEEE 1800-2017, 16.5.1 and 16.9.3). A step of the model
+                // holds the values that the signals settle to.
+                : "a sampled value function in an immediate assertion of a block "
+                  "without a clock");
+
+  // The times that the block reaches the assertion, each with its condition.
+  // An assertion of a function is reached by each call that gets to it.
+  std::vector<std::pair<BoolExpr*, BoolExpr*>> hits;
+  const auto evaluate = [&](BoolExpr* when) {
+    if (caller == nullptr) {
+      hits.emplace_back(when, compiler.truth(assertion.cond));
+      return;
+    }
+    for (const auto& [reaches, holds] : compiler.reaches(*caller, assertion)) {
+      hits.emplace_back(andExpr(when, reaches), holds);
+    }
+  };
+  bool reachedAtAll = false;
+  for (size_t i = 0; i < std::max<size_t>(run.wakes.size(), 1); ++i) {
+    BoolExpr* tick = ticks.size() > 1 || !oneEdge
+                         ? (ticks.empty() ? runs : ticks[i])
+                         : constTrue();
+    if (run.clocked()) {
+      compiler.afterEdge(run.wakes[i].signal, run.wakes[i].edge == EdgeKind::PosEdge);
+    }
+    if (followed) {
+      for (const auto& arrival : compiler.arrivals(body, place, blocking, turn,
+                                                   what, run.clocked())) {
+        reachedAtAll = true;
+        compiler.at(arrival.values, [&] { evaluate(andExpr(tick, arrival.when)); });
+      }
+    } else {
+      reachedAtAll = true;
+      evaluate(andExpr(tick, reachOf(block, around, place, compiler, false).reached));
+    }
+  }
+  compiler.afterEdge(nullptr);
+  if (caller != nullptr && hits.empty() && reachedAtAll) {
+    throw Unsupported{"an immediate assertion of a function that no call "
+                      "of the statement around it reaches"};
+  }
+
+  // Reached at any of these times. An assertion or an assumption asks its
+  // condition each time, a cover is hit by any of them (IEEE 1800-2017, 16.3
+  // and 16.14.3). Each time keeps a condition of its own.
+  const bool cover =
+      assertion.assertionKind == slang::ast::AssertionKind::CoverProperty;
+  BoolExpr* reached = constFalse();
+  BoolExpr* holds = cover ? constFalse() : constTrue();
+  if (hits.size() == 1 && caller == nullptr) {
+    std::tie(reached, holds) = hits.front();
+  } else {
+    for (const auto& [when, value] : hits) {
+      reached = orExpr(reached, when);
+      holds = cover ? orExpr(holds, andExpr(when, value))
+                    : andExpr(holds, orExpr(notExpr(when), value));
+    }
+  }
+  if (oneEdge && !request.tick) {
+    reached = andExpr(gate, reached);
+  }
   if (reached == constTrue()) {
     result.expression = "(leaf 0)";
     result.leaves = {holds};
   } else {
     result.expression = "(implies (leaf 0) (leaf 1))";
     result.leaves = {reached, holds};
+  }
+  if (request.tick && run.clocked()) {
+    result.expression = std::string(endless ? "(clock_edge (leaf " : "(clock_iff (leaf ") +
+                        std::to_string(result.leaves.size()) + ") " +
+                        result.expression + ")";
+    result.leaves.push_back(gate);
   }
 }
 
@@ -8124,21 +8837,7 @@ TranslatedProperty translate(const PropertyTranslationRequest& request) {
           block,
           bound->statement->as<slang::ast::ImmediateAssertionStatement>(),
           held == nullptr ? bound->caller : nullptr, held, site.around,
-          compiler, request, result);
-      if (request.tick && result.clock != nullptr) {
-        // With several clocks the assertion is checked at the edges of the
-        // clock of its block only.
-        bool endless = false;
-        std::string problem;
-        BoolExpr* tick = request.tick(result.clock, endless, problem);
-        if (tick == nullptr) {
-          throw Unsupported{problem};
-        }
-        result.expression = std::string(endless ? "(clock_edge (leaf " : "(clock_iff (leaf ") +
-                            std::to_string(result.leaves.size()) + ") " +
-                            result.expression + ")";
-        result.leaves.push_back(tick);
-      }
+          bound->loopValues, compiler, request, result);
       result.actionWrites = actionWrites(
           bound->statement->as<slang::ast::ImmediateAssertionStatement>());
       return result;
@@ -8154,12 +8853,15 @@ TranslatedProperty translate(const PropertyTranslationRequest& request) {
     // 16.14.6).
     const slang::ast::SignalEventControl* blockClock = nullptr;
     BoolExpr* enable = constTrue();
+    // The edges that wake the block, and what it reaches at each.
+    BlockRun run;
+    std::vector<BoolExpr*> enables;
     // An initial block runs once: its assertion is tried once.
     bool once = false;
     // The times that the block reaches the assertion at a tick, when the
     // block is followed to it.
     bool followed = false;
-    std::vector<ExpressionCompiler::Arrival> arrivals;
+    std::vector<std::pair<size_t, ExpressionCompiler::Arrival>> arrivals;
     // The automatic variables that the property names.
     Names automatic;
     // `always assert property (...)` is the assertion written as a module
@@ -8198,24 +8900,10 @@ TranslatedProperty translate(const PropertyTranslationRequest& request) {
       Names nonblocking;
       collectAssigned(block.getBody(), blocking, nonblocking);
       Names read;
-      for (const auto* outer : site.around) {
-        if (outer->kind == slang::ast::StatementKind::Conditional) {
-          for (const auto& condition :
-               outer->as<slang::ast::ConditionalStatement>().conditions) {
-            collectNamed(*condition.expr, read);
-          }
-        } else if (outer->kind == slang::ast::StatementKind::Case) {
-          const auto& selection = outer->as<slang::ast::CaseStatement>();
-          collectNamed(selection.expr, read);
-          for (const auto& group : selection.items) {
-            for (const auto* item : group.expressions) {
-              collectNamed(*item, read);
-            }
-          }
-        } else if (outer->kind == slang::ast::StatementKind::ForLoop) {
-          followed = followed || bound->loopValues.empty();
-        }
+      for (const auto* condition : conditionsOf(site.around)) {
+        collectNamed(*condition, read);
       }
+      followed = jumps(block.getBody(), site.around, !bound->loopValues.empty());
       {
         auto casts = slang::ast::makeVisitor(
             [&](auto& visitor, const slang::ast::ConversionExpression& cast) {
@@ -8231,9 +8919,12 @@ TranslatedProperty translate(const PropertyTranslationRequest& request) {
         return std::any_of(bound->loopValues.begin(), bound->loopValues.end(),
                            [&](const auto& turn) { return turn.first == name; });
       };
+      const Names declared = declaredIn(block.getBody());
       for (const auto* name : read) {
         followed = followed ||
-                   (blocking.find(name) != blocking.end() && !ofTheTurn(name));
+                   ((blocking.find(name) != blocking.end() ||
+                     declared.find(name) != declared.end()) &&
+                    !ofTheTurn(name));
       }
       // A variable that lives for one run of the block is kept with the
       // attempt as the block has left it.
@@ -8250,37 +8941,57 @@ TranslatedProperty translate(const PropertyTranslationRequest& request) {
             });
         assertion->propertySpec.visit(kept);
       }
+      if (followed && once &&
+          std::any_of(site.around.begin(), site.around.end(),
+                      [](const auto* outer) { return isLoop(*outer); })) {
+        throw Unsupported{"a concurrent assertion of an initial block inside a "
+                          "loop whose turns are not given by constants in its "
+                          "header"};
+      }
       followed = followed && !once;
-      if (!followed) {
+      if (followed) {
+        loopVariableOutside(site.around, assertion->propertySpec);
+      } else {
         for (const auto& [variable, value] : bound->loopValues) {
           compiler.fix(*variable, value);
         }
       }
-      const BlockReach reach =
-          reachOf(block, site.around, place, compiler, true, followed);
+      run = runOf(block, true);
       const auto reachedBy = [&] {
         return compiler.arrivals(block.getBody(), place, blocking,
-                                 bound->loopValues);
+                                 bound->loopValues, "a concurrent assertion", true);
       };
-      if (followed) {
-        arrivals = reachedBy();
+      // Statements that cannot hold an assertion are refused here, also when
+      // the block is followed.
+      const auto reached = [&] {
+        return reachOf(block, site.around, place, compiler, true, followed).reached;
+      };
+      for (size_t i = 0; i < std::max<size_t>(run.wakes.size(), 1); ++i) {
+        if (run.clocked()) {
+          compiler.afterEdge(run.wakes[i].signal,
+                             run.wakes[i].edge == slang::ast::EdgeKind::PosEdge);
+        }
+        enables.push_back(reached());
+        if (followed) {
+          for (auto& arrival : reachedBy()) {
+            arrivals.emplace_back(i, std::move(arrival));
+          }
+        }
       }
+      compiler.afterEdge(nullptr);
       // The block puts the assertion on its queue each time it reaches it,
       // also when another edge than its clock woke it (IEEE 1800-2017,
       // 16.14.6). Attempts begin at the ticks of the clock only here, so the
       // conditions around the assertion must rule that edge out, as the
       // `else` of a reset test does.
-      for (const auto* edge : reach.otherEdges) {
+      for (const auto* edge : run.otherEdges) {
         const slang::ast::Symbol* signal = edge->expr.getSymbolReference();
         bool ruledOut = false;
         if (signal != nullptr && edge->expr.type->getBitWidth() == 1 &&
             edge->iffCondition == nullptr && !compiler.isFixed(*signal)) {
           compiler.fix(*signal,
                        edge->edge == slang::ast::EdgeKind::PosEdge ? 1 : 0);
-          ruledOut = followed
-                         ? reachedBy().empty()
-                         : reachOf(block, site.around, place, compiler, true)
-                                   .reached == constFalse();
+          ruledOut = followed ? reachedBy().empty() : reached() == constFalse();
           compiler.unfix(*signal);
         }
         if (!ruledOut) {
@@ -8302,8 +9013,10 @@ TranslatedProperty translate(const PropertyTranslationRequest& request) {
         }
       }
       // LCOV_EXCL_STOP
-      blockClock = reach.clockEvent;
-      enable = reach.reached;
+      blockClock = run.clockEvent;
+      if (run.wakes.size() <= 1) {
+        enable = enables.front();
+      }
       compiler.enterProcedural();
     } else {
       compiler.enterStatic();
@@ -8454,11 +9167,39 @@ TranslatedProperty translate(const PropertyTranslationRequest& request) {
       }
     }
     compiler.enterBody(event, gate);
-    if (ownClock && blockClock != nullptr &&
-        !compiler.isPropertyClock(*blockClock)) {
-      // Reached at the ticks of one clock and tried on those of another.
-      throw Unsupported{"a concurrent assertion whose clock is not the clock "
-                        "of its block"};
+    // Reached at the ticks of one clock and tried on those of another. The
+    // block puts the assertion on its queue each time it reaches it, and the
+    // attempt begins at the next tick of the clock of the assertion (IEEE
+    // 1800-2017, 16.14.6), in the same time step when that clock ticks there.
+    // One register keeps that the block has been there since the last such
+    // tick: an event of one clock is taken by another one at its next tick
+    // (E. Clarke, D. Kroening, K. Yorav, "Specifying and Verifying Systems with
+    // Multiple Clocks", ICCD 2003, section 2.2; IEEE 1800-2017, Annex F.6.1).
+    // The disable condition does not clear it: only an attempt that has begun
+    // is disabled. Attempts that begin at one tick are the same attempt, as
+    // they sample the same values.
+    const bool carried =
+        run.clocked() &&
+        !(blockClock != nullptr &&
+          (!ownClock || compiler.isPropertyClock(*blockClock) ||
+           compiler.sameEvent(*blockClock, *clocking)));
+    std::vector<BoolExpr*> wakeTicks;
+    if (carried) {
+      for (const Wake& wake : run.wakes) {
+        bool each = false;
+        wakeTicks.push_back(compiler.edgeTicks(*wake.event, wake.edge, each));
+      }
+    }
+    const auto carry = [&](BoolExpr* reached) {
+      return orExpr(andExpr(reached, gate),
+                    request.align(andExpr(reached, notExpr(gate)), gate));
+    };
+    if (carried && !followed) {
+      BoolExpr* reached = constFalse();
+      for (size_t i = 0; i < wakeTicks.size(); ++i) {
+        reached = orExpr(reached, andExpr(wakeTicks[i], enables[i]));
+      }
+      enable = carry(reached);
     }
     Transcriber transcriber(compiler);
     // The named properties peeled above are around the body: one of them
@@ -8511,6 +9252,12 @@ TranslatedProperty translate(const PropertyTranslationRequest& request) {
       compiler.at(values, [&] {
         casts = transcriber.casts(assertion->propertySpec);
       });
+      if (carried && !(casts.empty() && held.empty())) {
+        // The value is the one from when the block ran.
+        throw Unsupported{"a `const'` cast or an automatic variable in a "
+                          "concurrent assertion whose clock is not the clock of "
+                          "its block"};
+      }
       if (once && gate != constTrue() && !casts.empty()) {
         // The block runs at time 0, which the first tick need not be.
         throw Unsupported{"a `const'` cast in an initial block, on a clock "
@@ -8537,21 +9284,21 @@ TranslatedProperty translate(const PropertyTranslationRequest& request) {
       // One attempt for each time that the block reaches the statement at
       // the tick: for each turn of a loop around it (IEEE 1800-2017,
       // 16.14.6.1). The one result of the statement asks all of them to
-      // hold. A cover would count each turn on its own.
+      // hold. Each attempt is an expression of its own.
       const bool cover =
           assertion->assertionKind == slang::ast::AssertionKind::CoverProperty ||
           assertion->assertionKind == slang::ast::AssertionKind::CoverSequence;
-      if (cover && arrivals.size() > 1) {
-        throw Unsupported{"a cover inside a loop whose turns are not given by "
-                          "constants in its header"};
-      }
       std::vector<std::string> attempts;
-      for (const auto& arrival : arrivals) {
-        attempts.push_back(attempt(arrival.when, arrival.values));
+      for (const auto& [wake, arrival] : arrivals) {
+        attempts.push_back(attempt(
+            carried ? carry(andExpr(wakeTicks[wake], arrival.when)) : arrival.when,
+            arrival.values));
       }
-      // A statement that the block never reaches asks nothing.
+      // A statement that the block never reaches asks nothing. A cover is hit
+      // by any of its attempts (IEEE 1800-2017, 16.14.3).
       result.expression =
           attempts.empty() ? transcriber.leaf(cover ? constFalse() : constTrue())
+          : cover          ? Transcriber::any(std::move(attempts))
                            : Transcriber::every(std::move(attempts));
     }
     if (gate != constTrue()) {

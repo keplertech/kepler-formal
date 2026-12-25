@@ -133,10 +133,9 @@ property reads its edge: the latch keeps its value while it is closed
 
 In a design with latches, a property on the falling clock edge, a property
 with a clock that is not the one of the design state, and an immediate
-assertion of a block without a clock are not supported yet. An
-immediate assertion is supported when its block has one clock edge or none,
-and when it reads no variable that the block itself assigns; every case is
-listed in [Property Forms](property-forms.md#immediate-assertions).
+assertion of a block without a clock are not supported yet. What an immediate
+assertion can read, and on which events its block can run, is listed in
+[Property Forms](property-forms.md#immediate-assertions).
 
 Sizes are limited: 4096 steps for a delay, a repetition count or the depth of
 `$past`, 128 steps and 16384 registers for matches that are followed by their
@@ -160,14 +159,14 @@ is 1 (IEEE 1800-2017, 9.4.2.3). The clock may be an expression, as in
 `always_ff @(posedge v[2])` or `always_ff @(posedge (a & b))`: the block runs
 at the edges of its lowest bit (9.4.2).
 
-A `for` loop of the design may end on a signal, by its condition, a `break` or
-a `continue` (12.7.1 and 12.8). It is unrolled turn by turn, and a turn acts
+A loop of the design may end on a signal, by its condition, a `break` or
+a `continue` (12.7 and 12.8). It is unrolled turn by turn, and a turn acts
 only on the values of the signals that are still in the loop. For
 `for (int i = 0; i < 4; i++) if (v[i]) begin y = i; break; end`, turn 2 writes
 `y` when `v[2]` is 1 and `v[0]` and `v[1]` are 0. The run stops, with the line,
-at a loop that is not known to end within 4096 turns, at one whose body changes
-its own index, and at a `while`, `do while`, `repeat` or `forever` loop outside
-a function.
+at a loop that is not known to end within 4096 turns, at a `for` loop whose
+body changes its own index, at a `while`, `do while` or `forever` loop in a
+function, and at one of these or a `repeat` loop in a block that models latches.
 
 A block on two edges, as `always_ff @(posedge clk or negedge rn)`, runs at
 either of them (9.4.2.1). It is a register with an asynchronous reset or set
@@ -178,8 +177,8 @@ the run stops.
 
 When the frontend keeps the assertion but not one of its operands, it warns and goes on, and that assertion is then
 `unsupported`: an [unpacked value](property-forms.md#unpacked-values) without
-a fixed size or of more than 65536 bits, a variable declared inside a block, a
-signal of another top-level module, or a signal of a
+a fixed size or of more than 65536 bits, a signal of another top-level module,
+or a signal of a
 clocking block with another input skew than `#1step`. An immediate assertion
 never stops the run. An assertion of a `final` block is `unsupported`: it is
 checked when a simulation ends, which no step of a proof is. An immediate
@@ -218,8 +217,9 @@ A [free signal](#model) gets one added input per level in the same way.
   with or without a liveness part.
 - **Immediate assertions.** An immediate assertion of a clocked block is
   checked at each edge of the clock of the block that reaches the statement,
-  on the values the edge samples. One of a block without a clock is checked
-  in every step.
+  on the values the edge samples and on what the block has assigned by then.
+  One of a block without a clock is checked in every step, and one of a block
+  on a list of signals when one of them changes.
 - **Reset.** With `--sec-reset-cycles N`, the listed ports are held active for
   the first `N` steps and inactive afterwards. Properties are checked from the
   first step after that window. During the window, properties and assumptions

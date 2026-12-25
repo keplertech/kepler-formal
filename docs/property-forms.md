@@ -1903,9 +1903,9 @@ A concurrent assertion can be a statement of an `always` block (IEEE 1800,
 
 | Part | Rule |
 | --- | --- |
-| Clock | The one written in the assertion. Without one, the clock of the block: the edge in its event control whose signal no statement of the block reads. It comes before `default clocking`. |
+| Clock | The one written in the assertion. Without one, the clock of the block: the edge in its event control, also `@(edge clk)`, whose signal no statement of the block reads. It comes before `default clocking`. |
 | Condition | The conditions of the `if` and `case` statements around the assertion. The assertion of `p` under the condition `c` is checked as `c \|-> p`, with `c` read as the block reads it when it runs: on the values of the tick, and on what the block has assigned before with a blocking assignment. A cover under `c` is hit by an attempt that begins at a tick where `c` is 1, and an assumption under `c` limits those attempts only. |
-| Loop | A `for` loop gives one attempt for each turn, with the value that the loop variable has in that turn. When the header gives the turns by constants, each turn is an assertion of its own, and its name ends with that value: `a_next_3` and `a_next_4` below, `p_1_2` under two loops. When a bound is a signal, the statement is one assertion: at each tick it has one attempt for each turn that the loop reaches at that tick, and all of them must hold. A loop without a turn gives no assertion. |
+| Loop | A loop gives one attempt for each turn, with the value that the loop variable has in that turn. When the header of a `for` or `foreach` loop gives the turns by constants, each turn is an assertion of its own, and its name ends with that value: `a_next_3` and `a_next_4` below, `p_1_2` under two loops. When the turns depend on a signal, and in a `while`, `do while`, `repeat` or `forever` loop, the statement is one assertion: at each tick it has one attempt for each turn that the loop reaches at that tick, and all of them must hold. A cover is hit by one of them. A loop without a turn gives no assertion. |
 | Kept value | A `const'` cast, and a variable that the block declares as `automatic`, have for the whole attempt the value that they have when the block reaches the statement. Anything else is read as each tick of the attempt samples it. |
 
 ```systemverilog
@@ -1972,29 +1972,46 @@ end
 | `a_kept` | two ticks later, `q2` is what `d` was at the tick of the attempt | proved |
 | `a_late_bad` | two ticks later, `q2` is what `d` is then | failed at cycle 2 |
 
+An assertion can name another clock than the one of its block. The block
+then only says that an attempt is due: it begins at the first tick of the
+clock of the assertion, from the run of the block on (IEEE 1800-2017,
+16.14.6). One register keeps, until that tick, that the block has reached the
+statement. Runs of the block with no such tick between them give one attempt.
+In a block on two edges of which no clock can be inferred, the assertion
+needs a clock of its own or a default one.
+
+```systemverilog
+always_ff @(posedge clk) q <= a;
+always_ff @(posedge clk) if (a) begin
+  a_low: assert property (@(negedge clk) q == 1);
+  a_low_bad: assert property (@(negedge clk) a == 1);
+end
+```
+
+`a_low` is proved: at the falling edge, `q` has what `a` was when the block
+ran. `a_low_bad` fails: by then `a` can have changed.
+
 `always assert property (a |-> b);` is the module item
 `assert property (a |-> b);`.
 
 A concurrent assertion of a block is `unsupported`, with the reason, when:
 
 - its block has no clock: `always_comb`, `always @*`, a list of signals
-  without an edge, both edges of one signal, or the event of a clocking
-  block;
-- the clock of its block cannot be told: two edges, and no statement that
-  reads the signal of one of them;
-- it names another clock than the one of its block;
-- a loop around it is not a `for` loop, declares its variable outside its
-  header, assigns that variable in its body, has a `break` or a `continue`, or
-  has more than 4096 turns;
-- it is a `cover` in a loop whose bound is a signal: each turn would be
-  counted on its own;
-- its block has, before it, a statement that cannot be followed, as an
-  assignment to several variables at once;
+  without an edge, or the event of a clocking block;
+- no clock is written in it, its block has two edges and no statement that
+  reads the signal of one of them, and there is no default clocking;
+- it reads, outside a `const'` cast, a variable that counts the turns of a
+  loop around it and is not declared in the header of the loop;
+- a loop around it is not known to end within 4096 turns;
+- its block has a statement that cannot be followed, when it has to be, as an
+  assignment to a value of more than 4096 bits, or a nonblocking assignment
+  whose right side calls a function that writes a variable of the block;
 - its block also reaches it when another edge than its clock wakes the
   block, as a statement written before the reset test of a block with an
   asynchronous reset;
 - a `const'` cast or an `automatic` variable is read inside a sampled value
-  function such as `$past`, or a `const'` cast is in the disable condition;
+  function such as `$past`, in an assertion on another clock than the one of
+  its block, or a `const'` cast is in the disable condition;
 - it is in a `final` block.
 
 Outside procedural code a `const'` cast is the value at the time it is read,
@@ -2002,9 +2019,8 @@ where the rest of the property has the sampled one (IEEE 1800-2017, 16.5.1).
 It is `unsupported` there unless its operand is a constant.
 
 An `expect` statement stops the run: its procedure waits for the end of the
-property. So does a block with a `while` loop, and a block that assigns no
-signal and has an `automatic` variable or a loop on a variable declared
-outside the loop header: the frontend does not build such a block.
+property. So does a `while`, `do while`, `repeat` or `forever` loop in a block
+that models latches: the frontend does not build such a block.
 
 #### In an initial block
 
@@ -2069,7 +2085,7 @@ and no sequence of its own: the block says when it is checked.
 
 | Statement | Meaning | Implementation |
 | --- | --- | --- |
-| `assert (c)`, `assume (c)`, `cover (c)`, also deferred: `assert #0 (c)`, `assert final (c)` | Each time the block runs and reaches the statement, `c` is 1. For a cover: some run of the block reaches the statement with `c` at 1. | The property `reached \|-> c` on the clock of the block. `reached` is the AND of the conditions that lead to the statement: those of the `if` and `case` statements around it. No register. |
+| `assert (c)`, `assume (c)`, `cover (c)`, also deferred: `assert #0 (c)`, `assert final (c)` | Each time the block runs and reaches the statement, `c` is 1. For a cover: some run of the block reaches the statement with `c` at 1. | The property `reached \|-> c` on the clock of the block. `reached` is the AND of the conditions that lead to the statement: those of the `if` and `case` statements around it. No register, except for `$past` and its like. |
 
 - In a clocked block, as `always_ff @(posedge clk)`, the clock is the edge of
   the block, rising or falling, and the values are those that the edge
@@ -2077,10 +2093,29 @@ and no sequence of its own: the block says when it is checked.
   clock is the signal that the block does not test. Only the clock edges are
   checked, not the run of the block at the reset edge itself. A condition
   `iff` of the event control is one more condition to reach the statement.
+- A block on both edges, `@(edge clk)`, `@(clk)` or
+  `@(posedge clk or negedge clk)`, and a block on two edges that tests neither
+  signal, is checked at each of its edges. A block that reads the signal of
+  its edge sees the value after the edge: `if (clk)` selects the rising one.
 - In a block without a clock, as `always_comb` or `always @*`, the statement
   is checked in every step, on the values of the step. What the signals do
   between two steps is not looked at. A deferred assertion written as a
   module item is such a block.
+- A block on a list of signals, `always @(a or b)`, is checked in the first
+  step and in each step where one of them has another value than in the step
+  before (IEEE 1800-2017, 9.4.2).
+- The statement reads a variable that its block assigns as the block has left
+  it by then. The block is run statement by statement up to the assertion, as
+  for a [concurrent one](#assertions-in-procedural-code), also through the
+  functions that it calls. A variable of a clocked block begins with the value
+  that the edge samples.
+- `$past`, `$rose`, `$fell`, `$stable`, `$changed` and `$sampled` read the
+  values that the clock of the block samples at its ticks (16.9.3), also of a
+  variable that the block has assigned by then.
+- In a loop there is one result for each turn, or one for all of them, by the
+  rules for a concurrent assertion.
+- In the action block of another immediate assertion the statement is reached
+  when that one fails, after `else`, or when it holds.
 - A reset step makes no claim, as for every property. No `disable iff`
   applies, not even a default one.
 - The name is the label of the statement. Without a label, and for the second
@@ -2110,20 +2145,51 @@ end
 `i_idle_bad` is reached at a clock edge where `go` is 1 and the reset is off.
 In cycle 1 the timer runs, and a `go` there breaks it.
 
+Here `a` is a bit, `n` has two bits, and `d` and `sum` have four:
+
+```systemverilog
+always_ff @(posedge clk) begin
+  sum = d;
+  i_first: assert (sum == d);
+  if (a) sum = sum + 4'd1;
+  i_then: assert (sum == d + 4'(a));
+  i_then_bad: assert (sum == d);
+  if ($rose(a)) i_rose: assert (a);
+  for (int i = 0; i < n; i++) begin
+    i_turns: assert (i < 3);
+    i_turns_bad: assert (d[i]);
+    c_turns: cover (i == 2 && d[i]);
+  end
+  o_outer_bad: assert (a) else i_inner: assert (sum == d);
+end
+```
+
+| Statement | Result |
+| --- | --- |
+| `i_first`, `i_then`, `i_rose`, `i_turns`, `i_inner` | proved |
+| `i_then_bad` | failed at cycle 0: `a` can be 1 |
+| `i_turns_bad` | failed at cycle 0: one of the turns fails |
+| `c_turns` | covered at cycle 0 |
+| `o_outer_bad` | failed at cycle 0 |
+
 An immediate assertion is `unsupported`, with the reason, when its values or
 its clock cannot be told from the block:
 
-- It reads a variable that its own block assigns: with a blocking assignment
-  in a clocked block, with a nonblocking one in a block without a clock, or
-  after the statement.
-- It is inside a loop or a `fork`, or in the action block of another
-  assertion.
-- Its condition, or a condition that leads to it, calls a function, uses `++`
-  or `--`, reads a sampled value function such as `$past`, or reads something
-  else than a packed signal of the module.
-- Its block has no single clock edge: a list of signals without an edge, both
-  edges of one signal, two edges that are both tested or both not tested, a
-  delay, or no event control.
+- In a block without a clock, it reads a variable that the block has not
+  assigned by then and assigns later, or one that it assigns with a
+  nonblocking assignment.
+- The block has to be run up to it, and a statement of the block cannot be
+  followed, as for a concurrent assertion, or the block is an `initial` one.
+- It is inside a `fork`, in the action block of a concurrent assertion, or in
+  a loop that is not known to end within 4096 turns.
+- Its condition, or a condition that leads to it, uses `++` or `--`.
+- It has a sampled value function such as `$past`, and its block has no clock
+  or more than one, the function names another clock than the one of the block,
+  or it stands in a function that the assertion calls.
+- Its block runs on a list of signals that leaves out one that the assertion or
+  a condition around it reads, has an `iff`, or has an edge too.
+- Its block runs on the edges of two signals and tests both, or it has a delay
+  or no event control.
 - Its block has no clock, and the design has latches, registers on both clock
   edges or more than one clock: a step then does not show every value that
   the block sees.
