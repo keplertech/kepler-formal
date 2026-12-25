@@ -7,6 +7,7 @@
 #include <functional>
 #include <optional>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 #include "../../config/Config.h"
@@ -65,6 +66,11 @@ struct PropertyResult {
   // other character but letters, digits, `_`, `-` and `.` made `_`. Unique in
   // the result, also without regard to case.
   std::string fileName;
+  // The variables that the action block of the statement writes. The block
+  // is not run, so they keep the values the rest of the design gives them.
+  std::vector<std::string> actionWrites;
+  // The system tasks that come with a match of a sequence and are not run.
+  std::vector<std::string> callsNotRun;
 };
 
 struct PropertyCheckResult {
@@ -89,9 +95,6 @@ struct PropertyTranslationRequest {
   // adds one history register that runs in every step, whatever the reset or
   // disable condition.
   std::function<BoolExpr*(BoolExpr* bit, BoolExpr* enable)> previous;
-  // A new bit that can have any value in every step, for a value that the
-  // design does not define.
-  std::function<BoolExpr*()> unknown;
   // 1 in a step where a match of the sequence `expression` over `leaves`
   // ends, whenever it began. Each call adds one detector that runs in every
   // step, whatever the reset or disable condition. Returns null, with the
@@ -100,6 +103,37 @@ struct PropertyTranslationRequest {
                           const std::vector<BoolExpr*>& leaves,
                           std::string& problem)>
       endpoint;
+  // Set when the design has several clocks, so that a step is not one cycle
+  // of a clock: 1 in a step that ends with a rising edge of `level`, a value
+  // the property reads. `endless` tells whether that clock keeps running in
+  // every trace. Returns null, with the reason in `problem`, for a signal
+  // whose edges the model does not have.
+  std::function<BoolExpr*(BoolExpr* level, bool& endless,
+                          std::string& problem)>
+      tick;
+  // 1 in a step where `ticks` is 1 and `events` was 1 in a step since the
+  // last earlier one where `ticks` was 1, this one included. Each call adds
+  // one register that runs in every step, whatever the reset or disable
+  // condition.
+  std::function<BoolExpr*(BoolExpr* events, BoolExpr* ticks)> align;
+  // The value `bit` has at the next tick of the global clock, or null with
+  // `problem` set. `globalTicks` is 1 in a step that ends with a tick of
+  // that clock, and the constant 1 when every step does. `endless`: whether
+  // that clock keeps running in every trace.
+  std::function<BoolExpr*(BoolExpr* bit, BoolExpr* globalTicks, bool endless,
+                          std::string& problem)>
+      future;
+  // 1 in the first step of the trace, where the design is in its start
+  // state. Null, with the reason in `problem`, when no property is checked
+  // in that step.
+  std::function<BoolExpr*(std::string& problem)> firstStep;
+  // Whether `value` reads a latch whose own formula reads the clock input
+  // `clock`, by variable: the latch may have been open in either half of the
+  // cycle, and the clock is left free in the value.
+  std::function<bool(size_t clock, BoolExpr* value)> clockIsSignal;
+  // The variables that tell the first step and the reset window, which the
+  // value of any signal may read.
+  std::unordered_set<size_t> sequenceVars;
 };
 
 // A captured property reduced to logic over its DATA bits.
@@ -117,6 +151,13 @@ struct TranslatedProperty {
   std::vector<BoolExpr*> leaves;
   // Non-empty when the property cannot be translated; the rest is unused.
   std::string unsupportedReason;
+  // The property reads the ticks of another clock than its own, which a
+  // model whose steps are the cycles of one clock does not have.
+  bool severalClocks = false;
+  // The variables that the action block of the statement writes.
+  std::vector<std::string> actionWrites;
+  // The system tasks that come with a match of a sequence and are not run.
+  std::vector<std::string> callsNotRun;
 };
 
 // A frontend captures a property without giving it a meaning. The translator
@@ -150,10 +191,31 @@ class PropertyCheckStrategy {
   // check. 0 leaves PDR alone.
   void setInductionSteps(size_t steps) { inductionSteps_ = steps; }
 
+  // The vacuity check of a proved assertion is an extra: PDR gives each of
+  // its searches at most `queries` solver queries, and a search that uses
+  // them up leaves the vacuity not decided. 0 sets no limit.
+  static constexpr size_t kDefaultVacuityQueryLimit = 100000;
+  void setVacuityQueryLimit(size_t queries) { vacuityQueryLimit_ = queries; }
+
   PropertyCheckResult run(size_t maxK) const;
 
  private:
   PropertyCheckResult check(size_t maxK) const;
+  // With `severalClocksWanted` one step of the model is an instant at which
+  // any clock may change, even in a design on one clock. With `only`, checks
+  // the properties it marks and uses every assumption. With `wanted`, marks
+  // there the properties that need several clocks in a design on one clock,
+  // and sets `everyProperty` when one of them is an assumption.
+  // `clockInputs` names the top-level inputs that clock no register but a
+  // property: with several clocks they are clocks of the model too. With
+  // `delayEvery` every property reads its values one step late.
+  PropertyCheckResult check(size_t maxK,
+                            bool severalClocksWanted,
+                            const std::vector<bool>* only,
+                            std::vector<bool>* wanted,
+                            bool* everyProperty,
+                            std::vector<std::string> clockInputs = {},
+                            bool delayEvery = false) const;
 
   naja::NL::SNLDesign* top_;
   PropertyTranslator translator_;
@@ -162,6 +224,7 @@ class PropertyCheckStrategy {
   SecResetSpec resetSpec_;
   bool waveforms_ = false;
   size_t inductionSteps_ = 0;
+  size_t vacuityQueryLimit_ = kDefaultVacuityQueryLimit;
 };
 
 }  // namespace KEPLER_FORMAL::SEC

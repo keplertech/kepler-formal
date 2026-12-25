@@ -6509,6 +6509,199 @@ TEST_F(SequentialEquivalenceStrategyTests,
   EXPECT_EQ(result.coveredOutputs, 2u);
 }
 
+// Two bodies of one module, compared by SEC. `d` is a register on the rising
+// edge of clk and `w` one with a second use of clk.
+struct LatchPair {
+  const char* name;
+  const char* body0;
+  const char* body1;
+  SequentialEquivalenceStatus status;
+  // The reason `z` is left out of the comparison, when it is.
+  const char* skipped = nullptr;
+};
+
+class SecLatchReaderTests
+    : public SequentialEquivalenceStrategyTests,
+      public ::testing::WithParamInterface<LatchPair> {};
+
+TEST_P(SecLatchReaderTests, ComparesWhatTheReaderSees) {
+  const LatchPair& pair = GetParam();
+  NLUniverse::create();
+  auto* db = NLDB::create(NLUniverse::get());
+  auto* library =
+      NLLibrary::create(db, NLLibrary::Type::Standard, NLName("designs"));
+  const auto load = [&](const std::string& name, const char* body) {
+    return loadSystemVerilogTopFromSource(
+        library, name,
+        "module " + name + R"((input logic clk, input logic clk2, input logic en,
+  input logic g, input logic a, input logic [1:0] ra, output logic w,
+  output logic z);
+  logic d, e, h, p, q, gated;
+  logic [1:0] ta;
+  logic m [0:3];
+  always_ff @(posedge clk) begin d <= a; w <= g; end
+)" + body + "\nendmodule\n");
+  };
+  const std::string name = pair.name;
+  auto* top0 = load("latch_" + name + "_0", pair.body0);
+  auto* top1 = load("latch_" + name + "_1", pair.body1);
+  SequentialEquivalenceStrategy strategy(
+      top0, top1, KEPLER_FORMAL::Config::SolverType::KISSAT, SecEngine::Pdr,
+      SecEncoding::DualRailSteady);
+  const auto result = strategy.run(4);
+  EXPECT_EQ(result.status, pair.status);
+  EXPECT_EQ(result.totalOutputs, 2u);
+  EXPECT_EQ(result.coveredOutputs, pair.skipped == nullptr ? 2u : 1u);
+  if (pair.skipped != nullptr) {
+    const auto contains = [&](const std::string& text) {
+      return text.find(pair.skipped) != std::string::npos;
+    };
+    EXPECT_TRUE(std::any_of(result.skippedObservedOutputs.begin(),
+                            result.skippedObservedOutputs.end(), contains))
+        << (result.skippedObservedOutputs.empty()
+                ? "nothing skipped"
+                : result.skippedObservedOutputs.front());
+  }
+}
+
+using enum SequentialEquivalenceStatus;
+
+// An input that only opens latches is a condition: the latch keeps its value
+// while it is closed. It is a clock when a design reads an edge of it.
+INSTANTIATE_TEST_SUITE_P(
+    EnableIsAClockWhereAnEdgeIsRead, SecLatchReaderTests,
+    ::testing::Values(
+        LatchPair{"level_and_wire", "always_latch if (!en) z = a;",
+                  "assign z = a;", Different},
+        LatchPair{"level_and_copy", "always_latch if (!en) z = a;",
+                  "always_latch if (~en) z = a;", Equivalent},
+        LatchPair{"level_read_by_register",
+                  "always_latch if (!en) q = a; always_ff @(posedge clk) z <= q;",
+                  "always_ff @(posedge clk) z <= a;", Different},
+        LatchPair{"level_through_logic",
+                  "always_latch if (!(en | clk2)) z = a;", "assign z = a;",
+                  Different},
+        LatchPair{"edge_in_both",
+                  "always_ff @(posedge en) e <= a; always_latch if (!en) z = a;",
+                  "always_ff @(posedge en) e <= a; assign z = a;", Equivalent},
+        LatchPair{"edge_in_the_other", "always_latch if (!en) z = a;",
+                  "always_ff @(posedge en) e <= a; assign z = a;", Equivalent},
+        LatchPair{"edge_in_the_first",
+                  "always_ff @(posedge en) e <= a; assign z = a;",
+                  "always_latch if (!en) z = a;", Equivalent},
+        LatchPair{"memory_edge",
+                  "always_ff @(posedge en) if (g) m[ra] <= a;"
+                  "assign z = m[ra] ^ a;",
+                  "always_ff @(posedge en) if (g) m[ra] <= a;"
+                  "always_latch if (!en) q = a; assign z = m[ra] ^ q;",
+                  Equivalent}),
+    [](const auto& info) { return std::string(info.param.name); });
+
+// A latch open while the clock is low is held when the falling edge comes:
+// state on that edge reads what the latch took one rising edge before.
+INSTANTIATE_TEST_SUITE_P(
+    FallingEdgeReadsTheHeldValue, SecLatchReaderTests,
+    ::testing::Values(
+        LatchPair{"held",
+                  "always_latch if (!clk) q = d; always_ff @(negedge clk) z <= q;",
+                  "always_ff @(posedge clk) h <= d;"
+                  "always_ff @(negedge clk) z <= h;",
+                  Equivalent},
+        LatchPair{"not_through",
+                  "always_latch if (!clk) q = d; always_ff @(negedge clk) z <= q;",
+                  "always_ff @(negedge clk) z <= d;", Different},
+        LatchPair{"rising_edge_reads_through",
+                  "always_latch if (!clk) q = d; always_ff @(posedge clk) z <= q;",
+                  "always_ff @(posedge clk) z <= d;", Equivalent},
+        LatchPair{"both_edges",
+                  "always_latch if (!clk) q = d;"
+                  "always_ff @(posedge clk) h <= q; always_ff @(negedge clk) p <= q;"
+                  "assign z = h ^ p;",
+                  "always_ff @(posedge clk) h <= d; always_ff @(negedge clk) p <= h;"
+                  "assign z = h ^ p;",
+                  Equivalent},
+        LatchPair{"through_another_latch",
+                  "always_latch if (!clk) q = d; always_latch if (en) e = q;"
+                  "always_ff @(negedge clk) z <= e;",
+                  "always_ff @(posedge clk) begin h <= d; if (en) e <= d; end "
+                  "always_ff @(negedge clk) z <= en ? h : e;",
+                  Equivalent},
+        LatchPair{"through_another_latch_not_held",
+                  "always_latch if (!clk) q = d; always_latch if (en) e = q;"
+                  "always_ff @(negedge clk) z <= e;",
+                  "always_ff @(posedge clk) begin h <= d; if (en) e <= d; end "
+                  "always_ff @(negedge clk) z <= en ? d : e;",
+                  Different},
+        LatchPair{"memory_word",
+                  "always_latch if (!clk) q = d;"
+                  "always_ff @(negedge clk) if (g) m[ra] <= q; assign z = m[ra];",
+                  "always_ff @(posedge clk) h <= d;"
+                  "always_ff @(negedge clk) if (g) m[ra] <= h; assign z = m[ra];",
+                  Equivalent},
+        LatchPair{"memory_word_on_an_inverted_clock",
+                  "always_latch if (!clk) q = d; assign gated = !clk;"
+                  "always_ff @(posedge gated) if (g) m[ra] <= q;"
+                  "assign z = m[ra];",
+                  "assign gated = !clk;"
+                  "always_ff @(posedge gated) if (g) m[ra] <= d;"
+                  "assign z = m[ra];",
+                  PartiallyProved, "or edge reads a latch open"},
+        LatchPair{"memory_address",
+                  "always_latch if (!clk) ta = {d, d};"
+                  "always_ff @(posedge clk) if (g) m[ra] <= a;"
+                  "always_ff @(negedge clk) z <= m[ta];",
+                  "always_ff @(posedge clk) if (g) m[ra] <= a;"
+                  "always_ff @(negedge clk) z <= m[{d, d}];",
+                  PartiallyProved, "addresses a memory read on the falling"},
+        LatchPair{"clock_gate",
+                  "always_latch if (!clk) e = w; assign gated = clk & e;"
+                  "always_ff @(posedge gated) h <= a;"
+                  "always_ff @(negedge gated) p <= a; assign z = h ^ p;",
+                  "always_ff @(posedge clk) e <= w;"
+                  "always_ff @(posedge clk) if (w) h <= a;"
+                  "always_ff @(negedge clk) if (e) p <= a; assign z = h ^ p;",
+                  Equivalent}),
+    [](const auto& info) { return std::string(info.param.name); });
+
+// An edge of another clock comes while the latch is open or while it is held.
+INSTANTIATE_TEST_SUITE_P(
+    AnotherClockIsNotCompared, SecLatchReaderTests,
+    ::testing::Values(
+        LatchPair{"register",
+                  "always_ff @(posedge clk2) h <= a;"
+                  "always_latch if (!clk) q = d; always_ff @(posedge clk2) z <= q;",
+                  "always_ff @(posedge clk2) h <= a;"
+                  "always_ff @(posedge clk2) z <= d;",
+                  PartiallyProved, "cone crosses clock domains"},
+        LatchPair{"output",
+                  "always_ff @(posedge clk2) h <= a;"
+                  "always_latch if (!clk) q = a; assign z = q ^ h;",
+                  "always_ff @(posedge clk2) h <= a; assign z = a ^ h;",
+                  PartiallyProved, "cone spans clock domains"},
+        LatchPair{"memory",
+                  "always_latch if (!clk) q = d;"
+                  "always_ff @(posedge clk2) if (g) m[ra] <= q; assign z = m[ra];",
+                  "always_ff @(posedge clk2) if (g) m[ra] <= d; assign z = m[ra];",
+                  PartiallyProved, "on another clock or edge reads a latch open"},
+        LatchPair{"memory_same_clock",
+                  "always_latch if (!clk) q = d;"
+                  "always_ff @(posedge clk) if (g) m[ra] <= q; assign z = m[ra];",
+                  "always_ff @(posedge clk) if (g) m[ra] <= d; assign z = m[ra];",
+                  Equivalent},
+        LatchPair{"divided_clock",
+                  "always_ff @(posedge clk) e <= !g;"
+                  "always_latch if (!clk) q = d; always_ff @(posedge e) z <= q;",
+                  "always_ff @(posedge clk) e <= !g;"
+                  "always_ff @(posedge e) z <= d;",
+                  PartiallyProved, "on another clock or edge reads a latch open"},
+        LatchPair{"asynchronous_read",
+                  "always_ff @(posedge clk) if (g) m[ra] <= a;"
+                  "always_latch if (!clk) ta = ra; assign z = m[ta];",
+                  "always_ff @(posedge clk) if (g) m[ra] <= a;"
+                  "assign z = m[ra];",
+                  Equivalent}),
+    [](const auto& info) { return std::string(info.param.name); });
+
 TEST_F(SequentialEquivalenceStrategyTests,
        DataLatchModelReportsDiagnosticsWhenEnabled) {
   const ScopedEnvVar secDiag("KEPLER_SEC_DIAG", "1");
@@ -19315,34 +19508,103 @@ TEST_F(SequentialEquivalenceStrategyTests,
   EXPECT_EQ(skipIt->second.origin, ConnectivitySkipOrigin::MultiClockDomain);
 }
 
-TEST_F(SequentialEquivalenceStrategyTests,
-       MemoryWithARegisteredReadKeepsClockEdgesOut) {
-  NLUniverse::create();
-  auto* db = NLDB::create(NLUniverse::get());
-  auto* library =
-      NLLibrary::create(db, NLLibrary::Type::Standard, NLName("designs"));
-  // The frontend folds the read register on b_clk into the memory written on
-  // a_clk; the model reads the words directly, so neither clock is known
-  // for them.
-  auto* top = loadSystemVerilogTopFromSource(library, "registered_read", R"(
-module registered_read(input logic a_clk, input logic b_clk, input logic we,
+// A memory written on a_clk and read into a register on `readClock`, next to
+// a register on a_clk that a register on b_clk reads.
+std::string registeredReadModuleSource(const std::string& name,
+                                       const std::string& readClock) {
+  return "module " + name +
+         R"((input logic a_clk, input logic b_clk, input logic we,
                        input logic wa, input logic wd, input logic ra,
                        input logic in2, output logic out, output logic out2);
   logic mem [0:1];
   logic x;
   always_ff @(posedge a_clk) if (we) mem[wa] <= wd;
-  always_ff @(posedge b_clk) out <= mem[ra];
+  always_ff @(posedge )" + readClock + R"() out <= mem[ra];
   always_ff @(posedge a_clk) x <= in2;
   always_ff @(posedge b_clk) out2 <= x;
 endmodule
-)");
+)";
+}
+
+TEST_F(SequentialEquivalenceStrategyTests,
+       MemoryWithARegisteredReadTakesClockEdges) {
+  NLUniverse::create();
+  auto* db = NLDB::create(NLUniverse::get());
+  auto* library =
+      NLLibrary::create(db, NLLibrary::Type::Standard, NLName("designs"));
+  // The frontend folds the read register on b_clk into the memory written on
+  // a_clk. The register is state on b_clk and the words are state on a_clk,
+  // so both outputs read two domains and each clock gets its edge.
+  auto* top = loadSystemVerilogTopFromSource(
+      library, "registered_read",
+      registeredReadModuleSource("registered_read", "b_clk"));
+  auto* copy = loadSystemVerilogTopFromSource(
+      library, "registered_read_copy",
+      registeredReadModuleSource("registered_read_copy", "b_clk"));
+  auto* readOnA = loadSystemVerilogTopFromSource(
+      library, "registered_read_on_a",
+      registeredReadModuleSource("registered_read_on_a", "a_clk"));
 
   const auto extracted = SequentialDesignModel::extract(top, {}, 0, true);
-  EXPECT_TRUE(extracted.clockEdgeInputs.empty());
-  const auto skipIt = extracted.connectivitySkipInfoByKey.find(
-      findKeyByDisplayName(extracted, "out2[0]"));
-  ASSERT_NE(skipIt, extracted.connectivitySkipInfoByKey.end());
-  EXPECT_EQ(skipIt->second.origin, ConnectivitySkipOrigin::MultiClockDomain);
+  EXPECT_FALSE(extracted.hasUnsupportedFeatures());
+  EXPECT_EQ(extracted.clockEdgeInputs.size(), 2u);
+  EXPECT_TRUE(extracted.connectivitySkipInfoByKey.empty());
+
+  const auto compare = [&](SNLDesign* top0, SNLDesign* top1) {
+    SequentialEquivalenceStrategy strategy(
+        top0, top1, KEPLER_FORMAL::Config::SolverType::KISSAT, SecEngine::Pdr,
+        SecEncoding::DualRailSteady);
+    return strategy.run(8).status;
+  };
+  EXPECT_EQ(compare(top, copy), SequentialEquivalenceStatus::Equivalent);
+  // An edge of a_clk without one of b_clk tells the clock of the read apart.
+  EXPECT_EQ(compare(top, readOnA), SequentialEquivalenceStatus::Different);
+}
+
+// Four words with a read into a register or a direct read.
+std::string memoryReadModuleSource(const std::string& name, bool intoRegister) {
+  return "module " + name +
+         R"((input logic clk, input logic we, input logic [1:0] wa,
+  input logic [1:0] ra, input logic [3:0] wd, output logic [3:0] rd);
+  logic [3:0] mem [0:3];
+  always_ff @(posedge clk) if (we) mem[wa] <= wd;
+)" + (intoRegister ? "  always_ff @(posedge clk) rd <= mem[ra];\n"
+                   : "  assign rd = mem[ra];\n") +
+         "endmodule\n";
+}
+
+TEST_F(SequentialEquivalenceStrategyTests,
+       MemoryReadIntoARegisterIsOneCycleLate) {
+  NLUniverse::create();
+  auto* db = NLDB::create(NLUniverse::get());
+  auto* library =
+      NLLibrary::create(db, NLLibrary::Type::Standard, NLName("designs"));
+  auto* intoRegister = loadSystemVerilogTopFromSource(
+      library, "read_register", memoryReadModuleSource("read_register", true));
+  auto* intoRegisterCopy = loadSystemVerilogTopFromSource(
+      library, "read_register_copy",
+      memoryReadModuleSource("read_register_copy", true));
+  auto* direct = loadSystemVerilogTopFromSource(
+      library, "read_direct", memoryReadModuleSource("read_direct", false));
+
+  // The frontend folds the read register into the memory. It stays state of
+  // the model, next to the sixteen bits of the words.
+  const auto extracted = SequentialDesignModel::extract(intoRegister);
+  EXPECT_FALSE(extracted.hasUnsupportedFeatures());
+  EXPECT_EQ(extracted.stateBits.size(), 20u);
+  EXPECT_EQ(SequentialDesignModel::extract(direct).stateBits.size(), 16u);
+
+  const auto compare = [&](SNLDesign* top0, SNLDesign* top1) {
+    SequentialEquivalenceStrategy strategy(
+        top0, top1, KEPLER_FORMAL::Config::SolverType::KISSAT, SecEngine::Pdr,
+        SecEncoding::DualRailSteady);
+    return strategy.run(8).status;
+  };
+  EXPECT_EQ(compare(intoRegister, intoRegisterCopy),
+            SequentialEquivalenceStatus::Equivalent);
+  // The direct read shows a written word one cycle before the register does.
+  EXPECT_EQ(compare(intoRegister, direct),
+            SequentialEquivalenceStatus::Different);
 }
 
 enum class ClearKind { Asynchronous, Synchronous, GatedData };
@@ -22982,5 +23244,68 @@ TEST_F(SequentialEquivalenceStrategyTests,
               source.observedOutputNames[output]);
     EXPECT_EQ(witness->outputMismatches[0].design0Value, output == 1);
     EXPECT_EQ(witness->outputMismatches[0].design1Value, output == 2);
+  }
+}
+
+// A register that reads a clock as data. Just after the edge its own clock is
+// 1 for a rising edge and 0 for a falling one, a latch reads the level that
+// opens it, and another clock can have either value.
+TEST_F(SequentialEquivalenceStrategyTests, RegistersThatReadAClockAsData) {
+  struct Pair {
+    const char* name;
+    std::string body0;
+    std::string body1;
+    SequentialEquivalenceStatus status;
+  };
+  const auto equal = SequentialEquivalenceStatus::Equivalent;
+  const auto different = SequentialEquivalenceStatus::Different;
+  const std::vector<Pair> pairs = {
+      {"own_mux", "always_ff @(posedge C) o <= C ? d : ~d;", "always_ff @(posedge C) o <= d;",
+       equal},
+      {"own_rise", "always_ff @(posedge C) o <= d & C;", "always_ff @(posedge C) o <= d;", equal},
+      {"own_rise_not", "always_ff @(posedge C) o <= d & ~C;", "always_ff @(posedge C) o <= 1'b0;",
+       equal},
+      {"own_rise_not_d", "always_ff @(posedge C) o <= d & ~C;", "always_ff @(posedge C) o <= d;",
+       different},
+      {"own_fall", "always_ff @(negedge C) o <= d & C;", "always_ff @(negedge C) o <= d;",
+       different},
+      {"own_fall_0", "always_ff @(negedge C) o <= d & C;", "always_ff @(negedge C) o <= 1'b0;",
+       equal},
+      {"other", "always_ff @(posedge C) o <= ~E;", "always_ff @(posedge C) o <= E;", different},
+      {"other_1", "always_ff @(posedge C) o <= E;", "always_ff @(posedge C) o <= 1'b1;",
+       different},
+      {"other_same", "always_ff @(posedge C) o <= E & d;", "always_ff @(posedge C) o <= d & E;",
+       equal}};
+  // The verdict does not depend on the names of the clocks.
+  for (const auto& [clock, other] :
+       {std::pair<std::string, std::string>{"a_clk", "b_clk"}, {"ca", "cb"}}) {
+    for (const auto& pair : pairs) {
+      NLUniverse::create();
+      auto* library = NLLibrary::create(NLDB::create(NLUniverse::get()),
+                                        NLLibrary::Type::Standard, NLName("designs"));
+      const auto load = [&](const std::string& module, std::string body) {
+        for (const auto& [letter, name] :
+             {std::pair<char, std::string>{'C', clock}, {'E', other}}) {
+          for (size_t at = body.find(letter); at != std::string::npos;
+               at = body.find(letter, at + name.size())) {
+            body.replace(at, 1, name);
+          }
+        }
+        return loadSystemVerilogTopFromSource(
+            library, module,
+            "module " + module + "(input logic " + clock + ", input logic " + other +
+                ", input logic d, output logic o, output logic p);\n  always_ff @(posedge " +
+                other + ") p <= d;\n  " + body + "\nendmodule\n");
+      };
+      const std::string name = std::string("reads_clock_") + pair.name + "_" + clock;
+      auto* design0 = load(name + "_0", pair.body0);
+      auto* design1 = load(name + "_1", pair.body1);
+      SequentialEquivalenceStrategy strategy(design0, design1,
+                                             KEPLER_FORMAL::Config::SolverType::KISSAT,
+                                             SecEngine::Pdr);
+      const auto result = strategy.run(12);
+      EXPECT_EQ(pair.status, result.status) << name << ": " << result.reason;
+      NLUniverse::get()->destroy();
+    }
   }
 }

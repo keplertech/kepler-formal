@@ -100,6 +100,7 @@ static void print_usage(const char* prog) {
       "[--cex-report <file>] [--export-schematic-trace <true|false>] [--output-dir <dir>] [--dump-btor2 <file>] [--dump-only] (BTOR2 export and --output-dir require SEC) | "
       "-systemverilog/-sv -v fpv [--top <name>] [-f <flist>] [-k <max-k>] "
       "[--sec-engine <k_induction|imc|pdr>] [--induction-steps <n>] "
+      "[--vacuity-query-limit <n>] "
       "[--sec-reset-cycles <n>] "
       "[--sec-reset-port <name=0|1>...] [--output-dir <dir>] "
       "[--cex-vcd-dir <dir>] <file...>",
@@ -3581,7 +3582,8 @@ static int KeplerFormalMainImpl(
               int designIndex,
               int dbID,
               const char* designLabel,
-              std::vector<KEPLER_FORMAL::BoundaryPort>& boundaryPorts) {
+              std::vector<KEPLER_FORMAL::BoundaryPort>& boundaryPorts,
+              const std::vector<std::string>& clockInputs) {
             NLDB* db =
                 loadOneDesign(designPaths, designOptions, designIndex, dbID);
             try {
@@ -3599,7 +3601,8 @@ static int KeplerFormalMainImpl(
                     top, boundaryPairs, static_cast<size_t>(designIndex)).getPorts();
               }
               auto model = KEPLER_FORMAL::SEC::SequentialDesignModel::extract(
-                  top, boundaryPairs, static_cast<size_t>(designIndex), true);
+                  top, boundaryPairs, static_cast<size_t>(designIndex), true,
+                  false, clockInputs);
               releaseCompactDb(db);
               return model;
             } catch (...) {
@@ -3619,13 +3622,14 @@ static int KeplerFormalMainImpl(
             "SEC compact mode: extracting and releasing design 1 before "
             "loading design 2");
         std::vector<KEPLER_FORMAL::BoundaryPort> boundaryPorts0;
-        const auto model0 = extractCompactSecModel(
+        auto model0 = extractCompactSecModel(
             designInputs.design0,
             systemVerilogOptions.design0,
             0,
             2,
             "design 1",
-            boundaryPorts0);
+            boundaryPorts0,
+            {});
         if (designFormat(0) == designFormat(1) &&
             sameCompactSecDesignSpec(
                 designUsesSystemVerilog(0),
@@ -3670,7 +3674,22 @@ static int KeplerFormalMainImpl(
             1,
             1,
             "design 2",
-            boundaryPorts1);
+            boundaryPorts1,
+            model0.edgeClockInputs);
+        if (KEPLER_FORMAL::SEC::SequentialEquivalenceStrategy::
+                opensLatchesWithClockOf(model0, model1)) {
+          SPDLOG_INFO(
+              "SEC compact mode: extracting design 1 again, design 2 reads "
+              "the edges of an input that opens latches in it");
+          model0 = extractCompactSecModel(
+              designInputs.design0,
+              systemVerilogOptions.design0,
+              0,
+              2,
+              "design 1",
+              boundaryPorts0,
+              model1.edgeClockInputs);
+        }
         if (!boundaryPairs.empty()) {
           KEPLER_FORMAL::validateBoundaryInterfaces(
               boundaryPorts0, boundaryPorts1);
@@ -4219,6 +4238,8 @@ static int runPropertyVerification(int argc, char** argv,
   size_t maxK = 32;
   auto engine = KEPLER_FORMAL::SEC::SecEngine::Pdr;
   size_t inductionSteps = 0;
+  size_t vacuityQueryLimit =
+      KEPLER_FORMAL::SEC::PropertyCheckStrategy::kDefaultVacuityQueryLimit;
   KEPLER_FORMAL::SEC::SecResetSpec resetSpec;
   bool resetExplicit = false;
   std::optional<std::string> topName;
@@ -4269,6 +4290,15 @@ static int runPropertyVerification(int argc, char** argv,
           !parseNonNegativeSizeToken(token, "--induction-steps",
                                      inductionSteps, error)) {
         return fail("Invalid --induction-steps: " +
+                    (error.empty() ? "missing value" : error));
+      }
+      continue;
+    }
+    if (arg == "--vacuity-query-limit") {
+      if (!value(token) ||
+          !parseNonNegativeSizeToken(token, "--vacuity-query-limit",
+                                     vacuityQueryLimit, error)) {
+        return fail("Invalid --vacuity-query-limit: " +
                     (error.empty() ? "missing value" : error));
       }
       continue;
@@ -4416,6 +4446,7 @@ static int runPropertyVerification(int argc, char** argv,
         KEPLER_FORMAL::Config::getSolverType(), engine, resetSpec);
     strategy.setWaveforms(true);
     strategy.setInductionSteps(inductionSteps);
+    strategy.setVacuityQueryLimit(vacuityQueryLimit);
     result = strategy.run(maxK);
   } catch (const std::exception& e) {
     return fail(std::string("Property verification failed: ") + e.what());
@@ -4434,7 +4465,7 @@ static int runPropertyVerification(int argc, char** argv,
 
 // A config with `verification: fpv` stands for the property verification
 // command line of its keys: the files of `design`, with max_k, sec_engine,
-// sec_reset and output_dir. Returns false for a config of another mode.
+// vacuity_query_limit, sec_reset and output_dir. Returns false for a config of another mode.
 static bool propertyVerificationConfigArgs(int argc, char** argv,
                                            std::vector<std::string>& args,
                                            std::string& error) {
@@ -4475,11 +4506,13 @@ static bool propertyVerificationConfigArgs(int argc, char** argv,
       }
       continue;
     }
-    if ((key == "max_k" || key == "sec_engine" || key == "output_dir") &&
+    if ((key == "max_k" || key == "sec_engine" || key == "output_dir" ||
+         key == "vacuity_query_limit") &&
         value.IsScalar()) {
       args.push_back(key == "max_k"        ? "--max-k"
                      : key == "sec_engine" ? "--sec-engine"
-                                           : "--output-dir");
+                     : key == "output_dir" ? "--output-dir"
+                                           : "--vacuity-query-limit");
       args.push_back(value.as<std::string>());
       continue;
     }

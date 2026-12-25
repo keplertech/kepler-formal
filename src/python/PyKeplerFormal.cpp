@@ -693,7 +693,7 @@ bool parsePropertyOptions(PyObject *object,
   static const std::unordered_set<std::string_view> allowedKeys = {
       "solver",           "max_k",       "sec_engine", "sec_reset_cycles",
       "sec_reset_ports",  "output_dir",  "cex_vcd_dir", "sources",
-      "log_file",         "log_level"};
+      "log_file",         "log_level",   "vacuity_query_limit"};
   if (!optionNamesAllowed(object, "check_properties", allowedKeys)) {
     return false;
   }
@@ -702,6 +702,8 @@ bool parsePropertyOptions(PyObject *object,
   if (!dictionaryString(object, "solver", solver) ||
       !dictionaryString(object, "sec_engine", secEngine) ||
       !dictionarySize(object, "max_k", options.maxK) ||
+      !dictionarySize(object, "vacuity_query_limit",
+                      options.vacuityQueryLimit) ||
       !dictionarySize(object, "sec_reset_cycles", options.reset.cycles) ||
       !dictionaryResetPorts(object, "sec_reset_ports", options.reset) ||
       !dictionaryString(object, "output_dir", options.outputDirectory, true) ||

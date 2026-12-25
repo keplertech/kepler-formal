@@ -24,6 +24,13 @@ struct ComplementedStateRelation {  // LCOV_EXCL_LINE
   SignalKey complementedKey;
 };
 
+// Asynchronous clear and preset of a register: while `active` is 1 its output
+// is `value`, whatever its clock does.
+struct AsyncStateControl {  // LCOV_EXCL_LINE
+  BoolExpr* active = nullptr;
+  BoolExpr* value = nullptr;
+};
+
 enum class ConnectivitySkipOrigin {
   NoDriver,
   MultiDriver,
@@ -80,6 +87,25 @@ struct SequentialDesignModel {  // LCOV_EXCL_LINE
   // Clock pins of the registers without a clock event: their clock is not a
   // recognized clock input, for example one that is also read as data.
   std::vector<BoolExpr*> unclassifiedClocks;
+  // The clock inputs that write the memory cells of the model, sorted, and
+  // whether a memory is also written on a clock that is not a clock input.
+  std::vector<SignalKey> memoryClockDomains;
+  bool memoryClockUnknown = false;
+  // Clock inputs, by display name, whose edges the design reads, and inputs
+  // that only open latches of it, which are read as data. See clockInputs of
+  // extract().
+  std::vector<std::string> edgeClockInputs;
+  std::vector<std::string> latchEnableInputs;
+  // The clock inputs that open the latches the model reads through, sorted.
+  std::vector<SignalKey> latchClockDomains;
+  // The same clock pins by register: the register takes its next value on a
+  // rising edge of the expression.
+  std::unordered_map<SignalKey, BoolExpr*, SignalKeyHash> clockExprByStateKey;
+  // The registers with an asynchronous clear or preset. The next-state
+  // formula already holds them, as of the next clock edge; this is their
+  // effect between edges.
+  std::unordered_map<SignalKey, AsyncStateControl, SignalKeyHash>
+      asyncControlByStateKey;
   // Clock inputs read as the edge of their domain in each step, sorted. Empty
   // when every step is an edge of all clocks. See docs/sec-clock-handling.md.
   std::vector<SignalKey> clockEdgeInputs;
@@ -99,10 +125,20 @@ struct SequentialDesignModel {  // LCOV_EXCL_LINE
   // skipped; globally unsupported structures are recorded in unsupportedReasons.
   // clockEdgesAsInputs lets a cone that reads two clock domains be modeled
   // with the edges of each clock as inputs instead of skipped.
+  // With `clockEdgesApart`, the next value of every register reads the
+  // values of the current step, whatever its clock edge, and a register that
+  // reads another clock domain is kept: the caller then decides in which
+  // step each clock edge happens.
+  // `clockInputs` names top inputs whose edges are read outside this design,
+  // by the other design or by a property: such an input is a clock also where
+  // the design only opens latches with it.
   static SequentialDesignModel extract(naja::NL::SNLDesign* top,
                                        const BoundaryPairs& pairs = {},
                                        size_t side = 0,
-                                       bool clockEdgesAsInputs = false);
+                                       bool clockEdgesAsInputs = false,
+                                       bool clockEdgesApart = false,
+                                       const std::vector<std::string>&
+                                           clockInputs = {});
 
   bool hasUnsupportedFeatures() const {
     return !unsupportedReasons.empty();

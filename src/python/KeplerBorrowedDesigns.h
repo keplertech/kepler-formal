@@ -92,6 +92,10 @@ struct BorrowedPropertyOptions {
   Config::SolverType solver = Config::SolverType::KISSAT;
   size_t maxK = 32;
   SEC::SecEngine engine = SEC::SecEngine::Pdr;
+  // Solver queries that PDR gives each search of the vacuity check; 0 sets
+  // no limit.
+  size_t vacuityQueryLimit =
+      SEC::PropertyCheckStrategy::kDefaultVacuityQueryLimit;
   // Reset sequence held before the properties are checked: cycles and ports
   // are given together.
   SEC::SecResetSpec reset;

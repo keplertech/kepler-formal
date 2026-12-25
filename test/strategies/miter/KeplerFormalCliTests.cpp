@@ -2113,6 +2113,46 @@ TEST_F(KeplerFormalCliTests, CliSetAsBoundaryAcceptsNestedSelfBoundary) {
   std::filesystem::remove_all(fixture.tmpDir);
 }
 
+// An input that only opens a latch in one design is a clock there too when the
+// other design reads its edge, whichever design is loaded first.
+TEST_F(KeplerFormalCliTests, CliSecLatchEnableClocksTheOtherDesign) {
+  const auto design = [](const std::string& body) {
+    return "module top(input logic en, input logic a, output logic z);\n"
+           "  logic r;\n  " + body + "\nendmodule\n";
+  };
+  const std::string latch = design("always_latch if (!en) z = a;");
+  const std::string edge =
+      design("always_ff @(posedge en) r <= a;\n  assign z = a;");
+  const std::string wire = design("assign z = a;");
+  for (const bool compact : {false, true}) {
+    for (const bool latchFirst : {false, true}) {
+      for (const bool readsEdge : {false, true}) {
+        SCOPED_TRACE(std::string(compact ? "compact" : "normal") +
+                     (latchFirst ? ", latch first" : ", latch second") +
+                     (readsEdge ? ", edge read" : ", no edge read"));
+        const std::string& other = readsEdge ? edge : wire;
+        const auto fixture = createDesignFixture(
+            "sv", latchFirst ? latch : other, latchFirst ? other : latch);
+        {
+          CurrentPathGuard currentPathGuard;
+          std::filesystem::current_path(fixture.tmpDir);
+          std::vector<std::string> args = {
+              "kepler-formal", "-v", "sec", "-sv", "--design1",
+              fixture.design0Path.string(), "--design2",
+              fixture.design1Path.string()};
+          if (compact) {
+            args.emplace_back("--compact");
+          }
+          const auto run = runStructuredWithArgs(std::move(args));
+          EXPECT_EQ(run.exitCode, readsEdge ? kSecProvedExitCode
+                                            : kSecCounterexampleExitCode);
+        }
+        std::filesystem::remove_all(fixture.tmpDir);
+      }
+    }
+  }
+}
+
 TEST_F(KeplerFormalCliTests, CliSecNestedBoundaryAcrossHdlFormatsAndCompactMode) {
   const auto design = [](bool changedInput) {
     return std::string("module leaf(input i, output o); endmodule\n") +
@@ -8831,6 +8871,48 @@ TEST_F(KeplerFormalCliTests, PropertyCheckFromConfig) {
   }
 }
 
+// The limit on the vacuity check, from the command line and from a config.
+TEST_F(KeplerFormalCliTests, PropertyCheckTakesTheVacuityQueryLimit) {
+  // The counter stops at 2: a_never is proved, and its left side never
+  // matches.
+  const std::string design =
+      propertyCounter("  a_never: assert property (n == 2'd3 |-> up);\n");
+  const auto told = [&](const std::vector<std::string>& limit) {
+    auto options = kCounterReset;
+    options.insert(options.end(), limit.begin(), limit.end());
+    testing::internal::CaptureStdout();
+    const auto run = runPropertyCheck(design, options);
+    const std::string output = testing::internal::GetCapturedStdout();
+    EXPECT_EQ(run.exitCode, kSecProvedExitCode);
+    return logLineContaining(output, "Property a_never ");
+  };
+  for (const std::vector<std::string>& enough :
+       {std::vector<std::string>{},
+        std::vector<std::string>{"--vacuity-query-limit", "0"},
+        std::vector<std::string>{"--vacuity-query-limit", "1000"}}) {
+    const std::string line = told(enough);
+    EXPECT_NE(line.find("vacuously"), std::string::npos) << line;
+  }
+  const std::string stopped = told({"--vacuity-query-limit", "1"});
+  EXPECT_NE(stopped.find(": proved (k = "), std::string::npos) << stopped;
+  EXPECT_NE(stopped.find("vacuity not decided"), std::string::npos) << stopped;
+
+  testing::internal::CaptureStdout();
+  const auto run = runPropertyConfig(
+      design,
+      "verification: fpv\n"
+      "design:\n  format: systemverilog\n  files:\n    - top.sv\n"
+      "sec_reset:\n  cycles: 1\n  ports:\n    - name: rst\n"
+      "      active_value: 1\n"
+      "vacuity_query_limit: 1\n");
+  const std::string output = testing::internal::GetCapturedStdout();
+  EXPECT_EQ(run.exitCode, kSecProvedExitCode);
+  EXPECT_NE(logLineContaining(output, "Property a_never ")
+                .find("vacuity not decided"),
+            std::string::npos)
+      << output;
+}
+
 TEST_F(KeplerFormalCliTests, PropertyCheckReportsEveryVerdict) {
   testing::internal::CaptureStdout();
   const auto run = runPropertyCheck(
@@ -8840,7 +8922,7 @@ TEST_F(KeplerFormalCliTests, PropertyCheckReportsEveryVerdict) {
                       "  c_two:     cover property (n == 2'd2);\n"
                       "  c_three:   cover property (n == 2'd3);\n"
                       "  a_product: assert property ((n * n) <= 4'd4);\n"
-                      "  a_ratio:   assert property ((n / n) <= 2'd1);\n"),
+                      "  a_far:     assert property ($past(n, 5000) == n);\n"),
       kCounterReset);
   const std::string output = testing::internal::GetCapturedStdout();
 
@@ -8857,7 +8939,7 @@ TEST_F(KeplerFormalCliTests, PropertyCheckReportsEveryVerdict) {
   EXPECT_EQ(run.result.provenOutputs, 3u);
   EXPECT_EQ(run.result.coveredOutputs, 5u);
   EXPECT_EQ(run.result.unprovenOutputs,
-            (std::vector<std::string>{"a_low_bad", "c_three", "a_ratio"}));
+            (std::vector<std::string>{"a_low_bad", "c_three", "a_far"}));
 
   const auto line = [&](const std::string& name) {
     return logLineContaining(output, "Property " + name + " ");
@@ -8876,7 +8958,7 @@ TEST_F(KeplerFormalCliTests, PropertyCheckReportsEveryVerdict) {
   expectLine("c_two", "cover", ": covered at cycle ");
   expectLine("c_three", "cover", ": unreachable (k = ");
   expectLine("a_product", "assert", ": proved (k = ");
-  expectLine("a_ratio", "assert", ": unsupported: ");
+  expectLine("a_far", "assert", ": unsupported: ");
   // A failure and a cover hit are followed by their input trace.
   EXPECT_NE(output.find("Input trace:\n  reset cycle 0:"), std::string::npos)
       << output;
@@ -8887,8 +8969,8 @@ TEST_F(KeplerFormalCliTests, PropertyCheckReportsEveryVerdict) {
 
 TEST_F(KeplerFormalCliTests, PropertyCheckExitCodesFollowTheVerdicts) {
   const std::string proved = "  a_max: assert property (n <= 2'd2);\n";
-  // A division by a signal is refused: it has no value when the divisor is 0.
-  const std::string unsupported = "  a_ratio: assert property ((n / n) <= 2'd1);\n";
+  // A past value from further back than the limit is refused.
+  const std::string unsupported = "  a_far: assert property ($past(n, 5000) == n);\n";
 
   // Everything proved, covered or assumed.
   auto options = kCounterReset;
@@ -9558,6 +9640,9 @@ TEST_F(KeplerFormalCliTests, PropertyCheckRejectsUnusableCommandLines) {
       {{"top.sv", "--induction-steps", "few"}, "Invalid --induction-steps"},
       {{"top.sv", "--sec-engine", "imc", "--induction-steps", "2"},
        "--induction-steps goes with --sec-engine pdr"},
+      {{"top.sv", "--vacuity-query-limit", "few"},
+       "Invalid --vacuity-query-limit"},
+      {{"top.sv", "--vacuity-query-limit"}, "Invalid --vacuity-query-limit"},
       {{"top.sv", "--sec-reset-cycles", "few"}, "Invalid --sec-reset-cycles"},
       {{"top.sv", "--sec-reset-port", "rst"}, "Invalid --sec-reset-port"},
       {{"top.sv", "--sec-reset-cycles", "1"}, "Invalid reset specification"},

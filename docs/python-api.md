@@ -484,6 +484,7 @@ the process that loaded it, before the database is destroyed or loaded again.
 | `solver` | `Solver.KISSAT` | `kissat`, `cadical`, or `glucose` |
 | `max_k` | 32 | Proof and search bound of the engine |
 | `sec_engine` | `pdr` | `pdr`, `k_induction`, or `imc` |
+| `vacuity_query_limit` | 100000 | With `pdr`, the count of solver queries that each search of the vacuity check of a proved assertion gets; 0 sets no limit |
 | `sec_reset_cycles` | `None` | Cycles the reset ports are held active before the properties are checked, at most 4096 |
 | `sec_reset_ports` | `()` | `(name, active_value)` pairs naming top-level reset inputs and the value that puts the design in reset: `("rst_n", False)` for an active-low reset, `("rst", True)` for an active-high one. The port has this value in the reset cycles and the other value afterwards |
 | `output_dir` | `None` | Run folder: `run.log`, `results.json` and one folder per failed assertion or covered cover with `trace.vcd`, `debug.sh` and, when `sources` is given, `replay.sv` |

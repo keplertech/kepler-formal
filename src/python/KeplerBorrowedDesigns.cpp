@@ -609,6 +609,7 @@ int checkBorrowedProperties(naja::NL::SNLDesign* design,
                                         options.solver, options.engine,
                                         options.reset);
     strategy.setWaveforms(true);
+    strategy.setVacuityQueryLimit(options.vacuityQueryLimit);
     properties = strategy.run(options.maxK);
     PropertyRunReportOptions report;
     report.top = design->getName().getString();

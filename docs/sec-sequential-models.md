@@ -64,7 +64,9 @@ clock through the clock carrier:
   input. A gated enable, `!clk & g`, as in a latch-based memory with a
   registered write enable, keeps the latch closed while `g` is zero: it is
   kept as positive-phase state with `next = g ? data_in : q`, and its
-  positive-edge readers see that value, the data-enabled latch form below.
+  positive-edge readers see that value, the data-enabled latch form below. A
+  latch open while the clock is low that falling-edge state reads takes the
+  same form: that state reads the value held through the high phase.
   Negative-phase readers see the value it held through the high phase, which
   is its next value.
 
@@ -100,6 +102,19 @@ it out of the structured-memory model and expands each read-data bit as a
 constant table lookup over the address bits, as described in
 [sec-primitive-expansion.md](sec-primitive-expansion.md). Memories with write
 ports keep the structured-memory model.
+
+## Registered Memory Reads
+
+A register that takes the read data of a memory is state like any other
+register, also when the frontend has made it part of the memory. At an edge of
+its clock it takes the value its reset gives, else, under its enable, the
+addressed word, and else it keeps its value. The word is the one before the
+writes of that edge. When the design writes the address it reads on that edge,
+the register takes the written data if the design passes it on, and keeps its
+value if the design reads only when it does not write. Registers and memories
+are both state with a next value (Niemetz, Preiner, Wolf, Biere, "Btor2, BtorMC
+and Boolector 3.0", CAV 2018, section 2). A table of constants read into a
+register is not modelled.
 
 ## Gated Memory Write Clocks
 

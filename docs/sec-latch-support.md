@@ -15,7 +15,7 @@ during extraction, into one of four forms, or left opaque:
 | Enable of the latch | Form in the transition system |
 | --- | --- |
 | A clock phase, open while the clock is high (`clk`, or `clk & g`) | Negative-phase state. The latch closes at the falling edge. A wire when only falling-edge state reads it. |
-| A clock phase, open while the clock is low (`!clk`) | A wire. The latch is open when the positive-edge state samples. |
+| A clock phase, open while the clock is low (`!clk`) | A wire. The latch is open when the positive-edge state samples. Positive-phase state, as in the next row, when falling-edge state reads it. |
 | A gated low phase (`!clk & g`) | Positive-phase state that is transparent within the step. |
 | Data logic, not a clock phase | Data-enabled state that is transparent within the step. |
 
@@ -63,7 +63,12 @@ For each latch, transition construction proceeds in this order.
    clock model. When the enable is a clock carrier, its inversion, or a clock
    gated by data (`clk & g`, `!clk & g`), the result is a clock event: a
    domain, a phase, and the gate `g` when present. Otherwise there is no clock
-   event and the enable is data logic.
+   event and the enable is data logic. An input that only opens latches is
+   data logic too: a latch follows the level of its enable, and only a
+   register, a memory write or a property reads an edge (IEEE 1800-2017,
+   9.2.2.2 to 9.2.2.4). It is a clock as soon as one of the two designs, or a
+   property, reads an edge of it. With `always_latch if (!en) q = a;` and no
+   other use of `en`, `q` keeps its value while `en` is 1.
 3. **Clear and preset.** The clear and preset cones are built. A cone that
    folds to constant false, for example a pin tied to its inactive level,
    never fires and is ignored. A clear or preset that can fire makes the latch
@@ -121,6 +126,22 @@ next-state values.
   by the data formula in every next-state and output expression and removed
   from the state. This is the integrated clock-gate case: the gate's enable
   becomes the latch data input, and the gated clock resolves through it.
+- **Open while the clock is low, read on the falling edge.** A latch keeps its
+  value through the other level of its own clock (Paykin, Huffman, Zimmerman,
+  Beerel, 2020, section III.B). State on the falling edge samples as the latch
+  opens and reads the value it held through the high phase, which it took at
+  the rising edge. The latch is then kept as positive-phase state, in the form
+  of the next item: positive-edge readers still see its data, and
+  falling-edge readers the stored value. For a register `d` on the rising
+  edge, a latch `q` open while the clock is low and a register `z` on the
+  falling edge, `z` gets the value `d` had before the last rising edge.
+- **Read on another clock.** The edge of another clock comes while the latch
+  is open or while it is held, so no form serves that reader. The latch counts
+  as state of its own clock domain, also where it is a wire: a register, a
+  memory word or an output that reads it and is on another clock, or on a
+  clock SEC does not recognize, is skipped as a clock crossing. So is a word
+  of a memory that SEC keeps as a memory and that is written on the falling
+  edge.
 - **Open while the clock is low with a gated enable** `!clk & g`, as in a
   latch-based storage array with a registered write enable. When the
   positive-edge state samples, the latch holds `g ? data : q`, the same
@@ -132,9 +153,10 @@ next-state values.
 
 The method assumes that a latch on one phase feeds logic read on the other
 phase. A latch reading a latch breaks that assumption, so such chains are not
-reduced and stay opaque. The reader-edge rule above covers a latch open while
-the clock is high that feeds falling-edge state; a latch open while the clock
-is low is treated as a wire for all its readers.
+reduced and stay opaque. A latch open while the clock is low that addresses an
+asynchronous memory read is opaque when falling-edge state reads that data:
+`latch open while the clock is low addresses a memory read on the falling clock
+edge`.
 
 ## 5. Data-enabled latch model
 
@@ -152,8 +174,9 @@ apply to latches before a proof.
   stay opaque: `data-enabled latch in a loop of latches open together`.
 - **Readers.** The latch variable is replaced by the next-value expression in
   every positive-phase next-state expression and in every observed output.
-  Negative-phase readers are rewritten too, except for the gated low-phase
-  latches of section 4, which they read as stored. One substitution memo is
+  Negative-phase readers are rewritten too, except for the low-phase latches
+  of section 4 that are kept as state, which they read as stored. One
+  substitution memo is
   shared across all readers, so logic common to many expressions is rewritten
   once. After the rewrite, complemented-state relations that named a
   data-enabled latch are dropped, since the complemented pin now carries its
@@ -193,6 +216,10 @@ counts remaining uses of a replaced variable and is expected to be zero.
   of section 1. Behavior between step boundaries, including the order in which
   several transparent latches settle, is not modeled.
 - Chains of clock-phase latches are not reduced.
+- Outputs are compared once per clock cycle, just before the rising edge, with
+  one value of each input per cycle. A latch open while the clock is high
+  therefore matches a falling-edge register, and a pulse of an enable between
+  two rising edges is not seen.
 - A latch open while the clock is high that is read on both clock edges stays
   opaque.
 - A latch whose output reaches a clock, a latch whose clear or preset can
@@ -202,6 +229,14 @@ counts remaining uses of a replaced variable and is expected to be zero.
 
 ## References
 
+- IEEE Std 1800-2017, 9.2.2.2 to 9.2.2.4: combinational and latched logic
+  follow every change of what they read, sequential logic an event.
+- Paykin, Huffman, Zimmerman, Beerel, "Formal Verification of Flow Equivalence
+  in Desynchronized Designs", arXiv 2004.10655, 2020, section III.B: a latch
+  is transparent or opaque by the level of its own clock and keeps its value
+  at every other event.
+- Clarke, Kroening, Yorav, "Specifying and Verifying Systems with Multiple
+  Clocks", ICCD 2003, section 2.2: the edges of two clocks come in any order.
 - Hasteer, Mathur, Banerjee, "Efficient equivalence checking of multi-phase
   designs using phase abstraction and retiming", ACM Transactions on Design
   Automation of Electronic Systems, 1998.

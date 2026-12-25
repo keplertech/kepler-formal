@@ -18,6 +18,7 @@
 #include <sstream>
 #include <set>
 #include <stdexcept>
+#include <tuple>
 #include <unordered_set>
 #include <unordered_map>
 #include <vector>
@@ -93,6 +94,20 @@ struct PendingTransition {  // LCOV_EXCL_LINE
 struct PendingMemoryReadPort {
   std::vector<naja::DNL::DNLID> addressTermIDs;
   std::vector<naja::DNL::DNLID> dataTermIDs;
+  // A clocked read port of a DB0 memory: its data is a register on this clock,
+  // with this enable and this reset. One digit per data bit, bit 0 first, for
+  // the value the reset gives and for the value at the start, `x` when the
+  // start is not given.
+  std::optional<naja::DNL::DNLID> clockTermID;
+  std::vector<naja::DNL::DNLID> enableTermIDs;
+  bool enableActiveLow = false;
+  std::optional<naja::DNL::DNLID> resetTermID;
+  naja::NL::SNLDesignModeling::MemoryResetMode resetMode =
+      naja::NL::SNLDesignModeling::MemoryResetMode::None;
+  naja::NL::SNLDesignModeling::MemoryReadPort::Mode mode =
+      naja::NL::SNLDesignModeling::MemoryReadPort::Mode::ReadFirst;
+  std::string resetValues;
+  std::string initialValues;
 };
 
 struct PendingMemoryWritePort {
@@ -116,6 +131,16 @@ struct PendingMemoryReadOutput {
   size_t bitIndex = 0;
 };
 
+// A read data bit of a clocked read port: the value it takes at an edge of
+// the port clock, and its asynchronous reset with the value that gives.
+struct PendingMemoryReadRegister {
+  SignalKey key;
+  size_t portIndex = 0;
+  BoolExpr* atEdge = nullptr;
+  BoolExpr* asyncReset = nullptr;
+  BoolExpr* resetValue = nullptr;
+};
+
 struct PendingMemoryInstance {
   size_t width = 0;
   size_t depth = 0;
@@ -127,16 +152,27 @@ struct PendingMemoryInstance {
   std::vector<PendingMemoryWritePort> writePorts;
   std::vector<PendingMemoryCellState> cellStates;
   std::vector<PendingMemoryReadOutput> readOutputs;
-  // A DB0 memory reads asynchronously; a memory macro's read output is clocked.
+  // A DB0 memory reads asynchronously, its clocked read ports aside: see
+  // readRegisters. A memory macro's read output is clocked.
   bool asynchronousRead = false;
-  // A read port with a clock, an enable or a reset, which the model does not
-  // show: such a memory is in no clock domain.
+  // A read port of a memory macro with a clock, an enable or a reset, which
+  // the model does not show: such a memory is in no clock domain.
   bool registeredRead = false;
+  // The read data bits of the clocked read ports of a DB0 memory.
+  std::vector<PendingMemoryReadRegister> readRegisters;
   // The clock pin the write ports share, when a gate on that clock is modeled:
   // see gateStructuredMemoryWritesByClock.
   std::optional<naja::DNL::DNLID> writeClockTermID;
   // Per cell state, its update before that gate.
   std::vector<BoolExpr*> ungatedCellNextExprs;
+  // The address, data, enable and mask pins of the write ports as built, and
+  // the condition of an asynchronous reset.
+  std::vector<BoolExpr*> writePinExprs;
+  BoolExpr* asyncResetExpr = nullptr;
+  // The clock pin of every write port, and whether a write port has none:
+  // the clocks the cells are written on.
+  std::vector<naja::DNL::DNLID> writeClockTermIDs;
+  bool writeClockMissing = false;
 };
 
 struct SequentialInstanceScan {
@@ -1255,114 +1291,115 @@ bool isConstantInternalOutputTerm(const naja::DNL::DNLTerminalFull& term) {
           // LCOV_EXCL_STOP
 }
 
-BoolExpr* stripClockCarrierFromClockEnable(
-    BoolExpr* root,
-    const std::unordered_set<size_t>& topClockCarrierVarIDs,
-    std::unordered_map<BoolExpr*, BoolExpr*>& memo) {
-  if (root == nullptr) {
-    // LCOV_EXCL_START
-    return nullptr;  // LCOV_EXCL_LINE
-    // LCOV_EXCL_STOP
-  }
-  if (const auto it = memo.find(root); it != memo.end()) {
-    return it->second;
+// The clock of a register, a latch or a memory port, by variable, and the
+// value it has when the state takes its data.
+struct OwnClock {
+  size_t varID = 0;
+  bool level = true;
+
+  OwnClock opposite() const { return {varID, !level}; }
+};
+
+// The clocks that state reads as data. A register runs after the change of
+// its clock that wakes it, so it reads its own clock as that edge left it: 1
+// after a rising edge and 0 after a falling one (IEEE 1800-2017, 9.4.2; Lööw,
+// "The Simulation Semantics of Synthesisable Verilog", arXiv 2502.19348,
+// section 3). A latch reads its own clock at the level that opens it (9.2.2.3).
+// Logic between the clock and the register is taken as settled. Any other
+// clock is a signal like the other inputs, with the value it has in the step.
+class ClockValueReader {
+ public:
+  ClockValueReader(const SequentialDesignModel& model,
+                   const std::unordered_set<size_t>& carrierVarIDs,
+                   const std::unordered_map<size_t, ClockEvent>& eventByVarID)
+      : model_(model), carrierVarIDs_(carrierVarIDs),
+        eventByVarID_(eventByVarID) {}
+
+  // Forgets what was read, once more clock signals are known.
+  void clear() { readsByClock_.clear(); }
+
+  // The clock of state whose clock pin is `clock`, when one signal decides
+  // its value at the edge.
+  std::optional<OwnClock> ownClock(
+      BoolExpr* clock, const std::optional<ClockEvent>& event) const {
+    if (event.has_value()) {
+      const auto varIt = model_.inputVarByKey.find(event->domain);
+      return varIt == model_.inputVarByKey.end()
+                 ? std::nullopt
+                 : std::optional<OwnClock>(OwnClock{
+                       varIt->second, event->phase == ClockPhase::Pos});
+    }
+    bool level = true;
+    while (clock != nullptr && clock->getOp() == Op::NOT) {
+      clock = clock->getLeft();
+      level = !level;
+    }
+    return clock == nullptr || clock->getOp() != Op::VAR || clock->getId() < 2
+               ? std::nullopt
+               : std::optional<OwnClock>(OwnClock{clock->getId(), level});
   }
 
-  BoolExpr* stripped = nullptr;
-  switch (root->getOp()) {
-    case Op::VAR:
-      stripped = topClockCarrierVarIDs.find(root->getId()) ==
-                         topClockCarrierVarIDs.end()
-                     ? root
-                     : BoolExpr::createTrue();
-      break;
-    case Op::NOT:
-      if (root->getLeft() != nullptr && root->getLeft()->getOp() == Op::VAR &&
-          topClockCarrierVarIDs.find(root->getLeft()->getId()) !=
-              topClockCarrierVarIDs.end()) {
-        // Inverted clock trees still represent the abstract cycle carrier.
-        // Remove the carrier polarity, but keep real non-clock gating logic.
-        // LCOV_EXCL_START
-        stripped = BoolExpr::createTrue();  // LCOV_EXCL_LINE
-      } else {  // LCOV_EXCL_LINE
-      // LCOV_EXCL_STOP
-        BoolExpr* left = stripClockCarrierFromClockEnable(
-            root->getLeft(), topClockCarrierVarIDs, memo);
-        stripped = left == root->getLeft() ? root : BoolExpr::Not(left);
+  // `expr` as state on the clock `own` reads it.
+  BoolExpr* read(BoolExpr* expr, const std::optional<OwnClock>& own) {
+    if (expr == nullptr || (carrierVarIDs_.empty() && !own.has_value())) {
+      return expr;
+    }
+    const auto key = own.has_value() ? std::make_pair(own->varID, own->level)
+                                     : std::make_pair(size_t{0}, false);
+    auto [readIt, isNew] = readsByClock_.try_emplace(key);
+    auto& [values, memo] = readIt->second;
+    if (isNew) {
+      fillValues(own, values);
+    }
+    BoolExpr* value = substituteBoolExprVariableExpressions(expr, values, memo);
+    // Most registers read no clock: their formula stays as it was built.
+    return value == expr ? expr : BoolExpr::simplify(value);
+  }
+
+  bool readsClock(BoolExpr* expr, const std::optional<OwnClock>& own) const {
+    const auto vars = expr->getSupportVars();
+    return std::any_of(vars.begin(), vars.end(), [&](const auto varID) {
+      return carrierVarIDs_.contains(varID) ||
+             (own.has_value() && own->varID == varID);
+    });
+  }
+
+ private:
+  void fillValues(const std::optional<OwnClock>& own,
+                  std::unordered_map<size_t, BoolExpr*>& values) const {
+    if (own.has_value()) {
+      values.emplace(own->varID, own->level ? BoolExpr::createTrue()
+                                            : BoolExpr::createFalse());
+    }
+    for (const auto varID : carrierVarIDs_) {
+      // A signal that carries a clock, or its inverse, reads as that clock.
+      const auto eventIt = eventByVarID_.find(varID);
+      if (eventIt == eventByVarID_.end()) {
+        continue;
       }
-      break;
-    case Op::AND: {
-      BoolExpr* left = stripClockCarrierFromClockEnable(
-          root->getLeft(), topClockCarrierVarIDs, memo);
-      BoolExpr* right = stripClockCarrierFromClockEnable(
-          root->getRight(), topClockCarrierVarIDs, memo);
-      stripped = left == root->getLeft() && right == root->getRight()
-                     ? root
-                     // LCOV_EXCL_START
-                     : BoolExpr::And(left, right);  // LCOV_EXCL_LINE
-                     // LCOV_EXCL_STOP
-      break;
+      const auto clockIt = model_.inputVarByKey.find(eventIt->second.domain);
+      if (clockIt == model_.inputVarByKey.end() || clockIt->second == varID) {
+        continue;
+      }
+      const auto ownIt = values.find(clockIt->second);
+      BoolExpr* clock = ownIt == values.end() ? BoolExpr::Var(clockIt->second)
+                                              : ownIt->second;
+      values.emplace(varID, eventIt->second.phase == ClockPhase::Pos
+                                ? clock
+                                : BoolExpr::Not(clock));
     }
-    case Op::OR: {
-      BoolExpr* left = stripClockCarrierFromClockEnable(
-          root->getLeft(), topClockCarrierVarIDs, memo);
-      BoolExpr* right = stripClockCarrierFromClockEnable(
-          root->getRight(), topClockCarrierVarIDs, memo);
-      stripped = left == root->getLeft() && right == root->getRight()
-                     ? root
-                     // LCOV_EXCL_START
-                     : BoolExpr::Or(left, right);  // LCOV_EXCL_LINE
-                     // LCOV_EXCL_STOP
-      break;
-    }
-    case Op::XOR: {
-      // LCOV_EXCL_START
-      BoolExpr* left = stripClockCarrierFromClockEnable(  // LCOV_EXCL_LINE
-          root->getLeft(), topClockCarrierVarIDs, memo);  // LCOV_EXCL_LINE
-      BoolExpr* right = stripClockCarrierFromClockEnable(  // LCOV_EXCL_LINE
-          root->getRight(), topClockCarrierVarIDs, memo);  // LCOV_EXCL_LINE
-      stripped = left == root->getLeft() && right == root->getRight()  // LCOV_EXCL_LINE
-                     ? root  // LCOV_EXCL_LINE
-                     : BoolExpr::Xor(left, right);  // LCOV_EXCL_LINE
-      break;  // LCOV_EXCL_LINE
-      // LCOV_EXCL_STOP
-    }
-    // LCOV_EXCL_START
-    case Op::NONE:  // LCOV_EXCL_LINE
-    // LCOV_EXCL_STOP
-    default:
-      // LCOV_EXCL_START
-      throw std::runtime_error("Unsupported BoolExpr operator in clock enable");  // LCOV_EXCL_LINE
-      // LCOV_EXCL_STOP
   }
 
-  memo.emplace(root, stripped);
-  return stripped;
-}
+  struct Reads {
+    std::unordered_map<size_t, BoolExpr*> values;
+    std::unordered_map<BoolExpr*, BoolExpr*> memo;
+  };
 
-BoolExpr* simplifyWhenClockCarriersChanged(BoolExpr* original, BoolExpr* stripped) {
-  // Most mapped flops do not actually contain a clock carrier in their data
-  // cone.  Preserve the original expression in that common case instead of
-  // rebuilding and simplifying large ASIC cones just to discover no change.
-  return stripped == original ? original : BoolExpr::simplify(stripped);
-}
-
-BoolExpr* stripClockCarriersFromSequentialUpdate(
-    BoolExpr* update,
-    const std::unordered_set<size_t>& topClockCarrierVarIDs,
-    std::unordered_map<BoolExpr*, BoolExpr*>& memo) {
-  if (update == nullptr || topClockCarrierVarIDs.empty()) {
-    // LCOV_EXCL_START
-    return update;  // LCOV_EXCL_LINE
-    // LCOV_EXCL_STOP
-  }
-
-  // Clock carriers are the implicit SEC step trigger, not data state.  Strip any
-  // carrier variables that leaked through clock-pin materialization before the
-  // transition is exposed to the proof engines.
-  return simplifyWhenClockCarriersChanged(
-      update, stripClockCarrierFromClockEnable(update, topClockCarrierVarIDs, memo));
-}
+  const SequentialDesignModel& model_;
+  const std::unordered_set<size_t>& carrierVarIDs_;
+  const std::unordered_map<size_t, ClockEvent>& eventByVarID_;
+  std::map<std::pair<size_t, bool>, Reads> readsByClock_;
+};
 
 BoolExpr* buildSequentialModelExpr(
     const naja::NL::SNLDesignModeling::BooleanExpression& expression,
@@ -1502,8 +1539,7 @@ BoolExpr* getLocalClockEnableExpr(
     const std::unordered_set<naja::DNL::DNLID>& pureClockCarrierTermIDs,
     const std::unordered_set<size_t>& topClockCarrierVarIDs,
     const std::unordered_map<size_t, ClockEvent>& clockEventByCarrierVarID,
-    const std::unordered_map<naja::DNL::DNLID, BoolExpr*>& outputExprByTerm,
-    std::unordered_map<BoolExpr*, BoolExpr*>& clockCarrierStripMemo) {
+    const std::unordered_map<naja::DNL::DNLID, BoolExpr*>& outputExprByTerm) {
   if (pending.clockTermIDs.empty()) {
     // LCOV_EXCL_START
     return nullptr;  // LCOV_EXCL_LINE
@@ -1539,7 +1575,6 @@ BoolExpr* getLocalClockEnableExpr(
   // identical flops stay ungated, and SEC then reports a false difference.
   // Treat the pin as an ungated clock instead.
   (void)topClockCarrierVarIDs;
-  (void)clockCarrierStripMemo;
   return nullptr;
 }
 
@@ -1662,8 +1697,10 @@ BoolExpr* buildNextStateExpr(
     const std::unordered_set<size_t>& topClockCarrierVarIDs,
     const std::unordered_map<size_t, ClockEvent>& clockEventByCarrierVarID,
     const std::unordered_map<naja::DNL::DNLID, BoolExpr*>& outputExprByTerm,
-    std::unordered_map<BoolExpr*, BoolExpr*>& clockCarrierStripMemo,
-    BoolExpr** holdWithoutEdge = nullptr) {
+    ClockValueReader& clocks,
+    bool stepIsClockCycle,
+    BoolExpr** holdWithoutEdge = nullptr,
+    AsyncStateControl* asyncControl = nullptr) {
   const auto& currentReference =
       pending.stateReferences.at(pending.modelStateIndex);
   if (currentReference.termID >= termDNLID2varID.size() ||
@@ -1690,8 +1727,7 @@ BoolExpr* buildNextStateExpr(
               pureClockCarrierTermIDs,
               topClockCarrierVarIDs,
               clockEventByCarrierVarID,
-              outputExprByTerm,
-              clockCarrierStripMemo)) {
+              outputExprByTerm)) {
     next = BoolExpr::Or(
         BoolExpr::And(clockEnable, next),
         BoolExpr::And(BoolExpr::Not(clockEnable), current));
@@ -1734,7 +1770,8 @@ BoolExpr* buildNextStateExpr(
       };
   const auto applyClearPreset = [&](BoolExpr* value,
                                     BoolExpr* clear,
-                                    BoolExpr* preset) {
+                                    BoolExpr* preset,
+                                    BoolExpr* current) {
     if (clear != nullptr && preset != nullptr) {
       BoolExpr* simultaneous = nullptr;
       using Value = naja::NL::SNLDesignModeling::SequentialState::ClearPresetValue;
@@ -1759,15 +1796,57 @@ BoolExpr* buildNextStateExpr(
     }
     return value;
   };
-  next = applyClearPreset(next, clear, preset);
-  BoolExpr* hold = applyClearPreset(
-      current,
+  next = applyClearPreset(next, clear, preset, current);
+  BoolExpr* asyncClear =
       clear != nullptr && isSynchronous(*pending.sequentialState->clear)
           ? nullptr
-          : clear,
+          : clear;
+  BoolExpr* asyncPreset =
       preset != nullptr && isSynchronous(*pending.sequentialState->preset)
           ? nullptr
-          : preset);
+          : preset;
+  BoolExpr* hold = applyClearPreset(current, asyncClear, asyncPreset, current);
+  BoolExpr* clockExpr =
+      buildPendingClockExpr(pending, termDNLID2varID, outputExprByTerm);
+  const auto ownClock = clocks.ownClock(
+      clockExpr,
+      classifyClockEventExpression(clockExpr, clockEventByCarrierVarID));
+  next = clocks.read(next, ownClock);
+  if (stepIsClockCycle && ownClock.has_value() &&
+      (asyncClear != nullptr || asyncPreset != nullptr)) {
+    // A clear or preset made from the clock also acts in the half of the
+    // cycle that follows, when the clock has its other value: its own edge
+    // wakes the register there (IEEE 1800-2017, 9.4.2). One step of the model
+    // stands for both halves (T. Melham, "Formalizing abstraction mechanisms
+    // for hardware verification in higher order logic", UCAM-CL-TR-201, 1990,
+    // section 3.1.3).
+    const auto otherHalf = ownClock->opposite();
+    BoolExpr* laterClear = clocks.read(asyncClear, otherHalf);
+    BoolExpr* laterPreset = clocks.read(asyncPreset, otherHalf);
+    if (laterClear != clocks.read(asyncClear, ownClock) ||
+        laterPreset != clocks.read(asyncPreset, ownClock)) {
+      next = applyClearPreset(next, laterClear, laterPreset, next);
+    }
+  }
+  if (asyncControl != nullptr &&
+      (asyncClear != nullptr || asyncPreset != nullptr)) {
+    // The value while the clear or the preset is active.
+    BoolExpr* whileActive =
+        asyncClear == nullptr
+            ? BoolExpr::createTrue()
+            : asyncPreset == nullptr
+                  ? BoolExpr::createFalse()
+                  : applyClearPreset(BoolExpr::createTrue(), asyncClear,
+                                     asyncPreset, current);
+    asyncControl->active = asyncClear == nullptr
+                               ? asyncPreset
+                               : asyncPreset == nullptr
+                                     ? asyncClear
+                                     : BoolExpr::Or(asyncClear, asyncPreset);
+    asyncControl->value = pending.stateOutputIsComplemented
+                              ? BoolExpr::Not(whileActive)
+                              : whileActive;
+  }
 
   if (pending.stateOutputIsComplemented) {
     next = BoolExpr::Not(next);
@@ -1775,11 +1854,9 @@ BoolExpr* buildNextStateExpr(
   }
 
   if (holdWithoutEdge != nullptr) {
-    *holdWithoutEdge = stripClockCarriersFromSequentialUpdate(
-        hold, topClockCarrierVarIDs, clockCarrierStripMemo);
+    *holdWithoutEdge = clocks.read(hold, std::nullopt);
   }
-  return stripClockCarriersFromSequentialUpdate(
-      next, topClockCarrierVarIDs, clockCarrierStripMemo);
+  return next;
 // LCOV_EXCL_START
 }  // LCOV_EXCL_LINE
 // LCOV_EXCL_STOP
@@ -2039,7 +2116,10 @@ std::unordered_set<size_t> collectTopClockCarrierVarIDs(
         varIt == model.inputVarByKey.end()) {
       continue;  // LCOV_EXCL_LINE
     }
-    if (isTopClockCarrierName(displayIt->second)) {
+    if (isTopClockCarrierName(displayIt->second) &&
+        std::find(model.latchEnableInputs.begin(),
+                  model.latchEnableInputs.end(),
+                  displayIt->second) == model.latchEnableInputs.end()) {
       varIDs.insert(varIt->second);
     }
   }
@@ -2245,9 +2325,11 @@ size_t expandClockCarrierVarIDsFromPureClockTermExprs(
 
 class PureClockCarrierStructureIndex {
  public:
-  explicit PureClockCarrierStructureIndex(naja::DNL::DNLFull* dnl,
-                                         const LeafBoundary* boundary)
-      : dnl_(dnl), boundary_(boundary),
+  explicit PureClockCarrierStructureIndex(
+      naja::DNL::DNLFull* dnl,
+      const LeafBoundary* boundary,
+      const std::vector<std::string>& clockInputs)
+      : dnl_(dnl), boundary_(boundary), clockInputs_(clockInputs),
         pureClockMemoStrict_(dnl == nullptr ? 0 : dnl->getNBterms(), -1),
         pureClockMemoAfterNamedClockTree_(
             dnl == nullptr ? 0 : dnl->getNBterms(), -1) {
@@ -2267,6 +2349,14 @@ class PureClockCarrierStructureIndex {
   bool contains(naja::DNL::DNLID termID) const {
     return termID < pureClockMemoStrict_.size() &&
            pureClockMemoStrict_[termID] == 1;
+  }
+
+  const std::vector<std::string>& edgeClockInputs() const {
+    return edgeClockInputs_;
+  }
+
+  const std::vector<std::string>& latchEnableInputs() const {
+    return latchEnableInputs_;
   }
 
   // Input variables of the top ports that are pure clock carriers. These are
@@ -2356,8 +2446,19 @@ class PureClockCarrierStructureIndex {
                      clockOnlyFailure_.c_str());
         clockOnlyFailure_.clear();
       }
-      const bool result = structural ||
-                          isTopClockCarrierName(getTerminalDisplayName(term));
+      const std::string name = getTerminalDisplayName(term);
+      bool result = structural || isTopClockCarrierName(name);
+      if (result) {
+        const ClockUse use = clockUse(termID);
+        if (use == ClockUse::Edge) {
+          edgeClockInputs_.push_back(name);
+        } else if (use == ClockUse::LatchEnable &&
+                   std::find(clockInputs_.begin(), clockInputs_.end(), name) ==
+                       clockInputs_.end()) {
+          latchEnableInputs_.push_back(name);
+          result = false;
+        }
+      }
       cached = result ? 1 : 0;
       return result;
     }
@@ -2496,6 +2597,88 @@ class PureClockCarrierStructureIndex {
     return reached;  // a pin without function or without loads is inert
   }
 
+  // How the design uses a term, through combinational cells. A latch follows
+  // its data at the level of its enable, whenever the enable or the data
+  // changes, while a register reads an edge of its clock (IEEE 1800-2017,
+  // 9.2.2.2.1, 9.2.2.3 and 9.2.2.4): an input that only opens latches is a
+  // condition like any other and gives no phase to read them by. A cell
+  // without a model may read an edge.
+  enum class ClockUse { None, LatchEnable, Edge };
+
+  ClockUse clockUse(naja::DNL::DNLID termID) {
+    using Modeling = naja::NL::SNLDesignModeling;
+    bool opensLatch = false;
+    std::vector<naja::DNL::DNLID> work{termID};
+    std::unordered_set<naja::DNL::DNLID> seen{termID};
+    while (!work.empty()) {
+      const auto isoID = dnl_->getDNLTerminalFromID(work.back()).getIsoID();
+      work.pop_back();
+      if (isoID == naja::DNL::DNLID_MAX) {
+        continue;
+      }
+      for (const auto readerID :
+           dnl_->getDNLIsoDB().getIsoFromIsoIDconst(isoID).getReaders()) {
+        const auto& reader = dnl_->getDNLTerminalFromID(readerID);
+        if (reader.isNull() || reader.isTopPort()) {
+          continue;
+        }
+        const auto& instance = reader.getDNLInstance();
+        auto* bitTerm = const_cast<naja::NL::SNLBitTerm*>(reader.getSnlBitTerm());
+        const auto* model = instance.getSNLModel();
+        if (model != nullptr && naja::NL::NLDB0::isFormalProperty(model)) {
+          continue;  // the caller names the clocks of the properties
+        }
+        if (model == nullptr || bitTerm == nullptr ||
+            (boundary_ && boundary_->containsInstance(instance.getID()))) {
+          return ClockUse::Edge;
+        }
+        if (Modeling::hasSequentialModel(model)) {
+          const auto& sequential =
+              Modeling::getSequentialModel(instance.getSNLInstance());
+          const auto& nodes = sequential.clockedOn.nodes;
+          if (std::any_of(nodes.begin(), nodes.end(), [&](const auto& node) {
+                return node.operation ==
+                           Modeling::BooleanExpression::Operator::Term &&
+                       node.term == bitTerm;
+              })) {
+            if (sequential.kind != Modeling::SequentialModel::Kind::Latch) {
+              return ClockUse::Edge;
+            }
+            opensLatch = true;
+          }
+          continue;
+        }
+        if (!Modeling::getClockRelatedInputs(bitTerm).empty() ||
+            !Modeling::getClockRelatedOutputs(bitTerm).empty() ||
+            isMemoryClock(instance.getSNLInstance(), bitTerm)) {
+          return ClockUse::Edge;
+        }
+        for (auto* output : Modeling::getCombinatorialOutputs(bitTerm)) {
+          const auto& outputTerm = instance.getTerminalFromBitTerm(output);
+          if (!outputTerm.isNull() && seen.insert(outputTerm.getID()).second) {
+            work.push_back(outputTerm.getID());
+          }
+        }
+      }
+    }
+    return opensLatch ? ClockUse::LatchEnable : ClockUse::None;
+  }
+
+  static bool isMemoryClock(const naja::NL::SNLInstance* instance,
+                            const naja::NL::SNLBitTerm* term) {
+    using Modeling = naja::NL::SNLDesignModeling;
+    if (!Modeling::hasMemoryInterface(instance->getModel())) {
+      return false;
+    }
+    const auto& interface = Modeling::getMemoryInterface(instance);
+    const auto onTerm = [&](const auto& port) { return port.clock == term; };
+    return interface.clock == term ||
+           std::any_of(interface.writePorts.begin(), interface.writePorts.end(),
+                       onTerm) ||
+           std::any_of(interface.readPorts.begin(), interface.readPorts.end(),
+                       onTerm);
+  }
+
   void noteClockOnlyFailure(const std::string& reason) {
     if (clockOnlyFailure_.empty()) {
       clockOnlyFailure_ = reason;
@@ -2506,6 +2689,9 @@ class PureClockCarrierStructureIndex {
 
   naja::DNL::DNLFull* dnl_ = nullptr;
   const LeafBoundary* boundary_ = nullptr;
+  const std::vector<std::string>& clockInputs_;
+  std::vector<std::string> edgeClockInputs_;
+  std::vector<std::string> latchEnableInputs_;
   std::vector<int8_t> pureClockMemoStrict_;
   std::vector<int8_t> pureClockMemoAfterNamedClockTree_;
   std::vector<naja::DNL::DNLID> pureClockCarrierTermIDs_;
@@ -2525,6 +2711,7 @@ struct ExtractContext {
   // LCOV_EXCL_STOP
   decltype(naja::DNL::get()) dnl = nullptr;
   const LeafBoundary* boundary = nullptr;
+  std::vector<std::string> clockInputs;
   std::unordered_map<naja::DNL::DNLID, SignalKey> inputKeyByTerm;
   std::unordered_map<naja::DNL::DNLID, SignalKey> topOutputKeyByTerm;
   // LCOV_EXCL_START
@@ -3137,6 +3324,38 @@ bool isDisabledMemoryWriteEnable(naja::DNL::DNLID termID) {
   return isConstantZeroTerm(termID) || isNoDriverTerm(termID);
 }
 
+// One digit per data bit of a read port, bit 0 first, from a parameter of a
+// DB0 memory that holds one word per read port, the word of the last port
+// first and each word from its top bit down. `missing` stands for a digit
+// that the parameter does not give.
+std::string readMemoryReadPortDigits(
+    const naja::NL::SNLInstance* instance,
+    const char* parameterName,
+    size_t portIndex,
+    size_t width,
+    char missing) {
+  std::string digits(width, missing);
+  const auto* parameter =
+      instance->getInstParameter(naja::NL::NLName(parameterName));
+  if (parameter == nullptr) {
+    return digits;
+  }
+  const std::string value = parameter->getValue();
+  const auto base = value.find("'b");
+  if (base == std::string::npos) {
+    return digits;  // LCOV_EXCL_LINE
+  }
+  const size_t count = value.size() - base - 2;
+  for (size_t bit = 0; bit < width; ++bit) {
+    const size_t index = portIndex * width + bit;
+    if (index < count) {
+      digits[bit] = static_cast<char>(std::tolower(
+          static_cast<unsigned char>(value[value.size() - 1 - index])));
+    }
+  }
+  return digits;
+}
+
 void appendPendingMemoryInstance(
     ExtractContext& ctx,
     SequentialDesignModel& model,
@@ -3149,12 +3368,6 @@ void appendPendingMemoryInstance(
   pending.abits = interface.abits;
   pending.resetMode = interface.resetMode;
   pending.asynchronousRead = NLDB0::isMemory(instance.getSNLInstance()->getModel());
-  for (const auto& readPort : interface.readPorts) {
-    pending.registeredRead = pending.registeredRead || readPort.clocked ||
-                             readPort.clock != nullptr ||
-                             !readPort.enables.empty() ||
-                             readPort.reset != nullptr;
-  }
   const std::string instancePath = instance.getFullPath();
 
   for (size_t cellIndex = 0; cellIndex < interface.depth; ++cellIndex) {
@@ -3167,6 +3380,15 @@ void appendPendingMemoryInstance(
   }
 
   const auto termIDsByBitTerm = collectInstanceTermIDByBitTerm(instance);
+  for (const auto& readPort : interface.readPorts) {
+    // A clocked read port of a DB0 memory is modeled as a register: see below.
+    const bool modeled = pending.asynchronousRead && readPort.clocked &&
+                         termIDsByBitTerm.contains(readPort.clock);
+    pending.registeredRead =
+        pending.registeredRead ||
+        (!modeled && (readPort.clocked || readPort.clock != nullptr ||
+                      !readPort.enables.empty() || readPort.reset != nullptr));
+  }
   // Modeled memories always expose a reset terminal on the lowered primitive,
   // but SEC should only rebuild that cone when the memory semantics actually
   // use reset. Otherwise a disabled RST pin becomes a fake dependency surface.
@@ -3207,6 +3429,30 @@ void appendPendingMemoryInstance(
       }
       pending.readOutputs.push_back({keyIt->second, portIndex, bitIndex});
       ++bitIndex;
+    }
+    if (const auto clockIt = termIDsByBitTerm.find(readPort.clock);
+        pending.asynchronousRead && readPort.clocked &&
+        clockIt != termIDsByBitTerm.end()) {
+      pendingReadPort.clockTermID = clockIt->second;
+      for (auto* enableTerm : readPort.enables) {
+        pendingReadPort.enableTermIDs.push_back(getRequiredInstanceTermID(
+            termIDsByBitTerm, enableTerm, instancePath, "read-enable"));
+      }
+      pendingReadPort.enableActiveLow = readPort.enableActiveLow;
+      if (readPort.resetMode !=
+              naja::NL::SNLDesignModeling::MemoryResetMode::None &&
+          readPort.reset != nullptr) {
+        pendingReadPort.resetTermID = getRequiredInstanceTermID(
+            termIDsByBitTerm, readPort.reset, instancePath, "read-reset");
+        pendingReadPort.resetMode = readPort.resetMode;
+      }
+      pendingReadPort.mode = readPort.mode;
+      pendingReadPort.resetValues = readMemoryReadPortDigits(
+          instance.getSNLInstance(), "RD_RESET_VALUE", portIndex,
+          interface.width, '0');
+      pendingReadPort.initialValues = readMemoryReadPortDigits(
+          instance.getSNLInstance(), "RD_INIT", portIndex, interface.width,
+          'x');
     }
     pending.readPorts.push_back(std::move(pendingReadPort));
   }
@@ -3277,6 +3523,19 @@ void appendPendingMemoryInstance(
           std::move(pendingExtraTerms));
     }  // LCOV_EXCL_LINE
     pending.writePorts.push_back(std::move(pendingWritePort));
+  }
+
+  for (const auto& writePort : interface.writePorts) {
+    const naja::NL::SNLBitTerm* clock =
+        writePort.clock != nullptr ? writePort.clock : interface.clock;
+    const auto termIt = termIDsByBitTerm.find(clock);
+    if (clock == nullptr || termIt == termIDsByBitTerm.end()) {
+      pending.writeClockMissing = true;
+    } else if (std::find(pending.writeClockTermIDs.begin(),
+                         pending.writeClockTermIDs.end(),
+                         termIt->second) == pending.writeClockTermIDs.end()) {
+      pending.writeClockTermIDs.push_back(termIt->second);
+    }
   }
 
   // A gate on the write clock is modeled where the cell update is the writes
@@ -3813,10 +4072,25 @@ std::vector<naja::DNL::DNLID> collectStructuredMemoryDependencyTerms(
         seen.insert(*pendingMemory.writeClockTermID).second) {
       termIDs.push_back(*pendingMemory.writeClockTermID);
     }
+    for (const auto termID : pendingMemory.writeClockTermIDs) {
+      if (seen.insert(termID).second) {
+        termIDs.push_back(termID);
+      }
+    }
     for (const auto& readPort : pendingMemory.readPorts) {
       for (const auto termID : readPort.addressTermIDs) {
         if (seen.insert(termID).second) {
           termIDs.push_back(termID);
+        }
+      }
+      for (const auto termID : readPort.enableTermIDs) {
+        if (seen.insert(termID).second) {
+          termIDs.push_back(termID);
+        }
+      }
+      for (const auto& termID : {readPort.clockTermID, readPort.resetTermID}) {
+        if (termID.has_value() && seen.insert(*termID).second) {
+          termIDs.push_back(*termID);
         }
       }
     }
@@ -4144,6 +4418,19 @@ void buildStructuredMemoryTransitions(
       }
     }();
 
+    for (const auto& exprs : writePortExprs) {
+      for (const auto* pins : {&exprs.addressExprs, &exprs.dataExprs,
+                               &exprs.enableExprs, &exprs.maskExprs}) {
+        pendingMemory.writePinExprs.insert(pendingMemory.writePinExprs.end(),
+                                           pins->begin(), pins->end());
+      }
+    }
+    using ResetMode = naja::NL::SNLDesignModeling::MemoryResetMode;
+    if (pendingMemory.resetMode == ResetMode::AsyncLow ||
+        pendingMemory.resetMode == ResetMode::AsyncHigh) {
+      pendingMemory.asyncResetExpr = resetAssertedExpr;
+    }
+
     // The write clock as built, its carrier still in it: until the clock
     // carriers are known it stands in for the gate, so that the state the gate
     // reads is kept with the cells. gateStructuredMemoryWritesByClock then
@@ -4209,6 +4496,54 @@ void buildStructuredMemoryTransitions(
       cellNextExprs[cellState.cellIndex][cellState.bitIndex] = next;
     }
 
+    // The clock, the enable and the reset of each clocked read port, the two
+    // last ones as the condition that is true when they act.
+    struct ReadRegisterControls {
+      BoolExpr* clock = nullptr;
+      BoolExpr* enable = nullptr;
+      BoolExpr* reset = nullptr;
+    };
+    std::vector<ReadRegisterControls> readRegisterControls(
+        pendingMemory.readPorts.size());
+    for (size_t portIndex = 0; portIndex < pendingMemory.readPorts.size();
+         ++portIndex) {
+      const auto& readPort = pendingMemory.readPorts[portIndex];
+      auto& portSkip = readPortSkips[portIndex];
+      if (!readPort.clockTermID.has_value() || portSkip.has_value()) {
+        continue;
+      }
+      std::vector<BoolExpr*> built;
+      bool complete =
+          appendStructuredMemoryExpr(*readPort.clockTermID, built, portSkip);
+      for (const auto termID : readPort.enableTermIDs) {
+        complete = complete &&
+                   appendStructuredMemoryExpr(termID, built, portSkip);
+      }
+      if (readPort.resetTermID.has_value()) {
+        complete = complete && appendStructuredMemoryExpr(
+                                   *readPort.resetTermID, built, portSkip);
+      }
+      if (!complete) {
+        continue;  // LCOV_EXCL_LINE
+      }
+      using ResetMode = naja::NL::SNLDesignModeling::MemoryResetMode;
+      auto& controls = readRegisterControls[portIndex];
+      controls.clock = built.front();
+      for (size_t i = 0; i < readPort.enableTermIDs.size(); ++i) {
+        BoolExpr* enable = readPort.enableActiveLow
+                               ? BoolExpr::Not(built[1 + i])
+                               : built[1 + i];
+        controls.enable = controls.enable == nullptr
+                              ? enable
+                              : BoolExpr::And(controls.enable, enable);
+      }
+      if (readPort.resetTermID.has_value()) {
+        const bool activeLow = readPort.resetMode == ResetMode::AsyncLow ||
+                               readPort.resetMode == ResetMode::SyncLow;
+        controls.reset = activeLow ? BoolExpr::Not(built.back()) : built.back();
+      }
+    }
+
     for (const auto& readOutput : pendingMemory.readOutputs) {
       const auto varIt = model.inputVarByKey.find(readOutput.key);
       if (varIt == model.inputVarByKey.end()) {
@@ -4237,6 +4572,68 @@ void buildStructuredMemoryTransitions(
             cells[cellIndex][readOutput.bitIndex],
             next);
       }
+      if (const auto& readPort = pendingMemory.readPorts[readOutput.portIndex];
+          readPort.clockTermID.has_value()) {
+        const auto& controls = readRegisterControls[readOutput.portIndex];
+        if (controls.clock == nullptr) {
+          continue;  // LCOV_EXCL_LINE
+        }
+        // A clocked read port is a register on the read data. At an edge of
+        // the port clock it takes the value its reset gives, else, under its
+        // enable, the addressed word as it is before the writes of that edge,
+        // and else it keeps its value. A write to the address read at that
+        // edge passes its data to a port that reads the new word, and leaves
+        // the register as it is on a port that keeps its data on a write.
+        using Mode = naja::NL::SNLDesignModeling::MemoryReadPort::Mode;
+        using ResetMode = naja::NL::SNLDesignModeling::MemoryResetMode;
+        BoolExpr* current = BoolExpr::Var(varIt->second);
+        BoolExpr* atEdge = next;
+        if (readPort.mode != Mode::ReadFirst) {
+          for (const auto& exprs : writePortExprs) {
+            if (exprs.disabled) {
+              continue;  // LCOV_EXCL_LINE
+            }
+            std::vector<BoolExpr*> conditions = exprs.enableExprs;
+            for (size_t i = 0; i < addressExprs.size(); ++i) {
+              conditions.push_back(BoolExpr::Not(
+                  BoolExpr::Xor(exprs.addressExprs[i], addressExprs[i])));
+            }
+            atEdge = makeIte(makeAndChain(conditions),
+                             readPort.mode == Mode::WriteFirst
+                                 ? exprs.dataExprs[readOutput.bitIndex]
+                                 : current,
+                             atEdge);
+          }
+        }
+        if (controls.enable != nullptr) {
+          atEdge = makeIte(controls.enable, atEdge, current);
+        }
+        BoolExpr* resetValue =
+            readPort.resetValues[readOutput.bitIndex] == '1'
+                ? BoolExpr::createTrue()
+                : BoolExpr::createFalse();
+        const bool asyncReset = readPort.resetMode == ResetMode::AsyncLow ||
+                                readPort.resetMode == ResetMode::AsyncHigh;
+        if (controls.reset != nullptr && !asyncReset) {
+          atEdge = makeIte(controls.reset, resetValue, atEdge);
+        }
+        pendingMemory.readRegisters.push_back(
+            {readOutput.key, readOutput.portIndex, atEdge,
+             asyncReset ? controls.reset : nullptr, resetValue});
+        // The port clock as built stands in for its edge until the clocks are
+        // known, as the write clock does above: clockMemoryReadRegisters then
+        // replaces it.
+        next = makeIte(controls.clock, atEdge, current);
+        if (asyncReset && controls.reset != nullptr) {
+          next = makeIte(controls.reset, resetValue, next);
+        }
+        model.nextStateExprByStateKey.emplace(readOutput.key, next);
+        if (const char digit = readPort.initialValues[readOutput.bitIndex];
+            digit == '0' || digit == '1') {
+          model.initialStateValueByKey.emplace(readOutput.key, digit == '1');
+        }
+        continue;
+      }
       if (pendingMemory.asynchronousRead) {
         model.memoryReadExprByKey.emplace(readOutput.key, next);
       } else if (resetAssertedExpr != nullptr) {
@@ -4260,9 +4657,8 @@ void gateStructuredMemoryWritesByClock(
     const ExtractContext& ctx,
     const std::unordered_map<naja::DNL::DNLID, BoolExpr*>& outputExprByTerm,
     const std::unordered_set<naja::DNL::DNLID>& pureClockCarrierTermIDs,
-    const std::unordered_set<size_t>& topClockCarrierVarIDs,
     const std::unordered_map<size_t, ClockEvent>& clockEventByCarrierVarID,
-    std::unordered_map<BoolExpr*, BoolExpr*>& clockCarrierStripMemo,
+    ClockValueReader& clocks,
     SequentialDesignModel& model,
     std::unordered_map<SignalKey, ClockEvent, SignalKeyHash>& clockEventByCellKey) {
   for (const auto& pendingMemory : ctx.pendingMemoryInstances) {
@@ -4270,14 +4666,23 @@ void gateStructuredMemoryWritesByClock(
         pendingMemory.ungatedCellNextExprs.size() != pendingMemory.cellStates.size()) {
       continue;
     }
-    const auto event = classifyClockEventExpression(
-        outputExprByTerm.at(*pendingMemory.writeClockTermID),
-        clockEventByCarrierVarID);
+    BoolExpr* clockExpr = outputExprByTerm.at(*pendingMemory.writeClockTermID);
+    const auto event =
+        classifyClockEventExpression(clockExpr, clockEventByCarrierVarID);
+    const auto ownClock = clocks.ownClock(clockExpr, event);
+    // An asynchronous reset made from the clock acts at both its values: the
+    // clock then stays free in the cells.
+    const bool readsClock =
+        (pendingMemory.asyncResetExpr == nullptr ||
+         !clocks.readsClock(pendingMemory.asyncResetExpr, ownClock)) &&
+        std::any_of(pendingMemory.writePinExprs.begin(),
+                    pendingMemory.writePinExprs.end(), [&](BoolExpr* expr) {
+                      return clocks.readsClock(expr, ownClock);
+                    });
     BoolExpr* enable = nullptr;
     if (!pureClockCarrierTermIDs.contains(*pendingMemory.writeClockTermID) &&
         event.has_value() && !clockEventIsUngated(*event)) {
-      enable = stripClockCarriersFromSequentialUpdate(
-          event->enable, topClockCarrierVarIDs, clockCarrierStripMemo);
+      enable = clocks.read(event->enable, ownClock);
     }
     for (size_t i = 0; i < pendingMemory.cellStates.size(); ++i) {
       const auto& key = pendingMemory.cellStates[i].key;
@@ -4289,9 +4694,70 @@ void gateStructuredMemoryWritesByClock(
         continue;  // LCOV_EXCL_LINE
       }
       BoolExpr* ungated = pendingMemory.ungatedCellNextExprs[i];
+      if (readsClock) {
+        ungated = clocks.read(ungated, ownClock);
+      }
       nextIt->second = enable == nullptr
           ? ungated
           : makeIte(enable, ungated, BoolExpr::Var(model.inputVarByKey.at(key)));
+    }
+  }
+}
+
+// The data of a clocked read port is a register like any other. At an edge of
+// the port clock it takes the value built with the cells, and without one it
+// keeps its value; an asynchronous reset acts in both. Its clock is read as
+// the clock of a flip-flop is, a gate on it being an enable, and a clock that
+// is no recognized clock event stays with the register as an expression.
+// Registers and memories are both state with a next value (Niemetz, Preiner,
+// Wolf and Biere, "Btor2, BtorMC and Boolector 3.0", CAV 2018, section 2).
+void clockMemoryReadRegisters(
+    const ExtractContext& ctx,
+    const std::unordered_map<naja::DNL::DNLID, BoolExpr*>& outputExprByTerm,
+    const std::unordered_set<naja::DNL::DNLID>& pureClockCarrierTermIDs,
+    const std::unordered_map<size_t, ClockEvent>& clockEventByCarrierVarID,
+    ClockValueReader& clocks,
+    SequentialDesignModel& model,
+    std::unordered_map<SignalKey, BoolExpr*, SignalKeyHash>& holdExprByKey) {
+  for (const auto& pendingMemory : ctx.pendingMemoryInstances) {
+    for (const auto& reg : pendingMemory.readRegisters) {
+      const auto nextIt = model.nextStateExprByStateKey.find(reg.key);
+      const auto varIt = model.inputVarByKey.find(reg.key);
+      if (nextIt == model.nextStateExprByStateKey.end() ||
+          varIt == model.inputVarByKey.end()) {
+        continue;  // LCOV_EXCL_LINE
+      }
+      const auto clockTermID =
+          *pendingMemory.readPorts[reg.portIndex].clockTermID;
+      const auto clockIt = outputExprByTerm.find(clockTermID);
+      if (clockIt == outputExprByTerm.end() || clockIt->second == nullptr) {
+        continue;  // LCOV_EXCL_LINE
+      }
+      BoolExpr* clockExpr = clockIt->second;
+      BoolExpr* current = BoolExpr::Var(varIt->second);
+      const auto event =
+          classifyClockEventExpression(clockExpr, clockEventByCarrierVarID);
+      const auto ownClock = clocks.ownClock(clockExpr, event);
+      BoolExpr* next = clocks.read(reg.atEdge, ownClock);
+      if (event.has_value()) {
+        if (!pureClockCarrierTermIDs.contains(clockTermID) &&
+            !clockEventIsUngated(*event)) {
+          next = makeIte(clocks.read(event->enable, ownClock), next, current);
+        }
+        model.clockEventByStateKey.emplace(reg.key, *event);
+      } else {
+        model.unclassifiedClocks.push_back(clockExpr);
+        model.clockExprByStateKey.emplace(reg.key, clockExpr);
+      }
+      BoolExpr* hold = current;
+      if (reg.asyncReset != nullptr) {
+        next = makeIte(reg.asyncReset, reg.resetValue, next);
+        hold = makeIte(reg.asyncReset, reg.resetValue, current);
+        model.asyncControlByStateKey.emplace(
+            reg.key, AsyncStateControl{reg.asyncReset, reg.resetValue});
+      }
+      nextIt->second = next;
+      holdExprByKey.emplace(reg.key, hold);
     }
   }
 }
@@ -4348,9 +4814,21 @@ struct RebuiltTransitionArtifacts {
   // is transparent within the step (the synchronous latch model).
   std::unordered_map<SignalKey, BoolExpr*, SignalKeyHash> dataLatchExprByKey;
   // Those of them open only while the clock is low, with a gated enable
-  // `!clk & g`: they hold through the high phase, so negative-phase readers
-  // see their next value, supplied by the phase composition, instead.
+  // `!clk & g` or read by state on the falling edge: they hold through the
+  // high phase, so negative-phase readers see their next value, supplied by
+  // the phase composition, instead.
   std::unordered_set<SignalKey, SignalKeyHash> lowPhaseLatchKeys;
+  // The value of each data-enabled latch as negative-phase readers see it.
+  std::unordered_map<SignalKey, BoolExpr*, SignalKeyHash> fallingEdgeLatchExprByKey;
+  // For each register and output, the clocks of the latches open while the
+  // clock is low that it reads, also through other latches and memory reads.
+  // The formula that stands for such a latch does not show them.
+  std::unordered_map<SignalKey, std::set<SignalKey, SignalKeyLess>, SignalKeyHash>
+      latchDomainsByReader;
+  // The same for state that no domain and phase tell the edge of, without the
+  // latches on the clock of its rising edge.
+  std::unordered_map<SignalKey, std::set<SignalKey, SignalKeyLess>, SignalKeyHash>
+      latchDomainsReadOffClock;
   // Value of each flip-flop in a step where its clock has no edge: its
   // asynchronous clear or preset value when one is active, otherwise its
   // current value.
@@ -4360,6 +4838,9 @@ struct RebuiltTransitionArtifacts {
   // Cells of the memories with a read port that has a clock, an enable or a
   // reset, which the model reads without them.
   std::unordered_set<SignalKey, SignalKeyHash> registeredReadMemoryCellKeys;
+  // For each memory, in the order of the context: the clock input of each
+  // write clock, and none for a write clock that is not a clock input.
+  std::vector<std::vector<std::optional<SignalKey>>> memoryWriteClocks;
 };
 
 // A clear or preset whose cone folds to constant false, for example a pin
@@ -4441,6 +4922,9 @@ void substituteTransparentLatches(
     }
   }
   for (auto& [key, expr] : model.observedOutputExprByKey) {
+    expr = substituteBoolExprVariableExpressions(expr, replacements);
+  }
+  for (auto& [key, expr] : model.memoryReadExprByKey) {
     expr = substituteBoolExprVariableExpressions(expr, replacements);
   }
   for (const auto& [key, _] : latches) {
@@ -4542,7 +5026,8 @@ void substituteDataEnabledLatches(
         varIt != model.inputVarByKey.end()) {
       replacements.emplace(varIt->second, expr);
       if (!artifacts.lowPhaseLatchKeys.contains(key)) {
-        negativePhaseReplacements.emplace(varIt->second, expr);
+        negativePhaseReplacements.emplace(
+            varIt->second, artifacts.fallingEdgeLatchExprByKey.at(key));
       }
     }
   }
@@ -4575,6 +5060,9 @@ void substituteDataEnabledLatches(
         substituteBoolExprVariableExpressions(expr, replacements, memo);
     rewritten += substituted != expr ? 1 : 0;
     expr = substituted;
+  }
+  for (auto& [key, expr] : model.memoryReadExprByKey) {
+    expr = substituteBoolExprVariableExpressions(expr, replacements, memo);
   }
   if (std::getenv("KEPLER_SEC_DIAG") != nullptr) {
     fprintf(stderr, "SEC diag: data-enabled latches=%zu rewritten_readers=%zu\n",
@@ -4672,7 +5160,8 @@ RebuiltTransitionArtifacts rebuildRequiredStateTransitions(
     std::unordered_map<naja::DNL::DNLID, BoolExpr*>& outputExprByTerm,
     // LCOV_EXCL_STOP
     std::unordered_map<naja::DNL::DNLID, BuilderSkippedOutputInfo>&
-        skippedOutputsByTerm) {
+        skippedOutputsByTerm,
+    bool stepIsClockCycle) {
   // LCOV_EXCL_START
   RebuiltTransitionArtifacts artifacts;
   auto markConnectivitySkippedState = [&](const SignalKey& key,
@@ -4738,9 +5227,12 @@ RebuiltTransitionArtifacts rebuildRequiredStateTransitions(
   // that become available as the dependency frontier is materialized.
   if (ctx.pureClockCarrierStructure == nullptr) {
     ctx.pureClockCarrierStructure =
-        std::make_unique<PureClockCarrierStructureIndex>(ctx.dnl, ctx.boundary);
+        std::make_unique<PureClockCarrierStructureIndex>(
+            ctx.dnl, ctx.boundary, ctx.clockInputs);
   }
   const auto& pureClockCarrierStructure = *ctx.pureClockCarrierStructure;
+  model.edgeClockInputs = pureClockCarrierStructure.edgeClockInputs();
+  model.latchEnableInputs = pureClockCarrierStructure.latchEnableInputs();
   std::unordered_set<naja::DNL::DNLID> pureClockCarrierTermIDs(
       pureClockCarrierStructure.pureClockCarrierTermIDs().begin(),
       pureClockCarrierStructure.pureClockCarrierTermIDs().end());
@@ -4754,13 +5246,18 @@ RebuiltTransitionArtifacts rebuildRequiredStateTransitions(
     std::fflush(stderr);
   }
   std::unordered_map<size_t, ClockEvent> clockEventByCarrierVarID;
-  std::unordered_map<BoolExpr*, BoolExpr*> transitionClockStripMemo;
+  ClockValueReader clockValues(model, topClockCarrierVarIDs,
+                               clockEventByCarrierVarID);
   std::unordered_map<SignalKey, const PendingTransition*, SignalKeyHash>
       dataLatchPendingByKey;
   // Latches open while the clock is high, kept as negative-phase state until
   // the edge their readers sample on is known.
   std::unordered_map<SignalKey, const PendingTransition*, SignalKeyHash>
       highPhaseLatchPendingByKey;
+  // Latches open while the clock is low without a gate, a wire until the edge
+  // their readers sample on is known.
+  std::unordered_map<SignalKey, const PendingTransition*, SignalKeyHash>
+      lowPhaseLatchPendingByKey;
   materializedOutputTerms.reserve(outputExprByTerm.size());
   for (const auto& [termID, _] : outputExprByTerm) {
     materializedOutputTerms.insert(termID);
@@ -4770,6 +5267,7 @@ RebuiltTransitionArtifacts rebuildRequiredStateTransitions(
   const bool hasTopClock = !structuralTopClockVarIDs.empty() ||
                            !collectTopClockCarrierVarIDs(model).empty();
   auto refreshClockCarrierVarIDs = [&]() {
+    const size_t eventsBefore = clockEventByCarrierVarID.size();
     size_t addedTop = 0;
     for (const auto varID : collectTopClockCarrierVarIDs(model)) {
       if (topClockCarrierVarIDs.insert(varID).second) {
@@ -4809,11 +5307,9 @@ RebuiltTransitionArtifacts rebuildRequiredStateTransitions(
     // LCOV_EXCL_STOP
     const size_t added = addedTop + addedBoundary + addedTermNames +
                          addedStructure + addedPureExprs + addedMaterialized;
-    if (added != 0) {
-      // The strip memo is keyed by expression pointer and the current carrier
-      // set.  When extraction discovers a new routed-clock variable, previous
-      // no-op answers may become stale, so invalidate once per carrier growth.
-      transitionClockStripMemo.clear();
+    if (added != 0 ||
+        clockEventByCarrierVarID.size() != eventsBefore) {
+      clockValues.clear();
     }
     if (std::getenv("KEPLER_SEC_CLOCK_GATE_DIAG") != nullptr) {
       std::fprintf( // LCOV_EXCL_LINE
@@ -5008,12 +5504,14 @@ RebuiltTransitionArtifacts rebuildRequiredStateTransitions(
         continue;
       }
 
+      AsyncStateControl asyncControl;
       BoolExpr* holdExpr = nullptr;
       BoolExpr* nextStateExpr =
           buildNextStateExpr(pending, termDNLID2varID, pureClockCarrierTermIDs,
                              topClockCarrierVarIDs, clockEventByCarrierVarID,
-                             outputExprByTerm, transitionClockStripMemo,
-                             pending.isLatch ? nullptr : &holdExpr);
+                             outputExprByTerm, clockValues, stepIsClockCycle,
+                             pending.isLatch ? nullptr : &holdExpr,
+                             &asyncControl);
       auto clockEvent = classifyPendingClockEvent(
           pending, termDNLID2varID, outputExprByTerm, clockEventByCarrierVarID);
       model.hasLatches = model.hasLatches || pending.isLatch;
@@ -5092,6 +5590,7 @@ RebuiltTransitionArtifacts rebuildRequiredStateTransitions(
           highPhaseLatchPendingByKey.emplace(pending.stateKey, &pending);
         } else {
           // Open while the clock is low: a wire when the state samples.
+          lowPhaseLatchPendingByKey.emplace(pending.stateKey, &pending);
           artifacts.transparentLatchExprByKey.emplace(pending.stateKey,
                                                       nextStateExpr);
           for (const auto& complementedKey : pending.complementedStateKeys) {
@@ -5104,11 +5603,17 @@ RebuiltTransitionArtifacts rebuildRequiredStateTransitions(
                                       termDNLID2varID, topClockCarrierVarIDs,
                                       pureClockCarrierTermIDs);
       model.nextStateExprByStateKey.emplace(pending.stateKey, nextStateExpr);
+      BoolExpr* clockExpr = nullptr;
       if (clockEvent.has_value()) {
         model.clockEventByStateKey.emplace(pending.stateKey, *clockEvent);
       } else if (!pending.isLatch) {
-        model.unclassifiedClocks.push_back(
-            buildPendingClockExpr(pending, termDNLID2varID, outputExprByTerm));
+        clockExpr =
+            buildPendingClockExpr(pending, termDNLID2varID, outputExprByTerm);
+        model.unclassifiedClocks.push_back(clockExpr);
+        model.clockExprByStateKey.emplace(pending.stateKey, clockExpr);
+      }
+      if (asyncControl.active != nullptr && !pending.isLatch) {
+        model.asyncControlByStateKey.emplace(pending.stateKey, asyncControl);
       }
       if (holdExpr != nullptr) {
         artifacts.holdExprByKey.emplace(pending.stateKey, holdExpr);
@@ -5118,6 +5623,13 @@ RebuiltTransitionArtifacts rebuildRequiredStateTransitions(
                                               BoolExpr::Not(nextStateExpr));
         if (clockEvent.has_value()) {
           model.clockEventByStateKey.emplace(complementedKey, *clockEvent);
+        } else if (clockExpr != nullptr) {
+          model.clockExprByStateKey.emplace(complementedKey, clockExpr);
+        }
+        if (asyncControl.active != nullptr && !pending.isLatch) {
+          model.asyncControlByStateKey.emplace(
+              complementedKey, AsyncStateControl{asyncControl.active,
+                                                 BoolExpr::Not(asyncControl.value)});
         }
         if (holdExpr != nullptr) {
           artifacts.holdExprByKey.emplace(complementedKey,
@@ -5128,16 +5640,271 @@ RebuiltTransitionArtifacts rebuildRequiredStateTransitions(
       stateDependencyWorkQueue.push_back(pending.stateKey);
     }
   }
+  gateStructuredMemoryWritesByClock(
+      ctx, outputExprByTerm, pureClockCarrierTermIDs,
+      clockEventByCarrierVarID, clockValues, model,
+      artifacts.memoryClockEventByKey);
+  clockMemoryReadRegisters(
+      ctx, outputExprByTerm, pureClockCarrierTermIDs,
+      clockEventByCarrierVarID, clockValues, model,
+      artifacts.holdExprByKey);
+  std::vector<bool> memoryWrittenOnFallingEdge;
+  for (const auto& pendingMemory : ctx.pendingMemoryInstances) {
+    memoryWrittenOnFallingEdge.push_back(false);
+    auto& clocks = artifacts.memoryWriteClocks.emplace_back();
+    if (pendingMemory.writeClockMissing) {
+      clocks.emplace_back();
+    }
+    for (const auto termID : pendingMemory.writeClockTermIDs) {
+      std::optional<SignalKey>& domain = clocks.emplace_back();
+      const auto exprIt = outputExprByTerm.find(termID);
+      if (exprIt == outputExprByTerm.end() || exprIt->second == nullptr) {
+        continue;  // LCOV_EXCL_LINE
+      }
+      if (const auto event = classifyClockEventExpression(
+              exprIt->second, clockEventByCarrierVarID)) {
+        domain = event->domain;
+        if (event->phase == ClockPhase::Neg) {
+          memoryWrittenOnFallingEdge.back() = true;
+        }
+      } else if (exprIt->second->getOp() == Op::VAR) {
+        // A clock input that clocks no register.
+        for (const auto& key : model.environmentInputs) {
+          const auto var = model.inputVarByKey.find(key);
+          if (var != model.inputVarByKey.end() &&
+              var->second == exprIt->second->getId()) {
+            domain = key;
+            break;
+          }
+        }
+      }
+    }
+  }
+  // The latches open while the clock is low, by variable.
+  std::unordered_map<size_t, SignalKey> lowPhaseLatchByVar;
+  const auto addLowPhaseLatch = [&](const PendingTransition& pending) {
+    const auto add = [&](const SignalKey& key) {
+      if (const auto varIt = model.inputVarByKey.find(key);
+          varIt != model.inputVarByKey.end()) {
+        lowPhaseLatchByVar.emplace(varIt->second, pending.stateKey);
+      }
+    };
+    add(pending.stateKey);
+    std::for_each(pending.complementedStateKeys.begin(),
+                  pending.complementedStateKeys.end(), add);
+  };
+  for (const auto& [_, pending] : lowPhaseLatchPendingByKey) {
+    addLowPhaseLatch(*pending);
+  }
+  for (const auto& [key, pending] : dataLatchPendingByKey) {
+    if (artifacts.lowPhaseLatchKeys.contains(key)) {
+      addLowPhaseLatch(*pending);
+    }
+  }
+  if (!lowPhaseLatchByVar.empty()) {
+    // Reader-edge rule for these latches. A latch follows the level of its own
+    // clock and holds through the other level (Paykin, Huffman, Zimmerman,
+    // Beerel, "Formal Verification of Flow Equivalence in Desynchronized
+    // Designs", arXiv 2004.10655, 2020, sec. III.B), so what a reader sees
+    // depends on the edge it samples at (NASA CR-4521, sec. 4.1.1). A reader
+    // on the rising edge samples as the latch closes and sees its data: the
+    // latch is a wire for it. A reader on the falling edge samples as the
+    // latch opens and sees the value held through the high phase, so the latch
+    // is then kept as state. An edge of another clock comes in either phase
+    // (Clarke, Kroening and Yorav, ICCD 2003, sec. 2.2): the latch puts what
+    // it drives in the domain of its clock.
+    std::unordered_map<size_t, BoolExpr*> valueByVar;
+    const auto addValue = [&](const SignalKey& key, BoolExpr* value) {
+      if (const auto varIt = model.inputVarByKey.find(key);
+          varIt != model.inputVarByKey.end()) {
+        valueByVar.emplace(varIt->second, value);
+      }
+    };
+    for (const auto* values :
+         {&artifacts.transparentLatchExprByKey, &artifacts.dataLatchExprByKey,
+          &model.memoryReadExprByKey}) {
+      for (const auto& [key, value] : *values) {
+        addValue(key, value);
+      }
+    }
+    std::unordered_set<size_t> memoryReadVars;
+    for (const auto& [key, _] : model.memoryReadExprByKey) {
+      if (const auto varIt = model.inputVarByKey.find(key);
+          varIt != model.inputVarByKey.end()) {
+        memoryReadVars.insert(varIt->second);
+      }
+    }
+
+    std::unordered_set<SignalKey, SignalKeyHash> readOnFallingEdge;
+    std::unordered_set<SignalKey, SignalKeyHash> readThroughMemory;
+    std::set<std::tuple<SignalKey, size_t, bool>> visited;
+    const std::function<void(BoolExpr*, const SignalKey&, bool)> readAsHeld =
+        [&](BoolExpr* expr, const SignalKey& domain, bool throughMemory) {
+          for (const auto varID : expr->getSupportVars()) {
+            if (const auto latchIt = lowPhaseLatchByVar.find(varID);
+                latchIt != lowPhaseLatchByVar.end()) {
+              if (model.clockEventByStateKey.at(latchIt->second).domain ==
+                  domain) {
+                (throughMemory ? readThroughMemory : readOnFallingEdge)
+                    .insert(latchIt->second);
+              }
+              continue;
+            }
+            const auto valueIt = valueByVar.find(varID);
+            if (valueIt != valueByVar.end() &&
+                visited.emplace(domain, varID, throughMemory).second) {
+              readAsHeld(valueIt->second, domain,
+                         throughMemory || memoryReadVars.contains(varID));
+            }
+          }
+        };
+    std::set<SignalKey, SignalKeyLess> domains;
+    for (const auto& [key, event] : model.clockEventByStateKey) {
+      domains.insert(event.domain);
+      const auto varIt = model.inputVarByKey.find(key);
+      const auto nextIt = model.nextStateExprByStateKey.find(key);
+      if (event.phase == ClockPhase::Neg &&
+          nextIt != model.nextStateExprByStateKey.end() &&
+          (varIt == model.inputVarByKey.end() ||
+           !lowPhaseLatchByVar.contains(varIt->second))) {
+        readAsHeld(nextIt->second, event.domain, false);
+      }
+    }
+    for (const auto& [_, event] : artifacts.memoryClockEventByKey) {
+      domains.insert(event.domain);
+    }
+
+    std::set<SignalKey, SignalKeyLess> latchDomains;
+    for (const auto& [_, key] : lowPhaseLatchByVar) {
+      latchDomains.insert(model.clockEventByStateKey.at(key).domain);
+    }
+    model.latchClockDomains.assign(latchDomains.begin(), latchDomains.end());
+    std::unordered_map<size_t, std::set<SignalKey, SignalKeyLess>> domainsByVar;
+    const std::function<std::set<SignalKey, SignalKeyLess>(BoolExpr*)>
+        latchDomainsOf = [&](BoolExpr* expr) {
+          std::set<SignalKey, SignalKeyLess> read;
+          for (const auto varID : expr->getSupportVars()) {
+            const auto latchIt = lowPhaseLatchByVar.find(varID);
+            const auto valueIt = valueByVar.find(varID);
+            if (latchIt == lowPhaseLatchByVar.end() &&
+                valueIt == valueByVar.end()) {
+              continue;
+            }
+            // Entered before its value is read: a loop has no value.
+            if (domainsByVar.try_emplace(varID).second) {
+              auto through = latchDomainsOf(valueIt->second);
+              if (latchIt != lowPhaseLatchByVar.end()) {
+                through.insert(
+                    model.clockEventByStateKey.at(latchIt->second).domain);
+              }
+              domainsByVar[varID] = std::move(through);
+            }
+            const auto& through = domainsByVar.at(varID);
+            read.insert(through.begin(), through.end());
+          }
+          return read;
+        };
+    if (domains.size() > 1) {
+      for (const auto* readers :
+           {&model.nextStateExprByStateKey, &model.observedOutputExprByKey}) {
+        for (const auto& [key, expr] : *readers) {
+          if (auto read = latchDomainsOf(expr); !read.empty()) {
+            artifacts.latchDomainsByReader.emplace(key, std::move(read));
+          }
+        }
+      }
+    }
+    // State on a clock that is no recognized clock event, or in a memory
+    // written on a clock input that clocks no register, is in no domain. The
+    // words of a memory take their writes on the step, whichever edge its
+    // clock uses, which is not the edge of a write on the falling one.
+    const auto readOffClock = [&](const SignalKey& key,
+                                  const std::optional<SignalKey>& clock) {
+      const auto nextIt = model.nextStateExprByStateKey.find(key);
+      if (nextIt == model.nextStateExprByStateKey.end()) {
+        return;  // LCOV_EXCL_LINE
+      }
+      auto read = latchDomainsOf(nextIt->second);
+      if (clock.has_value()) {
+        read.erase(*clock);
+      }
+      if (!read.empty()) {
+        artifacts.latchDomainsReadOffClock.emplace(key, std::move(read));
+      }
+    };
+    for (const auto& [key, _] : model.clockExprByStateKey) {
+      readOffClock(key, std::nullopt);
+    }
+    for (size_t i = 0; i < ctx.pendingMemoryInstances.size(); ++i) {
+      const auto& memory = ctx.pendingMemoryInstances[i];
+      const auto& clocks = artifacts.memoryWriteClocks[i];
+      const std::optional<SignalKey> clock =
+          clocks.size() == 1 && !memoryWrittenOnFallingEdge[i]
+              ? clocks.front()
+              : std::nullopt;
+      if (clock.has_value() && latchDomains.size() == 1 &&
+          latchDomains.contains(*clock)) {
+        continue;
+      }
+      for (const auto& cell : memory.cellStates) {
+        readOffClock(cell.key, clock);
+      }
+    }
+
+    const auto keysOf = [](const PendingTransition& pending) {
+      std::vector<SignalKey> keys = pending.complementedStateKeys;
+      keys.push_back(pending.stateKey);
+      return keys;
+    };
+    for (const auto& key : readOnFallingEdge) {
+      const auto pendingIt = lowPhaseLatchPendingByKey.find(key);
+      if (pendingIt == lowPhaseLatchPendingByKey.end()) {
+        continue;  // a gated one is state already
+      }
+      for (const auto& pin : keysOf(*pendingIt->second)) {
+        auto value = artifacts.transparentLatchExprByKey.extract(pin);
+        artifacts.dataLatchExprByKey.emplace(pin, value.mapped());
+        artifacts.lowPhaseLatchKeys.insert(pin);
+        model.clockEventByStateKey.at(pin).phase = ClockPhase::Pos;
+      }
+      dataLatchPendingByKey.emplace(key, pendingIt->second);
+    }
+    for (const auto& key : readThroughMemory) {
+      // The read data stands in one formula for the readers on both edges.
+      const auto wireIt = lowPhaseLatchPendingByKey.find(key);
+      const auto stateIt = dataLatchPendingByKey.find(key);
+      const auto& pending = stateIt == dataLatchPendingByKey.end()
+                                ? *wireIt->second
+                                : *stateIt->second;
+      markOpaqueState(pending,
+                      "latch open while the clock is low addresses a memory "
+                      "read on the falling clock edge");
+      for (const auto& pin : keysOf(pending)) {
+        artifacts.transparentLatchExprByKey.erase(pin);
+        artifacts.dataLatchExprByKey.erase(pin);
+        model.nextStateExprByStateKey.erase(pin);
+        model.clockEventByStateKey.erase(pin);
+      }
+      dataLatchPendingByKey.erase(key);
+    }
+  }
   if (!dataLatchPendingByKey.empty()) {
     // A data-enabled latch reading another one sees that one's value for the
     // step, so the values are resolved in dependency order. Latches that can
     // be open together in a loop have no order and stay opaque.
     auto& latches = artifacts.dataLatchExprByKey;
+    // The same values as state on the falling edge reads them, a latch open
+    // only while the clock is low left as it was held.
+    auto& onFallingEdge = artifacts.fallingEdgeLatchExprByKey;
+    onFallingEdge = latches;
     std::unordered_map<size_t, SignalKey> ownerByVar;
     for (const auto& [key, pending] : dataLatchPendingByKey) {
       ownerByVar.emplace(model.inputVarByKey.at(key), key);
       for (const auto& complementedKey : pending->complementedStateKeys) {
-        ownerByVar.emplace(model.inputVarByKey.at(complementedKey), key);
+        if (const auto varIt = model.inputVarByKey.find(complementedKey);
+            varIt != model.inputVarByKey.end()) {
+          ownerByVar.emplace(varIt->second, key);
+        }
       }
     }
     std::unordered_map<SignalKey, std::vector<SignalKey>, SignalKeyHash> readersOf;
@@ -5160,16 +5927,26 @@ RebuiltTransitionArtifacts rebuildRequiredStateTransitions(
     while (!ready.empty()) {
       const SignalKey key = ready.back();
       ready.pop_back();
-      std::unordered_map<size_t, BoolExpr*> replacement{
-          {model.inputVarByKey.at(key), latches.at(key)}};
-      for (const auto& complementedKey :
-           dataLatchPendingByKey.at(key)->complementedStateKeys) {
-        replacement.emplace(model.inputVarByKey.at(complementedKey),
-                            BoolExpr::Not(latches.at(key)));
-      }
+      const auto valueOf = [&](BoolExpr* value) {
+        std::unordered_map<size_t, BoolExpr*> replacement{
+            {model.inputVarByKey.at(key), value}};
+        for (const auto& complementedKey :
+             dataLatchPendingByKey.at(key)->complementedStateKeys) {
+          if (const auto varIt = model.inputVarByKey.find(complementedKey);
+              varIt != model.inputVarByKey.end()) {
+            replacement.emplace(varIt->second, BoolExpr::Not(value));
+          }
+        }
+        return replacement;
+      };
+      const auto replacement = valueOf(latches.at(key));
       for (const auto& reader : readersOf[key]) {
         latches[reader] =
             substituteBoolExprVariableExpressions(latches.at(reader), replacement);
+        if (!artifacts.lowPhaseLatchKeys.contains(key)) {
+          onFallingEdge[reader] = substituteBoolExprVariableExpressions(
+              onFallingEdge.at(reader), valueOf(onFallingEdge.at(key)));
+        }
         if (--unresolvedReads.at(reader) == 0) {
           ready.push_back(reader);
         }
@@ -5180,6 +5957,8 @@ RebuiltTransitionArtifacts rebuildRequiredStateTransitions(
         model.nextStateExprByStateKey[key] = latches.at(key);
         for (const auto& complementedKey : pending->complementedStateKeys) {
           latches[complementedKey] = BoolExpr::Not(latches.at(key));
+          onFallingEdge[complementedKey] =
+              BoolExpr::Not(onFallingEdge.at(key));
           model.nextStateExprByStateKey[complementedKey] = latches.at(complementedKey);
         }
         continue;
@@ -5204,10 +5983,6 @@ RebuiltTransitionArtifacts rebuildRequiredStateTransitions(
     fflush(stderr);
   }
 
-  gateStructuredMemoryWritesByClock(
-      ctx, outputExprByTerm, pureClockCarrierTermIDs, topClockCarrierVarIDs,
-      clockEventByCarrierVarID, transitionClockStripMemo, model,
-      artifacts.memoryClockEventByKey);
   for (const auto& pendingMemory : ctx.pendingMemoryInstances) {
     if (pendingMemory.registeredRead) {
       for (const auto& cell : pendingMemory.cellStates) {
@@ -5470,27 +6245,49 @@ void markMultiClockDomainConesAsSkipped(
     const RebuiltTransitionArtifacts& artifacts,
     SequentialDesignModel& model) {
   const ClockDomainIndex index = buildClockDomainIndex(model, artifacts);
-  if (index.domainByStateVarID.empty()) {
   // LCOV_EXCL_STOP
+  const auto& latchDomains = artifacts.latchDomainsByReader;
+  const auto& offClock = artifacts.latchDomainsReadOffClock;
+  if (index.domainByStateVarID.empty() && latchDomains.empty() &&
+      offClock.empty()) {
     return;
   }
   // With one clock domain no cone reads two: a step is then a tick of that
   // clock (Clarke, Kroening and Yorav, ICCD 2003, section 2.2). The cones of
   // a large memory are costly to walk cell by cell.
-  const SignalKey& onlyDomain = index.domainByStateVarID.begin()->second;
-  if (std::all_of(
+  if (latchDomains.empty() && offClock.empty() &&
+      std::all_of(
           index.domainByStateVarID.begin(), index.domainByStateVarID.end(),
-          [&](const auto& entry) { return entry.second == onlyDomain; })) {
+          [&](const auto& entry) {
+            return entry.second == index.domainByStateVarID.begin()->second;
+          })) {
     return;
   }
 
   CandidateDependencyScratch scratch;
+  // A latch the model reads through left no state in the formula.
+  const auto domainsRead = [&](const SignalKey& key, BoolExpr* expr) {
+    auto domains = collectClockDomainsFromExpr(expr, index, scratch);
+    if (const auto readIt = latchDomains.find(key);
+        readIt != latchDomains.end()) {
+      domains.insert(readIt->second.begin(), readIt->second.end());
+    }
+    return domains;
+  };
   for (const auto& key : model.stateBits) {
     // LCOV_EXCL_START
     if (model.connectivitySkipInfoByKey.find(key) !=
     // LCOV_EXCL_STOP
         model.connectivitySkipInfoByKey.end()) {
       continue;  // LCOV_EXCL_LINE
+    }
+    if (const auto readIt = offClock.find(key); readIt != offClock.end()) {
+      model.connectivitySkipInfoByKey.emplace(
+          key, makeMultiClockDomainSkip(
+                   "State on another clock or edge reads a latch open while "
+                   "its clock is low: " +
+                   formatClockDomains(model, readIt->second)));
+      continue;
     }
     const auto varIt = model.inputVarByKey.find(key);
     const auto domainIt = varIt == model.inputVarByKey.end()
@@ -5501,8 +6298,7 @@ void markMultiClockDomainConesAsSkipped(
         nextIt == model.nextStateExprByStateKey.end()) {
       continue;
     }
-    const auto domains =
-        collectClockDomainsFromExpr(nextIt->second, index, scratch);
+    const auto domains = domainsRead(key, nextIt->second);
     if (!containsClockDomainOtherThan(domains, domainIt->second)) {
       continue;
     }
@@ -5522,8 +6318,7 @@ void markMultiClockDomainConesAsSkipped(
     if (exprIt == model.observedOutputExprByKey.end()) {
       continue;  // LCOV_EXCL_LINE
     }
-    const auto domains =
-        collectClockDomainsFromExpr(exprIt->second, index, scratch);
+    const auto domains = domainsRead(key, exprIt->second);
     if (domains.size() <= 1) {
       continue;
     }
@@ -5535,6 +6330,56 @@ void markMultiClockDomainConesAsSkipped(
   }
 }
 
+// A memory cell is written at the edges of its write clocks: the model names
+// them for the memories it keeps, so that a caller can tell a memory on
+// another clock than the registers.
+void publishMemoryClocks(const ExtractContext& ctx,
+                         const RebuiltTransitionArtifacts& artifacts,
+                         SequentialDesignModel& model) {
+  std::set<SignalKey, SignalKeyLess> domains;
+  for (size_t i = 0; i < artifacts.memoryWriteClocks.size(); ++i) {
+    const auto& cells = ctx.pendingMemoryInstances[i].cellStates;
+    if (std::none_of(cells.begin(), cells.end(), [&](const auto& cell) {
+          return model.nextStateExprByStateKey.contains(cell.key);
+        })) {
+      continue;
+    }
+    for (const auto& clock : artifacts.memoryWriteClocks[i]) {
+      if (clock.has_value()) {
+        domains.insert(*clock);
+      } else {
+        model.memoryClockUnknown = true;
+      }
+    }
+  }
+  model.memoryClockDomains.assign(domains.begin(), domains.end());
+  for (const auto& domain : domains) {
+    const auto name = model.displayNameByKey.find(domain);
+    auto& inputs = model.edgeClockInputs;
+    if (name != model.displayNameByKey.end() &&
+        std::find(inputs.begin(), inputs.end(), name->second) == inputs.end()) {
+      inputs.push_back(name->second);
+    }
+  }
+}
+
+// With clock edges apart the caller gives every register the edge of its
+// clock. A memory cell would be written in every step, whatever its write
+// clock does, so the cells and the logic that reads them are left out.
+void markMemoryCellsAsSkipped(const ExtractContext& ctx,
+                              SequentialDesignModel& model) {
+  for (const auto& pendingMemory : ctx.pendingMemoryInstances) {
+    for (const auto& cell : pendingMemory.cellStates) {
+      if (model.nextStateExprByStateKey.contains(cell.key)) {
+        model.connectivitySkipInfoByKey.emplace(
+            cell.key,
+            makeMultiClockDomainSkip(
+                "a memory in a design checked with several clocks"));
+      }
+    }
+  }
+}
+
 // Several independent clocks (Clarke, Kroening and Yorav, "Specifying and
 // Verifying Systems with Multiple Clocks", ICCD 2003, section 2.2): in every
 // step each clock may tick or not, as a free clock enable variable says, so
@@ -5542,7 +6387,8 @@ void markMultiClockDomainConesAsSkipped(
 // is a run of the model. The clock input carries that variable, so both
 // designs see the same edges. A flip-flop is a multiplexer that takes its
 // next value when its clock's variable is 1 and otherwise keeps its value
-// (Ganai and Gupta, ASP-DAC 2007, section III.A). An asynchronous clear or
+// (Ganai and Gupta, "Efficient BMC for Multi-Clock Systems with Clocked
+// Specifications", ASP-DAC 2007, section III.A). An asynchronous clear or
 // preset acts in every step and a synchronous one only with an edge, as the
 // cell defines them. A memory cell is written the same way at an edge of its
 // write clock. Used only when a cone reads two clock domains and every
@@ -6086,7 +6932,8 @@ void logExtractedModelDebugSummary(const ExtractContext& ctx,
 
 SequentialDesignModel SequentialDesignModel::extract(
     naja::NL::SNLDesign* top, const BoundaryPairs& pairs, size_t side,
-    bool clockEdgesAsInputs) {
+    bool clockEdgesAsInputs, bool clockEdgesApart,
+    const std::vector<std::string>& clockInputs) {
   if (top == nullptr) {
     throw std::invalid_argument("SequentialDesignModel::extract: null top");
   }
@@ -6111,6 +6958,7 @@ SequentialDesignModel SequentialDesignModel::extract(
       .topName = top->getName().getString(),  // LCOV_EXCL_LINE
       .secDiagEnabled = std::getenv("KEPLER_SEC_DIAG") != nullptr,
   };
+  ctx.clockInputs = clockInputs;
   ctx.builder.setRetainDnl(true);
   ctx.builder.setBoundaryPairs(pairs, side);
   ctx.builder.setModelXConstants(true);
@@ -6249,18 +7097,24 @@ SequentialDesignModel SequentialDesignModel::extract(
       // LCOV_EXCL_STOP
       termDNLID2varID,
       outputExprByTerm,
-      skippedOutputsByTerm);
+      skippedOutputsByTerm,
+      !clockEdgesApart);
   applyRebuiltTransitionArtifacts(rebuiltArtifacts, model);
   substituteDataEnabledLatches(rebuiltArtifacts, model);
   pruneUnusedXConstantStates(model);
   filterUnsupportedAndUnmappedBoundary(ctx, model);
   substituteTransparentLatches(rebuiltArtifacts, model);
   substituteMemoryReads(model, rebuiltArtifacts.holdExprByKey);
-  composeSameDomainPhaseTransitions(model);
+  publishMemoryClocks(ctx, rebuiltArtifacts, model);
   std::optional<SequentialDesignModel> withoutClockEdges;
-  if (!clockEdgesAsInputs ||
-      !applyClockEdgesAsInputs(rebuiltArtifacts, model, withoutClockEdges)) {
-    markMultiClockDomainConesAsSkipped(rebuiltArtifacts, model);
+  if (!clockEdgesApart) {
+    composeSameDomainPhaseTransitions(model);
+    if (!clockEdgesAsInputs ||
+        !applyClockEdgesAsInputs(rebuiltArtifacts, model, withoutClockEdges)) {
+      markMultiClockDomainConesAsSkipped(rebuiltArtifacts, model);
+    }
+  } else {
+    markMemoryCellsAsSkipped(ctx, model);
   }
 
   // Phase 5: propagate connectivity skips, then retain only the outputs whose
