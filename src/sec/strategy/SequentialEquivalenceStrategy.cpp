@@ -2562,7 +2562,7 @@ SequentialDesignModel extractSecDesign(naja::NL::SNLDesign* top,
                                        size_t side) {
   // LCOV_DISABLED_START
   SequentialDesignModel model =
-      SequentialDesignModel::extract(top, pairs, side, true);
+      SequentialDesignModel::extract(top, pairs, side, true, true);
   // LCOV_DISABLED_STOP
   logSecDiagLine(secDiagEnabled, extractedMessage);
   return model;
@@ -3895,7 +3895,14 @@ SequentialEquivalenceResult finishDualRailImcProof(
           outputIndex, problem.dualRailOutputSkipReasons[outputIndex]);
       continue;
     }
-    if (guardedCoveredOutputs[outputIndex]) {
+    // On a large design the engine proves each output by itself. An output
+    // the passes proved carries a true obligation there: it is proved whether
+    // or not the engine reached it before it stopped at another one.
+    const bool provedByPasses =
+        problem.usesLargeDualRailImc() &&
+        outputIndex < problem.structurallyProvedOutputs.size() &&
+        problem.structurallyProvedOutputs[outputIndex];
+    if (guardedCoveredOutputs[outputIndex] || provedByPasses) {
       provedOutputIndices.push_back(outputIndex);
     } else {
       proofState.skipReasons.emplace(
@@ -4211,6 +4218,46 @@ SequentialEquivalenceResult SequentialEquivalenceStrategy::run(size_t maxK) cons
   return runExtractedModels(model0, model1, maxK);
 }
 
+namespace {
+
+// Outputs proved in two cases of the clocks' start levels are the outputs
+// proved in both: `merged` keeps the weaker verdict and every output either
+// case left out.
+void mergeStartCase(SequentialEquivalenceResult& merged,
+                    SequentialEquivalenceResult other) {
+  const auto rank = [](const SequentialEquivalenceResult& result) {
+    return result.status == SequentialEquivalenceStatus::Equivalent ? 0
+           : result.status == SequentialEquivalenceStatus::PartiallyProved ? 1
+           : result.status == SequentialEquivalenceStatus::Inconclusive ? 2
+                                                                        : 3;
+  };
+  if (rank(other) > rank(merged)) {
+    std::swap(merged, other);
+  }
+  if (merged.status != SequentialEquivalenceStatus::PartiallyProved ||
+      other.status != SequentialEquivalenceStatus::PartiallyProved) {
+    return;
+  }
+  const auto name = [](const std::string& skipped) {
+    return skipped.substr(0, skipped.find(": "));
+  };
+  std::unordered_set<std::string> left;
+  for (const auto& skipped : merged.skippedObservedOutputs) {
+    left.insert(name(skipped));
+  }
+  for (const auto& skipped : other.skippedObservedOutputs) {
+    if (left.insert(name(skipped)).second) {
+      merged.skippedObservedOutputs.push_back(skipped);
+      merged.coveredOutputs -= merged.coveredOutputs == 0 ? 0 : 1;
+    }
+  }
+  if (merged.coveredOutputs == 0) {
+    merged.status = SequentialEquivalenceStatus::Inconclusive;
+  }
+}
+
+}  // namespace
+
 SequentialEquivalenceResult SequentialEquivalenceStrategy::runExtractedModels(
     const SequentialDesignModel& extracted0,
     const SequentialDesignModel& extracted1,
@@ -4221,6 +4268,7 @@ SequentialEquivalenceResult SequentialEquivalenceStrategy::runExtractedModels(
   // take every step as an edge of all clocks.
   const bool sameClockEdges =
       extracted0.clockEdgeInputs == extracted1.clockEdgeInputs &&
+      extracted0.clockLevelInputs == extracted1.clockLevelInputs &&
       !resetSpec_.enabled();
   const auto& model0 = sameClockEdges || !extracted0.withoutClockEdges
                            ? extracted0
@@ -4228,6 +4276,34 @@ SequentialEquivalenceResult SequentialEquivalenceStrategy::runExtractedModels(
   const auto& model1 = sameClockEdges || !extracted1.withoutClockEdges
                            ? extracted1
                            : *extracted1.withoutClockEdges;
+  // One proof for each start level of a clock with state on its falling edge
+  // (Ganai and Gupta, ASP-DAC 2007, section III.A: one case of the initial
+  // phases at a time). The models start with those clocks low. A difference
+  // in one case is a difference of the designs.
+  SequentialEquivalenceResult result = runStartCase(model0, model1, maxK);
+  const auto& clocks = model0.clockLevelInputs;
+  for (size_t levels = 1;
+       levels < size_t{1} << clocks.size() &&
+       (result.status == SequentialEquivalenceStatus::Equivalent ||
+        result.status == SequentialEquivalenceStatus::PartiallyProved ||
+        result.status == SequentialEquivalenceStatus::Inconclusive);
+       ++levels) {
+    SequentialDesignModel case0 = model0;
+    SequentialDesignModel case1 = model1;
+    for (size_t i = 0; i < clocks.size(); ++i) {
+      const auto key = SequentialDesignModel::clockLevelStateKey(clocks[i]);
+      case0.initialStateValueByKey[key] = (levels >> i) & 1;
+      case1.initialStateValueByKey[key] = (levels >> i) & 1;
+    }
+    mergeStartCase(result, runStartCase(case0, case1, maxK));
+  }
+  return result;
+}
+
+SequentialEquivalenceResult SequentialEquivalenceStrategy::runStartCase(
+    const SequentialDesignModel& model0,
+    const SequentialDesignModel& model1,
+    size_t maxK) const {
   const bool secDiagEnabled = std::getenv("KEPLER_SEC_DIAG") != nullptr;
   logSecDiagLine(secDiagEnabled, "SEC diag: start run from extracted models");
 

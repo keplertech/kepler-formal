@@ -6,6 +6,7 @@
 #include <memory>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "BoolExpr.h"
@@ -64,6 +65,11 @@ struct SequentialDesignModel {  // LCOV_EXCL_LINE
   // and the least significant index.
   std::unordered_map<SignalKey, std::pair<int, int>, SignalKeyHash>
       outputNetRangeByKey;
+  // Flip-flops whose output is the complement of the data they load, such as
+  // a cell with `next_state : "!D"` read at its state pin. Like the names, a
+  // guess source only: such a flop is proposed as the complement of the
+  // register it is named after.
+  std::unordered_set<SignalKey, SignalKeyHash> complementStoringStates;
   std::unordered_map<SignalKey, BoolExpr*, SignalKeyHash> observedOutputExprByKey;
   std::unordered_map<SignalKey, BoolExpr*, SignalKeyHash> nextStateExprByStateKey;
   // Read data of asynchronously read memories: the cell addressed in the current
@@ -83,6 +89,11 @@ struct SequentialDesignModel {  // LCOV_EXCL_LINE
   // Clock inputs read as the edge of their domain in each step, sorted. Empty
   // when every step is an edge of all clocks. See docs/sec-clock-handling.md.
   std::vector<SignalKey> clockEdgeInputs;
+  // Those of them with state on the falling edge, sorted: the input is the
+  // level of the clock in the step, and the state bit clockLevelStateKey()
+  // holds the level of the step before, the clock's level before the first
+  // step as its initial value.
+  std::vector<SignalKey> clockLevelInputs;
   // With clock edges as inputs, the model where every step is an edge of all
   // clocks, for a comparison with a design whose clocks differ.
   std::shared_ptr<const SequentialDesignModel> withoutClockEdges;
@@ -99,10 +110,13 @@ struct SequentialDesignModel {  // LCOV_EXCL_LINE
   // skipped; globally unsupported structures are recorded in unsupportedReasons.
   // clockEdgesAsInputs lets a cone that reads two clock domains be modeled
   // with the edges of each clock as inputs instead of skipped.
+  // highImpedanceAsUnknown models a `1'bz` literal or a net without a driver
+  // that logic reads as an unknown value instead of skipping the cone.
   static SequentialDesignModel extract(naja::NL::SNLDesign* top,
                                        const BoundaryPairs& pairs = {},
                                        size_t side = 0,
-                                       bool clockEdgesAsInputs = false);
+                                       bool clockEdgesAsInputs = false,
+                                       bool highImpedanceAsUnknown = false);
 
   bool hasUnsupportedFeatures() const {
     return !unsupportedReasons.empty();
@@ -117,6 +131,7 @@ struct SequentialDesignModel {  // LCOV_EXCL_LINE
 
   // First variable ID that no formula of this model uses.
   size_t nextSyntheticVarID() const;
+  static SignalKey clockLevelStateKey(const SignalKey& clock);
 };
 
 }  // namespace KEPLER_FORMAL::SEC

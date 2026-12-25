@@ -14,6 +14,7 @@
 #include <set>
 #include <span>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -326,10 +327,11 @@ void refuteBySimulation(const KInductionProblem& problem,
                         const TransitionExprResolver& transitions,
                         const std::vector<const InternalRelationCandidate*>& active,
                         const InternalRelationOptions& options,
+                        const std::unordered_map<size_t, size_t>& merged,
                         const std::unordered_map<size_t, bool>& counterexample,
+                        std::mt19937_64& random,
                         std::vector<char>& refuted) {
   const bool allowX = options.allowXEqualityInInternalRelations;
-  std::mt19937_64 random(1);
   Words state;
   for (size_t symbol : problem.allSymbols) {
     state[symbol] = random();
@@ -342,10 +344,8 @@ void refuteBySimulation(const KInductionProblem& problem,
   for (const auto& [symbol, bit] : counterexample) {
     state[symbol] = (state[symbol] & ~uint64_t{1}) | (bit ? 1 : 0);
   }
-  for (const auto* candidate : active) {
-    for (const auto& [lhs, rhs] : candidate->equalities) {
-      state[rhs] = state.at(lhs);
-    }
+  for (size_t symbol : problem.allSymbols) {
+    state[symbol] = state.at(merged.at(symbol));
   }
   uint64_t valid = ~uint64_t{0};
   for (const auto* candidate : active) {
@@ -356,10 +356,13 @@ void refuteBySimulation(const KInductionProblem& problem,
                       problem.state1Symbols.end());
   stateSymbols.insert(stateSymbols.end(), problem.auxiliaryStateSymbols.begin(),
                       problem.auxiliaryStateSymbols.end());
+  // Both tables are kept from step to step: on a large design a new one per
+  // step leaves holes in the heap that add up to gigabytes.
   std::unordered_map<BoolExpr*, uint64_t> values;
+  Words next;
   for (size_t step = 0; step < 16 && valid != 0; ++step) {
     values.clear();
-    Words next;
+    next.clear();
     for (size_t symbol : stateSymbols) {
       next[symbol] = state.at(symbol);
     }
@@ -383,7 +386,7 @@ void refuteBySimulation(const KInductionProblem& problem,
     if (!progress) {
       break;
     }
-    state = std::move(next);
+    state.swap(next);
   }
 }
 
@@ -396,14 +399,30 @@ constexpr uint64_t kBinaryBudgetScale = 100;
 // by its may-be-one rail, an input by its shared symbol. The lazy store
 // keeps every next-state function before dual-rail lifting; lifted, the two
 // rails of one register are two unrelated copies of its logic to a solver.
+//
+// A register of `complemented` (may-be-one rails) is read through an inverter
+// and stands by its may-be-zero rail, the value it was loaded with: a flop
+// that stores the complement of its data then compares with the register it
+// implements. This is the polarity normalization of van Eijk, "Sequential
+// Equivalence Checking Based on Structural Similarities", TCAD 2000, section
+// III, done with the inverter pair that Mishchenko, Case, Brayton and Jang,
+// "Scalable and Scalably-Verifiable Sequential Synthesis", ICCAD 2008,
+// section 3.1, put on a register and move over it.
 class BinaryFormulas {
  public:
-  explicit BinaryFormulas(const LazyTransitionStore& store) : store_(store) {
+  explicit BinaryFormulas(const LazyTransitionStore& store,
+                          const std::unordered_set<size_t>& complemented = {})
+      : store_(store), complemented_(complemented) {
     for (size_t design = 0; design < 2; ++design) {
       symbolMap_[design] = store.localToCombinedByDesign[design];
       for (const auto& [local, rails] :
            store.dualRailStateByLocalSymbolByDesign[design]) {
-        symbolMap_[design][local] = rails.mayBeOne;
+        if (!complemented.contains(rails.mayBeOne)) {
+          symbolMap_[design][local] = rails.mayBeOne;
+          continue;
+        }
+        symbolMap_[design][local] = rails.mayBeZero;
+        inverted_.emplace(rails.mayBeZero, BoolExpr::Not(BoolExpr::Var(rails.mayBeZero)));
       }
     }
   }
@@ -414,8 +433,15 @@ class BinaryFormulas {
            it->second.rail == LazyTransitionRail::DualRailOne;
   }
 
+  // Whether these functions read a register by this symbol.
+  bool reads(size_t symbol) const {
+    return inverted_.contains(symbol) || (isRailOne(symbol) && !complemented_.contains(symbol));
+  }
+
   BoolExpr* remap(size_t design, BoolExpr* local) {
-    return remapBoolExprVariables(local, symbolMap_[design], memo_[design]);
+    return substituteBoolExprVariableExpressions(
+        remapBoolExprVariables(local, symbolMap_[design], memo_[design]), inverted_,
+        invertedMemo_);
   }
 
   BoolExpr* transition(size_t symbol) {
@@ -423,16 +449,80 @@ class BinaryFormulas {
     if (expr == nullptr) {
       const auto& source = store_.sourceByStateSymbol.at(symbol);
       expr = remap(source.designIndex, source.localExpr);
+      if (inverted_.contains(symbol)) {
+        expr = BoolExpr::Not(expr);
+      }
     }
     return expr;
   }
 
  private:
   const LazyTransitionStore& store_;
+  const std::unordered_set<size_t> complemented_;
+  std::unordered_map<size_t, BoolExpr*> inverted_;
   std::array<std::unordered_map<size_t, size_t>, 2> symbolMap_;
   std::array<std::unordered_map<BoolExpr*, BoolExpr*>, 2> memo_;
+  std::unordered_map<BoolExpr*, BoolExpr*> invertedMemo_;
   std::unordered_map<size_t, BoolExpr*> transitionBySymbol_;
 };
+// The refinement of refuteBySimulation on the 0/1 functions (Mony,
+// Baumgartner, Paruthi and Kanzelman, "Exploiting Suspected Redundancy
+// without Proving It", DAC 2005, section 3.2): each candidate is the one pair
+// of symbols its two registers are read by, and there are no rails. Without
+// it a round drops only the pairs one counterexample happens to tell apart,
+// and every round proves the whole design again.
+void refuteBinaryBySimulation(const KInductionProblem& problem,
+                              BinaryFormulas& binary,
+                              const std::vector<std::pair<size_t, size_t>>& pairs,
+                              const std::unordered_map<size_t, size_t>& merged,
+                              const std::unordered_map<size_t, bool>& counterexample,
+                              std::mt19937_64& random,
+                              std::vector<char>& refuted) {
+  Words state;
+  for (size_t symbol : problem.allSymbols) {
+    state[symbol] = random();
+  }
+  for (const auto& [symbol, bit] : counterexample) {
+    state[symbol] = (state[symbol] & ~uint64_t{1}) | (bit ? 1 : 0);
+  }
+  for (size_t symbol : problem.allSymbols) {
+    state[symbol] = state.at(merged.at(symbol));
+  }
+  uint64_t valid = ~uint64_t{0};
+  for (const auto& [lhs, rhs] : pairs) {
+    valid &= ~(state.at(lhs) ^ state.at(rhs));
+  }
+  // Both tables are kept from step to step, as above.
+  std::unordered_map<BoolExpr*, uint64_t> values;
+  Words next;
+  for (size_t step = 0; step < 16 && valid != 0; ++step) {
+    values.clear();
+    // A register outside every pair keeps its value; inputs are drawn anew.
+    next.clear();
+    for (const auto* symbols : {&problem.state0Symbols, &problem.state1Symbols,
+                                &problem.auxiliaryStateSymbols}) {
+      for (size_t symbol : *symbols) {
+        next[symbol] = state.at(symbol);
+      }
+    }
+    for (const auto& [lhs, rhs] : pairs) {
+      for (size_t symbol : {lhs, rhs}) {
+        next[symbol] = evaluateWords(binary.transition(symbol), state, random, values);
+      }
+    }
+    bool progress = false;
+    for (size_t i = 0; i < pairs.size(); ++i) {
+      if (!refuted[i] && ((next.at(pairs[i].first) ^ next.at(pairs[i].second)) & valid) != 0) {
+        refuted[i] = 1;
+        progress = true;
+      }
+    }
+    if (!progress) {
+      break;
+    }
+    state.swap(next);
+  }
+}
 
 // The binary function of every observed output in each design; null where a
 // design has none under the output's name.
@@ -611,6 +701,284 @@ size_t dischargeBinaryEqualOutputs(
     }
   }
   return dischargeProvedOutputs(discharged, problem);
+}
+
+// The open output ports that are not one function in 0/1: one design reads a
+// value that is unknown for good where the other has logic. Each is proved by
+// itself, on the three-valued values of both designs.
+//
+// Three-valued evaluation is monotonic: replacing an unknown by a known value
+// keeps every value that was known (Brand, Bergamaschi and Stok, "Be Careful
+// with Don't Cares", ICCAD 1995, Definition 5 and Theorem 1), and a difference
+// is a 0 against a 1 only (Scholl and Becker, "Checking Equivalence for
+// Partial Implementations", DAC 2001, section 2.1). So an output without a
+// difference on a state where unknown registers hold known values has none
+// on the state itself. The registers so replaced are those of `certified`,
+// the pairs proved equal in 0/1: the two registers of a pair hold one known
+// value. The pairs never load opposite known values, which is what their
+// proof says, so every state has such a replacement.
+//
+// One induction step per output over the replaced states: the output has no
+// difference in the start state, whatever known values the pairs take there,
+// and from a state without a difference every next state has none. A next
+// state gives each pair any known value that both its registers can load;
+// every other register loads what its logic gives. A register that holds its
+// value keeps the one it starts with, unknown for an X or Z constant.
+size_t proveOutputsOverKnownPairs(
+    const std::vector<std::pair<size_t, size_t>>& certified,
+    const BinaryFormulas& binary,
+    Config::SolverType solverType,
+    KInductionProblem& problem) {
+  const std::unordered_map<size_t, bool> initial(
+      problem.initialStateAssignments.begin(), problem.initialStateAssignments.end());
+  const TransitionExprResolver transitions(problem);
+  std::unordered_map<size_t, size_t> otherRail;
+  for (const auto& rails : problem.dualRailStatePairs) {
+    otherRail.emplace(rails.mayBeOne, rails.mayBeZero);
+    otherRail.emplace(rails.mayBeZero, rails.mayBeOne);
+  }
+  // The classes of registers certified equal, each register by the symbol
+  // the binary functions read it by.
+  std::map<size_t, size_t> parent;
+  const auto root = [&parent](size_t symbol) {
+    for (auto it = parent.find(symbol); it != parent.end() && it->second != symbol;
+         it = parent.find(symbol)) {
+      symbol = it->second;
+    }
+    return symbol;
+  };
+  for (const auto& [lhs, rhs] : certified) {
+    if (binary.reads(lhs) && binary.reads(rhs) && otherRail.contains(lhs) &&
+        otherRail.contains(rhs)) {
+      const size_t a = root(lhs);
+      const size_t b = root(rhs);
+      parent[std::min(a, b)] = std::min(a, b);
+      parent[std::max(a, b)] = std::min(a, b);
+    }
+  }
+  std::map<size_t, size_t> indexOfRoot;
+  std::vector<std::vector<size_t>> classes;
+  std::unordered_map<size_t, size_t> classOf;
+  for (const auto& [symbol, _] : parent) {
+    const size_t index = indexOfRoot.try_emplace(root(symbol), classes.size()).first->second;
+    if (index == classes.size()) {
+      classes.emplace_back();
+    }
+    classes[index].push_back(symbol);
+    classOf.emplace(symbol, index);
+    classOf.emplace(otherRail.at(symbol), index);
+  }
+  if (classes.empty()) {
+    return 0;
+  }
+
+  SATSolverWrapper::CadicalWorkBudget budget(
+      100000 * kBinaryBudgetScale, 10000000 * kBinaryBudgetScale,
+      100000000 * kBinaryBudgetScale);
+  SATSolverWrapper::ScopedCadicalWorkBudget budgetScope(budget);
+  SATSolverWrapper solver(SATSolverWrapper::assumptionSolverTypeFor(solverType));
+  // A frame gives each class one known value: a literal for the rail its
+  // symbols stand for, and one for the other rail, never both.
+  struct Known {
+    int value = 0;
+    int other = 0;
+  };
+  const auto knownClasses = [&](std::unordered_map<size_t, int>& leaves) {
+    std::vector<Known> known;
+    for (const auto& symbols : classes) {
+      known.push_back({solver.newVar() + 2, solver.newVar() + 2});
+      solver.addClause({known.back().value, known.back().other});
+      solver.addClause({-known.back().value, -known.back().other});
+      for (size_t symbol : symbols) {
+        leaves.emplace(symbol, known.back().value);
+        leaves.emplace(otherRail.at(symbol), known.back().other);
+      }
+    }
+    return known;
+  };
+  std::array<std::unordered_map<size_t, int>, 3> leaves;
+  const auto knownAtStart = knownClasses(leaves[0]);
+  knownClasses(leaves[1]);
+  const auto knownNext = knownClasses(leaves[2]);
+  FrameFormulaEncoder start(solver, std::move(leaves[0]), true, 0);
+  FrameFormulaEncoder current(solver, std::move(leaves[1]), true, 0);
+  FrameFormulaEncoder next(solver, std::move(leaves[2]), true, 0);
+  // The known value of a class in the start state is one its registers start
+  // with.
+  for (size_t index = 0; index < classes.size(); ++index) {
+    bool value = true;
+    bool other = true;
+    for (size_t symbol : classes[index]) {
+      const auto valueStart = initial.find(symbol);
+      const auto otherStart = initial.find(otherRail.at(symbol));
+      value &= valueStart == initial.end() || valueStart->second;
+      other &= otherStart == initial.end() || otherStart->second;
+    }
+    if (!value && !other) {
+      return 0;  // LCOV_EXCL_LINE: certified pairs start alike
+    }
+    if (!value) {
+      solver.addClause({-knownAtStart[index].value});
+    }
+    if (!other) {
+      solver.addClause({-knownAtStart[index].other});
+    }
+  }
+
+  // The logic of the outputs taken on is bounded: an output whose logic
+  // passes the limit, and every one after it, is left to the engine.
+  constexpr size_t kLogicNodeLimit = size_t{1} << 21;
+  std::unordered_set<BoolExpr*> counted;
+  std::vector<BoolExpr*> stack;
+  const auto count = [&](BoolExpr* expr) {
+    stack.push_back(expr);
+    while (!stack.empty()) {
+      BoolExpr* node = stack.back();
+      stack.pop_back();
+      if (node == nullptr || !counted.insert(node).second || node->getOp() == Op::VAR) {
+        continue;
+      }
+      stack.push_back(node->getLeft());
+      stack.push_back(node->getOp() == Op::NOT ? nullptr : node->getRight());
+    }
+  };
+  const auto stateSupport = [&](BoolExpr* expr) {
+    std::set<size_t> support;
+    std::unordered_set<BoolExpr*> seen;
+    stack.push_back(expr);
+    while (!stack.empty()) {
+      BoolExpr* node = stack.back();
+      stack.pop_back();
+      if (node == nullptr || !seen.insert(node).second) {
+        continue;
+      }
+      if (node->getOp() != Op::VAR) {
+        stack.push_back(node->getLeft());
+        stack.push_back(node->getOp() == Op::NOT ? nullptr : node->getRight());
+      } else if (classOf.contains(node->getId()) || transitions.contains(node->getId())) {
+        support.insert(node->getId());
+      }
+    }
+    return support;
+  };
+  struct Obligation {
+    size_t output = 0;
+    int atStart = 0;
+    int now = 0;
+    int then = 0;
+  };
+  std::vector<Obligation> obligations;
+  std::vector<char> nextClass(classes.size(), 0);
+  std::unordered_set<size_t> nextRegisters;
+  for (size_t i = 0; i < problem.observedOutputExprs0.size(); ++i) {
+    if (i < problem.structurallyProvedOutputs.size() && problem.structurallyProvedOutputs[i]) {
+      continue;
+    }
+    BoolExpr* property = makeEqualityExpr(problem.observedOutputExprs0[i],
+                                          problem.observedOutputExprs1[i]);
+    const auto support = stateSupport(property);
+    count(property);
+    for (size_t symbol : support) {
+      const auto known = classOf.find(symbol);
+      if (known == classOf.end()) {
+        count(transitions.at(symbol));
+        continue;
+      }
+      for (size_t member : classes[known->second]) {
+        for (size_t rail : {member, otherRail.at(member)}) {
+          if (transitions.contains(rail)) {
+            count(transitions.at(rail));
+          }
+        }
+      }
+    }
+    if (counted.size() > kLogicNodeLimit) {
+      break;
+    }
+    for (size_t symbol : support) {
+      const auto known = classOf.find(symbol);
+      if (known == classOf.end()) {
+        if (nextRegisters.insert(symbol).second) {
+          addLiteralEquivalence(solver, next.encode(BoolExpr::Var(symbol)),
+                                current.encode(transitions.at(symbol)));
+        }
+        continue;
+      }
+      if (nextClass[known->second]) {
+        continue;
+      }
+      nextClass[known->second] = 1;
+      // The next value of the class is one every register of it can load.
+      for (size_t member : classes[known->second]) {
+        if (transitions.contains(member)) {
+          solver.addClause({-knownNext[known->second].value,
+                            current.encode(transitions.at(member))});
+        }
+        if (const size_t rail = otherRail.at(member); transitions.contains(rail)) {
+          solver.addClause({-knownNext[known->second].other,
+                            current.encode(transitions.at(rail))});
+        }
+      }
+    }
+    obligations.push_back({i, start.encode(property), current.encode(property),
+                           next.encode(property)});
+  }
+  if (obligations.empty()) {
+    return 0;
+  }
+  // Every other register holds a legal value; in the start state the one it
+  // starts with, and that one for good when it only holds its value.
+  const auto holdsItself = [&](size_t symbol) {
+    if (!transitions.contains(symbol)) {
+      return false;
+    }
+    BoolExpr* own = transitions.at(symbol);
+    return own->getOp() == Op::VAR && own->getId() == symbol;
+  };
+  for (const auto& rails : problem.dualRailStatePairs) {
+    if (classOf.contains(rails.mayBeOne)) {
+      continue;
+    }
+    const std::array<size_t, 2> symbols{rails.mayBeOne, rails.mayBeZero};
+    const bool startsKnown = initial.contains(symbols[0]) && initial.contains(symbols[1]);
+    for (FrameFormulaEncoder* frame : {&start, &current}) {
+      if (!frame->leafLits().contains(symbols[0]) && !frame->leafLits().contains(symbols[1])) {
+        continue;
+      }
+      const std::array<int, 2> literals{frame->encode(BoolExpr::Var(symbols[0])),
+                                        frame->encode(BoolExpr::Var(symbols[1]))};
+      if (startsKnown &&
+          (frame == &start || (holdsItself(symbols[0]) && holdsItself(symbols[1])))) {
+        for (size_t rail = 0; rail < 2; ++rail) {
+          solver.addClause({initial.at(symbols[rail]) ? literals[rail] : -literals[rail]});
+        }
+      } else {
+        solver.addClause({literals[0], literals[1]});
+      }
+    }
+  }
+  const auto solve = [&solver](const std::vector<int>& assumptions) {
+    return solver.solveWithAssumptionsStatus(
+        assumptions, 10000 * kBinaryBudgetScale, 1000000 * kBinaryBudgetScale,
+        10000000 * kBinaryBudgetScale);
+  };
+  // The states described must exist, or every answer below is empty.
+  if (solve({}) != SATSolverWrapper::SolveStatus::Sat) {
+    return 0;  // LCOV_EXCL_LINE
+  }
+  std::vector<char> proved(problem.observedOutputExprs0.size(), 0);
+  for (const auto& obligation : obligations) {
+    proved[obligation.output] =
+        solve({obligation.now, -obligation.then}) == SATSolverWrapper::SolveStatus::Unsat &&
+        solve({-obligation.atStart}) == SATSolverWrapper::SolveStatus::Unsat;
+  }
+  if (isSecDiagEnabled()) {
+    printf("SEC diag: outputs over known pairs classes=%zu tried=%zu proved=%zu nodes=%zu\n",
+           classes.size(), obligations.size(),
+           static_cast<size_t>(std::count(proved.begin(), proved.end(), 1)), counted.size());
+    fflush(stdout);
+  }
+  return dischargeProvedOutputs(proved, problem);
 }
 
 // What may hold on the rails of registers, as clauses over the rails. On a
@@ -912,6 +1280,127 @@ std::string registerName(std::string name) {
   return name;
 }
 
+// A bit of a memory by the word and bit of its array, `core/ram[3][0]`, the
+// name of the flop a flow builds for it.
+constexpr std::string_view kMemoryCell = ".__MEM_CELL";
+constexpr std::string_view kMemoryInstance = "_mem/";
+std::string memoryBitName(std::string name) {
+  if (const auto cell = name.find(kMemoryCell); cell != std::string::npos) {
+    std::string array = name.substr(0, cell);
+    if (array.ends_with(kMemoryInstance)) {
+      array.resize(array.size() - kMemoryInstance.size());
+    }
+    name = array + name.substr(cell + kMemoryCell.size());
+  }
+  return name;
+}
+
+// The names both designs can have for a register, each with whether the
+// register holds the complement of what the name stands for. The net on its
+// output names the value there. The instance name of a flop, like the word and
+// bit of a memory, names the register it implements, and a flop that stores
+// the complement of its data holds the complement of that register.
+std::map<std::string, bool> sharedRegisterNames(const SequentialDesignModel& model,
+                                               const SignalKey& key) {
+  std::map<std::string, bool> names;
+  if (auto net = model.outputNetNameByKey.find(key); net != model.outputNetNameByKey.end()) {
+    names.emplace(registerName(memoryBitName(net->second)), false);
+  }
+  if (auto name = model.displayNameByKey.find(key);
+      name != model.displayNameByKey.end() &&
+      (name->second.find("$_") != std::string::npos ||
+       name->second.find(kMemoryCell) != std::string::npos)) {
+    names.emplace(registerName(memoryBitName(name->second)),
+                  model.complementStoringStates.contains(key));
+  }
+  names.erase("");
+  return names;
+}
+
+// Partners for the registers that no name pairs: latch mapping by function
+// (Burch and Singhal, "Robust Latch Mapping for Combinational Equivalence
+// Checking", ICCAD 1998, sections 3 and 5), after the name-based step as in
+// Anastasakis, Damiano, Ma and Stanion, "A Practical and Efficient Method for
+// Compare-Point Matching", DAC 2002. The unpaired registers start as one
+// class. All registers of a class hold one random value, like the registers
+// of a proposed pair; random input vectors then split a class by the
+// next-state values of its registers, until none splits. A class left with
+// one register of each design is returned. Like a name it is a guess: the
+// proof decides.
+std::vector<std::pair<size_t, size_t>> partnersByFunction(
+    const std::vector<size_t>& unpaired,
+    const std::vector<InternalRelationCandidate>& candidates,
+    const LazyTransitionStore& store,
+    BinaryFormulas& binary) {
+  // Registers of a proposed pair read one value.
+  std::unordered_map<size_t, size_t> pairClass;
+  const auto pairRoot = [&pairClass](size_t symbol) {
+    for (auto it = pairClass.find(symbol); it != pairClass.end() && it->second != symbol;
+         it = pairClass.find(symbol)) {
+      symbol = it->second;
+    }
+    return symbol;
+  };
+  for (const auto& candidate : candidates) {
+    for (const auto& [lhs, rhs] : candidate.equalities) {
+      if (binary.reads(lhs) && binary.reads(rhs)) {
+        const size_t a = pairRoot(lhs);
+        const size_t b = pairRoot(rhs);
+        pairClass[std::min(a, b)] = std::min(a, b);
+        pairClass[std::max(a, b)] = std::min(a, b);
+      }
+    }
+  }
+  // In symbol order: the values drawn do not depend on the hash table.
+  std::vector<std::pair<size_t, size_t>> pairedSymbols;
+  for (const auto& [symbol, _] : pairClass) {
+    pairedSymbols.emplace_back(symbol, pairRoot(symbol));
+  }
+  std::sort(pairedSymbols.begin(), pairedSymbols.end());
+  std::vector<size_t> classOf(unpaired.size(), 0);
+  size_t classes = 1;
+  std::mt19937_64 random(1);
+  // A round that splits nothing can be bad luck of its vectors; several in a
+  // row end the refinement.
+  constexpr size_t kQuietRounds = 4;
+  constexpr size_t kRoundLimit = 256;
+  for (size_t round = 0, quiet = 0; round < kRoundLimit && quiet < kQuietRounds; ++round) {
+    Words leaves;
+    for (const auto& [symbol, root] : pairedSymbols) {
+      leaves[symbol] = leaves.try_emplace(root, random()).first->second;
+    }
+    std::vector<uint64_t> classWord(classes);
+    for (uint64_t& word : classWord) {
+      word = random();
+    }
+    for (size_t i = 0; i < unpaired.size(); ++i) {
+      leaves[unpaired[i]] = classWord[classOf[i]];
+    }
+    std::unordered_map<BoolExpr*, uint64_t> values;
+    std::map<std::pair<size_t, uint64_t>, size_t> split;
+    std::vector<size_t> next(unpaired.size());
+    for (size_t i = 0; i < unpaired.size(); ++i) {
+      const uint64_t word = evaluateWords(binary.transition(unpaired[i]), leaves, random, values);
+      next[i] = split.try_emplace({classOf[i], word}, split.size()).first->second;
+    }
+    quiet = split.size() == classes ? quiet + 1 : 0;
+    classes = split.size();
+    classOf = std::move(next);
+  }
+  std::vector<std::array<std::vector<size_t>, 2>> members(classes);
+  for (size_t i = 0; i < unpaired.size(); ++i) {
+    members[classOf[i]][store.sourceByStateSymbol.at(unpaired[i]).designIndex].push_back(
+        unpaired[i]);
+  }
+  std::vector<std::pair<size_t, size_t>> partners;
+  for (const auto& sides : members) {
+    if (sides[0].size() == 1 && sides[1].size() == 1) {
+      partners.emplace_back(sides[0].front(), sides[1].front());
+    }
+  }
+  return partners;
+}
+
 // The second try for outputs that are still open: every candidate pair, not
 // only those equal in 0/1, and the pairs of registers of one name, also as
 // complements. What stays open after that gets the state facts of registers
@@ -1028,29 +1517,34 @@ std::vector<std::pair<size_t, size_t>> proveInternalRelations(
   const std::unordered_map<size_t, bool> initial(
       problem.initialStateAssignments.begin(), problem.initialStateAssignments.end());
   TransitionExprResolver transitions(problem);
-  // Complement candidates pair unlike rails and are not retried in binary
-  // semantics.
+  // Binary semantics check the one equality between the symbols the binary
+  // functions read the two registers by. Other complement candidates pair
+  // unlike rails and are not retried in binary semantics.
   std::optional<BinaryFormulas> binary;
   if (commonStartBinary) {
     if (problem.lazyTransitions == nullptr) {
       return {};
     }
-    binary.emplace(*problem.lazyTransitions);
+    binary.emplace(*problem.lazyTransitions, problem.complementStoringRegisters);
   }
   const auto transitionOf = [&](size_t symbol) {
     return binary ? binary->transition(symbol) : transitions.at(symbol);
   };
   const auto checked = [&](const InternalRelationCandidate& candidate) {
-    return std::span(candidate.equalities)
-        .first(commonStartBinary ? 1 : candidate.equalities.size());
+    const std::span all(candidate.equalities);
+    if (!binary) {
+      return all;
+    }
+    for (size_t i = 0; i < all.size(); ++i) {
+      if (binary->reads(all[i].first) && binary->reads(all[i].second)) {
+        return all.subspan(i, 1);
+      }
+    }
+    return all.first(0);
   };
   std::vector<const InternalRelationCandidate*> active;
   for (const auto& candidate : candidates) {
-    bool baseHolds = !candidate.equalities.empty();
-    if (binary) {
-      baseHolds &= binary->isRailOne(candidate.equalities.front().first) &&
-                   binary->isRailOne(candidate.equalities.front().second);
-    }
+    bool baseHolds = !checked(candidate).empty();
     for (const auto& [lhs, rhs] : candidate.equalities) {
       baseHolds &= initial.contains(lhs) && initial.contains(rhs) &&
                    initial.at(lhs) == initial.at(rhs) &&
@@ -1097,19 +1591,36 @@ std::vector<std::pair<size_t, size_t>> proveInternalRelations(
     }
     active.resize(kept);
   };
+  // One generator for all replays, so each one draws new states and inputs:
+  // random simulation goes on until it separates nothing more (Mishchenko,
+  // Chatterjee, Brayton and Een, "Improvements to Combinational Equivalence
+  // Checking", ICCAD 2006, section 3.1).
+  std::mt19937_64 random(1);
   for (size_t round = 0; round < 64 && !active.empty(); ++round) {
     const auto roundStart = std::chrono::steady_clock::now();
     std::vector<char> refuted(active.size(), 0);
-    // Both registers of a hypothesis share one current-frame literal.
+    // Both registers of a hypothesis share one current-frame literal. A
+    // register can be in several hypotheses, so each class of registers they
+    // link reads the literal of its first member.
     std::unordered_map<size_t, size_t> merged;
     merged.reserve(problem.allSymbols.size());
     for (size_t symbol : problem.allSymbols) {
       merged.emplace(symbol, symbol);
     }
+    const auto classOf = [&merged](size_t symbol) {
+      while (merged.at(symbol) != symbol) {
+        symbol = merged[symbol] = merged.at(merged.at(symbol));
+      }
+      return symbol;
+    };
     for (const auto* candidate : active) {
       for (const auto& [lhs, rhs] : candidate->equalities) {
-        merged[rhs] = merged.at(lhs);
+        const auto [first, second] = std::minmax({classOf(lhs), classOf(rhs)});
+        merged[second] = first;
       }
+    }
+    for (size_t symbol : problem.allSymbols) {
+      merged[symbol] = classOf(symbol);
     }
     std::vector<size_t> pending;
     // The solver reads the rewritten transitions: logic the two registers of a
@@ -1268,21 +1779,60 @@ std::vector<std::pair<size_t, size_t>> proveInternalRelations(
           }
         }
       } else if (status == SATSolverWrapper::SolveStatus::Sat) {
-        std::unordered_map<size_t, bool> counterexample;
-        for (const auto& [symbol, literal] : current.leafLits()) {
-          counterexample[symbol] = solver.getLiteralValue(literal);
-        }
-        if (!commonStartBinary) {
-          refuteBySimulation(problem, transitions, active, options, counterexample, refuted);
-        }
-        for (size_t i = begin; i < end; ++i) {
-          const bool refutedHere = !solver.getLiteralValue(conclusions[i - begin]);
-          refuted[pending[i]] |= refutedHere;
-          if (refutedHere && isSecDiagEnabled() && i - begin < 3) {
-            printf("SEC diag: internal relation refuted: %s\n",
-                   active[pending[i]]->label.c_str());
+        // The solver goes on to the next counterexample until the pairs that
+        // are left hold (Mishchenko et al., ICCAD 2006, section 3.1). One
+        // counterexample writes one word of a memory, so a round that stops
+        // at the first one never gets through its words. Pairs left undecided
+        // here are asked again in the next round.
+        size_t answers = 0;
+        for (auto latest = status; latest == SATSolverWrapper::SolveStatus::Sat; ++answers) {
+          // A replay costs as much as many answers, so it is done periodically
+          // (Mishchenko, Chatterjee, Jiang and Brayton, "FRAIGs: A Unifying
+          // Representation for Logic Synthesis and Verification", ERL
+          // Technical Report, UC Berkeley, 2005, section 5.1).
+          if (answers % 64 == 0) {
+            std::unordered_map<size_t, bool> counterexample;
+            for (const auto& [symbol, literal] : current.leafLits()) {
+              counterexample[symbol] = solver.getLiteralValue(literal);
+            }
+            if (!commonStartBinary) {
+              refuteBySimulation(problem, transitions, active, options, merged, counterexample,
+                                 random, refuted);
+            } else {
+              std::vector<std::pair<size_t, size_t>> pairs;
+              for (const auto* candidate : active) {
+                pairs.push_back(checked(*candidate).front());
+              }
+              refuteBinaryBySimulation(problem, *binary, pairs, merged, counterexample, random,
+                                       refuted);
+            }
           }
+          std::vector<int> open;
+          for (size_t i = begin; i < end; ++i) {
+            const bool refutedHere = !solver.getLiteralValue(conclusions[i - begin]);
+            refuted[pending[i]] |= refutedHere;
+            if (refutedHere && isSecDiagEnabled() && i - begin < 3) {
+              printf("SEC diag: internal relation refuted: %s\n",
+                     active[pending[i]]->label.c_str());
+            }
+            if (!refuted[pending[i]]) {
+              open.push_back(-conclusions[i - begin]);
+            }
+          }
+          if (open.empty()) {
+            break;
+          }
+          const int anyOpen = solver.newVar() + 2;
+          open.push_back(-anyOpen);
+          solver.addClause(open);
+          latest = solver.solveWithAssumptionsStatus(
+              {anyOpen}, 10000 * scale, 1000000 * scale, 10000000 * scale);
         }
+        // The replay refutes pairs of later partitions too: they are dropped
+        // with this round, so there is nothing left to ask about them.
+        pending.erase(std::remove_if(pending.begin() + end, pending.end(),
+                                     [&refuted](size_t i) { return refuted[i] != 0; }),
+                      pending.end());
       }
     }
     if (isSecDiagEnabled()) {
@@ -1366,6 +1916,12 @@ void learnInternalStateRelations(
   // as multibit flop clustering, where pin names do not.
   std::unordered_map<std::string, Location> namedStates;
   std::unordered_map<std::string, Location> netNamedStates;
+  // One name space for the two designs: each name both can have for a
+  // register, with whether its register holds the complement. A flop with an
+  // output for the value itself has that state under its name, not the state
+  // of its inverted output.
+  std::array<std::unordered_map<std::string, std::pair<Location, bool>>, 2> registerNamedStates;
+  bool complementByName = false;
   size_t nameCandidates = 0;
   size_t netCandidates = 0;
   size_t driverCandidates = 0;
@@ -1389,10 +1945,76 @@ void learnInternalStateRelations(
           netCandidates += append(existing->second, location, false);
         }
       }
+      for (const auto& [name, complement] : sharedRegisterNames(model, key)) {
+        auto [existing, inserted] =
+            registerNamedStates[side].emplace(name, std::pair{location, complement});
+        if (!inserted && existing->second.second && !complement) {
+          existing->second = {location, false};
+        }
+      }
       auto [driver, inserted] = sharedDrivers.emplace(
           model.nextStateExprByStateKey.at(key), location);
       if (!inserted) {
         driverCandidates += append(driver->second, location, false);
+      }
+    }
+  }
+  for (size_t i = 0; i < model1.stateBits.size(); ++i) {
+    for (const auto& [name, complement] : sharedRegisterNames(model1, model1.stateBits[i])) {
+      const auto other = registerNamedStates[0].find(name);
+      if (other != registerNamedStates[0].end() &&
+          registerNamedStates[1].at(name).first == Location{1, i}) {
+        const bool swapped = other->second.second != complement;
+        const bool added = append(other->second.first, Location{1, i}, swapped);
+        netCandidates += added;
+        complementByName |= added && swapped;
+      }
+    }
+  }
+  const bool binaryFunctions = options.binaryRelationRound &&
+                               problem.usesDualRailStateEncoding &&
+                               problem.lazyTransitions != nullptr;
+  size_t functionCandidates = 0;
+  if (binaryFunctions) {
+    // Where a name pairs a flop with the register it stores the complement
+    // of, the binary functions read every such flop through an inverter.
+    for (size_t side = 0; complementByName && side < models.size(); ++side) {
+      for (size_t i = 0; i < models[side]->stateBits.size(); ++i) {
+        if (models[side]->complementStoringStates.contains(models[side]->stateBits[i])) {
+          problem.complementStoringRegisters.insert(symbols[side]->at(2 * i));
+        }
+      }
+    }
+    BinaryFormulas binary(*problem.lazyTransitions, problem.complementStoringRegisters);
+    std::unordered_set<size_t> paired;
+    for (const auto& candidate : candidates) {
+      for (const auto& [lhs, rhs] : candidate.equalities) {
+        paired.insert(lhs);
+        paired.insert(rhs);
+      }
+    }
+    std::unordered_map<size_t, Location> locations;
+    std::vector<size_t> unpaired;
+    for (size_t side = 0; side < models.size(); ++side) {
+      for (size_t i = 0; i < models[side]->stateBits.size(); ++i) {
+        const size_t one = symbols[side]->at(2 * i);
+        if (paired.contains(one)) {
+          continue;
+        }
+        const size_t symbol = binary.reads(one) ? one : symbols[side]->at(2 * i + 1);
+        BoolExpr* function = binary.transition(symbol);
+        // A register that only holds its value has no function to compare.
+        if (function->getOp() != Op::VAR || function->getId() != symbol) {
+          locations.emplace(symbol, Location{side, i});
+          unpaired.push_back(symbol);
+        }
+      }
+    }
+    if (!unpaired.empty()) {
+      for (const auto& [lhs, rhs] :
+           partnersByFunction(unpaired, candidates, *problem.lazyTransitions, binary)) {
+        functionCandidates += append(locations.at(lhs), locations.at(rhs),
+                                     binary.isRailOne(lhs) != binary.isRailOne(rhs));
       }
     }
   }
@@ -1501,9 +2123,6 @@ void learnInternalStateRelations(
   size_t binaryRoundProved = 0;
   size_t dischargedOutputs = 0;
   std::vector<std::pair<DualRailSymbolPair, DualRailSymbolPair>> binaryOnly;
-  const bool binaryFunctions = options.binaryRelationRound &&
-                               problem.usesDualRailStateEncoding &&
-                               problem.lazyTransitions != nullptr;
   if (binaryFunctions) {
     // Shapes of one function propagate X differently, so a true register
     // pair can fail the rail check. Retry those pairs in binary semantics,
@@ -1552,7 +2171,7 @@ void learnInternalStateRelations(
     }
     const auto provedBinary =
         proveInternalRelations(problem, candidates, options, solverType, true);
-    BinaryFormulas binary(*problem.lazyTransitions);
+    BinaryFormulas binary(*problem.lazyTransitions, problem.complementStoringRegisters);
     std::unordered_map<size_t, size_t> zeroRail;
     for (const auto& rails : problem.dualRailStatePairs) {
       zeroRail.emplace(rails.mayBeOne, rails.mayBeZero);
@@ -1570,6 +2189,9 @@ void learnInternalStateRelations(
     binaryRoundProved = binaryOnly.size();
     dischargedOutputs = dischargeBinaryEqualOutputs(
         model0, model1, binaryEqual, binary, solverType, problem);
+    if (hasOpenOutput(problem)) {
+      dischargedOutputs += proveOutputsOverKnownPairs(provedBinary, binary, solverType, problem);
+    }
     proveRailRules(binaryOnly, {}, proved, solverType, diagnostics, problem);
   }
   problem.sameFrameStateEqualityPairs0.insert(
@@ -1651,11 +2273,11 @@ void learnInternalStateRelations(
     printf("SEC summary: internal_relation_candidates=%zu proved_rail_equalities=%zu "
            "allow_x_equality_in_internal_relations=%d name_candidates=%zu "
            "net_name_candidates=%zu driver_candidates=%zu propagated_candidates=%zu "
-           "propagation_rounds=%zu\n",
+           "propagation_rounds=%zu function_candidates=%zu\n",
            candidates.size(), provedByRegisterLearner,
            options.allowXEqualityInInternalRelations,
            nameCandidates, netCandidates, driverCandidates, propagatedCandidates,
-           propagationRounds);
+           propagationRounds, functionCandidates);
     printf("SEC summary: binary_relation_round candidates=%zu binary_pairs=%zu "
            "covering_clauses=%zu compatible_clauses=%zu discharged_outputs=%zu/%zu\n",
            binaryRoundCandidates, binaryRoundProved,

@@ -42,6 +42,10 @@ struct WaveformSignal {
   // A clock whose edges the trace chooses: it rises only in the steps where
   // its formula is 1.
   bool edge = false;
+  // Such a clock whose levels the trace chooses instead: at the sampling time
+  // of a step it takes the value of its formula in that step. Before the
+  // first one it has this level.
+  std::optional<bool> level;
 };
 
 // A port of the top design as a signal. A scalar port is reported as its bit

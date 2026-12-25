@@ -707,7 +707,8 @@ MaterializedBuilderOutputs materializeBuilderOutputs(
     const char* topName,
     const char* phaseLabel,
     const LeafBoundary* boundary,
-    bool modelXConstants) {
+    bool modelXConstants,
+    bool modelHighImpedance) {
   MaterializedBuilderOutputs result;
 
   KEPLER_FORMAL::BuildPrimaryOutputClauses builder;
@@ -715,6 +716,7 @@ MaterializedBuilderOutputs materializeBuilderOutputs(
   builder.setLeafBoundary(boundary);
   builder.setStopAtOpaqueInternalOutputs(true);
   builder.setModelXConstants(modelXConstants);
+  builder.setModelHighImpedance(modelHighImpedance);
   std::vector<naja::DNL::DNLID> normalizedRoots;
   normalizedRoots.reserve(requestedOutputs.size());
   std::unordered_map<naja::DNL::DNLID, std::vector<naja::DNL::DNLID>> requestedByRoot;
@@ -3757,17 +3759,23 @@ void pruneUnusedXConstantStates(SequentialDesignModel& model) {
 
 // An X-constant literal (`1'bx`) becomes a state bit with no initial value
 // whose next state is itself: permanently X under the dual-rail encoding, so a
-// binary value on the other side is not a difference. Register these before
-// other synthetic state so later variable IDs are allocated above them.
+// binary value on the other side is not a difference. A high-impedance value
+// that logic reads, a `1'bz` literal or a net without a driver, is the same
+// state. Register these before other synthetic state so later variable IDs
+// are allocated above them.
 void assignXConstantStateVars(
     const ExtractContext& ctx,
     SequentialDesignModel& model) {
+  const auto& isoDB = naja::DNL::get()->getDNLIsoDB();
   for (const auto& [isoID, varID] : ctx.builder.getXConstantVars()) {
     const SignalKey key = xConstantStateKey(isoID);
+    const auto& iso = isoDB.getIsoFromIsoIDconst(isoID);
     model.stateBits.push_back(key);
     model.inputVarByKey.emplace(key, varID);
     model.nextStateExprByStateKey.emplace(key, BoolExpr::Var(varID));
-    model.displayNameByKey.emplace(key, "1'bx#" + std::to_string(isoID));
+    model.displayNameByKey.emplace(
+        key, (iso.isConstantX() ? "1'bx#" : iso.isConstantZ() ? "1'bz#" : "undriven#") +
+                 std::to_string(isoID));
   }
 }
 
@@ -4937,7 +4945,8 @@ RebuiltTransitionArtifacts rebuildRequiredStateTransitions(
       const auto dependencyOutputs = materializeBuilderOutputs(
           batchOutputTerms, builderInputs, termDNLID2varID,
           ctx.collectedSkippedOutputs, ctx.secDiagEnabled, ctx.topName.c_str(),
-          "dependency build", ctx.boundary, /*modelXConstants=*/true);
+          "dependency build", ctx.boundary, /*modelXConstants=*/true,
+          ctx.builder.modelsHighImpedance());
       appendUniqueTermIDs(builderInputs, dependencyOutputs.inputs);
       appendUniqueTermIDs(builderOutputs, dependencyOutputs.outputs);
       mergeBuilderTermVarIDs(termDNLID2varID,
@@ -5104,6 +5113,13 @@ RebuiltTransitionArtifacts rebuildRequiredStateTransitions(
                                       termDNLID2varID, topClockCarrierVarIDs,
                                       pureClockCarrierTermIDs);
       model.nextStateExprByStateKey.emplace(pending.stateKey, nextStateExpr);
+      if (const auto& next = pending.sequentialState->nextState;
+          next.isValid() &&
+          (next.nodes[next.root].operation ==
+           naja::NL::SNLDesignModeling::BooleanExpression::Operator::Not) !=
+              pending.stateOutputIsComplemented) {
+        model.complementStoringStates.insert(pending.stateKey);
+      }
       if (clockEvent.has_value()) {
         model.clockEventByStateKey.emplace(pending.stateKey, *clockEvent);
       } else if (!pending.isLatch) {
@@ -5545,10 +5561,16 @@ void markMultiClockDomainConesAsSkipped(
 // (Ganai and Gupta, ASP-DAC 2007, section III.A). An asynchronous clear or
 // preset acts in every step and a synchronous one only with an edge, as the
 // cell defines them. A memory cell is written the same way at an edge of its
-// write clock. Used only when a cone reads two clock domains and every
-// flip-flop and memory cell samples the rising edge of a top clock input with
-// no gate on it; otherwise those cones stay skipped. `withoutEdges` receives
-// the model as it was before.
+// write clock. A clock with state on its falling edge is modeled as in
+// Fig. 4 of that section: its input carries the level of the clock in the
+// step and a register holds the level of the step before, the clock delayed
+// by one step, so low then high is the rising edge and high then low the
+// falling one. That register starts low here; the proof is run once for each
+// start level (the article takes one case of the initial phases at a time).
+// Used only when a cone reads two clock domains and every flip-flop and
+// memory cell samples an edge of a top clock input with no gate on it;
+// otherwise those cones stay skipped. `withoutEdges` receives the model as it
+// was before.
 bool applyClockEdgesAsInputs(const RebuiltTransitionArtifacts& artifacts,
                              SequentialDesignModel& model,
                              std::optional<SequentialDesignModel>& withoutEdges) {
@@ -5556,6 +5578,7 @@ bool applyClockEdgesAsInputs(const RebuiltTransitionArtifacts& artifacts,
     return false;
   }
   std::map<SignalKey, size_t, SignalKeyLess> clockVarByDomain;
+  std::set<SignalKey, SignalKeyLess> fallingDomains;
   std::unordered_map<SignalKey, const ClockEvent*, SignalKeyHash> eventByKey;
   std::unordered_map<SignalKey, BoolExpr*, SignalKeyHash> holdByKey;
   for (const auto& key : model.stateBits) {
@@ -5588,9 +5611,11 @@ bool applyClockEdgesAsInputs(const RebuiltTransitionArtifacts& artifacts,
     }
     // A gate on a clock can open between the clock's own edges, which no
     // step of this model shows.
-    if (event == nullptr || event->phase != ClockPhase::Pos ||
-        !clockEventIsUngated(*event)) {
+    if (event == nullptr || !clockEventIsUngated(*event)) {
       return false;
+    }
+    if (event->phase != ClockPhase::Pos) {
+      fallingDomains.insert(event->domain);
     }
     if (!clockVarByDomain.contains(event->domain)) {
       const auto varIt = model.inputVarByKey.find(event->domain);
@@ -5657,9 +5682,32 @@ bool applyClockEdgesAsInputs(const RebuiltTransitionArtifacts& artifacts,
     return false;
   }
   withoutEdges.emplace(model);
+  std::map<SignalKey, BoolExpr*, SignalKeyLess> delayedByDomain;
+  size_t nextVar = getNextSyntheticVarID(model);
+  for (const auto& domain : fallingDomains) {
+    const SignalKey key = SequentialDesignModel::clockLevelStateKey(domain);
+    model.stateBits.push_back(key);
+    model.inputVarByKey.emplace(key, nextVar);
+    model.nextStateExprByStateKey.emplace(
+        key, BoolExpr::Var(clockVarByDomain.at(domain)));
+    model.initialStateValueByKey.emplace(key, false);
+    const auto nameIt = model.displayNameByKey.find(domain);
+    model.displayNameByKey.emplace(
+        key, (nameIt == model.displayNameByKey.end() ? std::string("clock")
+                                                     : nameIt->second) +
+                 "#delayed");
+    model.clockLevelInputs.push_back(domain);
+    delayedByDomain.emplace(domain, BoolExpr::Var(nextVar++));
+  }
   for (const auto& [key, event] : eventByKey) {
     BoolExpr*& next = model.nextStateExprByStateKey.at(key);
     BoolExpr* edge = BoolExpr::Var(clockVarByDomain.at(event->domain));
+    if (const auto delayedIt = delayedByDomain.find(event->domain);
+        delayedIt != delayedByDomain.end()) {
+      edge = event->phase == ClockPhase::Pos
+                 ? BoolExpr::And(edge, BoolExpr::Not(delayedIt->second))
+                 : BoolExpr::And(BoolExpr::Not(edge), delayedIt->second);
+    }
     next = BoolExpr::Or(BoolExpr::And(edge, next),
                         BoolExpr::And(BoolExpr::Not(edge), holdByKey.at(key)));
   }
@@ -6086,7 +6134,7 @@ void logExtractedModelDebugSummary(const ExtractContext& ctx,
 
 SequentialDesignModel SequentialDesignModel::extract(
     naja::NL::SNLDesign* top, const BoundaryPairs& pairs, size_t side,
-    bool clockEdgesAsInputs) {
+    bool clockEdgesAsInputs, bool highImpedanceAsUnknown) {
   if (top == nullptr) {
     throw std::invalid_argument("SequentialDesignModel::extract: null top");
   }
@@ -6114,6 +6162,7 @@ SequentialDesignModel SequentialDesignModel::extract(
   ctx.builder.setRetainDnl(true);
   ctx.builder.setBoundaryPairs(pairs, side);
   ctx.builder.setModelXConstants(true);
+  ctx.builder.setModelHighImpedance(highImpedanceAsUnknown);
 
   // Phase 1: collect the raw boundary, classify top I/O vs sequential state,
   // and scan leaf sequentials so the later formula build knows what it must
@@ -6195,7 +6244,7 @@ SequentialDesignModel SequentialDesignModel::extract(
         // Memory control pins keep their existing rules: an X write enable
         // stays a disabled write rather than a modeled X.
         "structured memory dependency build", ctx.boundary,
-        /*modelXConstants=*/false);
+        /*modelXConstants=*/false, /*modelHighImpedance=*/false);
     appendUniqueTermIDs(builderInputs, dependencyOutputs.inputs);
     appendUniqueTermIDs(builderOutputs, dependencyOutputs.outputs);
     mergeBuilderTermVarIDs(termDNLID2varID, dependencyOutputs.termDNLID2varID);
@@ -6256,10 +6305,12 @@ SequentialDesignModel SequentialDesignModel::extract(
   filterUnsupportedAndUnmappedBoundary(ctx, model);
   substituteTransparentLatches(rebuiltArtifacts, model);
   substituteMemoryReads(model, rebuiltArtifacts.holdExprByKey);
-  composeSameDomainPhaseTransitions(model);
+  // With clock edges as inputs each edge is a step of its own; otherwise a
+  // step is a whole clock period, both edges of a domain composed.
   std::optional<SequentialDesignModel> withoutClockEdges;
   if (!clockEdgesAsInputs ||
       !applyClockEdgesAsInputs(rebuiltArtifacts, model, withoutClockEdges)) {
+    composeSameDomainPhaseTransitions(model);
     markMultiClockDomainConesAsSkipped(rebuiltArtifacts, model);
   }
 
@@ -6268,6 +6319,7 @@ SequentialDesignModel SequentialDesignModel::extract(
   propagateConnectivitySkipsThroughDependencies(model);
   partitionCoveredSignals(model);
   if (withoutClockEdges.has_value()) {
+    composeSameDomainPhaseTransitions(*withoutClockEdges);
     markMultiClockDomainConesAsSkipped(rebuiltArtifacts, *withoutClockEdges);
     propagateConnectivitySkipsThroughDependencies(*withoutClockEdges);
     partitionCoveredSignals(*withoutClockEdges);
@@ -6301,6 +6353,12 @@ SignalKey SequentialDesignModel::boundarySignalKey(const BoundaryPort& port) {
 
 size_t SequentialDesignModel::nextSyntheticVarID() const {
   return getNextSyntheticVarID(*this);
+}
+
+SignalKey SequentialDesignModel::clockLevelStateKey(const SignalKey& clock) {
+  SignalKey key{{uint64_t{1} << 57}, clock.second};
+  key.first.insert(key.first.end(), clock.first.begin(), clock.first.end());
+  return key;
 }
 
 }  // namespace KEPLER_FORMAL::SEC

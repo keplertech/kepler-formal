@@ -15916,8 +15916,9 @@ TEST_F(SequentialEquivalenceStrategyTests,
       SecEncoding::DualRailSteady);
   // Without an initial predicate, and with X/X internal relations disallowed,
   // IMC must not turn an X-only startup relation into an equivalence proof or
-  // count guarded equality as output coverage.
-  dualRailImcStrategy.setInternalRelationOptions({true, false});
+  // count guarded equality as output coverage. The 0/1 passes are off as
+  // well: they prove each of these outputs by itself over the pair b_q.
+  dualRailImcStrategy.setInternalRelationOptions({true, false, false});
   const auto dualRailImcResult =
       dualRailImcStrategy.runExtractedModels(model0, model1, 1);
   EXPECT_EQ(dualRailImcResult.status, SequentialEquivalenceStatus::Inconclusive);
@@ -19028,7 +19029,7 @@ TEST_F(SequentialEquivalenceStrategyTests,
 }
 
 TEST_F(SequentialEquivalenceStrategyTests,
-       SequentialDesignModelExtractSkipsFallingEdgeConeSpanningClockDomains) {
+       SequentialDesignModelExtractReadsClockLevelsForFallingEdgeState) {
   NLUniverse::create();
   auto* db = NLDB::create(NLUniverse::get());
   auto* primitives =
@@ -19051,21 +19052,214 @@ TEST_F(SequentialEquivalenceStrategyTests,
   const auto extracted =
       SequentialDesignModel::extract(builder.top(), {}, 0, true);
 
-  EXPECT_TRUE(extracted.clockEdgeInputs.empty());
-  EXPECT_EQ(extracted.coveredObservedOutputCount(), 0u);
-  const auto outputKey = findKeyByDisplayName(extracted, "out[0]");
-  const auto skipIt = extracted.connectivitySkipInfoByKey.find(outputKey);
-  ASSERT_NE(skipIt, extracted.connectivitySkipInfoByKey.end());
+  // b_clk has a register on its falling edge: its input is its level, and a
+  // register holds the level of the step before, low before the first step.
+  EXPECT_EQ(extracted.clockEdgeInputs.size(), 2u);
+  ASSERT_EQ(extracted.clockLevelInputs.size(), 1u);
+  EXPECT_EQ(extracted.clockLevelInputs.front(),
+            findKeyByDisplayName(extracted, "b_clk[0]"));
+  const auto startIt = extracted.initialStateValueByKey.find(
+      SequentialDesignModel::clockLevelStateKey(
+          extracted.clockLevelInputs.front()));
+  ASSERT_NE(startIt, extracted.initialStateValueByKey.end());
+  EXPECT_FALSE(startIt->second);
+  EXPECT_EQ(extracted.coveredObservedOutputCount(), 1u);
+  EXPECT_TRUE(extracted.skippedObservedOutputs.empty());
+  // The model where every step is an edge of all clocks skips the output.
+  ASSERT_NE(extracted.withoutClockEdges, nullptr);
+  EXPECT_TRUE(extracted.withoutClockEdges->clockLevelInputs.empty());
+  EXPECT_EQ(extracted.withoutClockEdges->coveredObservedOutputCount(), 0u);
+  const auto skipIt = extracted.withoutClockEdges->connectivitySkipInfoByKey
+                          .find(findKeyByDisplayName(extracted, "out[0]"));
+  ASSERT_NE(skipIt,
+            extracted.withoutClockEdges->connectivitySkipInfoByKey.end());
   EXPECT_EQ(skipIt->second.origin, ConnectivitySkipOrigin::MultiClockDomain);
+}
 
-  auto strategy = makeBinaryExtractedSecStrategy();
-  const auto result = strategy.runExtractedModels(extracted, extracted, 1);
-  EXPECT_EQ(result.coveredOutputs, 0u);
-  EXPECT_EQ(result.totalOutputs, 1u);
-  ASSERT_EQ(result.multiClockDomainSkippedOutputs.size(), 1u);
-  EXPECT_NE(
-      result.multiClockDomainSkippedOutputs.front().find("multi-clock-domain"),
-      std::string::npos);
+namespace {
+
+// `out` is a register on the falling edge of b_clk and `out2` reads it on
+// a_clk.
+enum class FallingEdgeVariant {
+  // The register samples one on the rising edge of b_clk.
+  Plain,
+  // The same through two inverters.
+  DoubleInverted,
+  // The register samples `in` itself.
+  WithoutRisingEdgeRegister,
+};
+
+SNLDesign* createFallingEdgeCrossingTop(NLLibrary* library,
+                                        const std::string& name,
+                                        SNLDesign* invModel,
+                                        FallingEdgeVariant variant) {
+  ClockDomainTop top(library, name);
+  auto* data = top.input("in");
+  if (variant != FallingEdgeVariant::WithoutRisingEdgeRegister) {
+    data = top.flop("ff_r", data, top.clockB());
+  }
+  if (variant == FallingEdgeVariant::DoubleInverted) {
+    data = top.gate(invModel, "inv1", top.gate(invModel, "inv0", data));
+  }
+  auto* falling = top.flop("ff_f", data, top.clockB(), true);
+  top.output("out", falling);
+  top.output("out2", top.flop("ff_x", falling, top.clockA()));
+  return top.top();
+}
+
+}  // namespace
+
+TEST_F(SequentialEquivalenceStrategyTests,
+       FallingEdgeClockCrossingIsProvedForEveryOrderOfEdges) {
+  NLUniverse::create();
+  auto* db = NLDB::create(NLUniverse::get());
+  auto* primitives =
+      NLLibrary::create(db, NLLibrary::Type::Primitives, NLName("prims"));
+  auto* library =
+      NLLibrary::create(db, NLLibrary::Type::Standard, NLName("designs"));
+  auto* invModel = createInvModel(primitives);
+  auto* top0 = createFallingEdgeCrossingTop(library, "top0", invModel,
+                                            FallingEdgeVariant::Plain);
+  auto* top1 = createFallingEdgeCrossingTop(
+      library, "top1", invModel, FallingEdgeVariant::DoubleInverted);
+
+  for (const auto engine :
+       {SecEngine::Pdr, SecEngine::KInduction, SecEngine::Imc}) {
+    SequentialEquivalenceStrategy strategy(
+        top0, top1, KEPLER_FORMAL::Config::SolverType::KISSAT, engine,
+        SecEncoding::DualRailSteady);
+    const auto result = strategy.run(8);
+    EXPECT_EQ(result.status, SequentialEquivalenceStatus::Equivalent)
+        << result.reason;
+    EXPECT_EQ(result.coveredOutputs, 2u);
+    EXPECT_EQ(result.totalOutputs, 2u);
+  }
+}
+
+TEST_F(SequentialEquivalenceStrategyTests,
+       FallingEdgeClockCrossingFindsDifferenceBetweenEdges) {
+  NLUniverse::create();
+  auto* db = NLDB::create(NLUniverse::get());
+  auto* primitives =
+      NLLibrary::create(db, NLLibrary::Type::Primitives, NLName("prims"));
+  auto* library =
+      NLLibrary::create(db, NLLibrary::Type::Standard, NLName("designs"));
+  auto* invModel = createInvModel(primitives);
+  auto* top0 = createFallingEdgeCrossingTop(library, "top0", invModel,
+                                            FallingEdgeVariant::Plain);
+  auto* top1 = createFallingEdgeCrossingTop(
+      library, "top1", invModel,
+      FallingEdgeVariant::WithoutRisingEdgeRegister);
+
+  // Different when `in` changes between a rising edge of b_clk and the
+  // falling edge after it.
+  SequentialEquivalenceStrategy strategy(
+      top0, top1, KEPLER_FORMAL::Config::SolverType::KISSAT, SecEngine::Pdr,
+      SecEncoding::DualRailSteady);
+  strategy.setWaveform(true);
+  const auto result = strategy.run(8);
+  ASSERT_EQ(result.status, SequentialEquivalenceStatus::Different);
+  EXPECT_NE(result.waveform.find("is shown with its levels"),
+            std::string::npos)
+      << result.waveform;
+  // b_clk is low before the first step in the case that finds it, and a_clk
+  // still rises only in the steps that have its edge.
+  EXPECT_NE(result.testbench.find("  logic b_clk = 1'b0;\n"), std::string::npos)
+      << result.testbench;
+  EXPECT_EQ(result.testbench.find("always"), std::string::npos)
+      << result.testbench;
+  // The replay moves b_clk at the time that samples a step, exactly in the
+  // steps where the trace changes its level.
+  ASSERT_TRUE(result.witness.has_value());
+  std::map<size_t, bool> levelByStep;
+  for (const auto& frame : result.witness->inputTrace) {
+    for (const auto& assignment : frame.assignments) {
+      if (assignment.signal == "b_clk[0]") {
+        levelByStep[frame.frame] = assignment.value;
+      }
+    }
+  }
+  std::map<size_t, bool> expectedMoves;
+  bool level = false;
+  for (size_t step = 0; step <= result.bound; ++step) {
+    const auto it = levelByStep.find(step);
+    const bool now = it != levelByStep.end() && it->second;
+    if (now != level) {
+      expectedMoves.emplace(waveformSampleTime(step), now);
+      level = now;
+    }
+  }
+  std::map<size_t, bool> moves;
+  size_t now = 0;
+  std::istringstream lines(result.testbench);
+  for (std::string line; std::getline(lines, line);) {
+    if (line.rfind("    #", 0) == 0) {
+      now += std::stoul(line.substr(5));
+    } else if (line.rfind("    b_clk = 1'b", 0) == 0) {
+      moves.emplace(now, line == "    b_clk = 1'b1;");
+    }
+  }
+  EXPECT_GE(expectedMoves.size(), 2u);
+  EXPECT_EQ(moves, expectedMoves) << result.testbench;
+
+  for (const auto engine : {SecEngine::KInduction, SecEngine::Imc}) {
+    SequentialEquivalenceStrategy other(
+        top0, top1, KEPLER_FORMAL::Config::SolverType::KISSAT, engine,
+        SecEncoding::DualRailSteady);
+    EXPECT_EQ(other.run(8).status, SequentialEquivalenceStatus::Different);
+  }
+}
+
+TEST_F(SequentialEquivalenceStrategyTests,
+       ClockStartingHighIsACaseOfItsOwn) {
+  NLUniverse::create();
+  auto* db = NLDB::create(NLUniverse::get());
+  auto* primitives =
+      NLLibrary::create(db, NLLibrary::Type::Primitives, NLName("prims"));
+  auto* library =
+      NLLibrary::create(db, NLLibrary::Type::Standard, NLName("designs"));
+  auto* invModel = createInvModel(primitives);
+  auto model0 = SequentialDesignModel::extract(
+      createFallingEdgeCrossingTop(library, "top0", invModel,
+                                   FallingEdgeVariant::Plain),
+      {}, 0, true);
+  auto model1 = SequentialDesignModel::extract(
+      createFallingEdgeCrossingTop(library, "top1", invModel,
+                                   FallingEdgeVariant::Plain),
+      {}, 0, true);
+  // `ff_r` starts at 1 in design0. With b_clk low before the first step its
+  // rising edge loads `ff_r` before `ff_f` reads it, so the start value of
+  // `ff_r` never shows. With b_clk high the falling edge can come first, and
+  // `ff_f` then shows that start value.
+  const auto start = [](SequentialDesignModel& model, bool ffR) {
+    model.initialStateValueByKey[findKeyByDisplayName(model, "ff_r.Q[0]")] =
+        ffR;
+    model.initialStateValueByKey[findKeyByDisplayName(model, "ff_f.Q[0]")] =
+        false;
+    model.initialStateValueByKey[findKeyByDisplayName(model, "ff_x.Q[0]")] =
+        false;
+  };
+  SequentialEquivalenceStrategy strategy(
+      nullptr, nullptr, KEPLER_FORMAL::Config::SolverType::KISSAT,
+      SecEngine::Pdr, SecEncoding::DualRailSteady);
+  start(model0, true);
+  start(model1, true);
+  const auto same = strategy.runExtractedModels(model0, model1, 8);
+  EXPECT_EQ(same.status, SequentialEquivalenceStatus::Equivalent)
+      << same.reason;
+  start(model1, false);
+  const auto result = strategy.runExtractedModels(model0, model1, 8);
+  ASSERT_EQ(result.status, SequentialEquivalenceStatus::Different);
+  // The falling edge is in the first step: b_clk is low in it.
+  EXPECT_EQ(result.bound, 1u);
+  ASSERT_TRUE(result.witness.has_value());
+  for (const auto& frame : result.witness->inputTrace) {
+    for (const auto& assignment : frame.assignments) {
+      if (frame.frame == 0 && assignment.signal == "b_clk[0]") {
+        EXPECT_FALSE(assignment.value);
+      }
+    }
+  }
 }
 
 TEST_F(SequentialEquivalenceStrategyTests,
@@ -19300,18 +19494,23 @@ TEST_F(SequentialEquivalenceStrategyTests,
   auto* library =
       NLLibrary::create(db, NLLibrary::Type::Standard, NLName("designs"));
   auto* invModel = createInvModel(primitives);
-  // The falling-edge register keeps the clock edges out of the model: `out`
+  // With the clock edges in the model every output is covered, a_clk by
+  // its levels for the falling-edge register. In the model without them `out`
   // reads, on b_clk, a memory written on a_clk, a cone of two domains.
   const auto extracted = SequentialDesignModel::extract(
       createMemoryCrossingTop(library, "top", invModel,
                               MemoryCrossingVariant::WithFallingEdgeRegister),
       {}, 0, true);
   EXPECT_FALSE(extracted.hasUnsupportedFeatures());
-  EXPECT_TRUE(extracted.clockEdgeInputs.empty());
-  EXPECT_EQ(extracted.coveredObservedOutputCount(), 1u);
-  const auto skipIt = extracted.connectivitySkipInfoByKey.find(
-      findKeyByDisplayName(extracted, "out[0]"));
-  ASSERT_NE(skipIt, extracted.connectivitySkipInfoByKey.end());
+  EXPECT_EQ(extracted.clockLevelInputs.size(), 1u);
+  EXPECT_EQ(extracted.coveredObservedOutputCount(), 3u);
+  ASSERT_NE(extracted.withoutClockEdges, nullptr);
+  const auto& without = *extracted.withoutClockEdges;
+  EXPECT_TRUE(without.clockEdgeInputs.empty());
+  EXPECT_EQ(without.coveredObservedOutputCount(), 1u);
+  const auto skipIt = without.connectivitySkipInfoByKey.find(
+      findKeyByDisplayName(without, "out[0]"));
+  ASSERT_NE(skipIt, without.connectivitySkipInfoByKey.end());
   EXPECT_EQ(skipIt->second.origin, ConnectivitySkipOrigin::MultiClockDomain);
 }
 
@@ -20615,6 +20814,21 @@ TEST_F(SequentialEquivalenceStrategyTests,
   EXPECT_EQ(
       extracted.connectivitySkipInfoByKey.at(stateKey).origin,
       ConnectivitySkipOrigin::NoDriver);
+
+  // With high impedance modeled, as SEC does, the net that the gate reads is
+  // an unknown value like an x literal (IEEE Std 1800-2017, 6.7.1 and 11.4):
+  // a state of its own that stays unknown, never a private symbol, and the
+  // register that reads it stays in the model.
+  const auto modeled = SequentialDesignModel::extract(top, {}, 0, false, true);
+  EXPECT_EQ(modeled.coveredObservedOutputCount(), 2u);
+  EXPECT_TRUE(modeled.skippedStateBits.empty());
+  EXPECT_TRUE(modeled.connectivitySkipInfoByKey.empty());
+  EXPECT_EQ(
+      std::count_if(
+          modeled.displayNameByKey.begin(),
+          modeled.displayNameByKey.end(),
+          [](const auto& entry) { return entry.second.starts_with("undriven#"); }),
+      1);
 }
 
 TEST_F(SequentialEquivalenceStrategyTests,

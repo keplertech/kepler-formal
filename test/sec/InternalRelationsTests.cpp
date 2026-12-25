@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <gtest/gtest.h>
 #include <sstream>
+#include <unordered_set>
 
 #include "export/SecBtor2Exporter.h"
 
@@ -434,6 +435,9 @@ TEST_F(InternalRelationsTests, PdrProvesGuessedRegisterPairsTogetherWithTheOutpu
                                            SecEngine::Pdr, SecEncoding::DualRailSteady);
     InternalRelationOptions options;
     options.signalCorrespondence = correspondence;
+    // The 0/1 passes pair these registers by their functions and close the
+    // output before PDR runs; this test is about the pairs left to PDR.
+    options.binaryRelationRound = false;
     strategy.setInternalRelationOptions(options);
     setenv("KEPLER_SEC_DIAG", "1", 1);
     testing::internal::CaptureStdout();
@@ -739,6 +743,157 @@ TEST_F(InternalRelationsTests, BinaryRoundKeepsPairsWhoseRegistersHaveRailPartne
   EXPECT_EQ(problem.property, BoolExpr::createTrue());
 }
 
+// The lazily remapped dual-rail problem of two small designs: rails from 10
+// on, two for each register in the order of the state bits of design0 and
+// then of design1, and after them one symbol for each shared input.
+KInductionProblem lazyDualRailProblem(
+    const std::array<const SequentialDesignModel*, 2>& models,
+    const std::vector<size_t>& inputs) {
+  KInductionProblem problem;
+  problem.usesDualRailStateEncoding = true;
+  auto store = std::make_shared<LazyTransitionStore>();
+  size_t symbol = 10;
+  for (size_t design = 0; design < 2; ++design) {
+    auto& symbols = design == 0 ? problem.state0Symbols : problem.state1Symbols;
+    for (const auto& key : models[design]->stateBits) {
+      BoolExpr* next = models[design]->nextStateExprByStateKey.at(key);
+      store->dualRailStateByLocalSymbolByDesign[design][models[design]->inputVarByKey.at(key)] =
+          {symbol, symbol + 1};
+      store->sourceByStateSymbol[symbol] = {design, next, LazyTransitionRail::DualRailOne};
+      store->sourceByStateSymbol[symbol + 1] = {design, next, LazyTransitionRail::DualRailZero};
+      problem.dualRailStatePairs.push_back({symbol, symbol + 1});
+      for (size_t rail = 0; rail < 2; ++rail) {
+        symbols.push_back(symbol);
+        problem.allSymbols.push_back(symbol);
+        problem.initialStateAssignments.emplace_back(symbol++, true);
+      }
+    }
+  }
+  for (size_t input : inputs) {
+    store->localToCombinedByDesign[0][input] = symbol;
+    store->localToCombinedByDesign[1][input] = symbol;
+    problem.inputSymbols.push_back(symbol);
+    problem.allSymbols.push_back(symbol++);
+  }
+  problem.lazyTransitions = store;
+  return problem;
+}
+
+// One output "y": no difference unless both values are known and opposite.
+void setGuardedOutput(KInductionProblem& problem, BoolExpr* one0, BoolExpr* zero0,
+                      BoolExpr* one1, BoolExpr* zero1) {
+  problem.observedOutputNames = {"y"};
+  problem.observedOutputExprs0 = {BoolExpr::Not(BoolExpr::And(
+      BoolExpr::And(BoolExpr::Xor(one0, zero0), BoolExpr::Xor(one1, zero1)),
+      BoolExpr::Xor(one0, one1)))};
+  problem.observedOutputExprs1 = {BoolExpr::createTrue()};
+  problem.property = problem.observedOutputExprs0[0];
+}
+
+TEST_F(InternalRelationsTests, InverseStoringFlopPairsByNameAndItsNeighbourByFunction) {
+  // design0 holds q <= in and r <= q. design1 is its netlist on flops that
+  // store the complement of their data: one is named after q, the other has
+  // no name. q of design1 is also written as a mux by a register that is
+  // never defined, so the pairs hold in 0/1 only.
+  const SignalKey q{{1}, {1}};
+  const SignalKey y{{2}, {2}};
+  const SignalKey sel{{3}, {3}};
+  const SignalKey in{{4}, {4}};
+  const SignalKey r{{5}, {5}};
+  SequentialDesignModel model0;
+  model0.stateBits = {q, r};
+  model0.inputVarByKey = {{q, 2}, {r, 3}, {in, 4}};
+  model0.environmentInputs = {in};
+  model0.displayNameByKey = {{q, "core.7.Q[0]"}, {r, "core.8.Q[0]"}, {in, "in"}, {y, "y"}};
+  model0.outputNetNameByKey = {{q, "core/q"}, {r, "core/r"}};
+  model0.nextStateExprByStateKey = {{q, BoolExpr::Var(4)}, {r, BoolExpr::Var(2)}};
+  model0.allObservedOutputs = model0.observedOutputs = {y};
+  model0.observedOutputExprByKey[y] = BoolExpr::Var(3);
+  SequentialDesignModel model1;
+  model1.stateBits = {q, r, sel};
+  model1.inputVarByKey = {{q, 2}, {r, 3}, {in, 4}, {sel, 5}};
+  model1.environmentInputs = {in};
+  model1.displayNameByKey = {{q, "core.q$_DFF_P_.QN[0]"}, {r, "_12_.QN[0]"}, {sel, "sel"},
+                             {in, "in"}, {y, "y"}};
+  model1.outputNetNameByKey = {{q, "_10_"}, {r, "_11_"}};
+  model1.complementStoringStates = {q, r};
+  model1.nextStateExprByStateKey = {
+      {q, BoolExpr::Not(BoolExpr::Or(BoolExpr::And(BoolExpr::Var(5), BoolExpr::Var(4)),
+                                     BoolExpr::And(BoolExpr::Not(BoolExpr::Var(5)),
+                                                   BoolExpr::Var(4))))},
+      {r, BoolExpr::Var(2)},
+      {sel, BoolExpr::Var(5)}};
+  model1.allObservedOutputs = model1.observedOutputs = {y};
+  model1.observedOutputExprByKey[y] = BoolExpr::Not(BoolExpr::Var(3));
+  for (bool binaryRound : {false, true}) {
+    // Rails 10..13 for q and r of design0, 14..19 for q, r and sel of design1.
+    auto problem = lazyDualRailProblem({&model0, &model1}, {4});
+    setGuardedOutput(problem, BoolExpr::Var(12), BoolExpr::Var(13), BoolExpr::Var(17),
+                     BoolExpr::Var(16));
+    learnInternalStateRelations(model0, model1, problem, {true, true, binaryRound},
+                                Config::SolverType::KISSAT, false);
+    EXPECT_EQ(problem.complementStoringRegisters,
+              binaryRound ? std::unordered_set<size_t>({14, 16}) : std::unordered_set<size_t>())
+        << "binary_relation_round=" << binaryRound;
+    EXPECT_EQ(problem.property == BoolExpr::createTrue(), binaryRound)
+        << "binary_relation_round=" << binaryRound;
+  }
+}
+
+TEST_F(InternalRelationsTests, OutputReadingAnUnknownValueIsProvedOverKnownPairs) {
+  // design0 drives y from q when c is set and from an unknown value
+  // otherwise; design1 has a 0 for the unknown value. The two are not one
+  // function in 0/1, and never differ where both are known. q of design1 is
+  // a mux by a register that is never defined, so the pair holds in 0/1 only.
+  const SignalKey q{{1}, {1}};
+  const SignalKey y{{2}, {2}};
+  const SignalKey other{{3}, {3}};
+  const SignalKey in{{4}, {4}};
+  const SignalKey c{{5}, {5}};
+  for (bool inverted : {false, true}) {
+    const auto design = [&](bool netlist) {
+      SequentialDesignModel model;
+      model.stateBits = {q, other};
+      model.inputVarByKey = {{q, 2}, {other, 3}, {in, 4}, {c, 5}};
+      model.environmentInputs = {in, c};
+      model.displayNameByKey = {{q, "q"}, {other, netlist ? "sel" : "unknown"}, {in, "in"},
+                                {c, "c"}, {y, "y"}};
+      model.nextStateExprByStateKey[other] = BoolExpr::Var(3);
+      model.nextStateExprByStateKey[q] = netlist
+          ? BoolExpr::Or(BoolExpr::And(BoolExpr::Var(3), BoolExpr::Var(4)),
+                         BoolExpr::And(BoolExpr::Not(BoolExpr::Var(3)), BoolExpr::Var(4)))
+          : BoolExpr::Var(4);
+      BoolExpr* held = netlist && inverted ? BoolExpr::Not(BoolExpr::Var(2)) : BoolExpr::Var(2);
+      model.allObservedOutputs = model.observedOutputs = {y};
+      model.observedOutputExprByKey[y] = netlist
+          ? BoolExpr::And(BoolExpr::Var(5), held)
+          : BoolExpr::Or(BoolExpr::And(BoolExpr::Var(5), held),
+                         BoolExpr::And(BoolExpr::Not(BoolExpr::Var(5)), BoolExpr::Var(3)));
+      return model;
+    };
+    const auto model0 = design(false);
+    const auto model1 = design(true);
+    // Rails 10..13 for q and the unknown value of design0, 14..17 for q and
+    // sel of design1, 18 and 19 for in and c.
+    auto problem = lazyDualRailProblem({&model0, &model1}, {4, 5});
+    BoolExpr* set = BoolExpr::Var(19);
+    BoolExpr* clear = BoolExpr::Not(set);
+    setGuardedOutput(
+        problem,
+        BoolExpr::Or(BoolExpr::And(set, BoolExpr::Var(10)), BoolExpr::And(clear, BoolExpr::Var(12))),
+        BoolExpr::And(BoolExpr::Or(clear, BoolExpr::Var(11)), BoolExpr::Or(set, BoolExpr::Var(13))),
+        BoolExpr::And(set, BoolExpr::Var(inverted ? 15 : 14)),
+        BoolExpr::Or(clear, BoolExpr::Var(inverted ? 14 : 15)));
+    learnInternalStateRelations(model0, model1, problem, {true, true, true},
+                                Config::SolverType::KISSAT, false);
+    // The pair is equal in 0/1 only, and the output is closed unless design1
+    // shows the complement of q.
+    const auto& pairs = problem.sameFrameStateEqualityPairs0;
+    EXPECT_TRUE(std::find(pairs.begin(), pairs.end(), std::make_pair(10ul, 14ul)) == pairs.end());
+    EXPECT_EQ(problem.property == BoolExpr::createTrue(), !inverted) << "inverted=" << inverted;
+  }
+}
+
 TEST_F(InternalRelationsTests, BinaryDischargeSkipsOutputsWithoutAFunctionOnBothSides) {
   // Same designs as BinaryRoundRelatesPairsThatDifferOnlyInShape, plus
   // two observed output names that have no function to compare: "w" is a
@@ -974,6 +1129,87 @@ TEST_F(InternalRelationsTests, ResetProofBehaviorIsPreservedWithLearning) {
       EXPECT_EQ(result.coveredOutputs, baseline.coveredOutputs);
     }
   }
+}
+
+TEST_F(InternalRelationsTests, ARegisterInTwoHypothesesIsMergedWithBothPartners) {
+  // Register 4 is paired with 2 and with 3. All three hold their value, so
+  // both pairs are one formula once the three share one literal.
+  auto problem = binaryRing();
+  problem.transitions0 = {{2, BoolExpr::Var(2)}, {3, BoolExpr::Var(3)}};
+  problem.transitions1 = {{4, BoolExpr::Var(4)}, {5, BoolExpr::Var(5)}};
+
+  setenv("KEPLER_SEC_DIAG", "1", 1);
+  testing::internal::CaptureStdout();
+  const auto proved = proveInternalRelations(
+      problem, {{{{2, 4}}, {}}, {{{3, 4}}, {}}}, {}, Config::SolverType::KISSAT);
+  const std::string diag = testing::internal::GetCapturedStdout();
+  unsetenv("KEPLER_SEC_DIAG");
+
+  EXPECT_EQ(proved, (std::vector<std::pair<size_t, size_t>>{{2, 4}, {3, 4}}));
+  EXPECT_NE(diag.find("active=2 structural=2 refuted=0"), std::string::npos) << diag;
+}
+
+TEST_F(InternalRelationsTests, BinaryRoundsDropTheCellsOfAMemoryThatStoresOtherData) {
+  // A memory of 128 one-bit words whose write data is inverted in design 1:
+  // every pair of cells is wrong. A write needs 24 control inputs at 1, which
+  // random patterns do not hit, and a counterexample writes one word only.
+  // The rounds must still end and keep the pair of registers that is right.
+  constexpr size_t kAddressBits = 7;
+  constexpr size_t kControlBits = 24;
+  constexpr size_t kCells = size_t{1} << kAddressBits;
+  constexpr size_t kData = 2, kAddress = 3, kControl = kAddress + kAddressBits, kFirst = 100;
+  KInductionProblem problem;
+  problem.usesDualRailStateEncoding = true;
+  auto store = std::make_shared<LazyTransitionStore>();
+  for (size_t input = kData; input < kControl + kControlBits; ++input) {
+    problem.inputSymbols.push_back(input);
+    problem.allSymbols.push_back(input);
+    store->localToCombinedByDesign[0][input] = input;
+    store->localToCombinedByDesign[1][input] = input;
+  }
+  BoolExpr* write = BoolExpr::createTrue();
+  for (size_t bit = 0; bit < kControlBits; ++bit) {
+    write = BoolExpr::And(write, BoolExpr::Var(kControl + bit));
+  }
+  std::vector<InternalRelationCandidate> candidates(kCells + 1);
+  for (size_t design = 0; design < 2; ++design) {
+    auto& state = design == 0 ? problem.state0Symbols : problem.state1Symbols;
+    for (size_t cell = 0; cell <= kCells; ++cell) {
+      const size_t local = kFirst + cell;
+      const size_t one = kFirst + 2 * (design * (kCells + 1) + cell);
+      BoolExpr* next = BoolExpr::Var(kData);
+      if (cell < kCells) {
+        BoolExpr* selected = write;
+        for (size_t bit = 0; bit < kAddressBits; ++bit) {
+          BoolExpr* line = BoolExpr::Var(kAddress + bit);
+          selected = BoolExpr::And(
+              selected, (cell >> bit & 1) != 0 ? line : BoolExpr::Not(line));
+        }
+        next = BoolExpr::Or(
+            BoolExpr::And(selected, design == 0 ? next : BoolExpr::Not(next)),
+            BoolExpr::And(BoolExpr::Not(selected), BoolExpr::Var(local)));
+      }
+      store->dualRailStateByLocalSymbolByDesign[design][local] = {one, one + 1};
+      store->sourceByStateSymbol[one] = {design, next, LazyTransitionRail::DualRailOne};
+      store->sourceByStateSymbol[one + 1] = {design, next, LazyTransitionRail::DualRailZero};
+      problem.dualRailStatePairs.push_back({one, one + 1});
+      for (size_t rail : {one, one + 1}) {
+        state.push_back(rail);
+        problem.allSymbols.push_back(rail);
+        problem.initialStateAssignments.emplace_back(rail, true);
+      }
+      candidates[cell].equalities.resize(2);
+      for (size_t rail = 0; rail < 2; ++rail) {
+        auto& equality = candidates[cell].equalities[rail];
+        (design == 0 ? equality.first : equality.second) = one + rail;
+      }
+    }
+  }
+  problem.lazyTransitions = store;
+
+  EXPECT_EQ(proveInternalRelations(problem, candidates, {}, Config::SolverType::KISSAT,
+                                   /*commonStartBinary=*/true),
+            candidates.back().equalities);
 }
 
 TEST_F(InternalRelationsTests, UnfinishedRefinementPublishesNoSurvivingGuesses) {
