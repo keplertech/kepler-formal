@@ -461,6 +461,68 @@ const std::string& PropertyTerm::op() const {
   return items.front().atom;
 }
 
+namespace {
+
+// The clocks of the parts that an attempt of `term` reads first: the term of
+// each clock that is written in it, and `around` for the one that it
+// inherits. With `waits`, the clocks that the attempt first waits for: a
+// synchronous abort reads its condition on the clock around it, and its
+// operand begins without a wait for that clock (IEEE 1800-2017, Annex F, the
+// rewrite rules for clocks).
+void firstClocks(const PropertyTerm& term, const PropertyTerm* around,
+                 bool waits, std::vector<const PropertyTerm*>& clocks) {
+  const auto& op = term.op();
+  const auto& items = term.items;
+  if (isClockNode(term)) {
+    firstClocks(items[2], &term, waits, clocks);
+  } else if (!containsClock(term)) {
+    clocks.push_back(around);
+  } else if ((op == "weak" || op == "strong" || op == "not" ||
+              op == "first_match") &&
+             items.size() == 2) {
+    firstClocks(items[1], around, waits, clocks);
+  } else if ((op == "and" || op == "or" || op == "iff" ||
+              op == "property_implies") &&
+             items.size() == 3) {
+    firstClocks(items[1], around, waits, clocks);
+    firstClocks(items[2], around, waits, clocks);
+  } else if ((op == "implies" || op == "implies_next" || op == "followed_by" ||
+              op == "followed_by_next") &&
+             items.size() == 3) {
+    firstClocks(items[1], around, waits, clocks);
+  } else if ((op == "accept_on" || op == "reject_on" ||
+              (waits && (op == "sync_accept_on" || op == "sync_reject_on"))) &&
+             items.size() == 3) {
+    firstClocks(items[2], around, waits, clocks);
+  } else if (isOp(term, "repeat", 5)) {
+    firstClocks(items[4], around, waits, clocks);
+  } else if (op == "concat" && items.size() > 1 && !items[1].isAtom &&
+             items[1].items.size() == 3 && items[1].items[0].isAtom &&
+             items[1].items[0].atom == "0" && items[1].items[1].isAtom &&
+             items[1].items[1].atom == "0") {
+    firstClocks(items[1].items[2], around, waits, clocks);
+  } else {
+    clocks.push_back(around);
+  }
+}
+
+}  // namespace
+
+const PropertyTerm* leadingClock(const PropertyTerm& property) {
+  std::vector<const PropertyTerm*> clocks;
+  firstClocks(property, nullptr, false, clocks);
+  const auto ticks = [](const PropertyTerm& clock) {
+    return isOp(clock.items[1], "leaf", 2) ? clock.items[1].items[1].atom
+                                           : std::string();
+  };
+  for (const auto* clock : clocks) {
+    if (clock == nullptr || ticks(*clock) != ticks(*clocks.front())) {
+      return nullptr;
+    }
+  }
+  return clocks.front();
+}
+
 PropertyTerm parsePropertyTerm(const std::string& text) {
   return Parser(text).parseAll();
 }
@@ -5168,48 +5230,17 @@ const PropertyTerm& PropertyCompiler::begin(const PropertyTerm& property,
 
 // The clocks of the parts that an attempt of `term` reads first, its
 // semantic leading clocks (IEEE 1800-2017, 16.16.1), where `around` is the
-// clock that the term inherits. With `waits`, the clocks that the attempt
-// first waits for: a synchronous abort reads its condition on the clock
-// around it, and its operand begins without a wait for that clock (Annex F,
-// the rewrite rules for clocks).
+// clock that the term inherits. With `waits`: see firstClocks.
 void PropertyCompiler::leadingClocks(const PropertyTerm& term, BoolExpr* around,
                                      std::set<BoolExpr*>& clocks,
                                      bool waits) const {
-  const auto& op = term.op();
-  const auto& items = term.items;
-  if (isClockNode(term)) {
-    if (!isBoolean(items[1])) {
+  std::vector<const PropertyTerm*> nodes;
+  firstClocks(term, nullptr, waits, nodes);
+  for (const auto* node : nodes) {
+    if (node != nullptr && !isBoolean(node->items[1])) {
       malformed("clock ticks");
     }
-    leadingClocks(items[2], boolean(items[1]), clocks, waits);
-  } else if (!containsClock(term)) {
-    clocks.insert(around);
-  } else if ((op == "weak" || op == "strong" || op == "not" ||
-              op == "first_match") &&
-             items.size() == 2) {
-    leadingClocks(items[1], around, clocks, waits);
-  } else if ((op == "and" || op == "or" || op == "iff" ||
-              op == "property_implies") &&
-             items.size() == 3) {
-    leadingClocks(items[1], around, clocks, waits);
-    leadingClocks(items[2], around, clocks, waits);
-  } else if ((op == "implies" || op == "implies_next" || op == "followed_by" ||
-              op == "followed_by_next") &&
-             items.size() == 3) {
-    leadingClocks(items[1], around, clocks, waits);
-  } else if ((op == "accept_on" || op == "reject_on" ||
-              (waits && (op == "sync_accept_on" || op == "sync_reject_on"))) &&
-             items.size() == 3) {
-    leadingClocks(items[2], around, clocks, waits);
-  } else if (isOp(term, "repeat", 5)) {
-    leadingClocks(items[4], around, clocks, waits);
-  } else if (op == "concat" && items.size() > 1 && !items[1].isAtom &&
-             items[1].items.size() == 3 && items[1].items[0].isAtom &&
-             items[1].items[0].atom == "0" && items[1].items[1].isAtom &&
-             items[1].items[1].atom == "0") {
-    leadingClocks(items[1].items[2], around, clocks, waits);
-  } else {
-    clocks.insert(around);
+    clocks.insert(node == nullptr ? around : boolean(node->items[1]));
   }
 }
 

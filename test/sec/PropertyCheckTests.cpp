@@ -6306,8 +6306,8 @@ module top(input logic c1, input logic c2, input logic rst, input logic go);
   c_not:        cover property (@(posedge c1) 1'b1 #-# not (@(posedge c2) b ##1 !b));
   c_never:      cover property (@(posedge c1)
                                 1'b1 #-# not (@(posedge c2) (b || !b) ##1 (t || !t)));
-  // Not translated: a property that begins on c1 and on c2, then properties
-  // whose first part is on c2 with c1 written in front of them.
+  // Not translated: a property that begins on c1 and on c2. Then properties
+  // that begin at the ticks of c2, with c1 written in front of them.
   n_implies_two: assert property (@(posedge c1) disable iff (rst)
                                   (@(posedge c2) b ##1 t) implies a);
   n_implies_c2:  assert property (@(posedge c1) disable iff (rst)
@@ -6562,8 +6562,7 @@ module top(input logic clk, input logic clk2, input logic rst, input logic d,
   t_inner_ok:  assert property (@(posedge clk) $future_gclk($past(d)) == d);
   t_inner_bad: assert property (@(posedge clk) $future_gclk($past(d)) == $past(d));
   t_ends_ok:   assert property (@(posedge clk) $future_gclk(twice.triggered) |-> d);
-  m_steady:    assume property (@(posedge clk) $steady_gclk(d));
-  t_live:      assert property (@(posedge clk) $rising_gclk(q) |-> s_eventually d);
+  t_live_bad:  assert property (@(posedge clk) $rising_gclk(q) |=> s_eventually !d);
 endmodule
 )sv";
 
@@ -6945,7 +6944,7 @@ module top(input logic clk, input logic rst, input logic a, input logic b,
   bad_back: assert property (disable iff (rst) cb.q |=> cb.a);
   p_mix: assert property (@(cb) disable iff (rst) cb.a |=> q);
   x_skew: assert property (cb.b |-> cb.b);
-  x_clock: assert property (@(negedge clk) cb.a |-> cb.a);
+  p_clock: assert property (@(negedge clk) cb.a |-> cb.a);
   x_disable: assert property (disable iff (cb.a) q |-> q);
   always_comb x_block: assert (cb.a || !cb.a);
 endmodule
@@ -9371,8 +9370,8 @@ TEST_F(PropertyCheckTests, ClockWithAnIffCondition) {
                             {"ck_past_off", kUnsupported},
                             {"ck_plain", kProved}});
   const std::map<std::string, std::string> reasons = {
-      {"ck_past_gate", "a past value in the iff condition of a clocking event"},
-      {"ck_past_off", "a past value in the iff condition of a clocking event"}};
+      {"ck_past_gate", "a past value without a clocking event of its own"},
+      {"ck_past_off", "a past value without a clocking event of its own"}};
   for (const auto& [name, reason] : reasons) {
     EXPECT_NE(std::string::npos, outcomes.at(name).detail.find(reason))
         << name << ": " << outcomes.at(name).detail;
@@ -9485,11 +9484,11 @@ TEST_F(PropertyCheckTests, PropertiesAcrossClocksFollowedAsAWhole) {
                             {"p_iff_ok", kProved},     {"p_iff_bad", kFailed},
                             {"c_not", kCovered},       {"c_never", kUnreachable},
                             {"n_implies_two", kUnsupported},
-                            {"n_implies_c2", kUnsupported},
-                            {"n_iff_c2", kUnsupported},
-                            {"n_iff_c2_t", kUnsupported},
-                            {"n_cover_c2", kUnsupported},
-                            {"n_cover_c2_any", kUnsupported}});
+                            {"n_implies_c2", kFailed},
+                            {"n_iff_c2", kProved},
+                            {"n_iff_c2_t", kFailed},
+                            {"n_cover_c2", kCovered},
+                            {"n_cover_c2_any", kUnreachable}});
   // A strong part across a change of clock fails on a trace without an end.
   for (const char* name : {"p_until_bad", "p_some_bad", "p_strong_bad"}) {
     ASSERT_EQ(1u, outcomes.count(name)) << name;
@@ -9502,15 +9501,6 @@ TEST_F(PropertyCheckTests, PropertiesAcrossClocksFollowedAsAWhole) {
                 .detail.find("the standard asks that a property begins on one clock only "
                              "(IEEE 1800-2017, 16.16)"))
       << outcomes.at("n_implies_two").detail;
-  for (const char* name :
-       {"n_implies_c2", "n_iff_c2", "n_iff_c2_t", "n_cover_c2", "n_cover_c2_any"}) {
-    ASSERT_EQ(1u, outcomes.count(name)) << name;
-    EXPECT_NE(std::string::npos,
-              outcomes.at(name).detail.find("a property whose first part is on another clock "
-                                            "than the one written in front of it is not "
-                                            "supported yet"))
-        << name << ": " << outcomes.at(name).detail;
-  }
 }
 
 // The wait for the first tick of a clock that may stop is owed by a strong
@@ -9621,9 +9611,9 @@ TEST_F(PropertyCheckTests, NextTickValuesOnAGatedGlobalClock) {
     EXPECT_NE(std::string::npos,
               outcomes.at("g_every").detail.find("Annex F.3.1"));
     EXPECT_NE(std::string::npos,
-              outcomes.at("m_steady").detail.find("an assumption on a value"));
+              outcomes.at("m_steady").detail.find("a global clock that may stop"));
     EXPECT_NE(std::string::npos,
-              outcomes.at("g_live").detail.find("a liveness part"));
+              outcomes.at("g_live").detail.find("a global clock that may stop"));
     // The cycle reported is the one of the tick where the value is known.
     EXPECT_NE(std::string::npos,
               outcomes.at("g_next_bad").detail.find("where the value is known"));
@@ -9649,7 +9639,7 @@ TEST_F(PropertyCheckTests, NextTickValuesWithSeveralClocks) {
                     {"t_end_ok", kProved},    {"t_end_bad", kFailed},
                     {"t_inner_ok", kProved},  {"t_inner_bad", kFailed},
                     {"t_ends_ok", kProved},
-                    {"m_steady", kUnsupported}, {"t_live", kUnsupported}});
+                    {"t_live_bad", kFailed}});
     for (const char* refused : {"t_other", "t_mixed", "t_end"}) {
       EXPECT_NE(std::string::npos,
                 outcomes.at(refused).detail.find("Annex F.3.1"));
@@ -10015,9 +10005,8 @@ TEST_F(PropertyCheckTests, SignalsOfClockingBlocks) {
   expectProvedExcept(
       check(kClockingBlockSignals, resetBy("rst", true, 1)),
       {{"x_skew", "signal `b` of a clocking block with another input skew than #1step"},
-       {"x_clock", "read outside a property on the clock of that block"},
-       {"x_disable", "read outside a property on the clock of that block"},
-       {"x_block", "read outside a property on the clock of that block"}},
+       {"x_disable", "of a clocking block in an immediate assertion, a disable condition"},
+       {"x_block", "of a clocking block in an immediate assertion, a disable condition"}},
       {"bad_back"});
 }
 
@@ -11417,16 +11406,13 @@ module top(input logic clk, input logic clk2, input logic rst, input logic a,
                                 a |-> @(posedge clk2) ((b || !b) and @(posedge clk) a));
 
   // Not translated: a repetition and a first_match of a sequence on two
-  // clocks, a property that begins on two clocks, and one whose first part
-  // is not on the clock written in front of it.
+  // clocks, and a property that begins on two clocks.
   x_repeat:     assert property (@(posedge clk) disable iff (rst)
                                  a |-> (@(posedge clk) b ##1 @(posedge clk2) b)[*2]);
   x_first:      assert property (@(posedge clk) disable iff (rst)
                                  a |-> first_match(@(posedge clk) b ##1 @(posedge clk2) b));
   x_two:        assert property (@(posedge clk) disable iff (rst)
                                  (a |-> b) and (@(posedge clk2) (a |-> b)));
-  x_other:      assert property (@(posedge clk) disable iff (rst)
-                                 not (@(posedge clk2) (a && b)));
 
   // |=> with no clock inside its two sides: the wait for the next tick of
   // clk2 is part of its left side, so nothing is owed when clk2 stops. #=#
@@ -11458,7 +11444,7 @@ endmodule
 
 TEST_F(PropertyCheckTests, ChangesOfClockInProperties) {
   const auto outcomes = check(kChangesOfClock, resetBy("rst", true, 2));
-  EXPECT_EQ(26u, outcomes.size());
+  EXPECT_EQ(25u, outcomes.size());
   const char* twoClocks = "the standard lets only ##0 and ##1 join sequences of different "
                           "clocks (IEEE 1800-2017, 16.13.1)";
   expectByName(outcomes,
@@ -11468,9 +11454,7 @@ TEST_F(PropertyCheckTests, ChangesOfClockInProperties) {
                 {"x_repeat", twoClocks},
                 {"x_first", twoClocks},
                 {"x_two", "the standard asks that a property begins on one clock only (IEEE "
-                          "1800-2017, 16.16)"},
-                {"x_other", "a property whose first part is on another clock than the one "
-                            "written in front of it is not supported yet"}});
+                          "1800-2017, 16.16)"}});
 }
 
 // An abort operator around a first_match that is inside intersect or within.
@@ -14369,4 +14353,458 @@ TEST_F(PropertyCheckTests, FormsOfUnpackedValuesThatAreRefused) {
                           {"x_wide", "an unpacked value of more than 65536 bits"},
                           {"x_cut", "`substr`"},
                           {"x_joined", "a concatenation of strings"}});
+}
+
+// Registers that read a clock as data: their own one, just after its edge,
+// and another one, which can have either value.
+const char* kRegistersThatReadAClock = R"sv(
+module top(input logic a_clk, input logic b_clk, input logic d, input logic x);
+  logic own_not, own, fall_not, fall, other, other_not, r, late;
+  always_ff @(posedge a_clk) begin
+    own <= a_clk;
+    own_not <= ~a_clk;
+    other <= b_clk;
+    other_not <= ~b_clk;
+    late <= fall_not & d;
+  end
+  always_ff @(negedge a_clk) begin
+    fall <= a_clk;
+    fall_not <= ~a_clk;
+  end
+  always_ff @(posedge b_clk) r <= d;
+  r_own:       assert property (@(posedge a_clk) ##1 own && !own_not);
+  r_fall:      assert property (@(negedge a_clk) ##1 !fall && fall_not);
+  r_late:      assert property (@(posedge a_clk) ##1 1 ##1 1 |-> late == $past(d) || !$past(fall_not));
+  r_other1:    assert property (@(posedge a_clk) ##1 other);          // false
+  r_other0:    assert property (@(posedge a_clk) ##1 !other);         // false
+  r_other_not: assert property (@(posedge a_clk) ##1 other_not);      // false
+  r_two:       assert property (@(posedge a_clk) ##1 other == !other_not);
+endmodule
+)sv";
+
+TEST_F(PropertyCheckTests, RegistersThatReadAClock) {
+  expectProvedExcept(check(kRegistersThatReadAClock, SecResetSpec{}), {},
+                     {"r_other1", "r_other0", "r_other_not"});
+  // The same with names that no clock usually has.
+  std::string renamed = kRegistersThatReadAClock;
+  for (const auto& [name, other] : {std::pair<std::string, std::string>{"a_clk", "ca"},
+                                    {"b_clk", "cb"}}) {
+    for (size_t at = renamed.find(name); at != std::string::npos;
+         at = renamed.find(name, at)) {
+      renamed.replace(at, name.size(), other);
+    }
+  }
+  expectProvedExcept(check(renamed.c_str(), SecResetSpec{}), {},
+                     {"r_other1", "r_other0", "r_other_not"});
+}
+
+// A divided clock whose registers read the clock that it is made of.
+const char* kDividedClockThatReadsItsSource = R"sv(
+module top(input logic ca);
+  logic div = 1'b0, u, w;
+  always_ff @(posedge ca) div <= ~div;
+  always_ff @(posedge div) begin
+    u <= ~ca;
+    w <= ca;
+  end
+  o_div:     assert property (@(posedge ca) $rose(div) |-> ##1 w && !u);
+  o_div_bad: assert property (@(posedge ca) $rose(div) |-> ##1 !w);
+endmodule
+)sv";
+
+// An asynchronous clear that reads the clock, and memory writes that do.
+const char* kClockReadThroughOtherLogic = R"sv(
+module top(input logic ca, input logic x, input logic d, input logic we,
+           input logic [1:0] a);
+  logic q;
+  logic m [4];
+  logic n [4];
+  wire low = ~ca & x;
+  always_ff @(posedge ca or posedge low) if (low) q <= 1'b0; else q <= d;
+  always_ff @(posedge ca) if (we) m[a] <= d & ~ca;
+  always_ff @(posedge ca) if (we & ca) n[a] <= d;
+  o_clr:     assert property (@(posedge ca) x ##1 x |-> !q);
+  o_clr_bad: assert property (@(posedge ca) ##1 q == $past(d));
+  o_mem0:    assert property (@(posedge ca) we |-> ##1 !m[$past(a)]);
+  o_mem1:    assert property (@(posedge ca) we |-> ##1 n[$past(a)] == $past(d));
+  o_mem_bad: assert property (@(posedge ca) we |-> ##1 !n[$past(a)]);
+endmodule
+)sv";
+
+TEST_F(PropertyCheckTests, ClockReadThroughOtherLogic) {
+  expectProvedExcept(check(kDividedClockThatReadsItsSource, SecResetSpec{}), {},
+                     {"o_div_bad"});
+  expectProvedExcept(check(kClockReadThroughOtherLogic, SecResetSpec{}), {},
+                     {"o_clr_bad", "o_mem_bad"});
+}
+
+// A property samples its clock just before the edge, as any other signal.
+const char* kPropertiesThatReadTheirClock = R"sv(
+module top(input logic clk, input logic d, input logic r);
+  logic q;
+  wire nclk = ~clk;
+  wire mix = clk & d;
+  always_ff @(posedge clk) q <= d;
+  s_rise:      assert property (@(posedge clk) !clk && nclk && !mix);
+  s_rise_bad:  assert property (@(posedge clk) clk);
+  s_past:      assert property (@(posedge clk) ##1 !$past(clk) && !$rose(clk) && !$sampled(clk));
+  s_mux:       assert property (@(posedge clk) ##1 (clk ? q : d) == d);
+  s_left:      assert property (@(posedge clk) clk |-> 1'b0);
+  s_left_bad:  assert property (@(posedge clk) !clk |-> d);
+  s_never:     cover property (@(posedge clk) clk);
+  s_hit:       cover property (@(posedge clk) !clk && q);
+  s_fall:      assert property (@(negedge clk) clk && !nclk && mix == d);
+  s_fall_bad:  assert property (@(negedge clk) !clk);
+  // Between two edges the clock has both values.
+  b_off:       assert property (@(posedge clk) disable iff (clk) 1'b1 |-> ##1 1'b0);
+  b_off0:      assert property (@(posedge clk) disable iff (!clk) 1'b1 |-> ##1 1'b0);
+  b_off_bad:   assert property (@(posedge clk) disable iff (clk && r) r |-> ##1 1'b0);
+  b_accept:    assert property (@(posedge clk) accept_on (clk) 1'b1 |-> ##1 1'b0);
+  b_reject:    assert property (@(posedge clk) reject_on (clk) ##1 1'b1);       // false
+  b_sync:      assert property (@(posedge clk) sync_accept_on (clk) 1'b1 |-> ##1 1'b0);  // false
+  b_sync_ok:   assert property (@(posedge clk) sync_reject_on (clk) 1'b1);
+  // The condition of an event that reads the signal of the event.
+  x_iff:       assert property (@(posedge clk iff clk) d);
+  x_iff_not:   assert property (@(posedge clk iff nclk) d);
+  // A cast has the value from when the block runs.
+  always_ff @(posedge clk) begin
+    k_cast:     assert property (const'(clk) == 1'b1);
+    k_cast_bad: assert property (const'(clk) == 1'b0);
+    k_plain:    assert property (clk == 1'b0);
+  end
+  always_ff @(negedge clk) k_fall: assert property (const'(clk) == 1'b0 && clk);
+endmodule
+)sv";
+
+TEST_F(PropertyCheckTests, PropertiesThatReadTheirClock) {
+  auto outcomes = check(kPropertiesThatReadTheirClock, SecResetSpec{});
+  EXPECT_EQ(kUnreachable, outcomes.at("s_never").status);
+  EXPECT_EQ(kCovered, outcomes.at("s_hit").status);
+  outcomes.erase("s_never");
+  outcomes.erase("s_hit");
+  const char* own = "an `iff` condition of a clocking event that reads the signal of the event";
+  expectProvedExcept(outcomes, {{"x_iff", own}, {"x_iff_not", own}},
+                     {"s_rise_bad", "s_left_bad", "s_fall_bad", "b_off_bad", "b_reject",
+                      "b_sync", "k_cast_bad"});
+}
+
+// The same next to a latch, where no model of several clocks is available.
+const char* kClockReadNextToALatch = R"sv(
+module top(input logic clk, input logic d);
+  logic l, q;
+  always_latch if (!clk) l = d;
+  always_ff @(posedge clk) q <= l;
+  l_rise:  assert property (@(posedge clk) !clk);
+  l_open:  assert property (@(posedge clk) l == d);
+  x_off:   assert property (@(posedge clk) disable iff (clk) 1'b1 |-> ##1 1'b0);
+endmodule
+)sv";
+
+TEST_F(PropertyCheckTests, ClockReadNextToALatch) {
+  expectProvedExcept(check(kClockReadNextToALatch, SecResetSpec{}),
+                     {{"x_off", "a condition that is seen between the ticks of the clock, and "
+                                "reads that clock"}});
+}
+
+// Attempts begin on the clock of the first part of the property.
+const char* kLeadingClocks = R"sv(
+module top(input logic a, input logic b, input logic c, input logic x, input logic y);
+  logic [1:0] n = 2'd0;
+  logic seen_a = 1'b0;
+  always_ff @(posedge b) n <= n == 2'd3 ? 2'd3 : n + 2'd1;
+  always_ff @(posedge a) seen_a <= 1'b1;
+  logic r;
+  always_ff @(posedge c) r <= x;
+  // At each tick of b, also before the first tick of a.
+  l_not_bad:   assert property (@(posedge a) not (@(posedge b) !seen_a && n == 2'd2));
+  l_not:       assert property (@(posedge a) not (@(posedge b) x && !x));
+  l_iff:       assert property (@(posedge a) (@(posedge b) x) iff (@(posedge b) x));
+  l_iff_bad:   assert property (@(posedge a) (@(posedge b) x) iff (@(posedge b) y));
+  l_or_bad:    assert property (@(posedge a) (@(posedge b) x) or (@(posedge b) y));
+  l_accept:    assert property (@(posedge a) accept_on (x) (@(posedge b) x || !x));
+  l_reject:    assert property (@(posedge a) reject_on (x) (@(posedge b) y));          // false
+  l_strong:    assert property (@(posedge a) strong(@(posedge b) x || !x));
+  l_right_bad: assert property (@(posedge a) (@(posedge b) x) |-> y);
+  l_hit:       cover property (@(posedge a) (@(posedge b) !seen_a && n == 2'd3));
+  l_hit_not:   cover property (@(posedge a) not (@(posedge b) x));
+  x_two:       assert property (@(posedge a) (@(posedge b) x) and (@(posedge c) y));
+  // From an initial block: at the first tick of b.
+  initial begin
+    i_first:     assert property (@(posedge a) not (@(posedge b) n != 2'd0));
+    i_first_bad: assert property (@(posedge a) not (@(posedge b) n == 2'd0));
+  end
+  // From a block: at the first tick of b from each tick of the block.
+  always_ff @(posedge a) begin
+    b_same_bad: assert property (not (@(posedge b) n == 2'd2));
+    b_same:     assert property (not (@(posedge b) !seen_a && !n[0] && n[0]));
+  end
+  always_ff @(posedge c) begin
+    b_other_bad: assert property (@(posedge a) not (@(posedge b) !seen_a && n == 2'd2));
+  end
+endmodule
+)sv";
+
+TEST_F(PropertyCheckTests, AttemptsBeginOnTheLeadingClock) {
+  auto outcomes = check(kLeadingClocks, SecResetSpec{});
+  EXPECT_EQ(kCovered, outcomes.at("l_hit").status);
+  EXPECT_EQ(kCovered, outcomes.at("l_hit_not").status);
+  outcomes.erase("l_hit");
+  outcomes.erase("l_hit_not");
+  expectProvedExcept(outcomes,
+                     {{"x_two", "the standard asks that a property begins on one clock only "
+                                "(IEEE 1800-2017, 16.16)"}},
+                     {"l_not_bad", "l_iff_bad", "l_or_bad", "l_reject", "l_right_bad",
+                      "i_first_bad", "b_same_bad", "b_other_bad"});
+}
+
+// Past values with a clocking event of their own in the condition of a
+// clock and in a disable condition.
+const char* kPastValuesInConditions = R"sv(
+module top(input logic clk, input logic clk2, input logic d, input logic e);
+  logic q;
+  logic s = 1'b0;
+  always_ff @(posedge clk) begin
+    q <= d;
+    s <= 1'b1;
+  end
+  c_past:      assert property (@(posedge clk iff s && $past(d, 1, , @(posedge clk))) q);
+  c_past_bad:  assert property (@(posedge clk iff s && $past(d, 1, , @(posedge clk))) d);
+  c_rose:      assert property (@(posedge clk iff $rose(q, @(posedge clk))) q);
+  c_rose_bad:  assert property (@(posedge clk iff $rose(q, @(posedge clk))) !q);
+  c_off:       assert property (@(posedge clk iff e)
+                                disable iff (!s || !$past(d, 1, , @(posedge clk))) q);
+  c_off_bad:   assert property (@(posedge clk iff e)
+                                disable iff (!s || $past(d, 1, , @(posedge clk))) q);
+  // Counted on clk, read on clk2.
+  t_past:      assert property (@(posedge clk2 iff s && $past(d, 1, , @(posedge clk))) q);
+  t_past_bad:  assert property (@(posedge clk2 iff s && $past(d, 1, , @(posedge clk))) d);
+  t_off:       assert property (@(posedge clk2)
+                                disable iff (!s || !$past(d, 1, , @(posedge clk))) q);
+  // The clock itself, sampled just before its edge.
+  c_clock:     assert property (@(posedge clk iff s && $past(clk, 1, , @(posedge clk))) 1'b0);
+  // The value of the last tick of the property.
+  x_past:      assert property (@(posedge clk iff $past(d)) q);
+  x_off:       assert property (@(posedge clk iff e) disable iff ($past(d)) q);
+endmodule
+)sv";
+
+TEST_F(PropertyCheckTests, PastValuesInClockAndDisableConditions) {
+  const char* own = "a past value without a clocking event of its own";
+  expectProvedExcept(check(kPastValuesInConditions, SecResetSpec{}),
+                     {{"x_past", own}, {"x_off", own}},
+                     {"c_past_bad", "c_rose_bad", "c_off_bad", "t_past_bad"});
+}
+
+// What a clocking block sampled at its last event, on other clocks.
+const char* kClockingBlockOnAnotherClock = R"sv(
+module top(input logic a, input logic b, input logic d, input logic e);
+  logic last;
+  logic s = 1'b0;
+  always_ff @(posedge a) begin
+    last <= d;
+    s <= 1'b1;
+  end
+  logic r;
+  always_ff @(posedge b) r <= d;
+  clocking ca @(posedge a); input d; endclocking
+  clocking ce @(posedge a iff e); input d; endclocking
+  clocking cz @(posedge a); input #0 d; endclocking
+  v_fall:     assert property (@(negedge a) s |-> ca.d == last);
+  v_fall_bad: assert property (@(negedge a) s |-> ca.d == d);
+  v_first:    assert property (@(negedge a) ca.d == last);                       // false
+  v_either:   assert property (@(posedge b) s |-> ca.d == last || ca.d == d);
+  v_old_bad:  assert property (@(posedge b) s |-> ca.d == last);
+  // An event in the same step counts.
+  v_now:      assert property (@(posedge a) e |-> ce.d == d);
+  v_kept:     assert property (@(posedge a) e ##1 !e |-> ce.d == $past(d));
+  v_kept_bad: assert property (@(posedge a) !e |-> ce.d == d);
+  v_past:     assert property (@(negedge a) s ##1 1'b1 |-> $past(ca.d) == $past(last));
+  v_abort:    assert property (@(posedge b) accept_on (ca.d) !ca.d);
+  x_off:      assert property (@(posedge b) disable iff (ca.d) d);
+  x_iff:      assert property (@(posedge b iff ca.d) d);
+  x_skew:     assert property (@(posedge b) cz.d);
+  always_ff @(posedge b) x_block: assert (ca.d);
+endmodule
+)sv";
+
+TEST_F(PropertyCheckTests, ClockingBlockSignalsOnAnotherClock) {
+  const char* place = "in an immediate assertion, a disable condition or the condition of a "
+                      "clocking event";
+  expectProvedExcept(check(kClockingBlockOnAnotherClock, SecResetSpec{}),
+                     {{"x_off", place},
+                      {"x_iff", place},
+                      {"x_block", place},
+                      {"x_skew", "which the standard does not allow in an assertion"}},
+                     {"v_fall_bad", "v_first", "v_old_bad", "v_kept_bad"});
+}
+
+// An assumption on the next tick of a global clock that is slower than the
+// model: what it does to the other properties.
+const char* kAssumptionOnASlowerGlobalClock = R"sv(
+module top(input logic clk, input logic clk2, input logic d, input logic e);
+  logic q, r;
+  always_ff @(posedge clk) q <= d;
+  always_ff @(posedge clk2) r <= e;
+  global clocking gc @(posedge clk); endclocking
+  m_turn:      assume property (@($global_clock) $future_gclk(d) == !d);
+  m_e:         assume property (@(posedge clk2) e);
+  n_same:      assert property (@($global_clock) $future_gclk(d) == !d);
+  n_next:      assert property (@($global_clock) $future_gclk(q) == d);
+  n_next_bad:  assert property (@($global_clock) $future_gclk(d));
+  n_turn:      assert property (@(posedge clk) ##1 1'b1 |-> d != q);
+  n_step:      assert property (@(posedge clk) d |=> !d);
+  n_step_bad:  assert property (@(posedge clk) d |=> d);
+  n_never:     cover property (@(posedge clk) d ##1 d);
+  n_hit:       cover property (@(posedge clk) d ##1 !d ##1 d);
+  n_e:         assert property (@(posedge clk2) e);
+  n_r_bad:     assert property (@(posedge clk2) !r);
+  n_live:      assert property (@(posedge clk) always s_eventually d);
+  n_live_bad:  assert property (@(posedge clk) s_eventually r && !r);
+endmodule
+)sv";
+
+TEST_F(PropertyCheckTests, AssumptionOnTheNextTickOfASlowerGlobalClock) {
+  auto outcomes = check(kAssumptionOnASlowerGlobalClock, SecResetSpec{});
+  EXPECT_EQ(kAssumed, outcomes.at("m_turn").status);
+  EXPECT_EQ(kAssumed, outcomes.at("m_e").status);
+  EXPECT_EQ(kUnreachable, outcomes.at("n_never").status);
+  EXPECT_EQ(kCovered, outcomes.at("n_hit").status);
+  EXPECT_NE(std::string::npos,
+            outcomes.at("n_hit").detail.find("where it is known that the assumption holds"))
+      << outcomes.at("n_hit").detail;
+  for (const char* name : {"m_turn", "m_e", "n_never", "n_hit"}) {
+    outcomes.erase(name);
+  }
+  expectProvedExcept(outcomes, {},
+                     {"n_next_bad", "n_step_bad", "n_r_bad", "n_live_bad"});
+}
+
+// An input that changes only as clk falls: with a global clock on every edge.
+const char* kInputHeldByAnAssumption = R"sv(
+module top(input logic clk, input logic clk2, input logic d);
+  logic q, r;
+  logic s = 1'b0;
+  always_ff @(posedge clk) begin
+    q <= d;
+    s <= 1'b1;
+  end
+  always_ff @(posedge clk2) r <= q;
+  global clocking gc @(clk or clk2); endclocking
+  m_held:     assume property (@($global_clock) $changing_gclk(d) |-> $falling_gclk(clk));
+  h_high:     assert property (@($global_clock) s && clk |-> q == d);
+  h_low_bad:  assert property (@($global_clock) s && !clk |-> q == d);
+  h_clk2:     assert property (@(posedge clk2) s && clk |-> q == d);
+endmodule
+)sv";
+
+TEST_F(PropertyCheckTests, InputHeldByAnAssumptionOnTheGlobalClock) {
+  auto outcomes = check(kInputHeldByAnAssumption, SecResetSpec{});
+  EXPECT_EQ(kAssumed, outcomes.at("m_held").status);
+  outcomes.erase("m_held");
+  expectProvedExcept(outcomes, {}, {"h_low_bad"});
+}
+
+// Liveness on the ticks of a slower global clock, without and with a
+// liveness assumption that is read together with the claims.
+const char* kLivenessOnASlowerGlobalClock = R"sv(
+module top(input logic clk, input logic clk2, input logic d, input logic e);
+  logic q, r;
+  logic t = 1'b0;
+  always_ff @(posedge clk) begin
+    q <= d;
+    t <= !t;
+  end
+  always_ff @(posedge clk2) r <= e;
+  global clocking gc @(posedge clk); endclocking
+  s_next:      assert property (@($global_clock) d |-> s_eventually $future_gclk(q));
+  s_next_bad:  assert property (@($global_clock) s_eventually $future_gclk(d));
+  s_rise:      assert property (@($global_clock) s_eventually $rising_gclk(t));
+  s_rise_bad:  assert property (@($global_clock) s_eventually $rising_gclk(q));
+  s_stay:      assert property (@($global_clock) s_eventually always $changing_gclk(t));
+  s_stay_bad:  assert property (@($global_clock) s_eventually always $steady_gclk(t));
+  s_wait:      assert property (@($global_clock) !t s_until $rising_gclk(t) or t);
+  s_hit:       cover property (@($global_clock) s_eventually always $steady_gclk(d));
+  s_never:     cover property (@($global_clock) always $steady_gclk(t));
+endmodule
+)sv";
+
+const char* kLivenessWithAnAssumption = R"sv(
+module top(input logic clk, input logic clk2, input logic d, input logic e);
+  logic q, r;
+  logic t = 1'b0;
+  always_ff @(posedge clk) begin
+    q <= d;
+    t <= !t;
+  end
+  always_ff @(posedge clk2) r <= e;
+  global clocking gc @(posedge clk); endclocking
+  m_live: assume property (@(posedge clk) t |-> s_eventually (d ##1 d));
+  w_ok:   assert property (@($global_clock) s_eventually $future_gclk(q));
+  w_bad:  assert property (@($global_clock) s_eventually !$future_gclk(q));
+endmodule
+)sv";
+
+TEST_F(PropertyCheckTests, LivenessOnASlowerGlobalClock) {
+  auto outcomes = check(kLivenessOnASlowerGlobalClock, SecResetSpec{});
+  EXPECT_EQ(kCovered, outcomes.at("s_hit").status);
+  EXPECT_EQ(kUnreachable, outcomes.at("s_never").status);
+  outcomes.erase("s_hit");
+  outcomes.erase("s_never");
+  expectProvedExcept(outcomes, {}, {"s_next_bad", "s_rise_bad", "s_stay_bad"});
+
+  outcomes = check(kLivenessWithAnAssumption, SecResetSpec{});
+  EXPECT_EQ(kAssumed, outcomes.at("m_live").status);
+  outcomes.erase("m_live");
+  expectProvedExcept(outcomes, {}, {"w_bad"});
+}
+
+// What stays refused: a liveness assumption on those ticks, and a second
+// global clock.
+const char* kLivenessAssumptionOnASlowerGlobalClock = R"sv(
+module top(input logic clk, input logic clk2, input logic d);
+  logic q, r;
+  always_ff @(posedge clk) q <= d;
+  always_ff @(posedge clk2) r <= d;
+  global clocking gc @(posedge clk); endclocking
+  m_live: assume property (@($global_clock) s_eventually $rising_gclk(d));
+  n_two:  assert property (@(posedge clk2) q);
+endmodule
+)sv";
+
+const char* kTwoGlobalClocksWithAssumptions = R"sv(
+module below(input logic c, input logic d);
+  logic q;
+  always_ff @(posedge c) q <= d;
+  global clocking gc @(posedge c); endclocking
+  m_low: assume property (@($global_clock) $steady_gclk(d));
+endmodule
+module top(input logic clk, input logic clk2, input logic d, input logic e);
+  logic q;
+  always_ff @(posedge clk) q <= d;
+  global clocking gc @(posedge clk); endclocking
+  m_top: assume property (@($global_clock) $steady_gclk(e));
+  below u(.c(clk2), .d(d));
+endmodule
+)sv";
+
+TEST_F(PropertyCheckTests, AssumptionsRefusedOnASlowerGlobalClock) {
+  auto outcomes = check(kLivenessAssumptionOnASlowerGlobalClock, SecResetSpec{});
+  EXPECT_EQ(kUnsupported, outcomes.at("m_live").status);
+  EXPECT_NE(std::string::npos,
+            outcomes.at("m_live").detail.find("a liveness assumption on a value of the next "
+                                              "tick of a global clock"))
+      << outcomes.at("m_live").detail;
+  EXPECT_EQ(kFailed, outcomes.at("n_two").status);
+  EXPECT_NE(std::string::npos,
+            outcomes.at("n_two").detail.find("1 unsupported assumption(s) were not applied"))
+      << outcomes.at("n_two").detail;
+
+  outcomes = check(kTwoGlobalClocksWithAssumptions, SecResetSpec{});
+  const auto& low = outcomes.at("u/m_low");
+  const auto& high = outcomes.at("m_top");
+  const auto& refused = low.status == kUnsupported ? low : high;
+  EXPECT_EQ(kAssumed, (low.status == kUnsupported ? high : low).status);
+  EXPECT_EQ(kUnsupported, refused.status);
+  EXPECT_NE(std::string::npos, refused.detail.find("a second global clock"))
+      << refused.detail;
 }

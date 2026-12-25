@@ -37,6 +37,12 @@ struct PropertyTerm {
 // Throws std::invalid_argument when the text is not one well-formed term.
 PropertyTerm parsePropertyTerm(const std::string& text);
 
+// The clock that an attempt of `property` begins on, when that is a clock
+// written inside of it and not the one around it (IEEE 1800-2017, 16.16.1):
+// its `(clock ticks body)` or `(clock_gated ticks body)` term. Null when a
+// part that is read first is on the clock around, or when two clocks lead.
+const PropertyTerm* leadingClock(const PropertyTerm& property);
+
 // One state bit of a property monitor. Every monitor bit starts at zero and
 // its next value is `next`; the caller adds the reset and disable gating.
 struct PropertyMonitorBit {

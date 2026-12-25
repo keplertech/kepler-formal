@@ -26,7 +26,9 @@
 #include "SNLInstance.h"
 #include "SNLRTLInfos.h"
 #include "SNLSVConstructor.h"
+#include "clocks/SecClockModel.h"
 #include "property/BoolExprOps.h"
+#include "property/PropertyExpression.h"
 
 #include "slang/ast/ASTContext.h"
 #include "slang/ast/ASTVisitor.h"
@@ -119,7 +121,9 @@ using Bits = std::vector<Bit>;
 
 // A property that reads the ticks of another clock than its own, in a model
 // whose steps are the cycles of one clock.
-struct NeedsSeveralClocks {};
+struct NeedsSeveralClocks {
+  std::string reason = "a property with more than one clocking event";
+};
 
 // Bounds that keep one property from allocating an unreasonable amount of
 // logic or history.
@@ -635,7 +639,47 @@ class ExpressionCompiler {
         endpoint_(request.endpoint),
         tick_(request.tick),
         align_(request.align),
-        future_(request.future) {}
+        future_(request.future),
+        clockIsSignal_(request.clockIsSignal),
+        sequenceVars_(request.sequenceVars) {}
+
+  // In a model of one clock, where each step ends with the edge of `level`
+  // that the property is on. What a property samples at that edge is the value
+  // from just before it (IEEE 1800-2017, 16.5.1): of the clock, 0 before a
+  // rising edge and 1 before a falling one (9.4.2, Table 9-2), which is how
+  // Annex F.3.1 defines the two edges. The model holds no level of its clock.
+  void clockIs(BoolExpr* level, bool rising) {
+    bool before = !rising;
+    while (level->getOp() == KEPLER_FORMAL::Op::NOT) {
+      level = level->getLeft();
+      before = !before;
+    }
+    if (level->getOp() == KEPLER_FORMAL::Op::VAR && level->getId() >= 2) {
+      clockBefore_.emplace(level->getId(), before ? constTrue() : constFalse());
+    }
+  }
+
+  // Reads what is not sampled: the signal of a clocking event, or a value of
+  // the block as it runs.
+  template <typename Read>
+  auto notSampled(const Read& read) {
+    const bool outer = std::exchange(clockAsItIs_, true);
+    auto value = read();
+    clockAsItIs_ = outer;
+    return value;
+  }
+
+  // Compiles a condition that is not only seen at the ticks of the property.
+  // In the time between two of them the clock has both its values: the
+  // condition is then read in a model where the clock is a signal (Melham,
+  // UCAM-CL-TR-201, 1990, section 3.1.3).
+  template <typename Read>
+  auto betweenTicks(const Read& read) {
+    const bool outer = std::exchange(betweenTicks_, true);
+    auto value = read();
+    betweenTicks_ = outer;
+    return value;
+  }
 
   // From here on the operands are those of the property itself, sampled at
   // the ticks of its clocking event: the steps where `gate` holds.
@@ -663,9 +707,12 @@ class ExpressionCompiler {
   // a block that the event wakes reads it (IEEE 1800-2017, 9.4.2). A step of
   // the model holds the values from just before the edge that ends it. None
   // without a signal.
-  void afterEdge(const slang::ast::Symbol* signal, bool value = false) {
+  void afterEdge(const slang::ast::Symbol* signal,
+                 slang::ast::EdgeKind edge = slang::ast::EdgeKind::None) {
     afterEdge_ = signal;
-    afterEdgeValue_ = value ? constTrue() : constFalse();
+    afterEdgeValue_ = edge == slang::ast::EdgeKind::PosEdge   ? constTrue()
+                      : edge == slang::ast::EdgeKind::NegEdge ? constFalse()
+                                                              : nullptr;
   }
 
   // Why `triggered` cannot be read where the compiler stands, outside the
@@ -685,10 +732,28 @@ class ExpressionCompiler {
   // Boolean of the same time step (Annex F, F.3.1), and so is the end point
   // (F.6.1).
   BoolExpr* clockCondition(const Expression& condition,
-                           const slang::ast::SignalEventControl* event) {
+                           const slang::ast::SignalEventControl* event,
+                           const Bits& level) {
     const bool outer = std::exchange(conditioning_, true);
     const auto* const outerClock = std::exchange(disableClock_, event);
+    std::unordered_set<size_t> read;
+    auto* const outerReads = std::exchange(conditionReads_, &read);
     BoolExpr* value = truth(condition);
+    conditionReads_ = outerReads;
+    // 9.4.2.3 reads the condition when the signal has changed, and Annex F.3.1
+    // in the letter before the change: the two differ for that signal. An end
+    // point or a past value has clocks of its own, which are not read here.
+    const auto inValue = value->getSupportVars();
+    for (BoolExpr* bit : level) {
+      const auto signals = bit->getSupportVars();
+      if (std::any_of(signals.begin(), signals.end(), [&](const auto var) {
+            return var >= 2 && read.count(var) != 0 && inValue.count(var) != 0 &&
+                   sequenceVars_.count(var) == 0;
+          })) {
+        throw Unsupported{"an `iff` condition of a clocking event that reads "
+                          "the signal of the event"};
+      }
+    }
     conditioning_ = outer;
     disableClock_ = outerClock;
     return value;
@@ -716,7 +781,7 @@ class ExpressionCompiler {
       throw Unsupported{"`triggered` as the signal of a clocking event; the "
                         "`iff` condition of a clocking event can read it"};
     }
-    Bits level = compile(signal);
+    Bits level = notSampled([&] { return compile(signal); });
     // A change to or from x or z is an edge too (IEEE 1800-2017, 9.4.2,
     // Table 9-2). The ticks of a clock are made here from 0 and 1 only.
     if (canBeUnknown(level)) {
@@ -733,12 +798,15 @@ class ExpressionCompiler {
                              const slang::ast::SignalEventControl* event) {
     disabling_ = true;
     disableClock_ = event;
-    BoolExpr* value = truth(condition);
+    BoolExpr* value = betweenTicks([&] { return truth(condition); });
     disabling_ = false;
     return value;
   }
 
   bool readsHistory() const { return !previousByBit_.empty(); }
+  // Whether the condition of a clocking event or a disable condition reads a
+  // past value at the ticks of the property.
+  bool countsOwnTicks() const { return countsOwnTicks_; }
 
   // A variable that is a constant for this property: the variable of a loop
   // around a concurrent assertion, which stands for one turn of the loop.
@@ -1704,7 +1772,7 @@ class ExpressionCompiler {
       if (bound == signals_.end() || bound->second.size() != width) {
         throw Unsupported{"operand `" + *name + "` is not bound by the frontend"};  // LCOV_EXCL_LINE
       }
-      return whereItExists(expr, bound->second);
+      return whereItExists(expr, sampled(bound->second));
     }
     return compileParts(expr, width);
   }
@@ -1717,7 +1785,10 @@ class ExpressionCompiler {
         // A signal read through a clocking block is what the block sampled
         // at its event. For a property on that event it is the value the
         // property samples at the tick (IEEE 1800-2017, 14.13 and 16.5.1).
-        // Anywhere else it is a value of an earlier time.
+        // On another clock it is the value from the last event of the block,
+        // the one of this step included (14.13): a register that the event
+        // loads (J. Long, A. Seawright, "Synthesizing SVA Local Variables for
+        // Formal Verification", DAC 2007).
         const auto& symbol = expr.as<slang::ast::ValueExpressionBase>().symbol;
         if (symbol.kind == SymbolKind::ClockVar) {
           const auto& sampled = symbol.as<slang::ast::ClockVarSymbol>();
@@ -1731,12 +1802,27 @@ class ExpressionCompiler {
                skew.delay->kind != slang::ast::TimingControlKind::OneStepDelay)) {
             throw Unsupported{"signal `" + std::string(symbol.name) +
                               "` of a clocking block with another input skew "
-                              "than #1step"};
+                              "than #1step, which the standard does not allow "
+                              "in an assertion (IEEE 1800-2017, 16.5.1)"};
           }
-          if (!isPropertyClock(block.getEvent())) {
+          const bool onClock = isPropertyClock(block.getEvent());
+          if (!onClock && (!inBody_ || immediate_ || disabling_ || conditioning_)) {
             throw Unsupported{"signal `" + std::string(symbol.name) +
-                              "` of a clocking block, read outside a property "
-                              "on the clock of that block"};
+                              "` of a clocking block in an immediate assertion, "
+                              "a disable condition or the condition of a clocking "
+                              "event"};
+          }
+          if (!onClock || (tick_ && betweenTicks_)) {
+            bool endless = false;
+            BoolExpr* const loads = ticksOf(block.getEvent(), endless);
+            Bits bits = signal(expr, width);
+            for (auto& bit : bits) {
+              bit = both(bit, [&](BoolExpr* now) {
+                return orExpr(andExpr(loads, now),
+                              andExpr(notExpr(loads), previousAt(now, loads)));
+              });
+            }
+            return bits;
           }
         }
         return signal(expr, width);
@@ -2001,9 +2087,43 @@ class ExpressionCompiler {
     }
   }
 
+  // The bits of a signal as the property samples them: see clockIs.
+  Bits sampled(const Bits& bits) const {
+    if (conditioning_ && conditionReads_ != nullptr) {
+      for (const auto& bit : bits) {
+        const auto read = bit.value->getSupportVars();
+        conditionReads_->insert(read.begin(), read.end());
+      }
+    }
+    if (clockBefore_.empty() || clockAsItIs_ ||
+        !(inBody_ || sampling_ || betweenTicks_)) {
+      return bits;
+    }
+    const size_t clock = clockBefore_.begin()->first;
+    Bits seen = bits;
+    for (auto& bit : seen) {
+      if (bit.value->getSupportVars().count(clock) == 0) {
+        continue;
+      }
+      if (betweenTicks_) {
+        throw NeedsSeveralClocks{"a condition that is seen between the ticks "
+                                 "of the clock, and reads that clock"};
+      }
+      if (!clockIsSignal_ || !clockIsSignal_(clock, bit.value)) {
+        bit.value = KEPLER_FORMAL::SEC::substituteBoolExprVariableExpressions(
+            bit.value, clockBefore_);
+      }
+    }
+    return seen;
+  }
+
   Bits signal(const Expression& expr, size_t width) const {
     const auto& symbol = expr.as<slang::ast::ValueExpressionBase>().symbol;
     if (&symbol == afterEdge_ && !past_ && width == 1) {
+      if (afterEdgeValue_ == nullptr) {
+        throw Unsupported{"a `const'` cast that reads the clock of a block on "
+                          "both edges of it"};
+      }
       // Sampled just before the edge, it is the other value.
       return {Bit(sampling_ ? notExpr(afterEdgeValue_) : afterEdgeValue_)};
     }
@@ -2062,10 +2182,10 @@ class ExpressionCompiler {
     if (found == signals_.end() || found->second.size() != width) {
       throw Unsupported{"signal `" + name + "` is not bound by the frontend"};
     }
+    Bits bits = sampled(found->second);
     if (!past_) {
-      return found->second;
+      return bits;
     }
-    Bits bits = found->second;
     for (auto& bit : bits) {
       bit = both(bit, past_);
     }
@@ -2087,7 +2207,10 @@ class ExpressionCompiler {
               const std::function<BoolExpr*(BoolExpr*)>& back,
               bool lowestOnly = false) {
     if (!immediate_) {
+      // Sampled in a condition too (IEEE 1800-2017, 16.9.3).
+      const bool outerSampling = std::exchange(sampling_, true);
       Bits bits = compile(argument);
+      sampling_ = outerSampling;
       for (auto& bit : bits) {
         bit = both(bit, back);
         if (lowestOnly) {
@@ -3083,6 +3206,7 @@ class ExpressionCompiler {
   // The value `bit` had at the last earlier tick of the property clock where
   // `enable` held.
   BoolExpr* previous(BoolExpr* bit, BoolExpr* enable = constTrue()) {
+    countsOwnTicks_ = countsOwnTicks_ || conditioning_ || disabling_;
     return previousAt(bit, andExpr(enable, gate_));
   }
 
@@ -3304,7 +3428,8 @@ class ExpressionCompiler {
       }
     }
     if (event.iffCondition != nullptr) {
-      ticks = andExpr(ticks, clockCondition(*event.iffCondition, nullptr));
+      ticks = andExpr(ticks,
+                      clockCondition(*event.iffCondition, nullptr, level));
       endless = false;
     }
     return met(ticks);
@@ -3343,6 +3468,16 @@ class ExpressionCompiler {
         argument.as<slang::ast::ClockingEventExpression>().timingControl;
     if (isPropertyClock(clocking)) {
       return nullptr;
+    }
+    // A condition of the clock, or a disable condition, that names the clock
+    // of a model where each step is one of its ticks. With several clocks the
+    // past value is one register that every step shows, loaded at the ticks
+    // of the clock named (IEEE 1800-2017, 16.9.3 and Annex F.6.2; J. Long,
+    // A. Seawright, "Synthesizing SVA Local Variables for Formal
+    // Verification", DAC 2007).
+    if (!tick_ && (conditioning_ || disabling_) &&
+        onEdgeOf(clocking, disableClock_)) {
+      return constTrue();
     }
     bool endless = false;
     return ticksOf(clocking, endless);
@@ -3474,9 +3609,9 @@ class ExpressionCompiler {
       // The steps that end with a tick of the global clock. In a model of
       // one clock every step ends with an edge of that clock.
       BoolExpr* global = constTrue();
+      bool endless = false;
       bool within = true;
       if (tick_) {
-        bool endless = false;
         global = ticksOf(block->getEvent(), endless);
       } else {
         const auto& clocking = resolved(block->getEvent());
@@ -3487,12 +3622,15 @@ class ExpressionCompiler {
         if (edge == nullptr || event_ == nullptr ||
             (edge->edge != slang::ast::EdgeKind::PosEdge &&
              edge->edge != slang::ast::EdgeKind::NegEdge) ||
-            compile(edge->expr) != compile(event_->expr)) {
+            notSampled([&] {
+              return compile(edge->expr) != compile(event_->expr);
+            })) {
           throw NeedsSeveralClocks{};
         }
         within = edge->edge == event_->edge;
         if (edge->iffCondition != nullptr) {
-          global = clockCondition(*edge->iffCondition, nullptr);
+          global = clockCondition(*edge->iffCondition, nullptr,
+                                  clockSignal(edge->expr));
         }
       }
       // The formal semantics has every clocking event at a tick of the
@@ -3514,7 +3652,7 @@ class ExpressionCompiler {
       for (auto& value : next) {
         value = both(value, [&](BoolExpr* part) {
           std::string problem;
-          BoolExpr* later = future_(part, global, problem);
+          BoolExpr* later = future_(part, global, endless, problem);
           if (later == nullptr) {
             throw Unsupported{problem};
           }
@@ -5089,7 +5227,9 @@ class ExpressionCompiler {
     const auto& second = b.as<slang::ast::SignalEventControl>();
     return first.edge == second.edge && first.iffCondition == nullptr &&
            second.iffCondition == nullptr &&
-           compile(first.expr) == compile(second.expr);
+           notSampled([&] {
+             return compile(first.expr) == compile(second.expr);
+           });
   }
 
   // The bits of the value of `expr` that are not what they were in the step
@@ -5111,15 +5251,23 @@ class ExpressionCompiler {
   // every step of a model of one clock is a tick of that edge, whatever
   // condition the clock of the property has.
   bool isPropertyClock(const slang::ast::TimingControl& given, bool edgeOnly = false) {
+    return event_ != nullptr &&
+           (edgeOnly || event_->iffCondition == nullptr) &&
+           onEdgeOf(given, event_);
+  }
+  // Whether the clocking event is each edge of the signal that `clock` is on.
+  bool onEdgeOf(const slang::ast::TimingControl& given,
+                const slang::ast::SignalEventControl* clock) {
     const auto& clocking = resolved(given);
-    if (event_ == nullptr ||
+    if (clock == nullptr ||
         clocking.kind != slang::ast::TimingControlKind::SignalEvent) {
       return false;
     }
     const auto& event = clocking.as<slang::ast::SignalEventControl>();
-    return event.edge == event_->edge && event.iffCondition == nullptr &&
-           (edgeOnly || event_->iffCondition == nullptr) &&
-           compile(event.expr) == compile(event_->expr);
+    return event.edge == clock->edge && event.iffCondition == nullptr &&
+           notSampled([&] {
+             return compile(event.expr) == compile(clock->expr);
+           });
   }
  private:
 
@@ -5178,7 +5326,16 @@ class ExpressionCompiler {
                                 std::string&)>& endpoint_;
   const std::function<BoolExpr*(BoolExpr*, bool&, std::string&)>& tick_;
   const std::function<BoolExpr*(BoolExpr*, BoolExpr*)>& align_;
-  const std::function<BoolExpr*(BoolExpr*, BoolExpr*, std::string&)>& future_;
+  const std::function<BoolExpr*(BoolExpr*, BoolExpr*, bool, std::string&)>&
+      future_;
+  const std::function<bool(size_t, BoolExpr*)>& clockIsSignal_;
+  const std::unordered_set<size_t>& sequenceVars_;
+  // In a model of one clock: that clock, by variable, and the value that it
+  // has just before the edge of the property. Set while the clocking event
+  // itself or a condition seen between its ticks is compiled.
+  std::unordered_map<size_t, BoolExpr*> clockBefore_;
+  bool betweenTicks_ = false;
+  bool clockAsItIs_ = false;
   std::map<std::pair<BoolExpr*, BoolExpr*>, BoolExpr*> previousByBit_;
   // The clocking event of the property and its gate, once its body is being
   // compiled.
@@ -5192,6 +5349,10 @@ class ExpressionCompiler {
   bool ownClock_ = false;
   // Set while the `iff` condition of a clocking event is compiled.
   bool conditioning_ = false;
+  bool countsOwnTicks_ = false;
+  // The variables of the signals whose value such a condition reads itself,
+  // not through the end point of a sequence.
+  std::unordered_set<size_t>* conditionReads_ = nullptr;
   // Set once the body of the property is being compiled, and what to say of
   // `triggered` before that.
   bool inBody_ = false;
@@ -5701,7 +5862,10 @@ class Transcriber {
         // The condition is read in every tick of what it is around.
         Locals all = locals;
         lose(all, Loss{nullptr, true});
-        const std::string condition = letter(abort.condition, all);
+        const std::string condition =
+            abort.isSync ? letter(abort.condition, all)
+                         : compiler_.betweenTicks(
+                               [&] { return letter(abort.condition, all); });
         return "(" + name + " " + condition + " " + property(abort.expr, locals) + ")";
       }
       case AssertionExprKind::Conditional: {
@@ -8639,7 +8803,7 @@ void translateImmediate(
                          ? (ticks.empty() ? runs : ticks[i])
                          : constTrue();
     if (run.clocked()) {
-      compiler.afterEdge(run.wakes[i].signal, run.wakes[i].edge == EdgeKind::PosEdge);
+      compiler.afterEdge(run.wakes[i].signal, run.wakes[i].edge);
     }
     if (followed) {
       for (const auto& arrival : compiler.arrivals(body, place, blocking, turn,
@@ -8968,8 +9132,7 @@ TranslatedProperty translate(const PropertyTranslationRequest& request) {
       };
       for (size_t i = 0; i < std::max<size_t>(run.wakes.size(), 1); ++i) {
         if (run.clocked()) {
-          compiler.afterEdge(run.wakes[i].signal,
-                             run.wakes[i].edge == slang::ast::EdgeKind::PosEdge);
+          compiler.afterEdge(run.wakes[i].signal, run.wakes[i].edge);
         }
         enables.push_back(reached());
         if (followed) {
@@ -9111,10 +9274,13 @@ TranslatedProperty translate(const PropertyTranslationRequest& request) {
       result.clock = event->edge == slang::ast::EdgeKind::PosEdge
                          ? level
                          : notExpr(level);
+      if (!request.tick) {
+        compiler.clockIs(level, event->edge == slang::ast::EdgeKind::PosEdge);
+      }
       // With `iff` the clock ticks only in the steps where the condition
       // holds.
       if (event->iffCondition != nullptr) {
-        gate = compiler.clockCondition(*event->iffCondition, event);
+        gate = compiler.clockCondition(*event->iffCondition, event, clock);
       }
     }
 
@@ -9124,11 +9290,13 @@ TranslatedProperty translate(const PropertyTranslationRequest& request) {
     result.disable = disable != nullptr
                          ? compiler.disableCondition(*disable, event)
                          : constFalse();
-    // A past value is the one of the last tick, which neither the condition
-    // of the clock nor a disable condition under it can count.
-    if ((gate != constTrue() || request.tick) && compiler.readsHistory()) {
-      throw Unsupported{"a past value in the iff condition of a clocking event, "
-                        "or in a disable condition under one"};
+    // Without a clock of its own a past value is the one of the last tick,
+    // which neither the condition of the clock nor a disable condition under
+    // it can count.
+    if ((gate != constTrue() || request.tick) && compiler.countsOwnTicks()) {
+      throw Unsupported{"a past value without a clocking event of its own in "
+                        "the iff condition of a clocking event, or in a "
+                        "disable condition under one"};
     }
     // With several clocks a step is not a tick: the clock gives its ticks,
     // and a clock that keeps running asks nothing of strong operators.
@@ -9158,13 +9326,7 @@ TranslatedProperty translate(const PropertyTranslationRequest& request) {
         throw Unsupported{"a concurrent assertion in an initial block: " +
                           problem};
       }
-      // 1 at the first tick when the conditions held in the first step:
-      // in that step, or kept from it to the first tick after it.
       enable = andExpr(first, enable);
-      if (gate != constTrue() && request.align) {
-        enable = orExpr(enable,
-                        request.align(andExpr(enable, notExpr(gate)), gate));
-      }
     }
     compiler.enterBody(event, gate);
     // Reached at the ticks of one clock and tried on those of another. The
@@ -9190,16 +9352,20 @@ TranslatedProperty translate(const PropertyTranslationRequest& request) {
         wakeTicks.push_back(compiler.edgeTicks(*wake.event, wake.edge, each));
       }
     }
-    const auto carry = [&](BoolExpr* reached) {
-      return orExpr(andExpr(reached, gate),
-                    request.align(andExpr(reached, notExpr(gate)), gate));
+    // 1 at the tick where an attempt that was put on the queue begins: in the
+    // step of `reached`, or kept from it to the first tick after it.
+    const auto queued = [&](BoolExpr* reached, BoolExpr* ticks) {
+      return (!carried && !once) || ticks == constTrue() || !request.align
+                 ? reached
+                 : orExpr(andExpr(reached, ticks),
+                          request.align(andExpr(reached, notExpr(ticks)), ticks));
     };
     if (carried && !followed) {
       BoolExpr* reached = constFalse();
       for (size_t i = 0; i < wakeTicks.size(); ++i) {
         reached = orExpr(reached, andExpr(wakeTicks[i], enables[i]));
       }
-      enable = carry(reached);
+      enable = reached;
     }
     Transcriber transcriber(compiler);
     // The named properties peeled above are around the body: one of them
@@ -9214,12 +9380,19 @@ TranslatedProperty translate(const PropertyTranslationRequest& request) {
                                            return written(at + 1, inside);
                                          });
         };
+    // The clock that goes in front of the whole property, and whether it
+    // never stops.
+    struct Front {
+      BoolExpr* ticks;
+      bool endless;
+    };
+    Front front{gate, endless};
     // One attempt: the property under the condition for it to begin. With
     // `values`, those of the block where it reaches the statement: a const
     // cast reads them all, and the property reads the automatic variables
     // among them, which are kept with the attempt. It reads any other
     // variable as sampled at the tick (IEEE 1800-2017, 16.14.6.1).
-    const auto attempt = [&](BoolExpr* begins,
+    const auto attempt = [&](BoolExpr* reached,
                              const ExpressionCompiler::Values& values) {
       // A constant is the same at every tick. Any other value is kept from
       // the tick where the attempt begins, as the value of a cast is.
@@ -9249,9 +9422,20 @@ TranslatedProperty translate(const PropertyTranslationRequest& request) {
       }
       compiler.keep(std::move(kept));
       Transcriber::Casts casts;
+      if (run.clocked() && !carried) {
+        // A cast has the value from when the block runs (IEEE 1800-2017,
+        // 16.14.6.1), after the edge that wakes it.
+        const Wake& wake = run.wakes.front();
+        compiler.afterEdge(wake.event->expr.type->getBitWidth() == 1
+                               ? wake.event->expr.getSymbolReference()
+                               : nullptr,
+                           wake.edge);
+      }
       compiler.at(values, [&] {
-        casts = transcriber.casts(assertion->propertySpec);
+        casts = compiler.notSampled(
+            [&] { return transcriber.casts(assertion->propertySpec); });
       });
+      compiler.afterEdge(nullptr);
       if (carried && !(casts.empty() && held.empty())) {
         // The value is the one from when the block ran.
         throw Unsupported{"a `const'` cast or an automatic variable in a "
@@ -9274,7 +9458,26 @@ TranslatedProperty translate(const PropertyTranslationRequest& request) {
               });
             });
       });
-      return begins != constTrue()
+      // The attempts begin at the ticks of the semantic leading clock (IEEE
+      // 1800-2017, 16.16.1), which need not be the clock that is written in
+      // front: `@(c) not (@(d) p)` begins at the ticks of `d`. That clock goes
+      // in front then, and what is under it is still under the one written.
+      const PropertyTerm term = parsePropertyTerm(text);
+      const PropertyTerm* const leads = leadingClock(term);
+      BoolExpr* const first =
+          leads != nullptr
+              ? transcriber.leaves.at(std::stoul(leads->items[1].items[1].atom))
+              : gate;
+      // A block hands the attempt over at its own tick, where the values that
+      // it is given are read: it then waits for the clock that it begins on.
+      const bool handedOver = run.clocked() && !carried;
+      if (first != gate && !handedOver) {
+        text = (endless ? "(clock " : "(clock_gated ") + transcriber.leaf(gate) +
+               " " + text + ")";
+        front = {first, leads->op() == "clock"};
+      }
+      BoolExpr* const begins = queued(reached, front.ticks);
+      return begins != constTrue() || first != gate
                  ? "(implies " + transcriber.leaf(begins) + " " + text + ")"
                  : text;
     };
@@ -9291,7 +9494,7 @@ TranslatedProperty translate(const PropertyTranslationRequest& request) {
       std::vector<std::string> attempts;
       for (const auto& [wake, arrival] : arrivals) {
         attempts.push_back(attempt(
-            carried ? carry(andExpr(wakeTicks[wake], arrival.when)) : arrival.when,
+            carried ? andExpr(wakeTicks[wake], arrival.when) : arrival.when,
             arrival.values));
       }
       // A statement that the block never reaches asks nothing. A cover is hit
@@ -9301,10 +9504,10 @@ TranslatedProperty translate(const PropertyTranslationRequest& request) {
           : cover          ? Transcriber::any(std::move(attempts))
                            : Transcriber::every(std::move(attempts));
     }
-    if (gate != constTrue()) {
-      result.expression = std::string(endless ? "(clock_edge " : "(clock_iff ") +
-                          transcriber.leaf(gate) + " " + result.expression +
-                          ")";
+    if (front.ticks != constTrue()) {
+      result.expression =
+          std::string(front.endless ? "(clock_edge " : "(clock_iff ") +
+          transcriber.leaf(front.ticks) + " " + result.expression + ")";
     }
     result.leaves = std::move(transcriber.leaves);
     result.actionWrites = actionWrites(*assertion);
@@ -9312,9 +9515,9 @@ TranslatedProperty translate(const PropertyTranslationRequest& request) {
   } catch (const Unsupported& unsupported) {
     result = TranslatedProperty{};
     result.unsupportedReason = unsupported.reason;
-  } catch (const NeedsSeveralClocks&) {
+  } catch (const NeedsSeveralClocks& needs) {
     result = TranslatedProperty{};
-    result.unsupportedReason = "a property with more than one clocking event";
+    result.unsupportedReason = needs.reason;
     result.severalClocks = true;
   }
   return result;

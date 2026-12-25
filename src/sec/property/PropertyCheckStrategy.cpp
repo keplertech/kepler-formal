@@ -1343,7 +1343,12 @@ PropertyCheckResult PropertyCheckStrategy::check(
   };
   std::vector<DerivedClock> derivedClocks;
   std::unordered_map<BoolExpr*, size_t> derivedClockByExpr;
-  std::unordered_map<SignalKey, MonitorState, SignalKeyHash> dataBeforeEdge;
+  // The data kept for such a register, and the value it gives after the edge.
+  struct DataBeforeEdge {
+    std::vector<MonitorState> kept;
+    BoolExpr* value = nullptr;
+  };
+  std::unordered_map<SignalKey, DataBeforeEdge, SignalKeyHash> dataBeforeEdge;
   std::string severalClocksProblem;
   if (severalClocks) {
     for (const auto& [key, event] : model.clockEventByStateKey) {
@@ -1382,11 +1387,37 @@ PropertyCheckResult PropertyCheckStrategy::check(
             nullptr);
         derivedClocks.push_back(std::move(derived));
       }
-      MonitorState data = newState(
-          "__kepler_data_before_edge_" + std::to_string(dataBeforeEdge.size()) +
-              "[0]",
-          nullptr);
-      dataBeforeEdge.emplace(key, std::move(data));
+      dataBeforeEdge.emplace(key, DataBeforeEdge{});
+    }
+    // The change of a clock makes the edge of a clock derived from it, so the
+    // register finds the clocks that it reads as data already changed (IEEE
+    // 1800-2017, 9.4.2; Lööw, arXiv 2502.19348, section 3): the data is kept
+    // for either value of such a clock.
+    for (auto& [key, data] : dataBeforeEdge) {
+      const auto next = model.nextStateExprByStateKey.find(key);
+      if (next == model.nextStateExprByStateKey.end()) {
+        continue;  // LCOV_EXCL_LINE
+      }
+      const auto keep = [&](const auto& self, BoolExpr* expr) -> BoolExpr* {
+        for (const size_t var : expr->getSupportVars()) {
+          const auto clock = modelClockByLevel.find(var);
+          if (clock == modelClockByLevel.end()) {
+            continue;
+          }
+          BoolExpr* now = modelClocks[clock->second].now;
+          BoolExpr* high = self(self, substituteBoolExprVariableExpressions(
+                                          expr, {{var, constTrue()}}));
+          BoolExpr* low = self(self, substituteBoolExprVariableExpressions(
+                                         expr, {{var, constFalse()}}));
+          return orExpr(andExpr(now, high), andExpr(notExpr(now), low));
+        }
+        data.kept.push_back(
+            newState("__kepler_data_before_edge_" +
+                         std::to_string(syntheticStateCount) + "[0]",
+                     expr));
+        return BoolExpr::Var(data.kept.back().var);
+      };
+      data.value = keep(keep, next->second);
     }
     // What a register shows in a step: its asynchronous clear or preset while
     // one is active, the data kept for an edge of a derived clock, and its
@@ -1450,7 +1481,7 @@ PropertyCheckResult PropertyCheckStrategy::check(
         BoolExpr* edge = andExpr(
             started, andExpr(notExpr(BoolExpr::Var(derived.before.var)), clock));
         std::unordered_map<size_t, BoolExpr*> held{
-            {var, orExpr(andExpr(edge, BoolExpr::Var(data->second.var)),
+            {var, orExpr(andExpr(edge, data->second.value),
                          andExpr(notExpr(edge), BoolExpr::Var(var)))}};
         std::unordered_map<BoolExpr*, BoolExpr*> heldMemo;
         value = substituteBoolExprVariableExpressions(value, held, heldMemo);
@@ -1505,6 +1536,9 @@ PropertyCheckResult PropertyCheckStrategy::check(
   // moves at those ticks only, and holds the values of the tick before
   // (F.6.3). Set to the ticks of the global clock, as the model has them.
   BoolExpr* heldTicks = nullptr;
+  bool heldEndless = false;
+  // Those of the assumptions that are read at such ticks.
+  BoolExpr* settlingTicks = nullptr;
   std::unordered_map<size_t, BoolExpr*> undelayed;
   std::unordered_map<BoolExpr*, BoolExpr*> undelayMemo;
   // Top-level inputs that clock a property and no register, met for the
@@ -1869,20 +1903,27 @@ PropertyCheckResult PropertyCheckStrategy::check(
       }
       return notExpr(propertyStarted);
     };
-    request.future = [&](BoolExpr* bit, BoolExpr* globalTicks,
+    request.future = [&](BoolExpr* bit, BoolExpr* globalTicks, bool endless,
                          std::string& futureProblem) -> BoolExpr* {
       const bool everyStep = globalTicks == constTrue();
       if (!delayedProperty) {
         if (!everyStep && site.kind == PropertyKind::Assume) {
-          // The other properties of the run would have to be read at the
-          // same ticks.
-          futureProblem = "an assumption on a value of the next tick of a "
-                          "global clock that does not tick in every step of "
-                          "the model";
-          return nullptr;
+          // The verdict of the assumption comes at the next tick: there has
+          // to be one, and the same one for each such assumption.
+          if (!endless) {
+            futureProblem = "an assumption on a value of the next tick of a "
+                            "global clock that may stop";
+            return nullptr;
+          }
+          if (settlingTicks != nullptr && settlingTicks != globalTicks) {
+            futureProblem = "an assumption on a value of the next tick of a "
+                            "second global clock";
+            return nullptr;
+          }
         }
         wantsDelay = true;
         heldTicks = globalTicks;
+        heldEndless = endless;
         futureProblem = "a value of the next tick of the global clock";
         return nullptr;
       }
@@ -1915,6 +1956,23 @@ PropertyCheckResult PropertyCheckStrategy::check(
       std::unordered_map<BoolExpr*, BoolExpr*> memo;
       return substituteBoolExprVariableExpressions(bit, taken, memo);
     };
+    request.clockIsSignal = [&](size_t clock, BoolExpr* value) {
+      if (!model.hasLatches) {
+        return false;
+      }
+      const auto read = value->getSupportVars();
+      return std::any_of(
+          model.nextStateExprByStateKey.begin(),
+          model.nextStateExprByStateKey.end(), [&](const auto& next) {
+            const auto var = model.inputVarByKey.find(next.first);
+            return var != model.inputVarByKey.end() &&
+                   read.count(var->second) != 0 && next.second != nullptr &&
+                   next.second->getSupportVars().count(clock) != 0;
+          });
+    };
+    for (const auto& state : sequenceState) {
+      request.sequenceVars.insert(state.var);
+    }
     const size_t firstInitialInput = initialInputs.size();
     const size_t firstState = syntheticStateCount;
     // Reads the data, and the start of the trace, one step late.
@@ -2066,11 +2124,14 @@ PropertyCheckResult PropertyCheckStrategy::check(
       fflush(stderr);
     }
     if (delayedProperty && heldTicks != nullptr && heldTicks != constTrue() &&
-        !compiled.obligations.empty()) {
-      // The liveness check follows every step of the model.
-      unsupported("a property with a liveness part that reads a value of the "
-                  "next tick of a global clock that does not tick in every "
-                  "step of the model");
+        !compiled.obligations.empty() &&
+        (!heldEndless || property.result.kind == PropertyKind::Assume)) {
+      unsupported(property.result.kind == PropertyKind::Assume
+                      ? "a liveness assumption on a value of the next tick of a "
+                        "global clock that does not tick in every step of the "
+                        "model"
+                      : "a property with a liveness part that reads a value of "
+                        "the next tick of a global clock that may stop");
       continue;
     }
     // A liveness assumption in the forms `s_eventually b` and
@@ -2111,11 +2172,15 @@ PropertyCheckResult PropertyCheckStrategy::check(
       property.held = heldTicks != nullptr && heldTicks != constTrue();
     }
     property.inReset = propertyInReset;
-    BoolExpr* active =
+    BoolExpr* const checked =
         andExpr(notExpr(propertyInReset), notExpr(translated.disable));
+    BoolExpr* active = checked;
     if (property.held) {
       // A verdict comes at a tick of the global clock only.
       active = andExpr(active, heldTicks);
+      if (property.result.kind == PropertyKind::Assume) {
+        settlingTicks = heldTicks;
+      }
     }
     BoolExpr* enabled = active;
     if (only != nullptr && fallingOf && !compiled.obligations.empty()) {
@@ -2140,11 +2205,25 @@ PropertyCheckResult PropertyCheckStrategy::check(
         break;
       }
       BoolExpr* trigger = BoolExpr::simplify(andExpr(obligation.trigger, active));
-      BoolExpr* target =
-          BoolExpr::simplify(orExpr(obligation.target, notExpr(active)));
+      BoolExpr* target = nullptr;
+      BoolExpr* stay = obligation.stay;
+      if (property.held) {
+        // The letters of the trace are the ticks of the global clock (IEEE
+        // 1800-2017, Annex F.3.1): what is owed is met at one of them, and
+        // what must stay is read at each of them. As that clock never stops
+        // (Zhang, Mallet, Zhang and Liu, 2024, definition 2.1), an infinite
+        // trace of the model has infinitely many.
+        target = andExpr(heldTicks, orExpr(obligation.target, notExpr(checked)));
+        if (stay != nullptr) {
+          stay = orExpr(stay, notExpr(heldTicks));
+        }
+      } else {
+        target = orExpr(obligation.target, notExpr(active));
+      }
+      target = BoolExpr::simplify(target);
       // Never started, or met at once: nothing to check.
       if (trigger != constFalse() && target != constTrue()) {
-        property.obligations.push_back({trigger, target, obligation.stay});
+        property.obligations.push_back({trigger, target, stay});
       }
     }
     const auto gated = [&](const std::vector<PropertyMonitorBit>& bits,
@@ -2218,6 +2297,8 @@ PropertyCheckResult PropertyCheckStrategy::check(
   // An assumption read one step late rules out a trace one step late: every
   // property is then read one step late, so that no check ends a step early.
   // So is a liveness claim that is read in one property with an assumption.
+  // An assumption read at the ticks of a slower global clock is not: see
+  // settled below.
   const bool anyJoined =
       std::any_of(prepared.begin(), prepared.end(),
                   [](const PreparedProperty& property) {
@@ -2227,6 +2308,7 @@ PropertyCheckResult PropertyCheckStrategy::check(
       std::any_of(prepared.begin(), prepared.end(),
                   [&](const PreparedProperty& property) {
                     return property.usable && property.delayed &&
+                           !property.held &&
                            (property.result.kind == PropertyKind::Assume ||
                             (anyJoined && !property.obligations.empty()));
                   })) {
@@ -2301,9 +2383,10 @@ PropertyCheckResult PropertyCheckStrategy::check(
                             andExpr(notExpr(edge), shown));
       } else if (const auto data = dataBeforeEdge.find(key);
                  data != dataBeforeEdge.end()) {
-        MonitorState kept = data->second;
-        kept.next = state.next;
-        addState(base, kept, false);
+        for (MonitorState kept : data->second.kept) {
+          kept.next = substitute(kept.next);
+          addState(base, kept, false);
+        }
         state.next = shown;
       } else if (const auto clock = model.clockExprByStateKey.find(key);
                  clock != model.clockExprByStateKey.end()) {
@@ -2433,11 +2516,41 @@ PropertyCheckResult PropertyCheckStrategy::check(
     sticky.next = BoolExpr::simplify(andExpr(notExpr(inReset), constraintBroken));
     addState(base, sticky, false);
   }
+  // With an assumption on the next tick of a slower global clock, whether a
+  // trace keeps the assumptions up to a step is known at the first tick after
+  // it (IEEE 1800-2017, 16.9.4 and Annex F.6.3), and an assumed property is a
+  // hypothesis for the others (16.14.2). What a property shows is then taken
+  // up at that tick: an event of one clock that another one takes at its next
+  // tick (Clarke, Kroening and Yorav, 2003, section 2.2). That clock never
+  // stops, so no event is lost.
+  std::unordered_map<BoolExpr*, BoolExpr*> settledSignals;
+  const auto settled = [&](BoolExpr* signal) {
+    if (settlingTicks == nullptr || signal == nullptr ||
+        signal == constFalse()) {
+      return signal;
+    }
+    const auto [found, added] = settledSignals.emplace(signal, nullptr);
+    if (added) {
+      MonitorState waiting =
+          newState("__kepler_settling_" +
+                       std::to_string(settledSignals.size() - 1) + "[0]",
+                   nullptr);
+      BoolExpr* kept = BoolExpr::Var(waiting.var);
+      waiting.next = BoolExpr::simplify(
+          orExpr(signal, andExpr(kept, notExpr(settlingTicks))));
+      addState(base, waiting, false);
+      found->second = andExpr(settlingTicks, kept);
+    }
+    return found->second;
+  };
   // The monitors of all the checks: each check gets those that it reads.
-  for (const auto& property : prepared) {
+  for (auto& property : prepared) {
     if (!property.usable || property.result.kind == PropertyKind::Assume) {
       continue;
     }
+    property.signal = settled(property.signal);
+    property.trigger = settled(property.trigger);
+    property.enabled = settled(property.enabled);
     for (const auto* states :
          {&property.monitor, &property.history, &property.triggerMonitor}) {
       for (const auto& state : *states) {
@@ -2766,7 +2879,7 @@ PropertyCheckResult PropertyCheckStrategy::check(
     };
     // The first checked step.
     MonitorState begun = newState("__kepler_joined_begun[0]", nullptr);
-    BoolExpr* checked = notExpr(property.inReset);
+    BoolExpr* checked = notExpr(delayEvery ? property.inReset : inReset);
     begun.next = orExpr(BoolExpr::Var(begun.var), checked);
     BoolExpr* first = andExpr(checked, notExpr(BoolExpr::Var(begun.var)));
     joined.states.push_back(begun);
@@ -2944,7 +3057,8 @@ PropertyCheckResult PropertyCheckStrategy::check(
     // itself: the assumptions hold in that step too, as an assumed property
     // is a hypothesis for the asserted ones (IEEE 1800-2017, 16.14.2).
     BoolExpr* broken =
-        property.delayed && !delayEvery && !property.readsNext
+        property.delayed && !delayEvery && !property.readsNext &&
+                settlingTicks == nullptr
             ? brokenBefore
             : constraintBroken;
     BoolExpr* bad = andExpr(property.signal, notExpr(broken));
@@ -2975,7 +3089,12 @@ PropertyCheckResult PropertyCheckStrategy::check(
             formatInputTrace(sec.reason, resetSteps, hiddenInputNames,
                              clockNames) +
             unsupportedAssumptionNote;
-        if (property.held) {
+        if (settlingTicks != nullptr) {
+          property.result.detail +=
+              "\nNote: an assumption reads a value of the next tick of the "
+              "global clock: the cycle reported is the one of the next tick, "
+              "where it is known that the assumption holds.";
+        } else if (property.held) {
           // IEEE 1800-2017, 16.9.4: a message may give the time step where
           // the outcome is known.
           property.result.detail +=

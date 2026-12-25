@@ -23246,3 +23246,66 @@ TEST_F(SequentialEquivalenceStrategyTests,
     EXPECT_EQ(witness->outputMismatches[0].design1Value, output == 2);
   }
 }
+
+// A register that reads a clock as data. Just after the edge its own clock is
+// 1 for a rising edge and 0 for a falling one, a latch reads the level that
+// opens it, and another clock can have either value.
+TEST_F(SequentialEquivalenceStrategyTests, RegistersThatReadAClockAsData) {
+  struct Pair {
+    const char* name;
+    std::string body0;
+    std::string body1;
+    SequentialEquivalenceStatus status;
+  };
+  const auto equal = SequentialEquivalenceStatus::Equivalent;
+  const auto different = SequentialEquivalenceStatus::Different;
+  const std::vector<Pair> pairs = {
+      {"own_mux", "always_ff @(posedge C) o <= C ? d : ~d;", "always_ff @(posedge C) o <= d;",
+       equal},
+      {"own_rise", "always_ff @(posedge C) o <= d & C;", "always_ff @(posedge C) o <= d;", equal},
+      {"own_rise_not", "always_ff @(posedge C) o <= d & ~C;", "always_ff @(posedge C) o <= 1'b0;",
+       equal},
+      {"own_rise_not_d", "always_ff @(posedge C) o <= d & ~C;", "always_ff @(posedge C) o <= d;",
+       different},
+      {"own_fall", "always_ff @(negedge C) o <= d & C;", "always_ff @(negedge C) o <= d;",
+       different},
+      {"own_fall_0", "always_ff @(negedge C) o <= d & C;", "always_ff @(negedge C) o <= 1'b0;",
+       equal},
+      {"other", "always_ff @(posedge C) o <= ~E;", "always_ff @(posedge C) o <= E;", different},
+      {"other_1", "always_ff @(posedge C) o <= E;", "always_ff @(posedge C) o <= 1'b1;",
+       different},
+      {"other_same", "always_ff @(posedge C) o <= E & d;", "always_ff @(posedge C) o <= d & E;",
+       equal}};
+  // The verdict does not depend on the names of the clocks.
+  for (const auto& [clock, other] :
+       {std::pair<std::string, std::string>{"a_clk", "b_clk"}, {"ca", "cb"}}) {
+    for (const auto& pair : pairs) {
+      NLUniverse::create();
+      auto* library = NLLibrary::create(NLDB::create(NLUniverse::get()),
+                                        NLLibrary::Type::Standard, NLName("designs"));
+      const auto load = [&](const std::string& module, std::string body) {
+        for (const auto& [letter, name] :
+             {std::pair<char, std::string>{'C', clock}, {'E', other}}) {
+          for (size_t at = body.find(letter); at != std::string::npos;
+               at = body.find(letter, at + name.size())) {
+            body.replace(at, 1, name);
+          }
+        }
+        return loadSystemVerilogTopFromSource(
+            library, module,
+            "module " + module + "(input logic " + clock + ", input logic " + other +
+                ", input logic d, output logic o, output logic p);\n  always_ff @(posedge " +
+                other + ") p <= d;\n  " + body + "\nendmodule\n");
+      };
+      const std::string name = std::string("reads_clock_") + pair.name + "_" + clock;
+      auto* design0 = load(name + "_0", pair.body0);
+      auto* design1 = load(name + "_1", pair.body1);
+      SequentialEquivalenceStrategy strategy(design0, design1,
+                                             KEPLER_FORMAL::Config::SolverType::KISSAT,
+                                             SecEngine::Pdr);
+      const auto result = strategy.run(12);
+      EXPECT_EQ(pair.status, result.status) << name << ": " << result.reason;
+      NLUniverse::get()->destroy();
+    }
+  }
+}

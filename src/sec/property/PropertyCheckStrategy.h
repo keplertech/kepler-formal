@@ -7,6 +7,7 @@
 #include <functional>
 #include <optional>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 #include "../../config/Config.h"
@@ -117,14 +118,22 @@ struct PropertyTranslationRequest {
   std::function<BoolExpr*(BoolExpr* events, BoolExpr* ticks)> align;
   // The value `bit` has at the next tick of the global clock, or null with
   // `problem` set. `globalTicks` is 1 in a step that ends with a tick of
-  // that clock, and the constant 1 when every step does.
-  std::function<BoolExpr*(BoolExpr* bit, BoolExpr* globalTicks,
+  // that clock, and the constant 1 when every step does. `endless`: whether
+  // that clock keeps running in every trace.
+  std::function<BoolExpr*(BoolExpr* bit, BoolExpr* globalTicks, bool endless,
                           std::string& problem)>
       future;
   // 1 in the first step of the trace, where the design is in its start
   // state. Null, with the reason in `problem`, when no property is checked
   // in that step.
   std::function<BoolExpr*(std::string& problem)> firstStep;
+  // Whether `value` reads a latch whose own formula reads the clock input
+  // `clock`, by variable: the latch may have been open in either half of the
+  // cycle, and the clock is left free in the value.
+  std::function<bool(size_t clock, BoolExpr* value)> clockIsSignal;
+  // The variables that tell the first step and the reset window, which the
+  // value of any signal may read.
+  std::unordered_set<size_t> sequenceVars;
 };
 
 // A captured property reduced to logic over its DATA bits.

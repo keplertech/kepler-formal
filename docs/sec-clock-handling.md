@@ -103,6 +103,21 @@ SEC does not compose state updates across different clock domains. Different
 domains are treated as separate abstract events, and crossings are not assumed
 to be synchronous.
 
+## Registers That Read A Clock
+
+A register can read a clock as data, as in `always_ff @(posedge clk) q <= d ^
+clk;`. It loads the value that its input has just after the edge has
+happened: its own clock is then 1 for a rising edge and 0 for a falling one,
+and a latch reads the level that opens it (IEEE 1800-2017, 9.4.2). An
+inverted or gated form of the clock takes the matching value.
+
+Another clock has no such value. With `always_ff @(posedge a_clk) s <=
+b_clk;`, `b_clk` can be 0 or 1 at an edge of `a_clk`, and the register is
+compared for both.
+
+An asynchronous clear or preset that reads the clock acts at either level of
+it, so it is applied for both.
+
 ## Gated Clocks
 
 SEC tries to avoid modeling a gated clock as an unrelated clock domain.

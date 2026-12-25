@@ -1003,10 +1003,13 @@ comes. `s_eventually always b` also fails when the ticks stop and `b` was 0 at
 the last one. `accept_on` and `reject_on` see their condition also between two
 ticks; `sync_accept_on` and `sync_reject_on` at the ticks only. None of the
 four conditions can read `triggered` or `matched`: the standard does not allow
-it (IEEE 1800, 16.12.14), and the property is `unsupported`. A past value
-cannot be read in the `iff` condition itself, nor in a `disable iff` condition
-under such a clock: the standard gives such a value at the ticks only, and
-these conditions are read in every step.
+it (IEEE 1800, 16.12.14), and the property is `unsupported`. A past value in
+the `iff` condition itself, or in a `disable iff` condition under such a clock,
+needs a clocking event of its own, as in
+`@(posedge clk iff $past(en, 1, , @(posedge clk)))`: it is then the value from
+the last tick of that event, and every step shows it (IEEE 1800-2017, 16.9.3
+and 16.12). Without one it is the value of the last tick of the property,
+which these conditions cannot count, and the property is `unsupported`.
 
 A property needs a clock (IEEE 1800, 16.16): the one written in it, the one
 of the `always` block that holds it, or the `default clocking`. With none of
@@ -1031,6 +1034,33 @@ are `unsupported`, with that reason. When such a block assigns a signal of the
 design, as `always @(s) z <= a;`, the run stops: no step of the model is the
 one where the block runs.
 
+### A property that reads its clock
+
+A property samples every signal just before the edge it is on (IEEE
+1800-2017, 16.5.1). Its clock is a signal like the others: it reads 0 on the
+rising edge and 1 on the falling one, whatever the name of the clock, also
+through an inverter or a gate.
+
+| Assertion | Result |
+| --- | --- |
+| `@(posedge clk) !clk` | proved |
+| `@(posedge clk) clk \|-> 0` | proved, never tried |
+| `@(negedge clk) clk` | proved |
+| `@(posedge clk) disable iff (clk) 1 \|-> ##1 0` | proved: `clk` is 1 between two edges |
+
+A `disable iff` condition, and that of `accept_on` or `reject_on`, is also seen
+between two edges, where the clock has both values. When it reads the clock,
+the property is checked over the model of [several clocks](#several-clocks),
+where the clock is a value of its own. With latches in the design there is no
+such model, and the property is `unsupported`.
+
+A `const'` cast in a block has the value from when the block runs, after the
+edge: `const'(clk)` in a block on `posedge clk` is 1 (16.14.6.1).
+
+An `iff` condition that reads the signal of its own event, as in
+`@(posedge clk iff clk)`, is `unsupported`: 9.4.2.3 reads it after the change
+of the signal, and Annex F.3.1 before.
+
 ### Signals of a clocking block
 
 A clocking block samples its inputs at its event. With the default skew,
@@ -1050,14 +1080,18 @@ endclocking
 | `@(cb) cb.go && !cb.run \|=> cb.run` | proved |
 | `@(cb) cb.go \|=> cb.run` | failed at cycle 5 |
 
-These are `go && !run |=> run` and `go |=> run` of the tables above. A signal
-of a clocking block is `unsupported`, with the reason, where its value is not
-the one at the tick of the property:
+These are `go && !run |=> run` and `go |=> run` of the tables above. In a
+property on another clock, a signal read through the block is the value from
+the last event of the block, the one of the same step included (14.13): one
+register for each bit, loaded at that event. Before the first event it has
+any value.
 
-- with another input skew, as `input #2 go` or `input negedge go`;
-- in a property on another clock than the one of the block;
-- in a `disable iff` condition, which is read in every step, and in an
-  immediate assertion.
+A signal of a clocking block is `unsupported`, with the reason:
+
+- with another input skew, as `input #2 go` or `input negedge go`, which the
+  standard does not allow in an assertion (16.5.1);
+- in a `disable iff` condition, in the `iff` condition of a clocking event
+  and in an immediate assertion.
 
 ### Several clocks
 
@@ -1105,11 +1139,13 @@ in the step of a tick is seen at the next one. Of two clocks in a row, the
 second one counts.
 
 An attempt begins at each tick of the one clock that the first parts of the
-property are on, its leading clock (IEEE 1800-2017, 16.16.1). That must be
-the clock written in front: a property whose first part is on another clock,
-as in `@(posedge a) not (@(posedge b) x)`, is not supported yet, and one
-whose first parts are on two clocks is not legal. A part under a clock that
-itself begins on a clock of its own, as in
+property are on, its leading clock (IEEE 1800-2017, 16.16.1). That need not be
+the clock written in front: `@(posedge a) not (@(posedge b) x)` begins at each
+tick of `b`, also when `a` never ticks. In an `initial` block it begins at the
+first tick of `b`. In a block on a clock, each tick of that clock that reaches
+the assertion begins one attempt, at the first tick of `b` at or after it
+(16.14.6). A property whose first parts are on two clocks is not legal. A part
+under a clock that itself begins on a clock of its own, as in
 `@(posedge b) weak(@(posedge c) x)`, waits for its own clock only.
 
 After `|=>` with a clock on either side, the right side begins one step
@@ -1261,6 +1297,18 @@ For example, with `q <= d` on `clk`, a second clock `clk2`, and
 | `cover property (@(posedge clk) $rising_gclk(q) && !d)` | unreachable |
 | `assert property (@(posedge clk2) $future_gclk(q) == d)` | unsupported: `clk2` can tick where the global clock does not |
 
+An assumption of this kind also has its verdict at the next tick, so what
+another property shows in a step is taken up at the first tick of the global
+clock after it, where it is known that the assumption holds up to that step.
+The cycle reported is the one of that tick. With
+`assume property (@(posedge clk) $steady_gclk(d))`,
+`@(posedge clk) ##1 1 |-> q == d` is proved.
+
+For a property with a liveness part, the steps that count are the ticks of
+the global clock: what is awaited must come at one of them, and what must
+stay is read at each of them. `@(posedge clk) d |-> s_eventually
+$future_gclk(q)` is proved.
+
 With `global clocking @(clk or clk2)`, the global clock ticks at every edge
 of the two clocks, and
 `assert property (@($global_clock) $changing_gclk(q) |-> $rising_gclk(clk))`
@@ -1282,9 +1330,12 @@ Limits:
 - A value between two ticks of the global clock is not seen: a pulse of the
   disable condition that begins and ends between two ticks disables nothing.
   A simulator sees it.
-- Where the global clock does not tick in every step, an assumption and a
-  property with a liveness part are not supported, and neither is a property
-  of a run where every property is read one step late.
+- Where the global clock does not tick in every step, a liveness assumption
+  is not supported, and neither is a property of a run where every property
+  is read one step late. An assumption, and a property with a liveness part,
+  need a global clock that never stops: not one with an `iff` condition, nor
+  one that clocks no register. Two assumptions on the ticks of two different
+  global clocks are not supported together.
 - The standard allows these functions in a sequence or a property only, and
   not in an assertion that has an item on the match of a sequence (16.9.4):
   the disable condition and such an assertion are not supported.
