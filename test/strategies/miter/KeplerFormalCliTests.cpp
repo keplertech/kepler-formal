@@ -2006,6 +2006,46 @@ TEST_F(KeplerFormalCliTests, CliSetAsBoundaryAcceptsNestedSelfBoundary) {
   std::filesystem::remove_all(fixture.tmpDir);
 }
 
+// An input that only opens a latch in one design is a clock there too when the
+// other design reads its edge, whichever design is loaded first.
+TEST_F(KeplerFormalCliTests, CliSecLatchEnableClocksTheOtherDesign) {
+  const auto design = [](const std::string& body) {
+    return "module top(input logic en, input logic a, output logic z);\n"
+           "  logic r;\n  " + body + "\nendmodule\n";
+  };
+  const std::string latch = design("always_latch if (!en) z = a;");
+  const std::string edge =
+      design("always_ff @(posedge en) r <= a;\n  assign z = a;");
+  const std::string wire = design("assign z = a;");
+  for (const bool compact : {false, true}) {
+    for (const bool latchFirst : {false, true}) {
+      for (const bool readsEdge : {false, true}) {
+        SCOPED_TRACE(std::string(compact ? "compact" : "normal") +
+                     (latchFirst ? ", latch first" : ", latch second") +
+                     (readsEdge ? ", edge read" : ", no edge read"));
+        const std::string& other = readsEdge ? edge : wire;
+        const auto fixture = createDesignFixture(
+            "sv", latchFirst ? latch : other, latchFirst ? other : latch);
+        {
+          CurrentPathGuard currentPathGuard;
+          std::filesystem::current_path(fixture.tmpDir);
+          std::vector<std::string> args = {
+              "kepler-formal", "-v", "sec", "-sv", "--design1",
+              fixture.design0Path.string(), "--design2",
+              fixture.design1Path.string()};
+          if (compact) {
+            args.emplace_back("--compact");
+          }
+          const auto run = runStructuredWithArgs(std::move(args));
+          EXPECT_EQ(run.exitCode, readsEdge ? kSecProvedExitCode
+                                            : kSecCounterexampleExitCode);
+        }
+        std::filesystem::remove_all(fixture.tmpDir);
+      }
+    }
+  }
+}
+
 TEST_F(KeplerFormalCliTests, CliSecNestedBoundaryAcrossHdlFormatsAndCompactMode) {
   const auto design = [](bool changedInput) {
     return std::string("module leaf(input i, output o); endmodule\n") +

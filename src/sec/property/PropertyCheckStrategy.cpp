@@ -469,6 +469,31 @@ bool needsSeveralClocks(const SequentialDesignModel& model) {
   return clockInputs.size() + otherClocks.size() > 1;
 }
 
+// The name of the input a clock expression reads the edge of, when the design
+// only opens latches with it. The event control of a property makes it a clock
+// (IEEE 1800-2017, 16.5).
+std::optional<std::string> latchEnableInput(const SequentialDesignModel& model,
+                                            BoolExpr* clock) {
+  while (clock != nullptr && clock->getOp() == Op::NOT) {
+    clock = clock->getLeft();
+  }
+  if (clock == nullptr || clock->getOp() != Op::VAR) {
+    return std::nullopt;
+  }
+  for (const auto& key : model.environmentInputs) {
+    const auto var = model.inputVarByKey.find(key);
+    const auto name = model.displayNameByKey.find(key);
+    if (var != model.inputVarByKey.end() && var->second == clock->getId() &&
+        name != model.displayNameByKey.end() &&
+        std::find(model.latchEnableInputs.begin(),
+                  model.latchEnableInputs.end(),
+                  name->second) != model.latchEnableInputs.end()) {
+      return name->second;
+    }
+  }
+  return std::nullopt;
+}
+
 // The single clock a property may be sampled on: the clock that drives the
 // design state. Returns the reason when it is not, and otherwise tells in
 // `falling` whether the property is sampled on the falling edge of it.
@@ -484,6 +509,14 @@ std::optional<std::string> describeClockProblem(const SequentialDesignModel& mod
     if (std::find(stateDomains.begin(), stateDomains.end(), event.domain) ==
         stateDomains.end()) {
       stateDomains.push_back(event.domain);
+    }
+  }
+  // So is a latch on the clock that opens it (arXiv 2004.10655, section
+  // III.B), also where the model reads through it.
+  for (const auto& domain : model.latchClockDomains) {
+    if (std::find(stateDomains.begin(), stateDomains.end(), domain) ==
+        stateDomains.end()) {
+      stateDomains.push_back(domain);
     }
   }
   // A memory is state on the clock that writes it.
@@ -1052,11 +1085,13 @@ PropertyCheckResult PropertyCheckStrategy::check(
   try {
     ports = BoundarySelection(top_, pairs, 0).getPorts();
     model =
-        SequentialDesignModel::extract(top_, pairs, 0, false, severalClocks);
+        SequentialDesignModel::extract(top_, pairs, 0, false, severalClocks,
+                                       clockInputs);
     if (!severalClocks && needsSeveralClocks(model)) {
       // The registers of each clock read the values of the step as they are.
       severalClocks = true;
-      model = SequentialDesignModel::extract(top_, pairs, 0, false, true);
+      model = SequentialDesignModel::extract(top_, pairs, 0, false, true,
+                                             clockInputs);
     }
   } catch (const std::exception& error) {
     result.error = error.what();
@@ -1475,6 +1510,9 @@ PropertyCheckResult PropertyCheckStrategy::check(
   // Top-level inputs that clock a property and no register, met for the
   // first time: the model gets them as clocks in a new run.
   std::vector<std::string> moreClockInputs;
+  // Inputs that only open latches of the design and clock a property, met for
+  // the first time: the same.
+  std::vector<std::string> latchClockInputs;
   // The property being translated reads the falling edge of this clock of
   // the design state, or reads that edge one step late.
   std::optional<size_t> fallingOf;
@@ -1912,6 +1950,10 @@ PropertyCheckResult PropertyCheckStrategy::check(
       otherClock(translated.unsupportedReason);
       continue;
     }
+    if (const auto name = latchEnableInput(model, translated.clock)) {
+      latchClockInputs.push_back(*name);
+      continue;
+    }
     std::optional<std::string> clockProblem;
     if (translated.unsupportedReason.empty() && !severalClocks) {
       clockProblem =
@@ -2160,6 +2202,12 @@ PropertyCheckResult PropertyCheckStrategy::check(
     }
     property.usable = true;
     prepared.push_back(std::move(property));
+  }
+  if (!latchClockInputs.empty()) {
+    clockInputs.insert(clockInputs.end(), latchClockInputs.begin(),
+                       latchClockInputs.end());
+    return check(maxK, severalClocks, only, wanted, everyProperty,
+                 std::move(clockInputs), delayEvery);
   }
   if (!moreClockInputs.empty()) {
     clockInputs.insert(clockInputs.end(), moreClockInputs.begin(),

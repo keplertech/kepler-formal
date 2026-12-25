@@ -18,6 +18,7 @@
 #include <sstream>
 #include <set>
 #include <stdexcept>
+#include <tuple>
 #include <unordered_set>
 #include <unordered_map>
 #include <vector>
@@ -2091,7 +2092,10 @@ std::unordered_set<size_t> collectTopClockCarrierVarIDs(
         varIt == model.inputVarByKey.end()) {
       continue;  // LCOV_EXCL_LINE
     }
-    if (isTopClockCarrierName(displayIt->second)) {
+    if (isTopClockCarrierName(displayIt->second) &&
+        std::find(model.latchEnableInputs.begin(),
+                  model.latchEnableInputs.end(),
+                  displayIt->second) == model.latchEnableInputs.end()) {
       varIDs.insert(varIt->second);
     }
   }
@@ -2297,9 +2301,11 @@ size_t expandClockCarrierVarIDsFromPureClockTermExprs(
 
 class PureClockCarrierStructureIndex {
  public:
-  explicit PureClockCarrierStructureIndex(naja::DNL::DNLFull* dnl,
-                                         const LeafBoundary* boundary)
-      : dnl_(dnl), boundary_(boundary),
+  explicit PureClockCarrierStructureIndex(
+      naja::DNL::DNLFull* dnl,
+      const LeafBoundary* boundary,
+      const std::vector<std::string>& clockInputs)
+      : dnl_(dnl), boundary_(boundary), clockInputs_(clockInputs),
         pureClockMemoStrict_(dnl == nullptr ? 0 : dnl->getNBterms(), -1),
         pureClockMemoAfterNamedClockTree_(
             dnl == nullptr ? 0 : dnl->getNBterms(), -1) {
@@ -2319,6 +2325,14 @@ class PureClockCarrierStructureIndex {
   bool contains(naja::DNL::DNLID termID) const {
     return termID < pureClockMemoStrict_.size() &&
            pureClockMemoStrict_[termID] == 1;
+  }
+
+  const std::vector<std::string>& edgeClockInputs() const {
+    return edgeClockInputs_;
+  }
+
+  const std::vector<std::string>& latchEnableInputs() const {
+    return latchEnableInputs_;
   }
 
   // Input variables of the top ports that are pure clock carriers. These are
@@ -2408,8 +2422,19 @@ class PureClockCarrierStructureIndex {
                      clockOnlyFailure_.c_str());
         clockOnlyFailure_.clear();
       }
-      const bool result = structural ||
-                          isTopClockCarrierName(getTerminalDisplayName(term));
+      const std::string name = getTerminalDisplayName(term);
+      bool result = structural || isTopClockCarrierName(name);
+      if (result) {
+        const ClockUse use = clockUse(termID);
+        if (use == ClockUse::Edge) {
+          edgeClockInputs_.push_back(name);
+        } else if (use == ClockUse::LatchEnable &&
+                   std::find(clockInputs_.begin(), clockInputs_.end(), name) ==
+                       clockInputs_.end()) {
+          latchEnableInputs_.push_back(name);
+          result = false;
+        }
+      }
       cached = result ? 1 : 0;
       return result;
     }
@@ -2548,6 +2573,88 @@ class PureClockCarrierStructureIndex {
     return reached;  // a pin without function or without loads is inert
   }
 
+  // How the design uses a term, through combinational cells. A latch follows
+  // its data at the level of its enable, whenever the enable or the data
+  // changes, while a register reads an edge of its clock (IEEE 1800-2017,
+  // 9.2.2.2.1, 9.2.2.3 and 9.2.2.4): an input that only opens latches is a
+  // condition like any other and gives no phase to read them by. A cell
+  // without a model may read an edge.
+  enum class ClockUse { None, LatchEnable, Edge };
+
+  ClockUse clockUse(naja::DNL::DNLID termID) {
+    using Modeling = naja::NL::SNLDesignModeling;
+    bool opensLatch = false;
+    std::vector<naja::DNL::DNLID> work{termID};
+    std::unordered_set<naja::DNL::DNLID> seen{termID};
+    while (!work.empty()) {
+      const auto isoID = dnl_->getDNLTerminalFromID(work.back()).getIsoID();
+      work.pop_back();
+      if (isoID == naja::DNL::DNLID_MAX) {
+        continue;
+      }
+      for (const auto readerID :
+           dnl_->getDNLIsoDB().getIsoFromIsoIDconst(isoID).getReaders()) {
+        const auto& reader = dnl_->getDNLTerminalFromID(readerID);
+        if (reader.isNull() || reader.isTopPort()) {
+          continue;
+        }
+        const auto& instance = reader.getDNLInstance();
+        auto* bitTerm = const_cast<naja::NL::SNLBitTerm*>(reader.getSnlBitTerm());
+        const auto* model = instance.getSNLModel();
+        if (model != nullptr && naja::NL::NLDB0::isFormalProperty(model)) {
+          continue;  // the caller names the clocks of the properties
+        }
+        if (model == nullptr || bitTerm == nullptr ||
+            (boundary_ && boundary_->containsInstance(instance.getID()))) {
+          return ClockUse::Edge;
+        }
+        if (Modeling::hasSequentialModel(model)) {
+          const auto& sequential =
+              Modeling::getSequentialModel(instance.getSNLInstance());
+          const auto& nodes = sequential.clockedOn.nodes;
+          if (std::any_of(nodes.begin(), nodes.end(), [&](const auto& node) {
+                return node.operation ==
+                           Modeling::BooleanExpression::Operator::Term &&
+                       node.term == bitTerm;
+              })) {
+            if (sequential.kind != Modeling::SequentialModel::Kind::Latch) {
+              return ClockUse::Edge;
+            }
+            opensLatch = true;
+          }
+          continue;
+        }
+        if (!Modeling::getClockRelatedInputs(bitTerm).empty() ||
+            !Modeling::getClockRelatedOutputs(bitTerm).empty() ||
+            isMemoryClock(instance.getSNLInstance(), bitTerm)) {
+          return ClockUse::Edge;
+        }
+        for (auto* output : Modeling::getCombinatorialOutputs(bitTerm)) {
+          const auto& outputTerm = instance.getTerminalFromBitTerm(output);
+          if (!outputTerm.isNull() && seen.insert(outputTerm.getID()).second) {
+            work.push_back(outputTerm.getID());
+          }
+        }
+      }
+    }
+    return opensLatch ? ClockUse::LatchEnable : ClockUse::None;
+  }
+
+  static bool isMemoryClock(const naja::NL::SNLInstance* instance,
+                            const naja::NL::SNLBitTerm* term) {
+    using Modeling = naja::NL::SNLDesignModeling;
+    if (!Modeling::hasMemoryInterface(instance->getModel())) {
+      return false;
+    }
+    const auto& interface = Modeling::getMemoryInterface(instance);
+    const auto onTerm = [&](const auto& port) { return port.clock == term; };
+    return interface.clock == term ||
+           std::any_of(interface.writePorts.begin(), interface.writePorts.end(),
+                       onTerm) ||
+           std::any_of(interface.readPorts.begin(), interface.readPorts.end(),
+                       onTerm);
+  }
+
   void noteClockOnlyFailure(const std::string& reason) {
     if (clockOnlyFailure_.empty()) {
       clockOnlyFailure_ = reason;
@@ -2558,6 +2665,9 @@ class PureClockCarrierStructureIndex {
 
   naja::DNL::DNLFull* dnl_ = nullptr;
   const LeafBoundary* boundary_ = nullptr;
+  const std::vector<std::string>& clockInputs_;
+  std::vector<std::string> edgeClockInputs_;
+  std::vector<std::string> latchEnableInputs_;
   std::vector<int8_t> pureClockMemoStrict_;
   std::vector<int8_t> pureClockMemoAfterNamedClockTree_;
   std::vector<naja::DNL::DNLID> pureClockCarrierTermIDs_;
@@ -2577,6 +2687,7 @@ struct ExtractContext {
   // LCOV_EXCL_STOP
   decltype(naja::DNL::get()) dnl = nullptr;
   const LeafBoundary* boundary = nullptr;
+  std::vector<std::string> clockInputs;
   std::unordered_map<naja::DNL::DNLID, SignalKey> inputKeyByTerm;
   std::unordered_map<naja::DNL::DNLID, SignalKey> topOutputKeyByTerm;
   // LCOV_EXCL_START
@@ -4657,9 +4768,21 @@ struct RebuiltTransitionArtifacts {
   // is transparent within the step (the synchronous latch model).
   std::unordered_map<SignalKey, BoolExpr*, SignalKeyHash> dataLatchExprByKey;
   // Those of them open only while the clock is low, with a gated enable
-  // `!clk & g`: they hold through the high phase, so negative-phase readers
-  // see their next value, supplied by the phase composition, instead.
+  // `!clk & g` or read by state on the falling edge: they hold through the
+  // high phase, so negative-phase readers see their next value, supplied by
+  // the phase composition, instead.
   std::unordered_set<SignalKey, SignalKeyHash> lowPhaseLatchKeys;
+  // The value of each data-enabled latch as negative-phase readers see it.
+  std::unordered_map<SignalKey, BoolExpr*, SignalKeyHash> fallingEdgeLatchExprByKey;
+  // For each register and output, the clocks of the latches open while the
+  // clock is low that it reads, also through other latches and memory reads.
+  // The formula that stands for such a latch does not show them.
+  std::unordered_map<SignalKey, std::set<SignalKey, SignalKeyLess>, SignalKeyHash>
+      latchDomainsByReader;
+  // The same for state that no domain and phase tell the edge of, without the
+  // latches on the clock of its rising edge.
+  std::unordered_map<SignalKey, std::set<SignalKey, SignalKeyLess>, SignalKeyHash>
+      latchDomainsReadOffClock;
   // Value of each flip-flop in a step where its clock has no edge: its
   // asynchronous clear or preset value when one is active, otherwise its
   // current value.
@@ -4753,6 +4876,9 @@ void substituteTransparentLatches(
     }
   }
   for (auto& [key, expr] : model.observedOutputExprByKey) {
+    expr = substituteBoolExprVariableExpressions(expr, replacements);
+  }
+  for (auto& [key, expr] : model.memoryReadExprByKey) {
     expr = substituteBoolExprVariableExpressions(expr, replacements);
   }
   for (const auto& [key, _] : latches) {
@@ -4854,7 +4980,8 @@ void substituteDataEnabledLatches(
         varIt != model.inputVarByKey.end()) {
       replacements.emplace(varIt->second, expr);
       if (!artifacts.lowPhaseLatchKeys.contains(key)) {
-        negativePhaseReplacements.emplace(varIt->second, expr);
+        negativePhaseReplacements.emplace(
+            varIt->second, artifacts.fallingEdgeLatchExprByKey.at(key));
       }
     }
   }
@@ -4887,6 +5014,9 @@ void substituteDataEnabledLatches(
         substituteBoolExprVariableExpressions(expr, replacements, memo);
     rewritten += substituted != expr ? 1 : 0;
     expr = substituted;
+  }
+  for (auto& [key, expr] : model.memoryReadExprByKey) {
+    expr = substituteBoolExprVariableExpressions(expr, replacements, memo);
   }
   if (std::getenv("KEPLER_SEC_DIAG") != nullptr) {
     fprintf(stderr, "SEC diag: data-enabled latches=%zu rewritten_readers=%zu\n",
@@ -5050,9 +5180,12 @@ RebuiltTransitionArtifacts rebuildRequiredStateTransitions(
   // that become available as the dependency frontier is materialized.
   if (ctx.pureClockCarrierStructure == nullptr) {
     ctx.pureClockCarrierStructure =
-        std::make_unique<PureClockCarrierStructureIndex>(ctx.dnl, ctx.boundary);
+        std::make_unique<PureClockCarrierStructureIndex>(
+            ctx.dnl, ctx.boundary, ctx.clockInputs);
   }
   const auto& pureClockCarrierStructure = *ctx.pureClockCarrierStructure;
+  model.edgeClockInputs = pureClockCarrierStructure.edgeClockInputs();
+  model.latchEnableInputs = pureClockCarrierStructure.latchEnableInputs();
   std::unordered_set<naja::DNL::DNLID> pureClockCarrierTermIDs(
       pureClockCarrierStructure.pureClockCarrierTermIDs().begin(),
       pureClockCarrierStructure.pureClockCarrierTermIDs().end());
@@ -5073,6 +5206,10 @@ RebuiltTransitionArtifacts rebuildRequiredStateTransitions(
   // the edge their readers sample on is known.
   std::unordered_map<SignalKey, const PendingTransition*, SignalKeyHash>
       highPhaseLatchPendingByKey;
+  // Latches open while the clock is low without a gate, a wire until the edge
+  // their readers sample on is known.
+  std::unordered_map<SignalKey, const PendingTransition*, SignalKeyHash>
+      lowPhaseLatchPendingByKey;
   materializedOutputTerms.reserve(outputExprByTerm.size());
   for (const auto& [termID, _] : outputExprByTerm) {
     materializedOutputTerms.insert(termID);
@@ -5406,6 +5543,7 @@ RebuiltTransitionArtifacts rebuildRequiredStateTransitions(
           highPhaseLatchPendingByKey.emplace(pending.stateKey, &pending);
         } else {
           // Open while the clock is low: a wire when the state samples.
+          lowPhaseLatchPendingByKey.emplace(pending.stateKey, &pending);
           artifacts.transparentLatchExprByKey.emplace(pending.stateKey,
                                                       nextStateExpr);
           for (const auto& complementedKey : pending.complementedStateKeys) {
@@ -5455,16 +5593,271 @@ RebuiltTransitionArtifacts rebuildRequiredStateTransitions(
       stateDependencyWorkQueue.push_back(pending.stateKey);
     }
   }
+  gateStructuredMemoryWritesByClock(
+      ctx, outputExprByTerm, pureClockCarrierTermIDs, topClockCarrierVarIDs,
+      clockEventByCarrierVarID, transitionClockStripMemo, model,
+      artifacts.memoryClockEventByKey);
+  clockMemoryReadRegisters(
+      ctx, outputExprByTerm, pureClockCarrierTermIDs, topClockCarrierVarIDs,
+      clockEventByCarrierVarID, transitionClockStripMemo, model,
+      artifacts.holdExprByKey);
+  std::vector<bool> memoryWrittenOnFallingEdge;
+  for (const auto& pendingMemory : ctx.pendingMemoryInstances) {
+    memoryWrittenOnFallingEdge.push_back(false);
+    auto& clocks = artifacts.memoryWriteClocks.emplace_back();
+    if (pendingMemory.writeClockMissing) {
+      clocks.emplace_back();
+    }
+    for (const auto termID : pendingMemory.writeClockTermIDs) {
+      std::optional<SignalKey>& domain = clocks.emplace_back();
+      const auto exprIt = outputExprByTerm.find(termID);
+      if (exprIt == outputExprByTerm.end() || exprIt->second == nullptr) {
+        continue;  // LCOV_EXCL_LINE
+      }
+      if (const auto event = classifyClockEventExpression(
+              exprIt->second, clockEventByCarrierVarID)) {
+        domain = event->domain;
+        if (event->phase == ClockPhase::Neg) {
+          memoryWrittenOnFallingEdge.back() = true;
+        }
+      } else if (exprIt->second->getOp() == Op::VAR) {
+        // A clock input that clocks no register.
+        for (const auto& key : model.environmentInputs) {
+          const auto var = model.inputVarByKey.find(key);
+          if (var != model.inputVarByKey.end() &&
+              var->second == exprIt->second->getId()) {
+            domain = key;
+            break;
+          }
+        }
+      }
+    }
+  }
+  // The latches open while the clock is low, by variable.
+  std::unordered_map<size_t, SignalKey> lowPhaseLatchByVar;
+  const auto addLowPhaseLatch = [&](const PendingTransition& pending) {
+    const auto add = [&](const SignalKey& key) {
+      if (const auto varIt = model.inputVarByKey.find(key);
+          varIt != model.inputVarByKey.end()) {
+        lowPhaseLatchByVar.emplace(varIt->second, pending.stateKey);
+      }
+    };
+    add(pending.stateKey);
+    std::for_each(pending.complementedStateKeys.begin(),
+                  pending.complementedStateKeys.end(), add);
+  };
+  for (const auto& [_, pending] : lowPhaseLatchPendingByKey) {
+    addLowPhaseLatch(*pending);
+  }
+  for (const auto& [key, pending] : dataLatchPendingByKey) {
+    if (artifacts.lowPhaseLatchKeys.contains(key)) {
+      addLowPhaseLatch(*pending);
+    }
+  }
+  if (!lowPhaseLatchByVar.empty()) {
+    // Reader-edge rule for these latches. A latch follows the level of its own
+    // clock and holds through the other level (Paykin, Huffman, Zimmerman,
+    // Beerel, "Formal Verification of Flow Equivalence in Desynchronized
+    // Designs", arXiv 2004.10655, 2020, sec. III.B), so what a reader sees
+    // depends on the edge it samples at (NASA CR-4521, sec. 4.1.1). A reader
+    // on the rising edge samples as the latch closes and sees its data: the
+    // latch is a wire for it. A reader on the falling edge samples as the
+    // latch opens and sees the value held through the high phase, so the latch
+    // is then kept as state. An edge of another clock comes in either phase
+    // (Clarke, Kroening and Yorav, ICCD 2003, sec. 2.2): the latch puts what
+    // it drives in the domain of its clock.
+    std::unordered_map<size_t, BoolExpr*> valueByVar;
+    const auto addValue = [&](const SignalKey& key, BoolExpr* value) {
+      if (const auto varIt = model.inputVarByKey.find(key);
+          varIt != model.inputVarByKey.end()) {
+        valueByVar.emplace(varIt->second, value);
+      }
+    };
+    for (const auto* values :
+         {&artifacts.transparentLatchExprByKey, &artifacts.dataLatchExprByKey,
+          &model.memoryReadExprByKey}) {
+      for (const auto& [key, value] : *values) {
+        addValue(key, value);
+      }
+    }
+    std::unordered_set<size_t> memoryReadVars;
+    for (const auto& [key, _] : model.memoryReadExprByKey) {
+      if (const auto varIt = model.inputVarByKey.find(key);
+          varIt != model.inputVarByKey.end()) {
+        memoryReadVars.insert(varIt->second);
+      }
+    }
+
+    std::unordered_set<SignalKey, SignalKeyHash> readOnFallingEdge;
+    std::unordered_set<SignalKey, SignalKeyHash> readThroughMemory;
+    std::set<std::tuple<SignalKey, size_t, bool>> visited;
+    const std::function<void(BoolExpr*, const SignalKey&, bool)> readAsHeld =
+        [&](BoolExpr* expr, const SignalKey& domain, bool throughMemory) {
+          for (const auto varID : expr->getSupportVars()) {
+            if (const auto latchIt = lowPhaseLatchByVar.find(varID);
+                latchIt != lowPhaseLatchByVar.end()) {
+              if (model.clockEventByStateKey.at(latchIt->second).domain ==
+                  domain) {
+                (throughMemory ? readThroughMemory : readOnFallingEdge)
+                    .insert(latchIt->second);
+              }
+              continue;
+            }
+            const auto valueIt = valueByVar.find(varID);
+            if (valueIt != valueByVar.end() &&
+                visited.emplace(domain, varID, throughMemory).second) {
+              readAsHeld(valueIt->second, domain,
+                         throughMemory || memoryReadVars.contains(varID));
+            }
+          }
+        };
+    std::set<SignalKey, SignalKeyLess> domains;
+    for (const auto& [key, event] : model.clockEventByStateKey) {
+      domains.insert(event.domain);
+      const auto varIt = model.inputVarByKey.find(key);
+      const auto nextIt = model.nextStateExprByStateKey.find(key);
+      if (event.phase == ClockPhase::Neg &&
+          nextIt != model.nextStateExprByStateKey.end() &&
+          (varIt == model.inputVarByKey.end() ||
+           !lowPhaseLatchByVar.contains(varIt->second))) {
+        readAsHeld(nextIt->second, event.domain, false);
+      }
+    }
+    for (const auto& [_, event] : artifacts.memoryClockEventByKey) {
+      domains.insert(event.domain);
+    }
+
+    std::set<SignalKey, SignalKeyLess> latchDomains;
+    for (const auto& [_, key] : lowPhaseLatchByVar) {
+      latchDomains.insert(model.clockEventByStateKey.at(key).domain);
+    }
+    model.latchClockDomains.assign(latchDomains.begin(), latchDomains.end());
+    std::unordered_map<size_t, std::set<SignalKey, SignalKeyLess>> domainsByVar;
+    const std::function<std::set<SignalKey, SignalKeyLess>(BoolExpr*)>
+        latchDomainsOf = [&](BoolExpr* expr) {
+          std::set<SignalKey, SignalKeyLess> read;
+          for (const auto varID : expr->getSupportVars()) {
+            const auto latchIt = lowPhaseLatchByVar.find(varID);
+            const auto valueIt = valueByVar.find(varID);
+            if (latchIt == lowPhaseLatchByVar.end() &&
+                valueIt == valueByVar.end()) {
+              continue;
+            }
+            // Entered before its value is read: a loop has no value.
+            if (domainsByVar.try_emplace(varID).second) {
+              auto through = latchDomainsOf(valueIt->second);
+              if (latchIt != lowPhaseLatchByVar.end()) {
+                through.insert(
+                    model.clockEventByStateKey.at(latchIt->second).domain);
+              }
+              domainsByVar[varID] = std::move(through);
+            }
+            const auto& through = domainsByVar.at(varID);
+            read.insert(through.begin(), through.end());
+          }
+          return read;
+        };
+    if (domains.size() > 1) {
+      for (const auto* readers :
+           {&model.nextStateExprByStateKey, &model.observedOutputExprByKey}) {
+        for (const auto& [key, expr] : *readers) {
+          if (auto read = latchDomainsOf(expr); !read.empty()) {
+            artifacts.latchDomainsByReader.emplace(key, std::move(read));
+          }
+        }
+      }
+    }
+    // State on a clock that is no recognized clock event, or in a memory
+    // written on a clock input that clocks no register, is in no domain. The
+    // words of a memory take their writes on the step, whichever edge its
+    // clock uses, which is not the edge of a write on the falling one.
+    const auto readOffClock = [&](const SignalKey& key,
+                                  const std::optional<SignalKey>& clock) {
+      const auto nextIt = model.nextStateExprByStateKey.find(key);
+      if (nextIt == model.nextStateExprByStateKey.end()) {
+        return;  // LCOV_EXCL_LINE
+      }
+      auto read = latchDomainsOf(nextIt->second);
+      if (clock.has_value()) {
+        read.erase(*clock);
+      }
+      if (!read.empty()) {
+        artifacts.latchDomainsReadOffClock.emplace(key, std::move(read));
+      }
+    };
+    for (const auto& [key, _] : model.clockExprByStateKey) {
+      readOffClock(key, std::nullopt);
+    }
+    for (size_t i = 0; i < ctx.pendingMemoryInstances.size(); ++i) {
+      const auto& memory = ctx.pendingMemoryInstances[i];
+      const auto& clocks = artifacts.memoryWriteClocks[i];
+      const std::optional<SignalKey> clock =
+          clocks.size() == 1 && !memoryWrittenOnFallingEdge[i]
+              ? clocks.front()
+              : std::nullopt;
+      if (clock.has_value() && latchDomains.size() == 1 &&
+          latchDomains.contains(*clock)) {
+        continue;
+      }
+      for (const auto& cell : memory.cellStates) {
+        readOffClock(cell.key, clock);
+      }
+    }
+
+    const auto keysOf = [](const PendingTransition& pending) {
+      std::vector<SignalKey> keys = pending.complementedStateKeys;
+      keys.push_back(pending.stateKey);
+      return keys;
+    };
+    for (const auto& key : readOnFallingEdge) {
+      const auto pendingIt = lowPhaseLatchPendingByKey.find(key);
+      if (pendingIt == lowPhaseLatchPendingByKey.end()) {
+        continue;  // a gated one is state already
+      }
+      for (const auto& pin : keysOf(*pendingIt->second)) {
+        auto value = artifacts.transparentLatchExprByKey.extract(pin);
+        artifacts.dataLatchExprByKey.emplace(pin, value.mapped());
+        artifacts.lowPhaseLatchKeys.insert(pin);
+        model.clockEventByStateKey.at(pin).phase = ClockPhase::Pos;
+      }
+      dataLatchPendingByKey.emplace(key, pendingIt->second);
+    }
+    for (const auto& key : readThroughMemory) {
+      // The read data stands in one formula for the readers on both edges.
+      const auto wireIt = lowPhaseLatchPendingByKey.find(key);
+      const auto stateIt = dataLatchPendingByKey.find(key);
+      const auto& pending = stateIt == dataLatchPendingByKey.end()
+                                ? *wireIt->second
+                                : *stateIt->second;
+      markOpaqueState(pending,
+                      "latch open while the clock is low addresses a memory "
+                      "read on the falling clock edge");
+      for (const auto& pin : keysOf(pending)) {
+        artifacts.transparentLatchExprByKey.erase(pin);
+        artifacts.dataLatchExprByKey.erase(pin);
+        model.nextStateExprByStateKey.erase(pin);
+        model.clockEventByStateKey.erase(pin);
+      }
+      dataLatchPendingByKey.erase(key);
+    }
+  }
   if (!dataLatchPendingByKey.empty()) {
     // A data-enabled latch reading another one sees that one's value for the
     // step, so the values are resolved in dependency order. Latches that can
     // be open together in a loop have no order and stay opaque.
     auto& latches = artifacts.dataLatchExprByKey;
+    // The same values as state on the falling edge reads them, a latch open
+    // only while the clock is low left as it was held.
+    auto& onFallingEdge = artifacts.fallingEdgeLatchExprByKey;
+    onFallingEdge = latches;
     std::unordered_map<size_t, SignalKey> ownerByVar;
     for (const auto& [key, pending] : dataLatchPendingByKey) {
       ownerByVar.emplace(model.inputVarByKey.at(key), key);
       for (const auto& complementedKey : pending->complementedStateKeys) {
-        ownerByVar.emplace(model.inputVarByKey.at(complementedKey), key);
+        if (const auto varIt = model.inputVarByKey.find(complementedKey);
+            varIt != model.inputVarByKey.end()) {
+          ownerByVar.emplace(varIt->second, key);
+        }
       }
     }
     std::unordered_map<SignalKey, std::vector<SignalKey>, SignalKeyHash> readersOf;
@@ -5487,16 +5880,26 @@ RebuiltTransitionArtifacts rebuildRequiredStateTransitions(
     while (!ready.empty()) {
       const SignalKey key = ready.back();
       ready.pop_back();
-      std::unordered_map<size_t, BoolExpr*> replacement{
-          {model.inputVarByKey.at(key), latches.at(key)}};
-      for (const auto& complementedKey :
-           dataLatchPendingByKey.at(key)->complementedStateKeys) {
-        replacement.emplace(model.inputVarByKey.at(complementedKey),
-                            BoolExpr::Not(latches.at(key)));
-      }
+      const auto valueOf = [&](BoolExpr* value) {
+        std::unordered_map<size_t, BoolExpr*> replacement{
+            {model.inputVarByKey.at(key), value}};
+        for (const auto& complementedKey :
+             dataLatchPendingByKey.at(key)->complementedStateKeys) {
+          if (const auto varIt = model.inputVarByKey.find(complementedKey);
+              varIt != model.inputVarByKey.end()) {
+            replacement.emplace(varIt->second, BoolExpr::Not(value));
+          }
+        }
+        return replacement;
+      };
+      const auto replacement = valueOf(latches.at(key));
       for (const auto& reader : readersOf[key]) {
         latches[reader] =
             substituteBoolExprVariableExpressions(latches.at(reader), replacement);
+        if (!artifacts.lowPhaseLatchKeys.contains(key)) {
+          onFallingEdge[reader] = substituteBoolExprVariableExpressions(
+              onFallingEdge.at(reader), valueOf(onFallingEdge.at(key)));
+        }
         if (--unresolvedReads.at(reader) == 0) {
           ready.push_back(reader);
         }
@@ -5507,6 +5910,8 @@ RebuiltTransitionArtifacts rebuildRequiredStateTransitions(
         model.nextStateExprByStateKey[key] = latches.at(key);
         for (const auto& complementedKey : pending->complementedStateKeys) {
           latches[complementedKey] = BoolExpr::Not(latches.at(key));
+          onFallingEdge[complementedKey] =
+              BoolExpr::Not(onFallingEdge.at(key));
           model.nextStateExprByStateKey[complementedKey] = latches.at(complementedKey);
         }
         continue;
@@ -5531,45 +5936,10 @@ RebuiltTransitionArtifacts rebuildRequiredStateTransitions(
     fflush(stderr);
   }
 
-  gateStructuredMemoryWritesByClock(
-      ctx, outputExprByTerm, pureClockCarrierTermIDs, topClockCarrierVarIDs,
-      clockEventByCarrierVarID, transitionClockStripMemo, model,
-      artifacts.memoryClockEventByKey);
-  clockMemoryReadRegisters(
-      ctx, outputExprByTerm, pureClockCarrierTermIDs, topClockCarrierVarIDs,
-      clockEventByCarrierVarID, transitionClockStripMemo, model,
-      artifacts.holdExprByKey);
   for (const auto& pendingMemory : ctx.pendingMemoryInstances) {
     if (pendingMemory.registeredRead) {
       for (const auto& cell : pendingMemory.cellStates) {
         artifacts.registeredReadMemoryCellKeys.insert(cell.key);
-      }
-    }
-  }
-  for (const auto& pendingMemory : ctx.pendingMemoryInstances) {
-    auto& clocks = artifacts.memoryWriteClocks.emplace_back();
-    if (pendingMemory.writeClockMissing) {
-      clocks.emplace_back();
-    }
-    for (const auto termID : pendingMemory.writeClockTermIDs) {
-      std::optional<SignalKey>& domain = clocks.emplace_back();
-      const auto exprIt = outputExprByTerm.find(termID);
-      if (exprIt == outputExprByTerm.end() || exprIt->second == nullptr) {
-        continue;  // LCOV_EXCL_LINE
-      }
-      if (const auto event = classifyClockEventExpression(
-              exprIt->second, clockEventByCarrierVarID)) {
-        domain = event->domain;
-      } else if (exprIt->second->getOp() == Op::VAR) {
-        // A clock input that clocks no register.
-        for (const auto& key : model.environmentInputs) {
-          const auto var = model.inputVarByKey.find(key);
-          if (var != model.inputVarByKey.end() &&
-              var->second == exprIt->second->getId()) {
-            domain = key;
-            break;
-          }
-        }
       }
     }
   }
@@ -5828,27 +6198,49 @@ void markMultiClockDomainConesAsSkipped(
     const RebuiltTransitionArtifacts& artifacts,
     SequentialDesignModel& model) {
   const ClockDomainIndex index = buildClockDomainIndex(model, artifacts);
-  if (index.domainByStateVarID.empty()) {
   // LCOV_EXCL_STOP
+  const auto& latchDomains = artifacts.latchDomainsByReader;
+  const auto& offClock = artifacts.latchDomainsReadOffClock;
+  if (index.domainByStateVarID.empty() && latchDomains.empty() &&
+      offClock.empty()) {
     return;
   }
   // With one clock domain no cone reads two: a step is then a tick of that
   // clock (Clarke, Kroening and Yorav, ICCD 2003, section 2.2). The cones of
   // a large memory are costly to walk cell by cell.
-  const SignalKey& onlyDomain = index.domainByStateVarID.begin()->second;
-  if (std::all_of(
+  if (latchDomains.empty() && offClock.empty() &&
+      std::all_of(
           index.domainByStateVarID.begin(), index.domainByStateVarID.end(),
-          [&](const auto& entry) { return entry.second == onlyDomain; })) {
+          [&](const auto& entry) {
+            return entry.second == index.domainByStateVarID.begin()->second;
+          })) {
     return;
   }
 
   CandidateDependencyScratch scratch;
+  // A latch the model reads through left no state in the formula.
+  const auto domainsRead = [&](const SignalKey& key, BoolExpr* expr) {
+    auto domains = collectClockDomainsFromExpr(expr, index, scratch);
+    if (const auto readIt = latchDomains.find(key);
+        readIt != latchDomains.end()) {
+      domains.insert(readIt->second.begin(), readIt->second.end());
+    }
+    return domains;
+  };
   for (const auto& key : model.stateBits) {
     // LCOV_EXCL_START
     if (model.connectivitySkipInfoByKey.find(key) !=
     // LCOV_EXCL_STOP
         model.connectivitySkipInfoByKey.end()) {
       continue;  // LCOV_EXCL_LINE
+    }
+    if (const auto readIt = offClock.find(key); readIt != offClock.end()) {
+      model.connectivitySkipInfoByKey.emplace(
+          key, makeMultiClockDomainSkip(
+                   "State on another clock or edge reads a latch open while "
+                   "its clock is low: " +
+                   formatClockDomains(model, readIt->second)));
+      continue;
     }
     const auto varIt = model.inputVarByKey.find(key);
     const auto domainIt = varIt == model.inputVarByKey.end()
@@ -5859,8 +6251,7 @@ void markMultiClockDomainConesAsSkipped(
         nextIt == model.nextStateExprByStateKey.end()) {
       continue;
     }
-    const auto domains =
-        collectClockDomainsFromExpr(nextIt->second, index, scratch);
+    const auto domains = domainsRead(key, nextIt->second);
     if (!containsClockDomainOtherThan(domains, domainIt->second)) {
       continue;
     }
@@ -5880,8 +6271,7 @@ void markMultiClockDomainConesAsSkipped(
     if (exprIt == model.observedOutputExprByKey.end()) {
       continue;  // LCOV_EXCL_LINE
     }
-    const auto domains =
-        collectClockDomainsFromExpr(exprIt->second, index, scratch);
+    const auto domains = domainsRead(key, exprIt->second);
     if (domains.size() <= 1) {
       continue;
     }
@@ -5916,6 +6306,14 @@ void publishMemoryClocks(const ExtractContext& ctx,
     }
   }
   model.memoryClockDomains.assign(domains.begin(), domains.end());
+  for (const auto& domain : domains) {
+    const auto name = model.displayNameByKey.find(domain);
+    auto& inputs = model.edgeClockInputs;
+    if (name != model.displayNameByKey.end() &&
+        std::find(inputs.begin(), inputs.end(), name->second) == inputs.end()) {
+      inputs.push_back(name->second);
+    }
+  }
 }
 
 // With clock edges apart the caller gives every register the edge of its
@@ -6487,7 +6885,8 @@ void logExtractedModelDebugSummary(const ExtractContext& ctx,
 
 SequentialDesignModel SequentialDesignModel::extract(
     naja::NL::SNLDesign* top, const BoundaryPairs& pairs, size_t side,
-    bool clockEdgesAsInputs, bool clockEdgesApart) {
+    bool clockEdgesAsInputs, bool clockEdgesApart,
+    const std::vector<std::string>& clockInputs) {
   if (top == nullptr) {
     throw std::invalid_argument("SequentialDesignModel::extract: null top");
   }
@@ -6512,6 +6911,7 @@ SequentialDesignModel SequentialDesignModel::extract(
       .topName = top->getName().getString(),  // LCOV_EXCL_LINE
       .secDiagEnabled = std::getenv("KEPLER_SEC_DIAG") != nullptr,
   };
+  ctx.clockInputs = clockInputs;
   ctx.builder.setRetainDnl(true);
   ctx.builder.setBoundaryPairs(pairs, side);
   ctx.builder.setModelXConstants(true);

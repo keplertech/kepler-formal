@@ -3586,7 +3586,8 @@ static int KeplerFormalMainImpl(
               int designIndex,
               int dbID,
               const char* designLabel,
-              std::vector<KEPLER_FORMAL::BoundaryPort>& boundaryPorts) {
+              std::vector<KEPLER_FORMAL::BoundaryPort>& boundaryPorts,
+              const std::vector<std::string>& clockInputs) {
             NLDB* db =
                 loadOneDesign(designPaths, designOptions, designIndex, dbID);
             try {
@@ -3604,7 +3605,8 @@ static int KeplerFormalMainImpl(
                     top, boundaryPairs, static_cast<size_t>(designIndex)).getPorts();
               }
               auto model = KEPLER_FORMAL::SEC::SequentialDesignModel::extract(
-                  top, boundaryPairs, static_cast<size_t>(designIndex), true);
+                  top, boundaryPairs, static_cast<size_t>(designIndex), true,
+                  false, clockInputs);
               releaseCompactDb(db);
               return model;
             } catch (...) {
@@ -3624,13 +3626,14 @@ static int KeplerFormalMainImpl(
             "SEC compact mode: extracting and releasing design 1 before "
             "loading design 2");
         std::vector<KEPLER_FORMAL::BoundaryPort> boundaryPorts0;
-        const auto model0 = extractCompactSecModel(
+        auto model0 = extractCompactSecModel(
             designInputs.design0,
             systemVerilogOptions.design0,
             0,
             2,
             "design 1",
-            boundaryPorts0);
+            boundaryPorts0,
+            {});
         if (designFormat(0) == designFormat(1) &&
             sameCompactSecDesignSpec(
                 designUsesSystemVerilog(0),
@@ -3675,7 +3678,22 @@ static int KeplerFormalMainImpl(
             1,
             1,
             "design 2",
-            boundaryPorts1);
+            boundaryPorts1,
+            model0.edgeClockInputs);
+        if (KEPLER_FORMAL::SEC::SequentialEquivalenceStrategy::
+                opensLatchesWithClockOf(model0, model1)) {
+          SPDLOG_INFO(
+              "SEC compact mode: extracting design 1 again, design 2 reads "
+              "the edges of an input that opens latches in it");
+          model0 = extractCompactSecModel(
+              designInputs.design0,
+              systemVerilogOptions.design0,
+              0,
+              2,
+              "design 1",
+              boundaryPorts0,
+              model1.edgeClockInputs);
+        }
         if (!boundaryPairs.empty()) {
           KEPLER_FORMAL::validateBoundaryInterfaces(
               boundaryPorts0, boundaryPorts1);

@@ -64,7 +64,9 @@ clock through the clock carrier:
   input. A gated enable, `!clk & g`, as in a latch-based memory with a
   registered write enable, keeps the latch closed while `g` is zero: it is
   kept as positive-phase state with `next = g ? data_in : q`, and its
-  positive-edge readers see that value, the data-enabled latch form below.
+  positive-edge readers see that value, the data-enabled latch form below. A
+  latch open while the clock is low that falling-edge state reads takes the
+  same form: that state reads the value held through the high phase.
   Negative-phase readers see the value it held through the high phase, which
   is its next value.
 

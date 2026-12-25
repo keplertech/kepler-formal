@@ -1868,6 +1868,34 @@ module top(input logic clk, input logic en, input logic d, output logic q, outpu
 endmodule
 )sv";
 
+const char* kLatchByLevel = R"sv(
+module top(input logic clk, input logic en, input logic d, output logic q, output logic l);
+  always_ff @(posedge clk) q <= l;
+  always_latch if (!en) l <= d;
+  open:     assert property (@(posedge clk) !en |-> l == d);  // true
+  hold:     assert property (@(posedge clk) ##1 en |-> l == $past(l));  // true
+  open_bad: assert property (@(posedge clk) l == d);          // false: en closes it
+  late_bad: assert property (@(posedge clk) ##1 q == $past(d));
+endmodule
+)sv";
+
+const char* kLatchClocksTheProperty = R"sv(
+// The input that opens the latch clocks the property and no register: a tick
+// of the property is the end of a low phase, in which the latch was open.
+module top(input logic tick, input logic d, output logic l);
+  always_latch if (!tick) l <= d;
+  t_open: assert property (@(posedge tick) l == d);
+endmodule
+)sv";
+
+const char* kLatchOnAnotherClock = R"sv(
+module top(input logic clk, input logic clk2, input logic d, output logic q, output logic l);
+  always_ff @(posedge clk2) q <= d;
+  always_latch if (!clk2) l <= d;
+  c_open: assert property (@(posedge clk) l == d);
+endmodule
+)sv";
+
 const char* kLatchAlone = R"sv(
 // No clocked state, and a clock that no state names: every step is a tick of it.
 module top(input logic tick, input logic en, input logic g, input logic d, output logic l);
@@ -9684,6 +9712,14 @@ TEST_F(PropertyCheckTests, PropertiesOnTheFallingClockEdge) {
   expectProvedExcept(check(kLatchBesideARegister, SecResetSpec{}),
                      {{"l_fall", latches}, {"l_none", "a block without a clock is not supported"}});
   expectProvedExcept(check(kLatchAlone, SecResetSpec{}), {{"o_fall", latches}});
+}
+
+TEST_F(PropertyCheckTests, LatchOpenedByAnInputWithoutAnEdge) {
+  expectProvedExcept(check(kLatchByLevel, SecResetSpec{}), {},
+                     {"open_bad", "late_bad"});
+  expectProvedExcept(check(kLatchClocksTheProperty, SecResetSpec{}), {});
+  expectProvedExcept(check(kLatchOnAnotherClock, SecResetSpec{}),
+                     {{"c_open", "state in another clock domain"}});
 }
 
 TEST_F(PropertyCheckTests, VacuityOfProvedImplications) {

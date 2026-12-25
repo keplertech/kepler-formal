@@ -172,6 +172,13 @@ class SequentialEquivalenceStrategy {
       const SequentialDesignModel& model0,
       const SequentialDesignModel& model1,
       size_t maxK) const;
+  // Whether an input that only opens latches of `model` is a clock of `other`:
+  // `model` is then extracted again with that input as a clock. The two
+  // designs are compared as one product machine that reads each input once
+  // (van Eijk, "Sequential Equivalence Checking Based on Structural
+  // Similarities", IEEE TCAD 2000, section III), so both see its edges.
+  static bool opensLatchesWithClockOf(const SequentialDesignModel& model,
+                                      const SequentialDesignModel& other);
 
  private:
   naja::NL::SNLDesign* top0_;

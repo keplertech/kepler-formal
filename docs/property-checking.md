@@ -127,6 +127,10 @@ in every step, in an assumption or in a property with a liveness part. Under
 a clock with `iff`, a past value in the `iff` condition or in the
 `disable iff` condition is not supported.
 
+An input that only opens latches is no clock of the design state, unless a
+property reads its edge: the latch keeps its value while it is closed
+([SEC Latch Support](sec-latch-support.md)).
+
 In a design with latches, a property on the falling clock edge, a property
 with a clock that is not the one of the design state, and an immediate
 assertion of a block without a clock are not supported yet. An

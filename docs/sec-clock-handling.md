@@ -44,7 +44,9 @@ so are the properties that name the clock. The port name does not matter; the
 names `CLK`, `CLOCK`, `CK` and `*_CLK` remain a fallback for inputs whose
 fanout cannot be classified. Routed clock-tree names (`clkbuf*`, `clknet*`)
 only extend a clock domain that was found this way; they never create one on
-their own.
+their own. An input that only opens latches is no carrier, whatever its name,
+unless the other design or a property reads an edge of it (see
+[SEC Latch Support](sec-latch-support.md#3-classification)).
 
 The classifier handles:
 
@@ -171,6 +173,10 @@ clock event is known. It then checks whether:
 
 - a state next-state cone depends on state from another clock domain
 - an observed output cone depends on state from more than one clock domain
+
+A latch open while its clock is low counts as state of that clock, also where
+SEC reads through it. A register or memory word on a clock without a domain
+that reads such a latch is skipped.
 
 When a cone reads more than one domain, SEC models the clocks as independent
 (Clarke, Kroening and Yorav, "Specifying and Verifying Systems with Multiple

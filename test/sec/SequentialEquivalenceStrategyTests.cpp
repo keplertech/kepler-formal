@@ -6509,6 +6509,199 @@ TEST_F(SequentialEquivalenceStrategyTests,
   EXPECT_EQ(result.coveredOutputs, 2u);
 }
 
+// Two bodies of one module, compared by SEC. `d` is a register on the rising
+// edge of clk and `w` one with a second use of clk.
+struct LatchPair {
+  const char* name;
+  const char* body0;
+  const char* body1;
+  SequentialEquivalenceStatus status;
+  // The reason `z` is left out of the comparison, when it is.
+  const char* skipped = nullptr;
+};
+
+class SecLatchReaderTests
+    : public SequentialEquivalenceStrategyTests,
+      public ::testing::WithParamInterface<LatchPair> {};
+
+TEST_P(SecLatchReaderTests, ComparesWhatTheReaderSees) {
+  const LatchPair& pair = GetParam();
+  NLUniverse::create();
+  auto* db = NLDB::create(NLUniverse::get());
+  auto* library =
+      NLLibrary::create(db, NLLibrary::Type::Standard, NLName("designs"));
+  const auto load = [&](const std::string& name, const char* body) {
+    return loadSystemVerilogTopFromSource(
+        library, name,
+        "module " + name + R"((input logic clk, input logic clk2, input logic en,
+  input logic g, input logic a, input logic [1:0] ra, output logic w,
+  output logic z);
+  logic d, e, h, p, q, gated;
+  logic [1:0] ta;
+  logic m [0:3];
+  always_ff @(posedge clk) begin d <= a; w <= g; end
+)" + body + "\nendmodule\n");
+  };
+  const std::string name = pair.name;
+  auto* top0 = load("latch_" + name + "_0", pair.body0);
+  auto* top1 = load("latch_" + name + "_1", pair.body1);
+  SequentialEquivalenceStrategy strategy(
+      top0, top1, KEPLER_FORMAL::Config::SolverType::KISSAT, SecEngine::Pdr,
+      SecEncoding::DualRailSteady);
+  const auto result = strategy.run(4);
+  EXPECT_EQ(result.status, pair.status);
+  EXPECT_EQ(result.totalOutputs, 2u);
+  EXPECT_EQ(result.coveredOutputs, pair.skipped == nullptr ? 2u : 1u);
+  if (pair.skipped != nullptr) {
+    const auto contains = [&](const std::string& text) {
+      return text.find(pair.skipped) != std::string::npos;
+    };
+    EXPECT_TRUE(std::any_of(result.skippedObservedOutputs.begin(),
+                            result.skippedObservedOutputs.end(), contains))
+        << (result.skippedObservedOutputs.empty()
+                ? "nothing skipped"
+                : result.skippedObservedOutputs.front());
+  }
+}
+
+using enum SequentialEquivalenceStatus;
+
+// An input that only opens latches is a condition: the latch keeps its value
+// while it is closed. It is a clock when a design reads an edge of it.
+INSTANTIATE_TEST_SUITE_P(
+    EnableIsAClockWhereAnEdgeIsRead, SecLatchReaderTests,
+    ::testing::Values(
+        LatchPair{"level_and_wire", "always_latch if (!en) z = a;",
+                  "assign z = a;", Different},
+        LatchPair{"level_and_copy", "always_latch if (!en) z = a;",
+                  "always_latch if (~en) z = a;", Equivalent},
+        LatchPair{"level_read_by_register",
+                  "always_latch if (!en) q = a; always_ff @(posedge clk) z <= q;",
+                  "always_ff @(posedge clk) z <= a;", Different},
+        LatchPair{"level_through_logic",
+                  "always_latch if (!(en | clk2)) z = a;", "assign z = a;",
+                  Different},
+        LatchPair{"edge_in_both",
+                  "always_ff @(posedge en) e <= a; always_latch if (!en) z = a;",
+                  "always_ff @(posedge en) e <= a; assign z = a;", Equivalent},
+        LatchPair{"edge_in_the_other", "always_latch if (!en) z = a;",
+                  "always_ff @(posedge en) e <= a; assign z = a;", Equivalent},
+        LatchPair{"edge_in_the_first",
+                  "always_ff @(posedge en) e <= a; assign z = a;",
+                  "always_latch if (!en) z = a;", Equivalent},
+        LatchPair{"memory_edge",
+                  "always_ff @(posedge en) if (g) m[ra] <= a;"
+                  "assign z = m[ra] ^ a;",
+                  "always_ff @(posedge en) if (g) m[ra] <= a;"
+                  "always_latch if (!en) q = a; assign z = m[ra] ^ q;",
+                  Equivalent}),
+    [](const auto& info) { return std::string(info.param.name); });
+
+// A latch open while the clock is low is held when the falling edge comes:
+// state on that edge reads what the latch took one rising edge before.
+INSTANTIATE_TEST_SUITE_P(
+    FallingEdgeReadsTheHeldValue, SecLatchReaderTests,
+    ::testing::Values(
+        LatchPair{"held",
+                  "always_latch if (!clk) q = d; always_ff @(negedge clk) z <= q;",
+                  "always_ff @(posedge clk) h <= d;"
+                  "always_ff @(negedge clk) z <= h;",
+                  Equivalent},
+        LatchPair{"not_through",
+                  "always_latch if (!clk) q = d; always_ff @(negedge clk) z <= q;",
+                  "always_ff @(negedge clk) z <= d;", Different},
+        LatchPair{"rising_edge_reads_through",
+                  "always_latch if (!clk) q = d; always_ff @(posedge clk) z <= q;",
+                  "always_ff @(posedge clk) z <= d;", Equivalent},
+        LatchPair{"both_edges",
+                  "always_latch if (!clk) q = d;"
+                  "always_ff @(posedge clk) h <= q; always_ff @(negedge clk) p <= q;"
+                  "assign z = h ^ p;",
+                  "always_ff @(posedge clk) h <= d; always_ff @(negedge clk) p <= h;"
+                  "assign z = h ^ p;",
+                  Equivalent},
+        LatchPair{"through_another_latch",
+                  "always_latch if (!clk) q = d; always_latch if (en) e = q;"
+                  "always_ff @(negedge clk) z <= e;",
+                  "always_ff @(posedge clk) begin h <= d; if (en) e <= d; end "
+                  "always_ff @(negedge clk) z <= en ? h : e;",
+                  Equivalent},
+        LatchPair{"through_another_latch_not_held",
+                  "always_latch if (!clk) q = d; always_latch if (en) e = q;"
+                  "always_ff @(negedge clk) z <= e;",
+                  "always_ff @(posedge clk) begin h <= d; if (en) e <= d; end "
+                  "always_ff @(negedge clk) z <= en ? d : e;",
+                  Different},
+        LatchPair{"memory_word",
+                  "always_latch if (!clk) q = d;"
+                  "always_ff @(negedge clk) if (g) m[ra] <= q; assign z = m[ra];",
+                  "always_ff @(posedge clk) h <= d;"
+                  "always_ff @(negedge clk) if (g) m[ra] <= h; assign z = m[ra];",
+                  Equivalent},
+        LatchPair{"memory_word_on_an_inverted_clock",
+                  "always_latch if (!clk) q = d; assign gated = !clk;"
+                  "always_ff @(posedge gated) if (g) m[ra] <= q;"
+                  "assign z = m[ra];",
+                  "assign gated = !clk;"
+                  "always_ff @(posedge gated) if (g) m[ra] <= d;"
+                  "assign z = m[ra];",
+                  PartiallyProved, "or edge reads a latch open"},
+        LatchPair{"memory_address",
+                  "always_latch if (!clk) ta = {d, d};"
+                  "always_ff @(posedge clk) if (g) m[ra] <= a;"
+                  "always_ff @(negedge clk) z <= m[ta];",
+                  "always_ff @(posedge clk) if (g) m[ra] <= a;"
+                  "always_ff @(negedge clk) z <= m[{d, d}];",
+                  PartiallyProved, "addresses a memory read on the falling"},
+        LatchPair{"clock_gate",
+                  "always_latch if (!clk) e = w; assign gated = clk & e;"
+                  "always_ff @(posedge gated) h <= a;"
+                  "always_ff @(negedge gated) p <= a; assign z = h ^ p;",
+                  "always_ff @(posedge clk) e <= w;"
+                  "always_ff @(posedge clk) if (w) h <= a;"
+                  "always_ff @(negedge clk) if (e) p <= a; assign z = h ^ p;",
+                  Equivalent}),
+    [](const auto& info) { return std::string(info.param.name); });
+
+// An edge of another clock comes while the latch is open or while it is held.
+INSTANTIATE_TEST_SUITE_P(
+    AnotherClockIsNotCompared, SecLatchReaderTests,
+    ::testing::Values(
+        LatchPair{"register",
+                  "always_ff @(posedge clk2) h <= a;"
+                  "always_latch if (!clk) q = d; always_ff @(posedge clk2) z <= q;",
+                  "always_ff @(posedge clk2) h <= a;"
+                  "always_ff @(posedge clk2) z <= d;",
+                  PartiallyProved, "cone crosses clock domains"},
+        LatchPair{"output",
+                  "always_ff @(posedge clk2) h <= a;"
+                  "always_latch if (!clk) q = a; assign z = q ^ h;",
+                  "always_ff @(posedge clk2) h <= a; assign z = a ^ h;",
+                  PartiallyProved, "cone spans clock domains"},
+        LatchPair{"memory",
+                  "always_latch if (!clk) q = d;"
+                  "always_ff @(posedge clk2) if (g) m[ra] <= q; assign z = m[ra];",
+                  "always_ff @(posedge clk2) if (g) m[ra] <= d; assign z = m[ra];",
+                  PartiallyProved, "on another clock or edge reads a latch open"},
+        LatchPair{"memory_same_clock",
+                  "always_latch if (!clk) q = d;"
+                  "always_ff @(posedge clk) if (g) m[ra] <= q; assign z = m[ra];",
+                  "always_ff @(posedge clk) if (g) m[ra] <= d; assign z = m[ra];",
+                  Equivalent},
+        LatchPair{"divided_clock",
+                  "always_ff @(posedge clk) e <= !g;"
+                  "always_latch if (!clk) q = d; always_ff @(posedge e) z <= q;",
+                  "always_ff @(posedge clk) e <= !g;"
+                  "always_ff @(posedge e) z <= d;",
+                  PartiallyProved, "on another clock or edge reads a latch open"},
+        LatchPair{"asynchronous_read",
+                  "always_ff @(posedge clk) if (g) m[ra] <= a;"
+                  "always_latch if (!clk) ta = ra; assign z = m[ta];",
+                  "always_ff @(posedge clk) if (g) m[ra] <= a;"
+                  "assign z = m[ra];",
+                  Equivalent}),
+    [](const auto& info) { return std::string(info.param.name); });
+
 TEST_F(SequentialEquivalenceStrategyTests,
        DataLatchModelReportsDiagnosticsWhenEnabled) {
   const ScopedEnvVar secDiag("KEPLER_SEC_DIAG", "1");

@@ -91,6 +91,13 @@ struct SequentialDesignModel {  // LCOV_EXCL_LINE
   // whether a memory is also written on a clock that is not a clock input.
   std::vector<SignalKey> memoryClockDomains;
   bool memoryClockUnknown = false;
+  // Clock inputs, by display name, whose edges the design reads, and inputs
+  // that only open latches of it, which are read as data. See clockInputs of
+  // extract().
+  std::vector<std::string> edgeClockInputs;
+  std::vector<std::string> latchEnableInputs;
+  // The clock inputs that open the latches the model reads through, sorted.
+  std::vector<SignalKey> latchClockDomains;
   // The same clock pins by register: the register takes its next value on a
   // rising edge of the expression.
   std::unordered_map<SignalKey, BoolExpr*, SignalKeyHash> clockExprByStateKey;
@@ -122,11 +129,16 @@ struct SequentialDesignModel {  // LCOV_EXCL_LINE
   // values of the current step, whatever its clock edge, and a register that
   // reads another clock domain is kept: the caller then decides in which
   // step each clock edge happens.
+  // `clockInputs` names top inputs whose edges are read outside this design,
+  // by the other design or by a property: such an input is a clock also where
+  // the design only opens latches with it.
   static SequentialDesignModel extract(naja::NL::SNLDesign* top,
                                        const BoundaryPairs& pairs = {},
                                        size_t side = 0,
                                        bool clockEdgesAsInputs = false,
-                                       bool clockEdgesApart = false);
+                                       bool clockEdgesApart = false,
+                                       const std::vector<std::string>&
+                                           clockInputs = {});
 
   bool hasUnsupportedFeatures() const {
     return !unsupportedReasons.empty();
