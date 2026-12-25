@@ -168,6 +168,19 @@ at a loop that is not known to end within 4096 turns, at a `for` loop whose
 body changes its own index, at a `while`, `do while` or `forever` loop in a
 function, and at one of these or a `repeat` loop in a block that models latches.
 
+A block may call a function that writes a variable of the module. For
+`function void set(input logic b); y = b; endfunction`, the statement
+`if (a) set(c);` writes `y` with the value of `c` when `a` is 1: the statements
+of the function run in place of the call, on the values of its arguments
+(13.4 and 13.5.1). The run stops, with the line, at such a call in an
+expression, a condition or a port connection, and at a call of such a function
+when it returns from within a loop, calls itself, keeps the value of a static
+variable from one call to the next or is declared outside the module, as in a
+package. It also stops at such a call in a block that models latches, when the
+function has arguments or returns before its end, at `$cast` as a statement,
+and at a function with both an output argument and a write to a variable of the
+module.
+
 A block on two edges, as `always_ff @(posedge clk or negedge rn)`, runs at
 either of them (9.4.2.1). It is a register with an asynchronous reset or set
 when each bit keeps its value or takes a constant while the second signal is

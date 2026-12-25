@@ -13822,7 +13822,7 @@ module top(input logic clk, clk2, a, b, c, input logic [2:0] s, input logic [3:0
 
   // A function or a task of the block writes the variable, or holds the
   // assertion.
-  logic g, o;
+  logic g;
   function automatic void put(input logic d);
     if (d) g = b;
     else begin g = c; if (b) return; g = !c; end
@@ -13836,12 +13836,6 @@ module top(input logic clk, clk2, a, b, c, input logic [2:0] s, input logic [3:0
     call_bad: assert (seen() == b);
     g = s[1];
     call2: assert (seen() == s[1]);
-  end
-  logic h;
-  function automatic logic also(input logic d); h = d; return d; endfunction
-  always_ff @(posedge clk) begin
-    o <= also(a);
-    x_also: assert (h == a);
   end
 
   // Sampled value functions: at the ticks of the clock of the block.
@@ -13888,13 +13882,12 @@ endmodule
 
 TEST_F(PropertyCheckTests, ImmediateAssertionsReadTheValuesInsideTheirBlock) {
   const auto outcomes = check(kValuesInsideABlock, SecResetSpec{});
-  EXPECT_EQ(52u, outcomes.size());
+  EXPECT_EQ(51u, outcomes.size());
   const std::string function = "a sampled value function in ";
   const std::string noClock = function + "an immediate assertion of a block without a clock";
   expectBySuffix(
       outcomes,
       {{"x_unset", "variable `z2` read before it is set"},
-       {"x_also", "a nonblocking assignment that also writes another variable"},
        {"x_past_at", function + "an immediate assertion, on another clock than the one of "
                                 "its block"},
        {"x_comb", noClock},
@@ -14155,6 +14148,99 @@ TEST_F(PropertyCheckTests, DesignBlocksOnTwoEdges) {
   const auto outcomes = check(kDesignBlocksOnTwoEdges, SecResetSpec{});
   EXPECT_EQ(6u, outcomes.size());
   expectByName(outcomes, {});
+}
+
+// Each block that calls functions is next to one with their statements
+// written out. The two give the same values.
+const char* kDesignCallsThatWriteAVariable = R"sv(
+module top(input logic clk, rn, a, b, input logic [1:0] n, input logic [3:0] v,
+           output logic [3:0] q);
+  logic [3:0] c1, c2, r1, r2, s1, s2, t1, t2;
+  function automatic void mark(input logic [1:0] i, input logic x);
+    c1[i] = x;
+  endfunction
+  always_comb begin
+    c1 = v;
+    if (a) mark(n, b);
+    mark(2'd3 - n, c1[0]);
+  end
+  always_comb begin
+    c2 = v;
+    if (a) c2[n] = b;
+    c2[2'd3 - n] = c2[0];
+  end
+  function automatic void clear();
+    r1 <= 4'd5;
+    s1 <= 4'd0;
+  endfunction
+  function automatic void step(input logic [3:0] x);
+    logic [3:0] sum;
+    sum = r1 + x;
+    r1 <= sum;
+    if (!b) return;
+    s1 <= sum ^ s1;
+  endfunction
+  always_ff @(posedge clk or negedge rn)
+    if (!rn) clear();
+    else if (a) step(v);
+  always_ff @(posedge clk or negedge rn)
+    if (!rn) begin
+      r2 <= 4'd5;
+      s2 <= 4'd0;
+    end else if (a) begin
+      r2 <= r2 + v;
+      if (b) s2 <= (r2 + v) ^ s2;
+    end
+  logic [3:0] m1 [0:3], m2 [0:3];
+  function automatic void store(input logic [1:0] i, input logic [3:0] x);
+    m1[i + 2'd1] <= x ^ 4'd3;
+  endfunction
+  always_ff @(posedge clk) if (!rn) m1 <= '{default: 0}; else if (a) store(n, v);
+  always_ff @(posedge clk) if (!rn) m2 <= '{default: 0}; else if (a) m2[n + 2'd1] <= v ^ 4'd3;
+  function void hold(input logic x);
+    t1 = {t1[2:0], x};
+  endfunction
+  always_ff @(posedge clk) begin
+    automatic logic [3:0] old = t1;
+    if (!rn) t1 = 4'd0;
+    else hold(b);
+    s_ok: assert (t1 == (rn ? {old[2:0], b} : 4'd0));
+  end
+  always_ff @(posedge clk) t2 <= rn ? {t2[2:0], b} : 4'd0;
+  assign q = c1;
+  c_ok:     assert property (@(posedge clk) c1 == c2);
+  r_ok:     assert property (@(posedge clk) !rn |=> r1 == r2 && s1 == s2);
+  k_ok:     assert property (@(posedge clk) r1 == r2 && s1 == s2 |=> r1 == r2 && s1 == s2);
+  w_ok:     assert property (@(posedge clk) !rn |=> m1 == m2);
+  n_ok:     assert property (@(posedge clk) m1 == m2 |=> m1 == m2);
+  t_ok:     assert property (@(posedge clk) !rn |=> t1 == t2);
+  c_bad:    assert property (@(posedge clk) c1 == v);
+  r_bad:    assert property (@(posedge clk) !rn |=> r1 == 4'd0);
+  w_bad:    assert property (@(posedge clk) !rn ##1 rn && a |=> m1 == $past(m1));
+endmodule
+)sv";
+
+// A write inside an expression is not built: the run stops, with the line.
+const char* kDesignCallThatWritesInAnExpression = R"sv(
+module top(input logic clk, input logic a, output logic q, output logic h);
+  function automatic logic also(input logic d); h = d; return d; endfunction
+  always_ff @(posedge clk) q <= also(a);
+  h_ok: assert property (@(posedge clk) h == h);
+endmodule
+)sv";
+
+TEST_F(PropertyCheckTests, DesignCallsThatWriteAVariable) {
+  const auto outcomes = check(kDesignCallsThatWriteAVariable, SecResetSpec{});
+  EXPECT_EQ(10u, outcomes.size());
+  expectByName(outcomes, {});
+  try {
+    check(kDesignCallThatWritesInAnExpression, SecResetSpec{});
+    FAIL() << "the call was read without its write";
+  } catch (const std::exception& error) {
+    EXPECT_NE(std::string::npos,
+              std::string(error.what()).find("4:33: Unsupported call of 'also'"))
+        << error.what();
+  }
 }
 
 const char* kUnpackedValuesRefused = R"sv(
