@@ -154,8 +154,25 @@ clock or condition calls a function that the frontend cannot build, as
 `always_ff @(posedge clk iff en)`, runs only at the edges where the condition
 is 1 (IEEE 1800-2017, 9.4.2.3). The clock may be an expression, as in
 `always_ff @(posedge v[2])` or `always_ff @(posedge (a & b))`: the block runs
-at the edges of its lowest bit (9.4.2). When the frontend keeps the assertion
-but not one of its operands, it warns and goes on, and that assertion is then
+at the edges of its lowest bit (9.4.2).
+
+A `for` loop of the design may end on a signal, by its condition, a `break` or
+a `continue` (12.7.1 and 12.8). It is unrolled turn by turn, and a turn acts
+only on the values of the signals that are still in the loop. For
+`for (int i = 0; i < 4; i++) if (v[i]) begin y = i; break; end`, turn 2 writes
+`y` when `v[2]` is 1 and `v[0]` and `v[1]` are 0. The run stops, with the line,
+at a loop that is not known to end within 4096 turns, at one whose body changes
+its own index, and at a `while`, `do while`, `repeat` or `forever` loop outside
+a function.
+
+A block on two edges, as `always_ff @(posedge clk or negedge rn)`, runs at
+either of them (9.4.2.1). It is a register with an asynchronous reset or set
+when each bit keeps its value or takes a constant while the second signal is
+active, in whatever way that is written: `if (!rn) q <= 0; else q <= d;` and
+`q <= rn ? d : 0;` are the same register. Otherwise, as for `q <= d;` alone,
+the run stops.
+
+When the frontend keeps the assertion but not one of its operands, it warns and goes on, and that assertion is then
 `unsupported`: an [unpacked value](property-forms.md#unpacked-values) without
 a fixed size or of more than 65536 bits, a variable declared inside a block, a
 signal of another top-level module, or a signal of a

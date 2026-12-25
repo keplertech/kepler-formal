@@ -7784,8 +7784,6 @@ BlockReach reachOf(const slang::ast::ProceduralBlockSymbol& block,
           const auto written = [&](const slang::ast::Expression& left) {
             collectNamed(wholeOf(left), blocking);
           };
-          // The frontend refuses a clocked block with a `break`, a `continue`
-          // or a call that writes an argument today.
           bool leaves = false;
           loop.body.visit(slang::ast::makeVisitor(
               [&](auto& visitor, const slang::ast::AssignmentExpression& assignment) {
@@ -7798,6 +7796,8 @@ BlockReach reachOf(const slang::ast::ProceduralBlockSymbol& block,
                 }
                 visitor.visitDefault(unary);
               },
+              // The frontend refuses a clocked block with a call that writes an
+              // argument today.
               // LCOV_EXCL_START
               [&](auto& visitor, const slang::ast::CallExpression& call) {
                 if (!call.isSystemCall() && call.subroutine.index() == 0) {
@@ -7807,11 +7807,11 @@ BlockReach reachOf(const slang::ast::ProceduralBlockSymbol& block,
                 }
                 visitor.visitDefault(call);
               },
+              // LCOV_EXCL_STOP
               [&](auto&, const slang::ast::BreakStatement&) { leaves = true; },
               [&](auto&, const slang::ast::ContinueStatement&) {
                 leaves = true;
               }));
-          // LCOV_EXCL_STOP
           // A variable declared in the header is one of the turn, kept with
           // the attempt. One declared outside is read by the property as
           // any other variable is: as sampled at the tick (IEEE 1800-2017,

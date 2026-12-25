@@ -1984,7 +1984,8 @@ A concurrent assertion of a block is `unsupported`, with the reason, when:
   reads the signal of one of them;
 - it names another clock than the one of its block;
 - a loop around it is not a `for` loop, declares its variable outside its
-  header, assigns that variable in its body, or has more than 4096 turns;
+  header, assigns that variable in its body, has a `break` or a `continue`, or
+  has more than 4096 turns;
 - it is a `cover` in a loop whose bound is a signal: each turn would be
   counted on its own;
 - its block has, before it, a statement that cannot be followed, as an

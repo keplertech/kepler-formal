@@ -13661,6 +13661,97 @@ TEST_F(PropertyCheckTests, DesignClocksWrittenAsExpressions) {
   expectByName(outcomes, {});
 }
 
+// Loops of the design that end on a signal (IEEE 1800-2017, 12.7.1 and 12.8),
+// and an `if` with several clauses (12.6.2).
+const char* kDesignLoopsThatEndOnASignal = R"sv(
+module top(input logic clk, rst, input logic [3:0] v, output logic q);
+  default clocking cb @(posedge clk); endclocking
+  logic [2:0] lowest, zeros, below;
+  logic [3:0] marks;
+  logic [1:0] m [4];
+  logic both;
+  assign q = ^{lowest, zeros, below, marks, m[0], both};
+  always_comb begin
+    lowest = 4;
+    for (int i = 0; i < 4; i++) if (v[i]) begin lowest = i; break; end
+  end
+  always_comb begin
+    zeros = 0;
+    for (int i = 0; i < 4; i++) begin
+      if (v[i]) continue;
+      zeros = zeros + 1;
+    end
+  end
+  always_comb begin
+    below = 0;
+    for (int i = 0; i < v[1:0]; i++) below = below + 1;
+  end
+  always_ff @(posedge clk)
+    if (rst) marks <= 0;
+    else for (int i = 0; i < 4; i++) if (!marks[i]) begin marks[i] <= 1; break; end
+  always_ff @(posedge clk) for (int i = 0; i < v[1:0]; i++) m[i] <= v[3:2];
+  always_comb if (v[0] &&& v[1] matches 1'b1) both = 1; else both = 0;
+  lowest_ok:  assert property (lowest == 4 ? v == 0 : v[lowest[1:0]] && v % (1 << lowest) == 0);
+  lowest_bad: assert property (lowest != 3);
+  zeros_ok:   assert property (zeros == 4 - $countones(v));
+  zeros_bad:  assert property (zeros != 0);
+  below_ok:   assert property (below == v[1:0]);
+  below_bad:  assert property (below == 0);
+  marks_ok:   assert property (marks inside {0, 1, 3, 7, 15});
+  marks_next: assert property (marks == 1 |=> marks == 3);
+  marks_bad:  assert property (marks != 3);
+  word_ok:    assert property (v[1:0] > 1 |=> m[1] == $past(v[3:2]));
+  word_kept:  assert property (v[1:0] < 2 |=> $stable(m[1]));
+  word_bad:   assert property (v[1:0] > 0 |=> m[1] == $past(v[3:2]));
+  both_ok:    assert property (both == (v[1:0] == 3));
+  always @(posedge clk) for (int i = 0; i < 2; i++) begin
+    if (v[i]) break;
+    x_left: assert property (!v[i]);
+  end
+  always @(posedge clk) for (int i = 0; i < 2; i++) begin
+    if (v[i]) continue;
+    x_skipped: assert property (!v[i]);
+  end
+endmodule
+)sv";
+
+TEST_F(PropertyCheckTests, DesignLoopsThatEndOnASignal) {
+  const auto outcomes = check(kDesignLoopsThatEndOnASignal, resetBy("rst", true, 1));
+  EXPECT_EQ(17u, outcomes.size());
+  const std::string turns = "a loop whose turns are not given by constants in its header";
+  expectByName(outcomes, {{"x_left_0", turns},
+                          {"x_left_1", turns},
+                          {"x_skipped_0", turns},
+                          {"x_skipped_1", turns}});
+}
+
+// Blocks on two edges that write their reset in another way than an `if` around
+// the block (IEEE 1800-2017, 9.4.2.1).
+const char* kDesignBlocksOnTwoEdges = R"sv(
+module top(input logic clk, rn, en, d, output logic q);
+  default clocking cb @(posedge clk); endclocking
+  logic plain, choice, last, item, part;
+  assign q = plain ^ choice ^ last ^ item ^ part;
+  always_ff @(posedge clk or negedge rn) if (!rn) plain <= 0; else plain <= d;
+  always_ff @(posedge clk or negedge rn) choice <= rn ? d : 1'b0;
+  always_ff @(posedge clk or negedge rn) begin last <= d; if (!rn) last <= 0; end
+  always_ff @(negedge rn or posedge clk) case (rn) 0: item <= 0; default: item <= d; endcase
+  always_ff @(posedge clk or negedge rn) if (!rn || en) part <= 0; else part <= d;
+  same:      assert property (##1 plain == choice && plain == last && plain == item);
+  part_ok:   assert property (##1 part == (plain && !$past(en)));
+  loaded:    assert property (disable iff (!rn) ##1 choice == $past(d));
+  cleared:   assert property (!rn |=> !choice);
+  part_bad:  assert property (##1 part == plain);
+  late_bad:  assert property (disable iff (!rn) ##1 choice == d);
+endmodule
+)sv";
+
+TEST_F(PropertyCheckTests, DesignBlocksOnTwoEdges) {
+  const auto outcomes = check(kDesignBlocksOnTwoEdges, SecResetSpec{});
+  EXPECT_EQ(6u, outcomes.size());
+  expectByName(outcomes, {});
+}
+
 const char* kUnpackedValuesRefused = R"sv(
 module top(input logic clk, input logic [3:0] a, input logic i, output logic q);
   typedef logic [3:0] row_t [0:2];
