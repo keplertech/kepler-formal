@@ -14243,6 +14243,66 @@ TEST_F(PropertyCheckTests, DesignCallsThatWriteAVariable) {
   }
 }
 
+// Each memory is next to one whose reads and writes use the inputs alone. The
+// two hold the same words.
+const char* kDesignMemoryAccessValues = R"sv(
+module top(input logic clk, a, b, input logic [1:0] n, input logic [3:0] v,
+           output logic [3:0] q);
+  logic [3:0] i1 [0:3], i2 [0:3], e1 [0:3], e2 [0:3], c1 [0:3], c2 [0:3], cn [0:3];
+  logic [3:0] g1 [0:3], g2 [0:3], o1 [0:3], o2 [0:3], r, f;
+  logic [1:0] i, g, k, old; logic e, last;
+  always_ff @(posedge clk) begin i = n + 2'd1; i1[i] <= v; end
+  always_ff @(posedge clk) i2[n + 2'd1] <= v;
+  always_ff @(posedge clk) begin
+    e = a;
+    if (b) e = !e;
+    if (e) e1[n] <= v;
+    e = 0;
+  end
+  always_ff @(posedge clk) if (a ^ b) e2[n] <= v;
+  always_comb begin
+    cn = c1;
+    k = n;
+    for (int j = 0; j < 2; j++) begin
+      if (v[j]) cn[k] = v;
+      k = k + 2'd1;
+    end
+  end
+  always_ff @(posedge clk) c1 <= cn;
+  always_ff @(posedge clk) begin
+    if (v[0]) c2[n] <= v;
+    if (v[1]) c2[n + 2'd1] <= v;
+  end
+  function automatic logic [1:0] at(input logic x); return x ? g : n; endfunction
+  always_ff @(posedge clk) begin g = n + 2'd2; g1[at(a)] <= v; end
+  always_ff @(posedge clk) g2[a ? n + 2'd2 : n] <= v;
+  always_ff @(posedge clk) old <= n;
+  always_ff @(posedge clk) begin o1[old] <= v; last = b; end
+  always_ff @(posedge clk) o2[old] <= v;
+  always_comb for (int j = 0; j < 4; j++) r[j] = i2[n + 2'(j)][0];
+  function automatic logic [3:0] word(input logic [1:0] x); return i2[x]; endfunction
+  assign f = word(n) ^ word(n + 2'd1);
+  assign q = r;
+  i_ok:   assert property (@(posedge clk) i1 == i2 |=> i1 == i2);
+  e_ok:   assert property (@(posedge clk) e1 == e2 |=> e1 == e2);
+  c_ok:   assert property (@(posedge clk) c1 == c2 |=> c1 == c2);
+  g_ok:   assert property (@(posedge clk) g1 == g2 |=> g1 == g2);
+  o_ok:   assert property (@(posedge clk) o1 == o2 |=> o1 == o2);
+  r_ok:   assert property (@(posedge clk) n == 0 |->
+            r == {i2[3][0], i2[2][0], i2[1][0], i2[0][0]});
+  f_ok:   assert property (@(posedge clk) n == 2 |-> f == (i2[2] ^ i2[3]));
+  i_bad:  assert property (@(posedge clk) i1[i] == v);
+  r_bad:  assert property (@(posedge clk) r == {4{i2[n][0]}});
+  f_bad:  assert property (@(posedge clk) f == 4'd0);
+endmodule
+)sv";
+
+TEST_F(PropertyCheckTests, DesignMemoryAccessValues) {
+  const auto outcomes = check(kDesignMemoryAccessValues, SecResetSpec{});
+  EXPECT_EQ(10u, outcomes.size());
+  expectByName(outcomes, {});
+}
+
 const char* kUnpackedValuesRefused = R"sv(
 module top(input logic clk, input logic [3:0] a, input logic i, output logic q);
   typedef logic [3:0] row_t [0:2];

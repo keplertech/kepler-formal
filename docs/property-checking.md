@@ -181,6 +181,12 @@ function has arguments or returns before its end, at `$cast` as a statement,
 and at a function with both an output argument and a write to a variable of the
 module.
 
+A write to a memory takes its address, data and condition as they are when the
+statement runs (10.4.1 and 10.4.2). For `i = n + 1; m[i] <= v;` in a clocked
+block, the word at `n + 1` changes. A memory whose writes use a variable that
+the same block changes in this way is built word by word from registers, with a
+warning, so a large one makes the proof larger.
+
 A block on two edges, as `always_ff @(posedge clk or negedge rn)`, runs at
 either of them (9.4.2.1). It is a register with an asynchronous reset or set
 when each bit keeps its value or takes a constant while the second signal is
