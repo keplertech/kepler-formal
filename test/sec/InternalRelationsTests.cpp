@@ -1131,6 +1131,87 @@ TEST_F(InternalRelationsTests, ResetProofBehaviorIsPreservedWithLearning) {
   }
 }
 
+TEST_F(InternalRelationsTests, ARegisterInTwoHypothesesIsMergedWithBothPartners) {
+  // Register 4 is paired with 2 and with 3. All three hold their value, so
+  // both pairs are one formula once the three share one literal.
+  auto problem = binaryRing();
+  problem.transitions0 = {{2, BoolExpr::Var(2)}, {3, BoolExpr::Var(3)}};
+  problem.transitions1 = {{4, BoolExpr::Var(4)}, {5, BoolExpr::Var(5)}};
+
+  setenv("KEPLER_SEC_DIAG", "1", 1);
+  testing::internal::CaptureStdout();
+  const auto proved = proveInternalRelations(
+      problem, {{{{2, 4}}, {}}, {{{3, 4}}, {}}}, {}, Config::SolverType::KISSAT);
+  const std::string diag = testing::internal::GetCapturedStdout();
+  unsetenv("KEPLER_SEC_DIAG");
+
+  EXPECT_EQ(proved, (std::vector<std::pair<size_t, size_t>>{{2, 4}, {3, 4}}));
+  EXPECT_NE(diag.find("active=2 structural=2 refuted=0"), std::string::npos) << diag;
+}
+
+TEST_F(InternalRelationsTests, BinaryRoundsDropTheCellsOfAMemoryThatStoresOtherData) {
+  // A memory of 128 one-bit words whose write data is inverted in design 1:
+  // every pair of cells is wrong. A write needs 24 control inputs at 1, which
+  // random patterns do not hit, and a counterexample writes one word only.
+  // The rounds must still end and keep the pair of registers that is right.
+  constexpr size_t kAddressBits = 7;
+  constexpr size_t kControlBits = 24;
+  constexpr size_t kCells = size_t{1} << kAddressBits;
+  constexpr size_t kData = 2, kAddress = 3, kControl = kAddress + kAddressBits, kFirst = 100;
+  KInductionProblem problem;
+  problem.usesDualRailStateEncoding = true;
+  auto store = std::make_shared<LazyTransitionStore>();
+  for (size_t input = kData; input < kControl + kControlBits; ++input) {
+    problem.inputSymbols.push_back(input);
+    problem.allSymbols.push_back(input);
+    store->localToCombinedByDesign[0][input] = input;
+    store->localToCombinedByDesign[1][input] = input;
+  }
+  BoolExpr* write = BoolExpr::createTrue();
+  for (size_t bit = 0; bit < kControlBits; ++bit) {
+    write = BoolExpr::And(write, BoolExpr::Var(kControl + bit));
+  }
+  std::vector<InternalRelationCandidate> candidates(kCells + 1);
+  for (size_t design = 0; design < 2; ++design) {
+    auto& state = design == 0 ? problem.state0Symbols : problem.state1Symbols;
+    for (size_t cell = 0; cell <= kCells; ++cell) {
+      const size_t local = kFirst + cell;
+      const size_t one = kFirst + 2 * (design * (kCells + 1) + cell);
+      BoolExpr* next = BoolExpr::Var(kData);
+      if (cell < kCells) {
+        BoolExpr* selected = write;
+        for (size_t bit = 0; bit < kAddressBits; ++bit) {
+          BoolExpr* line = BoolExpr::Var(kAddress + bit);
+          selected = BoolExpr::And(
+              selected, (cell >> bit & 1) != 0 ? line : BoolExpr::Not(line));
+        }
+        next = BoolExpr::Or(
+            BoolExpr::And(selected, design == 0 ? next : BoolExpr::Not(next)),
+            BoolExpr::And(BoolExpr::Not(selected), BoolExpr::Var(local)));
+      }
+      store->dualRailStateByLocalSymbolByDesign[design][local] = {one, one + 1};
+      store->sourceByStateSymbol[one] = {design, next, LazyTransitionRail::DualRailOne};
+      store->sourceByStateSymbol[one + 1] = {design, next, LazyTransitionRail::DualRailZero};
+      problem.dualRailStatePairs.push_back({one, one + 1});
+      for (size_t rail : {one, one + 1}) {
+        state.push_back(rail);
+        problem.allSymbols.push_back(rail);
+        problem.initialStateAssignments.emplace_back(rail, true);
+      }
+      candidates[cell].equalities.resize(2);
+      for (size_t rail = 0; rail < 2; ++rail) {
+        auto& equality = candidates[cell].equalities[rail];
+        (design == 0 ? equality.first : equality.second) = one + rail;
+      }
+    }
+  }
+  problem.lazyTransitions = store;
+
+  EXPECT_EQ(proveInternalRelations(problem, candidates, {}, Config::SolverType::KISSAT,
+                                   /*commonStartBinary=*/true),
+            candidates.back().equalities);
+}
+
 TEST_F(InternalRelationsTests, UnfinishedRefinementPublishesNoSurvivingGuesses) {
   KInductionProblem problem;
   std::vector<InternalRelationCandidate> candidates;

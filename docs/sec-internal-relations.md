@@ -100,7 +100,8 @@ one transition.
   proved this way in one round.
 - **Speculative reduction.** The candidates that remain go to the solver. The
   hypotheses are applied by literal substitution: both registers of a pair
-  share one current-frame literal. For these candidates only, the rewritten
+  share one current-frame literal, and so do all the registers that a chain
+  of pairs links. For these candidates only, the rewritten
   transitions are built as expressions and the solver reads them, so logic the
   two sides have in common is encoded once and needs no search.
   (Mony et al., DAC 2005; Mishchenko et al., ICCAD 2008, section 3.2.)
@@ -116,7 +117,15 @@ one transition.
 - **Query.** Each partition asks whether some candidate in it can differ in the
   next frame.
   - UNSAT: all of its candidates hold under the hypotheses.
-  - SAT: the counterexample is replayed (below).
+  - SAT: the counterexample is replayed (below), and so is every 64th one that
+    follows. In between, the same solver is asked for the next counterexample
+    among the candidates still open, until they hold. A counterexample writes
+    one word of a memory, so one per round would need a round for each word.
+    (Mishchenko, Chatterjee, Brayton and Een, "Improvements to Combinational
+    Equivalence Checking", ICCAD 2006, section 3.1; the periodic replay:
+    Mishchenko, Chatterjee, Jiang and Brayton, "FRAIGs: A Unifying
+    Representation for Logic Synthesis and Verification", ERL Technical
+    Report, UC Berkeley, 2005, section 5.1.)
   - Undecided within budget: each pair of that partition is asked separately
     on the same solver with its own budget, and only the pairs that stay
     undecided are dropped. (Mony et al., sections 2 and 4.1.)
@@ -124,10 +133,13 @@ one transition.
 ## 5. Refinement by simulation
 
 A counterexample is replayed on the original transitions as one of 64 parallel
-patterns; the other 63 are random states that also satisfy the hypotheses. The
+patterns; the other 63 are random states that also satisfy the hypotheses:
+registers linked by a chain of pairs get one value, and each replay draws new
+values (Mishchenko et al., ICCAD 2006, section 3.1). The
 replay runs for up to 16 steps, and every candidate seen differing on a valid
 pattern is dropped. One counterexample therefore refines all candidates, not
-only the pairs the solver model happens to separate. (Mony et al., section
+only the pairs the solver model happens to separate, and candidates of later
+partitions that fall here are not sent to the solver. (Mony et al., section
 3.2.)
 
 Simulation only drops candidates. It never proves one.

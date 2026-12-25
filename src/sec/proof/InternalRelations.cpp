@@ -327,10 +327,11 @@ void refuteBySimulation(const KInductionProblem& problem,
                         const TransitionExprResolver& transitions,
                         const std::vector<const InternalRelationCandidate*>& active,
                         const InternalRelationOptions& options,
+                        const std::unordered_map<size_t, size_t>& merged,
                         const std::unordered_map<size_t, bool>& counterexample,
+                        std::mt19937_64& random,
                         std::vector<char>& refuted) {
   const bool allowX = options.allowXEqualityInInternalRelations;
-  std::mt19937_64 random(1);
   Words state;
   for (size_t symbol : problem.allSymbols) {
     state[symbol] = random();
@@ -343,10 +344,8 @@ void refuteBySimulation(const KInductionProblem& problem,
   for (const auto& [symbol, bit] : counterexample) {
     state[symbol] = (state[symbol] & ~uint64_t{1}) | (bit ? 1 : 0);
   }
-  for (const auto* candidate : active) {
-    for (const auto& [lhs, rhs] : candidate->equalities) {
-      state[rhs] = state.at(lhs);
-    }
+  for (size_t symbol : problem.allSymbols) {
+    state[symbol] = state.at(merged.at(symbol));
   }
   uint64_t valid = ~uint64_t{0};
   for (const auto* candidate : active) {
@@ -357,10 +356,13 @@ void refuteBySimulation(const KInductionProblem& problem,
                       problem.state1Symbols.end());
   stateSymbols.insert(stateSymbols.end(), problem.auxiliaryStateSymbols.begin(),
                       problem.auxiliaryStateSymbols.end());
+  // Both tables are kept from step to step: on a large design a new one per
+  // step leaves holes in the heap that add up to gigabytes.
   std::unordered_map<BoolExpr*, uint64_t> values;
+  Words next;
   for (size_t step = 0; step < 16 && valid != 0; ++step) {
     values.clear();
-    Words next;
+    next.clear();
     for (size_t symbol : stateSymbols) {
       next[symbol] = state.at(symbol);
     }
@@ -384,7 +386,7 @@ void refuteBySimulation(const KInductionProblem& problem,
     if (!progress) {
       break;
     }
-    state = std::move(next);
+    state.swap(next);
   }
 }
 
@@ -472,9 +474,10 @@ class BinaryFormulas {
 void refuteBinaryBySimulation(const KInductionProblem& problem,
                               BinaryFormulas& binary,
                               const std::vector<std::pair<size_t, size_t>>& pairs,
+                              const std::unordered_map<size_t, size_t>& merged,
                               const std::unordered_map<size_t, bool>& counterexample,
+                              std::mt19937_64& random,
                               std::vector<char>& refuted) {
-  std::mt19937_64 random(1);
   Words state;
   for (size_t symbol : problem.allSymbols) {
     state[symbol] = random();
@@ -482,18 +485,20 @@ void refuteBinaryBySimulation(const KInductionProblem& problem,
   for (const auto& [symbol, bit] : counterexample) {
     state[symbol] = (state[symbol] & ~uint64_t{1}) | (bit ? 1 : 0);
   }
-  for (const auto& [lhs, rhs] : pairs) {
-    state[rhs] = state.at(lhs);
+  for (size_t symbol : problem.allSymbols) {
+    state[symbol] = state.at(merged.at(symbol));
   }
   uint64_t valid = ~uint64_t{0};
   for (const auto& [lhs, rhs] : pairs) {
     valid &= ~(state.at(lhs) ^ state.at(rhs));
   }
+  // Both tables are kept from step to step, as above.
   std::unordered_map<BoolExpr*, uint64_t> values;
+  Words next;
   for (size_t step = 0; step < 16 && valid != 0; ++step) {
     values.clear();
     // A register outside every pair keeps its value; inputs are drawn anew.
-    Words next;
+    next.clear();
     for (const auto* symbols : {&problem.state0Symbols, &problem.state1Symbols,
                                 &problem.auxiliaryStateSymbols}) {
       for (size_t symbol : *symbols) {
@@ -515,7 +520,7 @@ void refuteBinaryBySimulation(const KInductionProblem& problem,
     if (!progress) {
       break;
     }
-    state = std::move(next);
+    state.swap(next);
   }
 }
 
@@ -1586,19 +1591,36 @@ std::vector<std::pair<size_t, size_t>> proveInternalRelations(
     }
     active.resize(kept);
   };
+  // One generator for all replays, so each one draws new states and inputs:
+  // random simulation goes on until it separates nothing more (Mishchenko,
+  // Chatterjee, Brayton and Een, "Improvements to Combinational Equivalence
+  // Checking", ICCAD 2006, section 3.1).
+  std::mt19937_64 random(1);
   for (size_t round = 0; round < 64 && !active.empty(); ++round) {
     const auto roundStart = std::chrono::steady_clock::now();
     std::vector<char> refuted(active.size(), 0);
-    // Both registers of a hypothesis share one current-frame literal.
+    // Both registers of a hypothesis share one current-frame literal. A
+    // register can be in several hypotheses, so each class of registers they
+    // link reads the literal of its first member.
     std::unordered_map<size_t, size_t> merged;
     merged.reserve(problem.allSymbols.size());
     for (size_t symbol : problem.allSymbols) {
       merged.emplace(symbol, symbol);
     }
+    const auto classOf = [&merged](size_t symbol) {
+      while (merged.at(symbol) != symbol) {
+        symbol = merged[symbol] = merged.at(merged.at(symbol));
+      }
+      return symbol;
+    };
     for (const auto* candidate : active) {
       for (const auto& [lhs, rhs] : candidate->equalities) {
-        merged[rhs] = merged.at(lhs);
+        const auto [first, second] = std::minmax({classOf(lhs), classOf(rhs)});
+        merged[second] = first;
       }
+    }
+    for (size_t symbol : problem.allSymbols) {
+      merged[symbol] = classOf(symbol);
     }
     std::vector<size_t> pending;
     // The solver reads the rewritten transitions: logic the two registers of a
@@ -1757,27 +1779,60 @@ std::vector<std::pair<size_t, size_t>> proveInternalRelations(
           }
         }
       } else if (status == SATSolverWrapper::SolveStatus::Sat) {
-        std::unordered_map<size_t, bool> counterexample;
-        for (const auto& [symbol, literal] : current.leafLits()) {
-          counterexample[symbol] = solver.getLiteralValue(literal);
-        }
-        if (!commonStartBinary) {
-          refuteBySimulation(problem, transitions, active, options, counterexample, refuted);
-        } else {
-          std::vector<std::pair<size_t, size_t>> pairs;
-          for (const auto* candidate : active) {
-            pairs.push_back(checked(*candidate).front());
+        // The solver goes on to the next counterexample until the pairs that
+        // are left hold (Mishchenko et al., ICCAD 2006, section 3.1). One
+        // counterexample writes one word of a memory, so a round that stops
+        // at the first one never gets through its words. Pairs left undecided
+        // here are asked again in the next round.
+        size_t answers = 0;
+        for (auto latest = status; latest == SATSolverWrapper::SolveStatus::Sat; ++answers) {
+          // A replay costs as much as many answers, so it is done periodically
+          // (Mishchenko, Chatterjee, Jiang and Brayton, "FRAIGs: A Unifying
+          // Representation for Logic Synthesis and Verification", ERL
+          // Technical Report, UC Berkeley, 2005, section 5.1).
+          if (answers % 64 == 0) {
+            std::unordered_map<size_t, bool> counterexample;
+            for (const auto& [symbol, literal] : current.leafLits()) {
+              counterexample[symbol] = solver.getLiteralValue(literal);
+            }
+            if (!commonStartBinary) {
+              refuteBySimulation(problem, transitions, active, options, merged, counterexample,
+                                 random, refuted);
+            } else {
+              std::vector<std::pair<size_t, size_t>> pairs;
+              for (const auto* candidate : active) {
+                pairs.push_back(checked(*candidate).front());
+              }
+              refuteBinaryBySimulation(problem, *binary, pairs, merged, counterexample, random,
+                                       refuted);
+            }
           }
-          refuteBinaryBySimulation(problem, *binary, pairs, counterexample, refuted);
-        }
-        for (size_t i = begin; i < end; ++i) {
-          const bool refutedHere = !solver.getLiteralValue(conclusions[i - begin]);
-          refuted[pending[i]] |= refutedHere;
-          if (refutedHere && isSecDiagEnabled() && i - begin < 3) {
-            printf("SEC diag: internal relation refuted: %s\n",
-                   active[pending[i]]->label.c_str());
+          std::vector<int> open;
+          for (size_t i = begin; i < end; ++i) {
+            const bool refutedHere = !solver.getLiteralValue(conclusions[i - begin]);
+            refuted[pending[i]] |= refutedHere;
+            if (refutedHere && isSecDiagEnabled() && i - begin < 3) {
+              printf("SEC diag: internal relation refuted: %s\n",
+                     active[pending[i]]->label.c_str());
+            }
+            if (!refuted[pending[i]]) {
+              open.push_back(-conclusions[i - begin]);
+            }
           }
+          if (open.empty()) {
+            break;
+          }
+          const int anyOpen = solver.newVar() + 2;
+          open.push_back(-anyOpen);
+          solver.addClause(open);
+          latest = solver.solveWithAssumptionsStatus(
+              {anyOpen}, 10000 * scale, 1000000 * scale, 10000000 * scale);
         }
+        // The replay refutes pairs of later partitions too: they are dropped
+        // with this round, so there is nothing left to ask about them.
+        pending.erase(std::remove_if(pending.begin() + end, pending.end(),
+                                     [&refuted](size_t i) { return refuted[i] != 0; }),
+                      pending.end());
       }
     }
     if (isSecDiagEnabled()) {
