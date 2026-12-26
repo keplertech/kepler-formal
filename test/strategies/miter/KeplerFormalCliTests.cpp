@@ -1410,6 +1410,50 @@ TEST_F(KeplerFormalCliTests, SvDynamicPartSelectsMatchShiftModels) {
   std::filesystem::remove_all(tmpDir);
 }
 
+// A block that waits for a clocking block reads the registers of its event
+// after that event, and a signal read through it has the value from before
+// (IEEE 1800-2017, 14.13): one register, not two in a row.
+TEST_F(KeplerFormalCliTests, SvBlockOnAClockingBlockMatchesOneRegister) {
+  const auto tmpDir = std::filesystem::temp_directory_path() /
+                      "kepler_formal_cli_clocking_block_test";
+  std::filesystem::create_directories(tmpDir);
+  const auto write = [&](const char* name, const char* body) {
+    const auto path = tmpDir / name;
+    std::ofstream f(path);
+    f << "module t(input logic clk, input logic en, input logic [3:0] a,\n"
+         "         output logic [3:0] o, output logic [3:0] p);\n"
+         "  logic [3:0] r;\n"
+         "  always_ff @(posedge clk) r <= a;\n"
+      << body << "endmodule\n";
+    return path;
+  };
+  const auto waits = write("waits.sv",
+                           "  clocking cb @(posedge clk iff en); input a; endclocking\n"
+                           "  always @(cb) o <= r + 4'd1;\n"
+                           "  assign p = cb.a;\n");
+  const auto once = write("once.sv",
+                          "  always_ff @(posedge clk) if (en) o <= a + 4'd1;\n"
+                          "  always_ff @(posedge clk) if (en) p <= a;\n");
+  const auto twice = write("twice.sv",
+                           "  always_ff @(posedge clk) if (en) o <= r + 4'd1;\n"
+                           "  always_ff @(posedge clk) if (en) p <= a;\n");
+
+  const auto run = [&](const std::filesystem::path& design2) {
+    std::vector<std::string> args = {
+        "kepler-formal", "-sv", "-v", "sec", "--sec-encoding",
+        "dual_rail_steady", "--design1", waits.string(), "--design2",
+        design2.string()};
+    std::vector<char*> argv;
+    for (auto& arg : args) {
+      argv.push_back(arg.data());
+    }
+    return KeplerFormalMain(static_cast<int>(argv.size()), argv.data());
+  };
+  EXPECT_EQ(run(once), kSecProvedExitCode);
+  EXPECT_EQ(run(twice), kSecCounterexampleExitCode);
+  std::filesystem::remove_all(tmpDir);
+}
+
 // A select whose offset can leave its vector reads X there, as in naja's
 // model. Dual rail keeps that X as permanently-X state, so a model that fills
 // the bits past the vector with ones is no binary-defined difference, while

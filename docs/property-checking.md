@@ -147,17 +147,21 @@ one-bit adders for one `*`, `/`, `%` or `**`. The exact limits are in
 
 The frontend stops the whole run, with the source position, on what it
 cannot keep at all: an `expect` statement, a checker with an output port
-that an action block assigns, an `always_latch` procedure or an array of
-instances, a block of the design that waits for the name of a
-clocking block, as `always @(cb)`, a block that assigns a signal when a
-sequence ends or a named event is triggered, as `always @(s) z <= a;`, a
-block whose list of events has an `iff` condition, and a clocked block whose
-clock or condition calls a function that the frontend cannot build, as
-`if ($onehot(v)) z <= 1;`. A block on one edge with a condition, as
-`always_ff @(posedge clk iff en)`, runs only at the edges where the condition
-is 1 (IEEE 1800-2017, 9.4.2.3). The clock may be an expression, as in
-`always_ff @(posedge v[2])` or `always_ff @(posedge (a & b))`: the block runs
-at the edges of its lowest bit (9.4.2).
+that an action block assigns, a block that assigns a signal when a
+sequence ends or a named event is triggered, as `always @(s) z <= a;`, and a
+clocked block whose clock or condition calls a function that the frontend
+cannot build, as `if ($onehot(v)) z <= 1;`. A block on one edge with a
+condition, as `always_ff @(posedge clk iff en)`, runs only at the edges where
+the condition is 1 (IEEE 1800-2017, 9.4.2.3). With a reset beside it, as
+`always_ff @(posedge clk iff en or posedge rst)`, the reset acts whatever `en`
+is: the condition belongs to its own event. The run stops when the reset has
+the condition or both edges have one, when the block assigns something else
+than constants under the reset, when the reset has an initial value, which
+comes without an edge, and when the reset is made from the clock itself. It also stops at an `iff` beside an argument that stands
+for a whole event, as `@(c iff en)` for `event c`: the argument has no place
+there (16.8.1), and the parser drops the condition. The clock may be an
+expression, as in `always_ff @(posedge v[2])` or `always_ff @(posedge (a & b))`:
+the block runs at the edges of its lowest bit (9.4.2).
 
 A loop of the design may end on a signal, by its condition, a `break` or
 a `continue` (12.7 and 12.8). It is unrolled turn by turn, and a turn acts
@@ -180,6 +184,11 @@ package. It also stops at such a call in a block that models latches, when the
 function has arguments or returns before its end, at `$cast` as a statement,
 and at a function with both an output argument and a write to a variable of the
 module.
+
+A block may wait for a clocking block, as `always @(cb)`, and a signal may be
+read through one, as `cb.x`. The values that they see, and the uses that stop
+the run, are in
+[Property Forms](property-forms.md#clocking-blocks-read-by-the-design).
 
 A write to a memory takes its address, data and condition as they are when the
 statement runs (10.4.1 and 10.4.2). For `i = n + 1; m[i] <= v;` in a clocked

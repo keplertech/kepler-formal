@@ -14628,8 +14628,8 @@ endmodule
 )sv";
 
 TEST_F(PropertyCheckTests, ClockingBlockSignalsOnAnotherClock) {
-  const char* place = "in an immediate assertion, a disable condition or the condition of a "
-                      "clocking event";
+  const char* place = "in an immediate assertion, a disable condition, the condition of a "
+                      "clocking event or a `const'` cast";
   expectProvedExcept(check(kClockingBlockOnAnotherClock, SecResetSpec{}),
                      {{"x_off", place},
                       {"x_iff", place},
@@ -14807,4 +14807,410 @@ TEST_F(PropertyCheckTests, AssumptionsRefusedOnASlowerGlobalClock) {
   EXPECT_EQ(kUnsupported, refused.status);
   EXPECT_NE(std::string::npos, refused.detail.find("a second global clock"))
       << refused.detail;
+}
+
+// Arrays of checker instances: what each instance gets of a connection.
+const char* kCheckerArrays = R"sv(
+checker stage(event clock, logic x, logic [1:0] w, output logic y, output logic last);
+  always_ff @clock y <= x;
+  always_latch if (w[1]) last <= w[0];
+  a_next:     assert property (@clock ##1 y == $past(x));
+  a_low_bad:  assert property (@clock !x);
+  a_open:     assert property (@clock w[1] |-> last == w[0]);
+  a_shut_bad: assert property (@clock !w[1] |-> last == w[0]);
+endchecker
+module top(input logic clk, input logic [1:0] x, input logic [1:0] w, input logic [1:0] m [2]);
+  logic [1:0] y, z;
+  logic [0:1] up, last;
+  stage u [1:0] (posedge clk, x, w, y, z);
+  stage v [0:1] (posedge clk, x, m, up, last);
+  o_same:     assert property (@(posedge clk) ##1 y == $past(x));
+  o_up:       assert property (@(posedge clk) ##1 {up[0], up[1]} == $past(x));
+  o_up_bad:   assert property (@(posedge clk) ##1 {up[1], up[0]} == $past(x));
+  o_one:      assert property (@(posedge clk) w[1] |-> z == {2{w[0]}});
+  o_each:     assert property (@(posedge clk) m[1][1] && m[0][1] |-> last == {m[0][0], m[1][0]});
+endmodule
+)sv";
+
+TEST_F(PropertyCheckTests, ArraysOfCheckerInstances) {
+  const auto outcomes = check(kCheckerArrays, SecResetSpec{});
+  std::set<std::string> failed{"o_up_bad"};
+  for (const char* instance : {"top_u_0_", "top_u_1_", "top_v_0_", "top_v_1_"}) {
+    failed.insert(std::string(instance) + "a_low_bad");
+    failed.insert(std::string(instance) + "a_shut_bad");
+  }
+  EXPECT_EQ(21u, outcomes.size());
+  expectProvedExcept(outcomes, {}, failed);
+}
+
+// A condition on the clock edge beside an asynchronous reset.
+const char* kConditionBesideAReset = R"sv(
+module top(input logic clk, input logic rst, input logic en, input logic x);
+  logic q;
+  always_ff @(posedge clk iff en or posedge rst)
+    if (rst) q <= 1'b0;
+    else q <= x;
+  r_load:     assert property (@(posedge clk) !rst && en ##1 !rst |-> q == $past(x));
+  r_keep:     assert property (@(posedge clk) !rst && !en ##1 !rst |-> q == $past(q));
+  r_clear:    assert property (@(posedge clk) rst |=> !q);
+  r_always_bad: assert property (@(posedge clk) !rst ##1 !rst |-> q == $past(x));
+endmodule
+)sv";
+
+TEST_F(PropertyCheckTests, ConditionOnTheClockBesideAReset) {
+  expectProvedExcept(check(kConditionBesideAReset, SecResetSpec{}), {}, {"r_always_bad"});
+}
+
+// The design reads a clocking block: its signals, and in blocks that wait for
+// it the registers after its event.
+const char* kClockingBlockReadByTheDesign = R"sv(
+checker copy(event clock, logic [1:0] x, output logic [1:0] y);
+  always_ff @clock y <= x;
+endchecker
+module top(input logic clk, input logic rst, input logic en, input logic [1:0] x);
+  clocking cb @(posedge clk); input x, rst; endclocking
+  clocking ce @(posedge clk iff en); input x; endclocking
+  logic [1:0] held, kept, q, after, plain, twice, sum, some, mixed, other, late, seen;
+  assign held = cb.x;
+  assign kept = ce.x;
+  always_ff @(posedge clk) q <= x;
+  always @(cb) after <= q;
+  always_ff @(posedge clk) plain <= q;
+  // Its own registers and those of another such block are read before.
+  always @(cb) twice <= after;
+  always @(cb)
+    if (cb.rst) sum <= 2'd0;
+    else sum <= sum + (q ^ cb.x) + 2'd1;
+  always @(ce) some <= q;
+  always @(cb) begin
+    mixed = q + 2'd1;
+    if (cb.x[0]) mixed = ~mixed;
+  end
+  // The other edge of the clock comes in another time step.
+  logic up, low;
+  assign low = !cb.x[0];
+  always_ff @(posedge clk) up <= 1'b1;
+  always_ff @(negedge clk) other <= cb.x;
+  always @(negedge clk) if (up === 1'b1) d_now: assert (low == !q[0]);
+  d_now_off:   assert property (@(negedge clk) disable iff (low) up === 1'b1 |-> q[0]);
+  // A checker reads sampled values, and what it computes changes after the
+  // blocks that wait for the clocking block have run.
+  copy c(cb, q, late);
+  always @(cb) seen <= late;
+  d_held:      assert property (@(posedge clk) ##1 held == $past(x));
+  d_kept:      assert property (@(posedge clk) en ##1 !en ##1 1'b1 |-> kept == $past(x, 2));
+  d_kept_bad:  assert property (@(posedge clk) ##1 kept == $past(x));
+  d_after:     assert property (@(posedge clk) ##1 after == $past(x));
+  d_after_bad: assert property (@(posedge clk) ##1 after == $past(q));
+  d_plain:     assert property (@(posedge clk) ##1 plain == $past(q));
+  d_twice:     assert property (@(posedge clk) ##1 twice == $past(after));
+  d_sum:       assert property (@(posedge clk) !rst |=> sum == 2'($past(sum) + 2'd1));
+  d_clear:     assert property (@(posedge clk) rst |=> sum == 2'd0);
+  d_some:      assert property (@(posedge clk) en |=> some == $past(x));
+  d_some_kept: assert property (@(posedge clk) !en |=> some == $past(some));
+  d_mixed:     assert property (@(posedge clk) ##1
+                 mixed == ($past(x[0]) ? ~2'($past(x) + 2'd1) : 2'($past(x) + 2'd1)));
+  d_other:     assert property (@(posedge clk) ##1 other == $past(x));
+  d_late:      assert property (@(posedge clk) ##1 late == $past(q));
+  d_late_bad:  assert property (@(posedge clk) ##1 late == $past(x));
+  d_seen:      assert property (@(posedge clk) ##1 seen == $past(late));
+  d_seen_bad:  assert property (@(posedge clk) ##1 seen == $past(q));
+endmodule
+)sv";
+
+TEST_F(PropertyCheckTests, ClockingBlocksReadByTheDesign) {
+  expectProvedExcept(check(kClockingBlockReadByTheDesign, SecResetSpec{}), {},
+                     {"d_kept_bad", "d_after_bad", "d_late_bad", "d_seen_bad"});
+}
+
+// A register whose asynchronous reset is a register of the same clock edge
+// changes twice there: a block that waits for the clocking block reads the
+// last value. The second clock shows the reset at once.
+const char* kResetAtTheClockingEvent = R"sv(
+module top(input logic clk, input logic other, input logic x, input logic d);
+  clocking cb @(posedge clk); endclocking
+  logic clear, q, o, z;
+  always_ff @(posedge other) z <= x;
+  always_ff @(posedge clk) clear <= x;
+  always_ff @(posedge clk or posedge clear)
+    if (clear) q <= 1'b0;
+    else q <= d;
+  always @(cb) o <= q;
+  t_same: assert property (@(posedge clk) ##2 o == q);
+  t_zero: assert property (@(posedge clk) ##2 clear |-> !o);
+endmodule
+)sv";
+
+TEST_F(PropertyCheckTests, ClockingEventWithAResetMadeAtTheSameEdge) {
+  expectProvedExcept(check(kResetAtTheClockingEvent, SecResetSpec{}), {}, {});
+}
+
+// Assertions in a block that waits for a clocking block.
+const char* kAssertionsInAClockingBlockProcess = R"sv(
+module top(input logic clk, input logic slow, input logic en, input logic x);
+  clocking cb @(posedge clk); input x; endclocking
+  clocking ce @(posedge clk iff en); endclocking
+  default clocking @(posedge slow); endclocking
+  logic q, r;
+  always_ff @(posedge clk) q <= x;
+  always @(cb) begin
+    r <= q;
+    p_same: assert property (##1 r == $past(x));
+    p_bad:  assert property (##1 r == $past(q));
+    x_now:  assert (q == cb.x);
+  end
+  always @(cb) if (q) x_under: assert property (q);
+  always @(cb iff en) x_iff: assert property (##1 r == $past(x));
+  always @(ce) p_tick: assert property (en);
+  // The block also reads the clock: its event is that of the clocking block.
+  always @(cb) begin
+    $display("%b", clk);
+    p_clock: assert property (##1 q == $past(x));
+  end
+endmodule
+)sv";
+
+TEST_F(PropertyCheckTests, AssertionsInABlockThatWaitsForAClockingBlock) {
+  expectProvedExcept(check(kAssertionsInAClockingBlockProcess, SecResetSpec{}),
+                     {{"x_now", "clocking block"}, {"x_under", "clocking block"},
+                      {"x_iff", "clocking block"}},
+                     {"p_bad"});
+}
+
+// Latches of a checker: a branch that keeps the value, both phases of the
+// clock with and without a condition, and data that changes later in a clock
+// period than the enable.
+const char* kLatchesOfAChecker = R"sv(
+checker store(logic clk, a, b, f, logic [3:0] d, e, output logic [3:0] p, q, r, h, l, s);
+  always_latch if (a) p = 4'd0; else if (b) p = d;
+  always_latch if (b) q = a ? d : q;
+  always_latch if (clk && b) r = d;
+  always_latch if (!clk) if (f) h = d;
+  always_latch if (clk == 1'b1) l = e;
+  always_latch if (a) s = e;
+endchecker
+module top(input logic clk, x, y, z, input logic [3:0] i, j);
+  logic a = 0, b = 0, f = 0;
+  logic [3:0] d = 0, e = 0, p, q, r, h, l, s;
+  always_ff @(posedge clk) begin a <= x; b <= y; d <= i; end
+  always_ff @(negedge clk) begin f <= z; e <= j; end
+  store u (clk, a, b, f, d, e, p, q, r, h, l, s);
+  l_chain:   assert property (@(posedge clk) ##2 p == (a ? 4'd0 : b ? d : $past(p)));
+  l_choice:  assert property (@(posedge clk) ##2 q == (a && b ? d : $past(q)));
+  l_high:    assert property (@(posedge clk) ##2 r == (b ? d : $past(r)));
+  l_low:     assert property (@(posedge clk) ##2 h == (f ? d : $past(h)));
+  l_phase:   assert property (@(posedge clk) ##2 l == $past(e));
+  l_later:   assert property (@(posedge clk) ##2 s == (a ? e : $past(s)));
+  l_kept_bad: assert property (@(posedge clk) ##2 !a && b |-> p == $past(p));
+endmodule
+)sv";
+
+TEST_F(PropertyCheckTests, LatchesOfAChecker) {
+  expectProvedExcept(check(kLatchesOfAChecker, SecResetSpec{}), {}, {"l_kept_bad"});
+}
+
+// Paths that give one name when their separators are replaced, and the memory
+// of a checker that is used more than once.
+const char* kNamesOfScopes = R"sv(
+checker store(logic clk, we, logic [1:0] wa, ra, logic [3:0] d, output logic [3:0] o);
+  logic [3:0] words [0:3];
+  always_ff @(posedge clk) if (we) words[wa] <= d;
+  assign o = words[ra];
+endchecker
+checker copy(event clock, logic x, output bit y);
+  bit q;
+  always_ff @clock q <= x;
+  assign y = q;
+endchecker
+module leaf(input logic clk, input logic [1:0] x, input logic y);
+  for (genvar i = 0; i < 2; i++) begin : u
+    logic r;
+    always_ff @(posedge clk) r <= x[i];
+  end
+  if (1) begin : u_1
+    logic r;
+    always_ff @(posedge clk) r <= y;
+  end
+endmodule
+module top(input logic clk, y, top_c_q, input logic [1:0] we, x, ra, input logic [3:0] wa,
+           input logic [7:0] d);
+  logic [7:0] o;
+  bit z;
+  store s [1:0] (clk, we, wa, ra, d, o);
+  copy c (posedge clk, y, z);
+  leaf a (clk, x, y);
+  n_low:      assert property (@(posedge clk)
+                we[0] && wa[1:0] == 2'd2 ##1 ra == 2'd2 |-> o[3:0] == $past(d[3:0]));
+  n_high:     assert property (@(posedge clk)
+                we[1] && wa[3:2] == 2'd2 ##1 ra == 2'd2 |-> o[7:4] == $past(d[7:4]));
+  n_one_bad:  assert property (@(posedge clk) ##2 o[7:4] == o[3:0]);
+  n_loop:     assert property (@(posedge clk) ##1 a.u[1].r == $past(x[1]));
+  n_block:    assert property (@(posedge clk) ##1 a.u_1.r == $past(y));
+  n_port:     assert property (@(posedge clk) ##1 z == $past(y));
+  n_port_bad: assert property (@(posedge clk) ##1 z == top_c_q);
+endmodule
+)sv";
+
+TEST_F(PropertyCheckTests, NamesOfScopesAndMemoriesOfCheckers) {
+  expectProvedExcept(check(kNamesOfScopes, SecResetSpec{}), {}, {"n_one_bad", "n_port_bad"});
+}
+
+// Each element of an array of checkers has its own generate conditions, also
+// with a parameter that a defparam sets and with an array that a bind adds.
+const char* kArraysOfCheckersWithConditions = R"sv(
+checker pick(logic clk, n, x);
+  default disable iff (n && !x);
+  if (n) begin : g c_one: assert property (@(posedge clk) x); end
+  else begin : h c_other_bad: assert property (@(posedge clk) x); end
+endchecker
+module leaf #(parameter bit N = 0) (input logic clk, x);
+  pick u [1:0] (clk, {1'b1, N}, x);
+endmodule
+module watch(input logic clk, x);
+  pick m [1:0] (clk, 2'b10, x);
+endmodule
+module top(input logic clk, x);
+  leaf l (clk, x);
+  defparam l.N = 1;
+  leaf k (clk, x);
+  bind top watch b (clk, x);
+endmodule
+)sv";
+
+TEST_F(PropertyCheckTests, ArraysOfCheckersWithConditions) {
+  const auto outcomes = check(kArraysOfCheckersWithConditions, SecResetSpec{});
+  ASSERT_EQ(6u, outcomes.size());
+  size_t failed = 0;
+  for (const auto& [name, outcome] : outcomes) {
+    const bool other = name.find("c_other_bad") != std::string::npos;
+    failed += other;
+    EXPECT_EQ(other ? kFailed : kProved, outcome.status) << name << ": " << outcome.detail;
+  }
+  EXPECT_EQ(2u, failed);
+}
+
+// The clocking block of another module: its event is followed, and its
+// signals, which are names of that module, are not read.
+const char* kClockingBlocksOfOtherModules = R"sv(
+module below(input logic clk, d);
+  logic q = 0;
+  clocking cb @(posedge clk); input d; endclocking
+  always_ff @(posedge clk) q <= ~q;
+  w_global_bad: assert property (@($global_clock) ##1 q != $past(q));
+endmodule
+module top(input logic clk, d);
+  global clocking gc @(posedge clk); endclocking
+  logic slow = 0, r;
+  always_ff @(posedge clk) slow <= ~slow;
+  always_ff @(posedge clk) r <= d;
+  below u (.clk(slow), .d(d));
+  clocking path @(posedge clk); input s = u.q; endclocking
+  w_event:     assert property (@(u.cb) ##1 u.q != $past(u.q));
+  w_event_bad: assert property (@(posedge clk) ##1 u.q != $past(u.q));
+  w_signal:    assert property (@(posedge clk) u.cb.d == d);
+  w_path:      assert property (@(posedge clk) path.s == u.q);
+endmodule
+)sv";
+
+TEST_F(PropertyCheckTests, ClockingBlocksOfOtherModules) {
+  expectProvedExcept(check(kClockingBlocksOfOtherModules, SecResetSpec{}),
+                     {{"w_signal", "is not bound by the frontend"},
+                      {"w_path", "is not bound by the frontend"}},
+                     {"u/w_global_bad", "w_event_bad"});
+}
+
+// Where an assertion reads the signal of a clocking block as it is now, and
+// where the value sampled before the edge.
+const char* kClockingBlockSignalsNow = R"sv(
+module top(input logic clk, x);
+  clocking cb @(posedge clk); input x; endclocking
+  always @(posedge clk) begin
+    s_now:     assert (cb.x == x);
+    s_sampled: assert ($sampled(cb.x) == $sampled(x));
+    s_kept:    assert property (const'(cb.x) == x);
+    s_same:    assert property (cb.x == x);
+    s_cover:   cover (cb.x != x);
+    if (cb.x) s_under: assert (x);
+  end
+  s_iff:     assert property (@(posedge clk iff cb.x) x);
+  s_disable: assert property (@(posedge clk) disable iff (cb.x) !x);
+  s_accept:  assert property (@(posedge clk) accept_on (cb.x) !x);
+endmodule
+)sv";
+
+TEST_F(PropertyCheckTests, ClockingBlockSignalsReadNow) {
+  const std::string reason = "of a clocking block in an immediate assertion";
+  expectProvedExcept(check(kClockingBlockSignalsNow, SecResetSpec{}),
+                     {{"s_now", reason}, {"s_kept", reason}, {"s_cover", reason},
+                      {"s_under", reason}, {"s_iff", reason}, {"s_disable", reason}},
+                     {});
+}
+
+// A past value of a clocking block signal at ticks of another clock is the one
+// that the block held there.
+const char* kPastOfAClockingBlockSignal = R"sv(
+module top(input logic clk, en, x);
+  clocking cb @(posedge clk); input x; endclocking
+  logic r;
+  always_ff @(posedge clk) r <= x;
+  h_other:     assert property (@(posedge clk) ##2
+                 $past(cb.x, 1, , @(negedge clk)) == $past(r, 1, , @(negedge clk)));
+  h_other_bad: assert property (@(posedge clk) ##2
+                 $past(cb.x, 1, , @(negedge clk)) == $past(x, 1, , @(negedge clk)));
+  h_own:       assert property (@(posedge clk) ##2 $past(cb.x) == $past(x));
+  h_gated:     assert property (@(cb) ##2
+                 $past(cb.x, 1, , @(posedge clk iff en)) == $past(x, 1, , @(posedge clk iff en)));
+  h_stable:    assert property (@(posedge clk) ##2
+                 $stable(cb.x, @(negedge clk)) == (x == $past(r, 1, , @(negedge clk))));
+endmodule
+)sv";
+
+TEST_F(PropertyCheckTests, PastValuesOfAClockingBlockSignal) {
+  expectProvedExcept(check(kPastOfAClockingBlockSignal, SecResetSpec{}), {}, {"h_other_bad"});
+}
+
+// An immediate assertion of a block with a condition on its clock edge: the
+// edge of the reset reaches it without the condition.
+const char* kImmediateAssertionsAtAReset = R"sv(
+module top(input logic clk, rst, en, d, x, output logic q, p);
+  always_ff @(posedge clk iff en or posedge rst)
+    if (rst) begin q <= 0; e_reset: assert (x); end
+    else begin q <= d; e_enabled: assert (en); e_data_bad: assert (d); end
+  always_ff @(posedge clk iff en or posedge rst) begin
+    if (rst) p <= 0; else p <= d;
+    e_after: assert (en);
+    if (!rst) e_not: assert (en);
+  end
+  always @(posedge clk or posedge rst iff en) e_other: assert (clk);
+  // Checked at each edge, with the condition of that edge.
+  always @(posedge clk or posedge rst iff en) e_each_bad: assert (x);
+endmodule
+)sv";
+
+TEST_F(PropertyCheckTests, ImmediateAssertionsAtAReset) {
+  const std::string reason = "also reaches at another edge";
+  expectProvedExcept(check(kImmediateAssertionsAtAReset, SecResetSpec{}),
+                     {{"e_reset", reason}, {"e_after", reason}, {"e_other", reason}},
+                     {"e_data_bad", "e_each_bad"});
+}
+
+// A cast to one bit in a condition keeps the low bit (IEEE 1800-2017, 6.24.1).
+const char* kCastsInConditions = R"sv(
+module top(input logic clk, s, a, b, input logic [2:0] v, w);
+  logic y, l, q, t, m;
+  assign m = s ? v[0] : w[0];
+  always_comb if (1'(s ? v : w)) y = a; else y = b;
+  always_latch if (1'(s ? v : w)) l = a;
+  always_ff @(posedge clk) if (1'(v + w)) q <= a; else q <= b;
+  always_ff @(posedge clk iff 1'(s ? v : w)) t <= a;
+  k_logic:    assert property (@(posedge clk) y == (m ? a : b));
+  k_latch:    assert property (@(posedge clk) ##1 l == (m ? a : $past(l)));
+  k_register: assert property (@(posedge clk) ##1 q == $past(v[0] ^ w[0] ? a : b));
+  k_event:    assert property (@(posedge clk) ##1 t == ($past(m) ? $past(a) : $past(t)));
+  k_any_bad:  assert property (@(posedge clk) (s ? |v : |w) |-> y == a);
+endmodule
+)sv";
+
+TEST_F(PropertyCheckTests, CastsInConditions) {
+  expectProvedExcept(check(kCastsInConditions, SecResetSpec{}), {}, {"k_any_bad"});
 }

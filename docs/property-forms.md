@@ -1084,14 +1084,89 @@ These are `go && !run |=> run` and `go |=> run` of the tables above. In a
 property on another clock, a signal read through the block is the value from
 the last event of the block, the one of the same step included (14.13): one
 register for each bit, loaded at that event. Before the first event it has
-any value.
+any value, and there an assertion and the design may see two different ones.
 
 A signal of a clocking block is `unsupported`, with the reason:
 
 - with another input skew, as `input #2 go` or `input negedge go`, which the
   standard does not allow in an assertion (16.5.1);
-- in a `disable iff` condition, in the `iff` condition of a clocking event
-  and in an immediate assertion.
+- in a `disable iff` condition, in the `iff` condition of a clocking event,
+  in a `const'` cast and in an immediate assertion, where `$sampled(cb.x)` can
+  stand for it;
+- of a clocking block that another module declares, as `u.cb.x`, or when the
+  signal is itself a path into another module, as `input x = u.q`. The event of
+  such a block, `@(u.cb)`, can be used.
+
+#### Clocking blocks read by the design
+
+The design may read a clocking block too, in a property check and in an
+equivalence check. Two rules of IEEE 1800-2017, 14.13, give the values:
+
+- `cb.x` is what `x` was just before the last event of `cb`: one register for
+  each bit, with any value before the first event, as above.
+- `always @(cb)` runs after that event, once the registers of the event have
+  their new values. So the block reads a register after the edge, where
+  `always @(posedge clk)` reads it before. (14.10 names the two as one event;
+  14.13 gives their order.)
+
+```systemverilog
+clocking cb @(posedge clk);
+  input x;
+endclocking
+always_ff @(posedge clk) q <= x;
+always @(cb) after <= q;
+always_ff @(posedge clk) plain <= q;
+```
+
+At the edge where `q` takes `x`, `after` takes the same `x`, and `plain` takes
+what `q` was before:
+
+| Assertion, on `@(posedge clk)` | Result |
+| --- | --- |
+| `##1 held == $past(x)`, with `assign held = cb.x;` in the design | proved |
+| `##1 after == $past(x)` | proved |
+| `##1 after == $past(q)` | failed at cycle 1 |
+| `##1 plain == $past(q)` | proved |
+
+Two blocks that both wait for `cb` read what the other assigns with `<=` before
+it changes, as two blocks on one edge do. What a [checker](#checkers) computes
+also changes later (17.7.3): a block of the module that waits for `cb` reads it
+before its change. A block of a checker that waits for `cb` reads sampled values,
+the ones before the edge (17.5).
+
+In some uses the standard leaves the value open, and in others the model has no
+such moment. These stop the run, with the reason:
+
+- `cb.x` in a block on the edge itself, as `always_ff @(posedge clk) r <= cb.x;`:
+  the standard calls this a race (14.13). So is a block on a clock that can
+  change in the same time step (4.7). The design can read `cb.x` in a block that
+  waits for `cb`, in logic, and in a register on the other edge of the clock.
+  Everything else stops the run, also when `cb.x` gets there through ports: a
+  register on another clock, a latch, a memory, a register of a checker, a clock,
+  as `@(posedge cb.x)`, the condition of a clocking event, and an assertion that
+  reads the current value and not the sampled one, on the same edge;
+- `cb.x` where `x` and the clock of `cb` follow the same signal, as `clk & x`,
+  or where `x` is a path into another module;
+- a block on `cb` that reads an input of the module, also as the asynchronous
+  reset of a register that it reads, a register of another clock, a latch, a
+  memory, an output of an instance below, a signal behind a delay, a signal of
+  a clocking block on another event, logic that follows `cb.x`, or what another
+  such block assigns with `=`;
+- a block on `cb` with a `disable` statement, with a static variable that has an
+  initial value, or with a path to a signal of another module;
+- a clock or a latch enable that a block on `cb` or a checker makes: it changes
+  after the registers of the edge;
+- a clock, an asynchronous reset, or an immediate assertion without a clock that
+  reads both what changes with the registers of an edge and what changes later
+  at that edge: it can have a third value in between (4.5). `assert final` reads
+  the last one and can be used;
+- the name of a clocking block beside another event, as `@(cb or posedge rst)`,
+  and, in a checker, the name with an `iff` condition;
+- a clocking block that is not on one edge of a signal, that has the name of
+  another one as its event, that belongs to another module, or whose clock is
+  made by logic, as a gated clock;
+- a signal driven through a clocking block, as `cb.y <= x;` (14.16), and one with
+  another input skew than `#1step`.
 
 ### Several clocks
 
@@ -1954,7 +2029,7 @@ A concurrent assertion can be a statement of an `always` block (IEEE 1800,
 
 | Part | Rule |
 | --- | --- |
-| Clock | The one written in the assertion. Without one, the clock of the block: the edge in its event control, also `@(edge clk)`, whose signal no statement of the block reads. It comes before `default clocking`. |
+| Clock | The one written in the assertion. Without one, the clock of the block: the edge in its event control, also `@(edge clk)`, whose signal no statement of the block reads. In a block that waits for a clocking block, as `always @(cb)`, the event of `cb`, whatever the block reads. It comes before `default clocking`. |
 | Condition | The conditions of the `if` and `case` statements around the assertion. The assertion of `p` under the condition `c` is checked as `c \|-> p`, with `c` read as the block reads it when it runs: on the values of the tick, and on what the block has assigned before with a blocking assignment. A cover under `c` is hit by an attempt that begins at a tick where `c` is 1, and an assumption under `c` limits those attempts only. |
 | Loop | A loop gives one attempt for each turn, with the value that the loop variable has in that turn. When the header of a `for` or `foreach` loop gives the turns by constants, each turn is an assertion of its own, and its name ends with that value: `a_next_3` and `a_next_4` below, `p_1_2` under two loops. When the turns depend on a signal, and in a `while`, `do while`, `repeat` or `forever` loop, the statement is one assertion: at each tick it has one attempt for each turn that the loop reaches at that tick, and all of them must hold. A cover is hit by one of them. A loop without a turn gives no assertion. |
 | Kept value | A `const'` cast, and a variable that the block declares as `automatic`, have for the whole attempt the value that they have when the block reaches the statement. Anything else is read as each tick of the attempt samples it. |
@@ -2047,8 +2122,11 @@ ran. `a_low_bad` fails: by then `a` can have changed.
 
 A concurrent assertion of a block is `unsupported`, with the reason, when:
 
-- its block has no clock: `always_comb`, `always @*`, a list of signals
-  without an edge, or the event of a clocking block;
+- its block has no clock: `always_comb`, `always @*` or a list of signals
+  without an edge;
+- its block waits for a clocking block, and the assertion is under a condition
+  or has a kept value, which the block reads after the event, between two steps
+  (16.14.6.1), or the event has an `iff` beside the name of the clocking block;
 - no clock is written in it, its block has two edges and no statement that
   reads the signal of one of them, and there is no default clocking;
 - it reads, outside a `const'` cast, a variable that counts the turns of a
@@ -2143,7 +2221,11 @@ and no sequence of its own: the block says when it is checked.
   samples. A second edge in the event control is an asynchronous reset: the
   clock is the signal that the block does not test. Only the clock edges are
   checked, not the run of the block at the reset edge itself. A condition
-  `iff` of the event control is one more condition to reach the statement.
+  `iff` of the event control is one more condition to reach the statement. It
+  belongs to one of the two edges only (9.4.2.3), so with one an assertion that
+  the block also reaches at the other edge is `unsupported`: in
+  `always_ff @(posedge clk iff en or posedge rst)`, one in the `else` of the
+  reset test is checked, and one before that test is not.
 - A block on both edges, `@(edge clk)`, `@(clk)` or
   `@(posedge clk or negedge clk)`, and a block on two edges that tests neither
   signal, is checked at each of its edges. A block that reads the signal of
@@ -2329,15 +2411,18 @@ block of that module (IEEE 1800, clause 17):
 | An argument | Put in the place of the port, as for a named property: a signal, an expression, a sequence, a property or a clocking event. |
 | A variable that an `always_ff` procedure assigns | A register of the module, with its initial value if it has one. |
 | A variable with `assign` or `always_comb` | Logic of the module. |
+| A variable that an `always_latch` procedure assigns | A latch of the module (IEEE 1800-2017, 9.2.2.3 and 17.5). |
 | A `rand` variable, a *free variable* | An input of the proof, like a free signal: any value in every step, within what the assumptions allow (IEEE 1800-2017, 17.7). |
 | A `rand const` variable | A free variable with one more assumption: it keeps its value from each step to the next. Its line in the results is named after the variable, with `_constant`. With an initial value it is that constant. |
 | A `rand` variable with an initial value that nothing assigns | A free variable with one more assumption: it has the value in the first step (IEEE 1800-2017, 17.7 and Annex F.3.4.6). Its line is named after the variable, with `_initial_value`. |
 | An output port | A variable of the checker, with the initial value written at the port. It drives the signal connected to it, as a continuous assignment does (IEEE 1800-2017, 17.2 and 17.3). |
 | Assertions, `default clocking`, `default disable iff`, functions, `let`, a checker instance inside | As in a module. |
+| An array of instances, as `ck u [1:0] (clk, x);` | One checker for each index, with its own results. A connection of the size of the port goes whole to each of them. A larger one is cut into parts, the lowest bits for the right hand index: `u[1]` gets `x[1]` and `u[0]` gets `x[0]`. An unpacked array gives one element to each, left index to left index. These are the rules for arrays of modules (IEEE 1800-2017, 23.3.3.5 and 28.3.6); that they hold for checkers is a reading of 17.3, which refers to modules for the connections. |
 
 The name of a property of a checker is the path of the instance and the
 label: `timer_u_chk_a_start` for `a_start` in the instance `u_chk` of the
-module `timer`.
+module `timer`. In an array the index comes after the instance:
+`timer_u_chk_1_a_start` for `u_chk[1]`.
 
 ```systemverilog
 checker follows(logic start, logic busy, event clock, logic off);
@@ -2447,10 +2532,30 @@ run, with the reason:
   simulation only;
 - an output port connected to what is not a packed variable or net of its
   width;
-- an `always_latch` procedure;
 - a `rand const` variable that is not a packed value, or one with an initial
   value that is not a constant;
-- an array of checker instances;
+- an initial value at an output port that an `always_latch` procedure assigns;
+- a clock or a latch enable that a checker makes, for what is outside of its
+  registers: it changes after the registers of the design (17.7.3), and the
+  model has it change with them. A clock that a latch of a checker makes stops
+  the run everywhere;
+- a latch whose enable can change later in a clock period than its data, or
+  twice. The latch would close on data of another part of the period than the
+  one that the model has. So an enable from the falling edge of the clock or
+  from an input does not go with data from the rising edge. The clock itself,
+  `clk` or `!clk`, also with a condition as in `clk && en`, can be an enable;
+- an `always_latch` procedure that reads a variable that it assigns, as
+  `if (en) q = !q;`. A branch that keeps the value, as `q = a ? d : q`, can be
+  used;
+- an `always_ff` procedure that reads a variable of the `iff` condition of its
+  own event: it reads the sampled value (17.5), and the condition the current
+  one;
+- a path into an instance of an array, as `u[0].q`: no name reaches into a
+  checker (23.6);
+- an array of checker instances with a connection that is neither of the size
+  of the port nor of that size for each instance, with an unpacked array that
+  is not named whole or has the size of one dimension of the instances only, or
+  with an output that several instances would drive;
 - a covergroup.
 
 These are `unsupported`:

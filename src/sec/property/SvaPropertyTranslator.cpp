@@ -861,6 +861,13 @@ class ExpressionCompiler {
     }
     return found->second;
   }
+  // The value of its operand at that tick.
+  Bits keptValue(const slang::ast::ConversionExpression& cast) {
+    const bool outer = std::exchange(keeping_, true);
+    Bits bits = compile(cast.operand());
+    keeping_ = outer;
+    return bits;
+  }
 
   // The automatic variables of the block that the property reads with a
   // value that is not a constant. Each is kept with the attempt from the
@@ -1806,13 +1813,17 @@ class ExpressionCompiler {
                               "in an assertion (IEEE 1800-2017, 16.5.1)"};
           }
           const bool onClock = isPropertyClock(block.getEvent());
-          if (!onClock && (!inBody_ || immediate_ || disabling_ || conditioning_)) {
+          // A statement that runs at the event itself, without waiting for the
+          // block, finds the old or the new sample: no order is given (14.13).
+          if (keeping_ || (onClock ? immediate_ && !sampling_
+                                   : !inBody_ || immediate_ || disabling_ ||
+                                         conditioning_)) {
             throw Unsupported{"signal `" + std::string(symbol.name) +
                               "` of a clocking block in an immediate assertion, "
-                              "a disable condition or the condition of a clocking "
-                              "event"};
+                              "a disable condition, the condition of a clocking "
+                              "event or a `const'` cast"};
           }
-          if (!onClock || (tick_ && betweenTicks_)) {
+          if (!onClock || elsewhere_ || (tick_ && betweenTicks_)) {
             bool endless = false;
             BoolExpr* const loads = ticksOf(block.getEvent(), endless);
             Bits bits = signal(expr, width);
@@ -2202,15 +2213,18 @@ class ExpressionCompiler {
   // The value that `argument` had where `back` gives the one that a bit had.
   // In an immediate assertion an automatic variable of the block keeps its
   // current value (IEEE 1800-2017, 16.5.1), so each signal below the argument
-  // is read in the past, not the value of the argument.
+  // is read in the past, not the value of the argument. `elsewhere` tells that
+  // the function has ticks outside the edges of the property clock.
   Bits pastOf(const Expression& argument,
-              const std::function<BoolExpr*(BoolExpr*)>& back,
+              const std::function<BoolExpr*(BoolExpr*)>& back, bool elsewhere,
               bool lowestOnly = false) {
     if (!immediate_) {
       // Sampled in a condition too (IEEE 1800-2017, 16.9.3).
       const bool outerSampling = std::exchange(sampling_, true);
+      const bool outerElsewhere = std::exchange(elsewhere_, elsewhere_ || elsewhere);
       Bits bits = compile(argument);
       sampling_ = outerSampling;
+      elsewhere_ = outerElsewhere;
       for (auto& bit : bits) {
         bit = both(bit, back);
         if (lowestOnly) {
@@ -3691,6 +3705,17 @@ class ExpressionCompiler {
         globalTicks = ticksOf(block->getEvent(), endless);
       }
     }
+    // Whether the function has ticks outside the edges of the property clock.
+    const auto elsewhere = [&](size_t index) {
+      const slang::ast::TimingControl* clocking =
+          global ? &globalClocking()->getEvent()
+          : present(index) && arguments[index]->kind == ExpressionKind::ClockingEvent
+              ? &arguments[index]
+                     ->as<slang::ast::ClockingEventExpression>()
+                     .timingControl
+              : nullptr;
+      return clocking != nullptr && !onEdgeOf(*clocking, event_, true);
+    };
 
     if (name == "$past" || name == "$past_gclk") {
       // With its own clock the ticks are those of that clock.
@@ -3719,7 +3744,8 @@ class ExpressionCompiler {
                                           : previous(part, enable);
                              }
                              return part;
-                           }),
+                           },
+                           elsewhere(3)),
                     width, argument.type->isSigned());
     }
     if (name == "$rose" || name == "$fell" || name == "$stable" ||
@@ -3734,7 +3760,7 @@ class ExpressionCompiler {
           [&](BoolExpr* part) {
             return own != nullptr ? previousAt(part, own) : previous(part);
           },
-          name.starts_with("$rose") || name.starts_with("$fell"));
+          elsewhere(1), name.starts_with("$rose") || name.starts_with("$fell"));
       if (name == "$rose" || name == "$rose_gclk") {
         return bit(canBeUnknown(now)
                        ? changedTo(true, earlier.front(), now.front())
@@ -5255,16 +5281,17 @@ class ExpressionCompiler {
            (edgeOnly || event_->iffCondition == nullptr) &&
            onEdgeOf(given, event_);
   }
-  // Whether the clocking event is each edge of the signal that `clock` is on.
+  // Whether the clocking event is each edge of the signal that `clock` is on,
+  // or with `some` the ones of them that its condition lets through.
   bool onEdgeOf(const slang::ast::TimingControl& given,
-                const slang::ast::SignalEventControl* clock) {
+                const slang::ast::SignalEventControl* clock, bool some = false) {
     const auto& clocking = resolved(given);
     if (clock == nullptr ||
         clocking.kind != slang::ast::TimingControlKind::SignalEvent) {
       return false;
     }
     const auto& event = clocking.as<slang::ast::SignalEventControl>();
-    return event.edge == clock->edge && event.iffCondition == nullptr &&
+    return event.edge == clock->edge && (some || event.iffCondition == nullptr) &&
            notSampled([&] {
              return compile(event.expr) == compile(clock->expr);
            });
@@ -5311,6 +5338,11 @@ class ExpressionCompiler {
   // the past value of a bit of a signal in it.
   bool sampling_ = false;
   std::function<BoolExpr*(BoolExpr*)> past_;
+  // Set while such an argument is read at the ticks of another clock than that
+  // of the property, and while the value that a `const'` cast keeps is
+  // compiled.
+  bool elsewhere_ = false;
+  bool keeping_ = false;
   // The signal of the event that woke the block, and its value after it.
   const slang::ast::Symbol* afterEdge_ = nullptr;
   BoolExpr* afterEdgeValue_ = nullptr;
@@ -5554,7 +5586,7 @@ class Transcriber {
     property.visit(visitor);
     Casts kept;
     for (const auto* cast : found) {
-      kept.push_back({compiler_.kept(*cast), cast, compiler_.compile(cast->operand())});
+      kept.push_back({compiler_.kept(*cast), cast, compiler_.keptValue(*cast)});
     }
     return kept;
   }
@@ -8122,6 +8154,9 @@ struct BlockRun {
   std::vector<const slang::ast::SignalEventControl*> otherEdges;
   // The signals of a list without an edge: the block runs when one changes.
   std::vector<const slang::ast::SignalEventControl*> listed;
+  // The block waits for the name of a clocking block, and so reads the values
+  // after the clocking event (IEEE 1800-2017, 14.13).
+  bool afterEvent = false;
 
   bool clocked() const { return !wakes.empty(); }
 };
@@ -8175,6 +8210,28 @@ BlockRun runOf(const slang::ast::ProceduralBlockSymbol& block, bool concurrent) 
                           "control is not a list of signals"};
       }
       const auto& event = control.as<slang::ast::SignalEventControl>();
+      if (const auto* waited = event.expr.getSymbolReference();
+          waited != nullptr && waited->kind == SymbolKind::ClockingBlock) {
+        // The name stands for its clocking event (IEEE 1800-2017, 14.10),
+        // which is the clock of a concurrent assertion in the block (16.14.6).
+        // An immediate one is checked when the statement runs (16.3), after
+        // that event and between two steps: it is left out.
+        const auto& named =
+            waited->as<slang::ast::ClockingBlockSymbol>().getEvent();
+        if (!concurrent || event.iffCondition != nullptr ||
+            named.kind != TimingControlKind::SignalEvent ||
+            named.as<slang::ast::SignalEventControl>().edge == EdgeKind::None) {
+          throw Unsupported{what + " in a block that waits for a clocking "
+                            "block" +
+                            (concurrent ? " with `iff`, or for one that is not "
+                                          "on an edge of a signal"
+                                        : ": it is checked after the clocking "
+                                          "event (IEEE 1800-2017, 14.13)")};
+        }
+        run.afterEvent = true;
+        edges.push_back(&named.as<slang::ast::SignalEventControl>());
+        return;
+      }
       if (event.expr.kind == ExpressionKind::AssertionInstance ||
           event.expr.type->isEvent()) {
         // IEEE 1800-2017, 9.4.2.4: the block waits for the end of a match
@@ -8207,6 +8264,11 @@ BlockRun runOf(const slang::ast::ProceduralBlockSymbol& block, bool concurrent) 
     Names read;
     collectNamed(timed.stmt, read, !concurrent);
     const auto isRead = [&](const slang::ast::SignalEventControl* edge) {
+      // The name of a clocking block is the clock whatever else the block
+      // reads (IEEE 1800-2017, 16.14.6).
+      if (run.afterEvent) {
+        return false;
+      }
       Names named;
       collectNamed(edge->expr, named);
       return std::any_of(named.begin(), named.end(), [&](const auto* name) {
@@ -8617,6 +8679,22 @@ void loopVariableOutside(const std::vector<const slang::ast::Statement*>& around
   property.visit(reads);
 }
 
+// Whether a block cannot reach a statement when `edge` wakes it: `unreached`
+// tells it for the value that the signal of the edge has then.
+bool isRuledOut(const slang::ast::SignalEventControl& edge,
+                ExpressionCompiler& compiler,
+                const std::function<bool()>& unreached) {
+  const slang::ast::Symbol* signal = edge.expr.getSymbolReference();
+  if (signal == nullptr || edge.expr.type->getBitWidth() != 1 ||
+      edge.iffCondition != nullptr || compiler.isFixed(*signal)) {
+    return false;
+  }
+  compiler.fix(*signal, edge.edge == slang::ast::EdgeKind::PosEdge ? 1 : 0);
+  const bool ruledOut = unreached();
+  compiler.unfix(*signal);
+  return ruledOut;
+}
+
 // `caller` is the statement of the block that calls the function the
 // assertion stands in, when it is not a statement of the block itself. The
 // assertion is then checked each time a call of that statement reaches it,
@@ -8797,6 +8875,30 @@ void translateImmediate(
       hits.emplace_back(andExpr(when, reaches), holds);
     }
   };
+  const auto reachedBy = [&] {
+    return compiler.arrivals(body, place, blocking, turn, what, run.clocked());
+  };
+  const auto reachedUnder = [&] {
+    return reachOf(block, around, place, compiler, false).reached;
+  };
+  // The runs of the block at its clock stand for the one at the edge of an
+  // asynchronous control. They do not when one of the two events has a
+  // condition: it does not hold back the other (IEEE 1800-2017, 9.4.2.3).
+  const auto conditional = [](const slang::ast::SignalEventControl* edge) {
+    return edge != nullptr && edge->iffCondition != nullptr;
+  };
+  if (conditional(run.clockEvent) ||
+      std::any_of(run.otherEdges.begin(), run.otherEdges.end(), conditional)) {
+    for (const auto* edge : run.otherEdges) {
+      if (!isRuledOut(*edge, compiler, [&] {
+            return followed ? reachedBy().empty() : reachedUnder() == constFalse();
+          })) {
+        throw Unsupported{"an immediate assertion that its block also reaches "
+                          "at another edge than the one of its clock, with an "
+                          "`iff` condition at one of the two"};
+      }
+    }
+  }
   bool reachedAtAll = false;
   for (size_t i = 0; i < std::max<size_t>(run.wakes.size(), 1); ++i) {
     BoolExpr* tick = ticks.size() > 1 || !oneEdge
@@ -8806,14 +8908,13 @@ void translateImmediate(
       compiler.afterEdge(run.wakes[i].signal, run.wakes[i].edge);
     }
     if (followed) {
-      for (const auto& arrival : compiler.arrivals(body, place, blocking, turn,
-                                                   what, run.clocked())) {
+      for (const auto& arrival : reachedBy()) {
         reachedAtAll = true;
         compiler.at(arrival.values, [&] { evaluate(andExpr(tick, arrival.when)); });
       }
     } else {
       reachedAtAll = true;
-      evaluate(andExpr(tick, reachOf(block, around, place, compiler, false).reached));
+      evaluate(andExpr(tick, reachedUnder()));
     }
   }
   compiler.afterEdge(nullptr);
@@ -9121,6 +9222,14 @@ TranslatedProperty translate(const PropertyTranslationRequest& request) {
         }
       }
       run = runOf(block, true);
+      // The conditions around the assertion and its kept values are those of
+      // the moment at which the block runs (IEEE 1800-2017, 16.14.6.1).
+      if (run.afterEvent && (followed || !read.empty())) {
+        throw Unsupported{"a concurrent assertion in a block that waits for a "
+                          "clocking block, with a condition or a value that the "
+                          "block reads after the clocking event (IEEE "
+                          "1800-2017, 14.13)"};
+      }
       const auto reachedBy = [&] {
         return compiler.arrivals(block.getBody(), place, blocking,
                                  bound->loopValues, "a concurrent assertion", true);
@@ -9148,16 +9257,9 @@ TranslatedProperty translate(const PropertyTranslationRequest& request) {
       // conditions around the assertion must rule that edge out, as the
       // `else` of a reset test does.
       for (const auto* edge : run.otherEdges) {
-        const slang::ast::Symbol* signal = edge->expr.getSymbolReference();
-        bool ruledOut = false;
-        if (signal != nullptr && edge->expr.type->getBitWidth() == 1 &&
-            edge->iffCondition == nullptr && !compiler.isFixed(*signal)) {
-          compiler.fix(*signal,
-                       edge->edge == slang::ast::EdgeKind::PosEdge ? 1 : 0);
-          ruledOut = followed ? reachedBy().empty() : reached() == constFalse();
-          compiler.unfix(*signal);
-        }
-        if (!ruledOut) {
+        if (!isRuledOut(*edge, compiler, [&] {
+              return followed ? reachedBy().empty() : reached() == constFalse();
+            })) {
           throw Unsupported{"a concurrent assertion that its block also "
                             "reaches when another edge than its clock wakes "
                             "it"};
