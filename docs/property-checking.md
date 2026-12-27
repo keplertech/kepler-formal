@@ -147,7 +147,7 @@ cannot keep at all: an `expect` statement, a checker with an output port
 that an action block assigns, a block that assigns a signal when a
 sequence ends or a named event is triggered, as `always @(s) z <= a;`, and a
 clocked block whose clock or condition calls a function that the frontend
-cannot build, as `if ($onehot(v)) z <= 1;`. A block on one edge with a
+cannot build, as `if ($countbits(v, c)) z <= 1;` with a signal `c`. A block on one edge with a
 condition, as `always_ff @(posedge clk iff en)`, runs only at the edges where
 the condition is 1 (IEEE 1800-2017, 9.4.2.3). With a reset beside it, as
 `always_ff @(posedge clk iff en or posedge rst)`, the reset acts whatever `en`
@@ -180,7 +180,27 @@ variable from one call to the next or is declared outside the module, as in a
 package. It also stops at such a call in a block that models latches, when the
 function has arguments or returns before its end, at `$cast` as a statement,
 and at a function with both an output argument and a write to a variable of the
-module.
+module. A task without a statement that waits returns in the time step of its
+call (13.3), and is read as such a function. The run stops at a call of a task
+that waits.
+
+The code of the design may count bits with `$onehot`, `$onehot0`, `$countones`
+and `$countbits` (20.9). A signal has no unknown bit: `$isunknown` is 0, and a
+control of `$countbits` that is `x` or `z` counts nothing. The controls must be
+constants.
+
+A block on one clock edge may call `$rose`, `$fell`, `$stable`, `$changed`,
+`$past` and `$sampled` (16.9.3). They take the clock of the block: in
+`always_ff @(posedge clk) if ($rose(a)) n <= n + 1;`, `$rose(a)` is 1 when `a`
+is 1 at this edge and was 0 at the edge before. One register on that clock
+holds each earlier sample. It starts with the default sampled value (16.5.1):
+the start value of the variable, else 0 for two-state bits and `x`, which a
+proof reads as any value, for four-state ones. So at the first edge, for a
+four-state `a` without a start value, `$rose(a)` is `a`, `$fell(a)` is `!a`,
+`$stable(a)` is 0 and `$changed(a)` is 1. The run stops at such a call outside a block on one clock
+edge, in a block with a reset edge or an `iff` condition, with a clocking
+event or a gating expression of its own, and on an expression that is not a
+variable, a net or a part of one.
 
 A block may wait for a clocking block, as `always @(cb)`, and a signal may be
 read through one, as `cb.x`. The values that they see, and the uses that stop
@@ -214,7 +234,9 @@ functions, in `initial` blocks and in checkers are in
 
 A property reads a signal of an instance below through one added output per
 level of the hierarchy, so the modules in between get one more port for it.
-A [free signal](#model) gets one added input per level in the same way.
+A [free signal](#model) gets one added input per level in the same way. A
+parameter or a name of an enumeration read through such a path, as `u.LIMIT`,
+is the constant of that instance (23.6, 6.20 and 6.19).
 
 ## Model
 

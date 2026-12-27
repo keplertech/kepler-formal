@@ -2205,6 +2205,18 @@ class ExpressionCompiler {
     }
     const auto found = signals_.find(name);
     if (found == signals_.end() || found->second.size() != width) {
+      // A parameter or a name of an enumeration that is read through a path
+      // (IEEE 1800-2017, 23.6) is the constant of that instance (6.20 and
+      // 6.19).
+      if (symbol.kind == SymbolKind::Parameter || symbol.kind == SymbolKind::EnumValue) {
+        const slang::ConstantValue& value =
+            symbol.kind == SymbolKind::Parameter
+                ? symbol.as<slang::ast::ParameterSymbol>().getValue()
+                : symbol.as<slang::ast::EnumValueSymbol>().getValue();
+        if (value && widthOfType(*expr.type) == width) {
+          return fromConstant(value, *expr.type);
+        }
+      }
       throw Unsupported{"signal `" + name + "` is not bound by the frontend"};
     }
     Bits bits = sampled(found->second);
@@ -3357,11 +3369,15 @@ class ExpressionCompiler {
         event.expr.as<slang::ast::CallExpression>().getSubroutineName() ==
             "$inferred_clock") {
       const auto found = inferred_.find(&event.expr);
-      if (found == inferred_.end() || found->second == nullptr) {
+      const slang::ast::TimingControl* inferred =
+          found != inferred_.end()
+              ? found->second
+              : ofInstance(event.expr.as<slang::ast::CallExpression>());
+      if (inferred == nullptr) {
         throw Unsupported{"`$inferred_clock` where no clocking event is in "
                           "force"};
       }
-      return resolved(*found->second);
+      return resolved(*inferred);
     }
     if (block == nullptr || block->kind != SymbolKind::ClockingBlock) {
       return clocking;
@@ -3378,8 +3394,10 @@ class ExpressionCompiler {
   const slang::ast::Scope* instantiating(const slang::ast::CallExpression& call,
                                          bool* procedural = nullptr) const {
     const auto* declared = &std::get<1>(call.subroutine).scope->asSymbol();
+    // A checker inside another checker is reached through its instance
+    // (IEEE 1800-2017, 17.3).
     for (const slang::ast::Scope* scope = astContext_.scope; scope != nullptr;
-         scope = scope->asSymbol().getParentScope()) {
+         scope = scope->asSymbol().getHierarchicalParent()) {
       const auto& symbol = scope->asSymbol();
       if (symbol.kind != SymbolKind::CheckerInstanceBody) {
         continue;
@@ -3397,6 +3415,27 @@ class ExpressionCompiler {
     return nullptr;
   }
 
+  // The clocking event that `$inferred_clock` stands for as the default
+  // value of an argument of a checker: the clock of the procedure that holds
+  // the instance, or else the default clocking where the instance stands
+  // (IEEE 1800-2017, 17.4). Null when there is none, or for a call of a
+  // property or of a sequence.
+  const slang::ast::TimingControl* ofInstance(
+      const slang::ast::CallExpression& call) const {
+    bool procedural = false;
+    const auto* scope = instantiating(call, &procedural);
+    if (scope == nullptr) {
+      return nullptr;
+    }
+    if (procedural) {
+      return holderClock_;
+    }
+    const auto* inherited = scope->getCompilation().getDefaultClocking(*scope);
+    return inherited != nullptr && inherited->kind == SymbolKind::ClockingBlock
+               ? &inherited->as<slang::ast::ClockingBlockSymbol>().getEvent()
+               : nullptr;
+  }
+
   // `$inferred_clock` is the default value of an argument of a property or
   // of a sequence. It stands for the clocking event in force where that
   // property or sequence is instantiated: the one at the assertion statement
@@ -3409,6 +3448,7 @@ class ExpressionCompiler {
   void inferClocks(const AssertionExpr& property,
                    const slang::ast::TimingControl* statement,
                    const slang::ast::TimingControl* holder) {
+    holderClock_ = holder;
     const slang::ast::TimingControl* flowing = statement;
     // The instances around, innermost last, each with the event in force
     // where it is written.
@@ -3445,15 +3485,8 @@ class ExpressionCompiler {
             // As the default value of an argument of a checker, it is read
             // where the checker is instantiated: in a procedure, the clock
             // of that procedure (IEEE 1800-2017, 17.4).
-            bool procedural = false;
-            if (const auto* scope = instantiating(call, &procedural)) {
-              const auto* inherited =
-                  scope->getCompilation().getDefaultClocking(*scope);
-              event = procedural ? holder
-                      : inherited != nullptr &&
-                              inherited->kind == SymbolKind::ClockingBlock
-                          ? &inherited->as<slang::ast::ClockingBlockSymbol>().getEvent()
-                          : nullptr;
+            if (instantiating(call) != nullptr) {
+              event = ofInstance(call);
             }
             inferred_[&call] = event;
           }
@@ -5489,6 +5522,9 @@ class ExpressionCompiler {
   // The clocking event that each `$inferred_clock` stands for.
   std::unordered_map<const Expression*, const slang::ast::TimingControl*>
       inferred_;
+  // The clock of the procedure that holds the checker instance of the
+  // assertion, or null.
+  const slang::ast::TimingControl* holderClock_ = nullptr;
   const std::function<BoolExpr*(const std::string&, const std::vector<BoolExpr*>&,
                                 std::string&)>& endpoint_;
   const std::function<BoolExpr*(BoolExpr*, bool&, std::string&)>& tick_;
@@ -8324,6 +8360,81 @@ bool isClock(const slang::ast::Symbol& signal,
   return clock;
 }
 
+BlockRun runOf(const slang::ast::ProceduralBlockSymbol& block, bool concurrent);
+
+// The clocking event that `$inferred_clock` stands for in the event control
+// of a block of a checker, as the default value of an argument: the clock of
+// the procedure that holds the instance of the checker, or else the default
+// clocking where the instance stands (IEEE 1800-2017, 17.4). `from` is the
+// scope of the block. Null for another event, or without such a clock.
+const slang::ast::SignalEventControl* inferredEvent(
+    const slang::ast::SignalEventControl& event, const slang::ast::Scope* from) {
+  if (event.edge != slang::ast::EdgeKind::None || event.iffCondition != nullptr ||
+      event.expr.kind != ExpressionKind::Call) {
+    return nullptr;
+  }
+  const auto& call = event.expr.as<slang::ast::CallExpression>();
+  if (!call.isSystemCall() || call.getSubroutineName() != "$inferred_clock") {
+    return nullptr;
+  }
+  const auto* declared = &std::get<1>(call.subroutine).scope->asSymbol();
+  const slang::ast::CheckerInstanceBodySymbol* checker = nullptr;
+  for (const auto* scope = from; scope != nullptr && checker == nullptr;
+       scope = scope->asSymbol().getHierarchicalParent()) {
+    if (scope->asSymbol().kind != SymbolKind::CheckerInstanceBody) {
+      continue;
+    }
+    const auto& body = scope->asSymbol().as<slang::ast::CheckerInstanceBodySymbol>();
+    if (&scope->asSymbol() == declared || &body.checker == declared) {
+      checker = &body;
+    }
+  }
+  if (checker == nullptr || checker->parentInstance == nullptr) {
+    return nullptr;
+  }
+  const auto* outside = checker->parentInstance->getParentScope();
+  const slang::ast::SignalEventControl* found = nullptr;
+  if (checker->isProcedural) {
+    for (const auto* around = outside; around != nullptr;
+         around = around->asSymbol().getHierarchicalParent()) {
+      for (const auto& holder :
+           around->membersOfType<slang::ast::ProceduralBlockSymbol>()) {
+        bool holds = false;
+        holder.getBody().visit(slang::ast::makeVisitor(
+            [&](auto& self, const slang::ast::ProceduralCheckerStatement& statement) {
+              for (const auto* held : statement.instances) {
+                holds = holds || held == checker->parentInstance;
+              }
+              self.visitDefault(statement);
+            }));
+        if (holds) {
+          return runOf(holder, true).clockEvent;
+        }
+      }
+    }
+    return nullptr;  // LCOV_EXCL_LINE
+  }
+  if (const auto* inherited =
+          outside->getCompilation().getDefaultClocking(*outside);
+      inherited != nullptr && inherited->kind == SymbolKind::ClockingBlock) {
+    const auto& clocking =
+        inherited->as<slang::ast::ClockingBlockSymbol>().getEvent();
+    if (clocking.kind == slang::ast::TimingControlKind::SignalEvent) {
+      found = &clocking.as<slang::ast::SignalEventControl>();
+    }
+  }
+  if (found == nullptr) {
+    return nullptr;
+  }
+  // The default clocking found can be the inferred one of a checker around.
+  if (found->expr.kind == ExpressionKind::Call &&
+      found->expr.as<slang::ast::CallExpression>().getSubroutineName() ==
+          "$inferred_clock") {
+    return inferredEvent(*found, outside);
+  }
+  return found;
+}
+
 BlockRun runOf(const slang::ast::ProceduralBlockSymbol& block, bool concurrent) {
   using slang::ast::EdgeKind;
   using slang::ast::StatementKind;
@@ -8347,7 +8458,11 @@ BlockRun runOf(const slang::ast::ProceduralBlockSymbol& block, bool concurrent) 
         throw Unsupported{what + " in a block whose event "
                           "control is not a list of signals"};
       }
-      const auto& event = control.as<slang::ast::SignalEventControl>();
+      const auto* given = &control.as<slang::ast::SignalEventControl>();
+      if (const auto* inferred = inferredEvent(*given, block.getParentScope())) {
+        given = inferred;
+      }
+      const auto& event = *given;
       if (const auto* waited = event.expr.getSymbolReference();
           waited != nullptr && waited->kind == SymbolKind::ClockingBlock) {
         // The name stands for its clocking event (IEEE 1800-2017, 14.10),

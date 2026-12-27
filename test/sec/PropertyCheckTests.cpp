@@ -17131,3 +17131,144 @@ TEST_F(PropertyCheckTests, UndrivenSignalsBehindLogicHaveTheirDeclaredValue) {
   expectByName(outcomes, {},
                {{"c_loose", kCovered}, {"c_stub", kCovered}, {"c_idle", kCovered}});
 }
+
+// `$inferred_clock` and `$inferred_disable` as the default values of the
+// arguments of a checker are read where the checker is instantiated: the
+// default clocking and the default disable condition in force there, or the
+// clock of the procedure that holds the instance (IEEE 1800-2017, 17.4). A
+// checker inside it gets them through its own arguments (17.3). The blocks
+// of the checker read them as its assertions do.
+const char* kCheckerTakesItsContext = R"sv(
+checker inner(logic a, event ck);
+  p_in: assert property (@ck a);
+endchecker
+checker outer(logic a, event ck = $inferred_clock);
+  inner i(a, ck);
+  p_out: assert property (@ck a);
+endchecker
+checker own(logic a, event ck = $inferred_clock, logic off = $inferred_disable);
+  default clocking @ck; endclocking
+  default disable iff off;
+  logic seen = 1'b0;
+  logic held;
+  always_ff @ck begin
+    seen <= 1'b1;
+    q_in: assert property (a);
+  end
+  always_comb held = off ? 1'b0 : a;
+  p_clock:    assert property (a);
+  p_reg:      assert property (1'b1 |=> seen);
+  p_held:     assert property (held);
+  f_held_bad: assert property (disable iff (1'b0) held);
+  f_seen_bad: assert property (disable iff (1'b0) !seen);
+endchecker
+module top(input logic clk, input logic rst, input logic a, input logic b);
+  default clocking cb @(posedge clk); endclocking
+  default disable iff rst;
+  logic g;
+  m_a: assume property (disable iff (1'b0) a);
+  outer u(a);
+  own v(a);
+  always_ff @(posedge clk) begin
+    g <= b;
+    outer w(a);
+    own x(a);
+  end
+endmodule
+)sv";
+
+TEST_F(PropertyCheckTests, CheckerTakesTheClockAndTheDisableOfItsContext) {
+  const auto outcomes = check(kCheckerTakesItsContext, SecResetSpec{});
+  EXPECT_EQ(17u, outcomes.size());
+  expectByName(outcomes, {});
+}
+
+// The functions that count bits (IEEE 1800-2017, 20.9) and, in a block on
+// one clock edge, the sampled value functions (16.9.3) are read in the code
+// of the design as in a property. A register on the clock of the block holds
+// each earlier sample, and starts with the default sampled value (16.5.1).
+const char* kBitCountsAndChangesInTheDesign = R"sv(
+module top(input logic clk, input logic [3:0] v, input logic a);
+  logic one, most, none;
+  logic [2:0] zeros, either;
+  logic rose_q = 1'b0;
+  logic first_q;
+  logic started = 1'b0;
+  logic [3:0] earlier;
+  logic [1:0] moved = 2'd0;
+  assign one = $onehot(v);
+  assign none = $isunknown(v);
+  always_comb most = $onehot0(v);
+  always_ff @(posedge clk) begin
+    zeros <= $countbits(v, '0);
+    either <= $countbits(v, '0, '1);
+    started <= 1'b1;
+    if ($rose(a)) rose_q <= 1'b1;
+    first_q <= $rose(a);
+    earlier <= $past(v);
+    if (started && $changed(v) && moved != 2'd3) moved <= moved + 2'd1;
+  end
+  default clocking cb @(posedge clk); endclocking
+  p_one:      assert property (!(one ^ ($countones(v) == 1)));
+  p_most:     assert property (!(most ^ ($countones(v) <= 1)));
+  p_none:     assert property (!none);
+  p_zeros:    assert property (1'b1 |=> zeros == 3'd4 - $past($countones(v)));
+  p_either:   assert property (1'b1 |=> either == 3'd4);
+  p_rose:     assert property ($rose(a) |=> rose_q);
+  // At the first tick the value before is x: a 1 is a rise.
+  p_first:    assert property (!started |=> !(first_q ^ $past(a)));
+  p_earlier:  assert property (##2 (earlier ^ $past(v, 2)) == '0);
+  p_moved:    assert property (started && $changed(v) && moved != 2'd3
+                               |=> moved == $past(moved) + 2'd1);
+  f_one_bad:  assert property (one);
+  f_rose_bad: assert property (1'b1 |=> rose_q);
+endmodule
+)sv";
+
+TEST_F(PropertyCheckTests, BitCountsAndSampledValueFunctionsInTheDesign) {
+  const auto outcomes = check(kBitCountsAndChangesInTheDesign, SecResetSpec{});
+  EXPECT_EQ(11u, outcomes.size());
+  expectByName(outcomes, {});
+}
+
+// A task without a statement that waits returns in the time step of its call
+// (IEEE 1800-2017, 13.3): its statements run where it is called. A parameter
+// or a name of an enumeration read through a path (23.6) is the constant of
+// that instance (6.20 and 6.19).
+const char* kTaskCallAndConstantThroughAPath = R"sv(
+module below #(parameter int LIMIT = 5) (input logic clk, input logic go);
+  typedef enum logic [1:0] {REST, WORK} phase_t;
+  localparam logic [3:0] STEP = LIMIT + 1;
+  phase_t phase = REST;
+  always_ff @(posedge clk) phase <= go ? WORK : REST;
+endmodule
+module top(input logic clk, input logic go, input logic [3:0] d);
+  logic [3:0] kept;
+  task automatic keep(input logic [3:0] value);
+    kept <= value;
+  endtask
+  task automatic look(input logic [3:0] value);
+    t_low: assert (value < 5'd16);
+    t_zero_bad: assert (value != 4'd0);
+  endtask
+  below u(clk, go);
+  below #(.LIMIT(9)) w(clk, go);
+  always_ff @(posedge clk) begin
+    keep(d);
+    if (go) look(d);
+  end
+  default clocking cb @(posedge clk); endclocking
+  p_kept:     assert property (1'b1 |=> (kept ^ $past(d)) == '0);
+  p_param:    assert property (u.LIMIT == 5 && w.LIMIT == 9);
+  p_local:    assert property (u.STEP == 4'd6 && w.STEP == 4'd10);
+  p_enum:     assert property (go |=> u.phase == u.WORK);
+  f_enum_bad: assert property (u.phase == u.REST);
+  f_kept_bad: assert property (1'b1 |=> (kept ^ d) == '0);
+endmodule
+)sv";
+
+TEST_F(PropertyCheckTests, TaskCallInABlockAndConstantThroughAPath) {
+  const auto outcomes = check(kTaskCallAndConstantThroughAPath, SecResetSpec{});
+  EXPECT_EQ(8u, outcomes.size());
+  expectByName(outcomes, {});
+}

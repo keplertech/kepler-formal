@@ -2221,7 +2221,11 @@ instantiated: `$inferred_disable` is 0 without such a declaration. For an
 instance that is the whole property of a statement, the clock is the one of
 the block, or else the default clocking. For an instance inside a property
 it is the clock written around the instance. In a checker they are read
-where the checker is instantiated (17.4).
+where the checker is instantiated (17.4): the default clocking and the
+`default disable iff` condition in force there, or the clock of the procedure
+that holds the instance. A checker inside another checker gets them through
+its own arguments (17.3). The procedures, the default clocking and the
+default disable condition of the checker read them as its assertions do.
 
 ```systemverilog
 default clocking cb @(posedge clk); endclocking
@@ -2390,8 +2394,11 @@ of a `case` or of another immediate assertion. The limits of an immediate
 assertion above hold for the calling statement, and those of a
 [function call](#class-1-atoms) for the function. An assertion of a function
 that is only called from a continuous assignment or from a property, or of a
-function or task that is not called, is left out with a warning. A call of a
-task in a block is not supported by the frontend.
+function or task that is not called, is left out with a warning. A task
+without a statement that waits returns in the time step of its call (IEEE
+1800-2017, 13.3): its statements run where it is called, as those of a
+function. A call of a task that waits, or of one with an output argument,
+stops the run.
 
 An `initial` block runs once, before the first clock edge. Its immediate
 assertions are checked in the first step of the proof, on the start state:
@@ -2604,9 +2611,11 @@ These are `unsupported`:
 - an assertion of a checker instance inside a procedure, where an assertion
   written at the place of the instance is unsupported: in a block without a
   clock, for one;
-- an assertion written inside a procedure of a checker, when it reads an
-  argument whose default value is `$inferred_clock` and the instance is
-  inside a procedure;
+- an assertion written inside a procedure of a checker, when it names as
+  its own clock an argument whose default value is `$inferred_clock` and the
+  instance is inside a procedure;
+- a procedure of a checker on such an argument, when the procedure that
+  holds the instance waits for more than one event: the run stops;
 - an assertion of a `final` block.
 
 ### Vacuity
