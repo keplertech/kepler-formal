@@ -15,6 +15,7 @@
 #include "strategy/SequentialEquivalenceStrategy.h"
 
 namespace naja::NL {
+class NLObject;
 class SNLDesign;
 class SNLInstance;
 }
@@ -78,8 +79,9 @@ struct PropertyCheckResult {
   // Non-empty when the design itself could not be modelled; no property was
   // checked in that case.
   std::string error;
-  // Paths of the signals that nothing drives and that a property reads: each
-  // one was made an input of the top.
+  // Paths of the signals that nothing drives and that a property reads,
+  // itself or through the logic of the design: each one was made an input of
+  // the top.
   std::vector<std::string> freeSignals;
 
   size_t count(PropertyStatus status) const;
@@ -89,6 +91,10 @@ struct PropertyCheckResult {
 struct PropertyTranslationRequest {
   // The naja_formal_property instance that holds the property.
   const naja::NL::SNLInstance* instance = nullptr;
+  // In place of an instance: a net, a port or a module of the design. The
+  // translator then tells in `undriven` what the declaration says of a
+  // signal that nothing drives.
+  const naja::NL::NLObject* declaration = nullptr;
   // Value in the current step of every DATA bit of the instance, bit 0 first.
   std::vector<BoolExpr*> data;
   // Value `bit` had in the last earlier step where `enable` was 1. Each call
@@ -154,6 +160,13 @@ struct TranslatedProperty {
   std::vector<BoolExpr*> leaves;
   // Non-empty when the property cannot be translated; the rest is unused.
   std::string unsupportedReason;
+  // The answer about a declaration. `Free`: a signal that nothing drives
+  // has an unknown value, which is any value in every step, and so has each
+  // output of a module without a body. `Constant`: the signal keeps the
+  // value `constant`, bit 0 first.
+  enum class Undriven { NotKnown, Free, Constant };
+  Undriven undriven = Undriven::NotKnown;
+  std::vector<bool> constant;
   // The property reads the ticks of another clock than its own, which a
   // model whose steps are the cycles of one clock does not have.
   bool severalClocks = false;

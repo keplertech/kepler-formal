@@ -8,6 +8,7 @@
 #include <deque>
 #include <filesystem>
 #include <functional>
+#include <limits>
 #include <map>
 #include <memory>
 #include <optional>
@@ -2657,27 +2658,87 @@ class ExpressionCompiler {
     }
   }
 
+  // The width of an expression as it is written, before the frontend gives
+  // it the type of the operator around it (IEEE 1800-2017, 11.6.1). A
+  // literal such as '1 has one bit by itself (5.7.1); an unsized literal
+  // with unknown bits is given the type around it in place, so that its own
+  // width is not known here: the largest number stands for it.
+  static size_t widthByItself(const Expression& expr) {
+    if (expr.kind == ExpressionKind::MinTypMax) {
+      return widthByItself(expr.as<slang::ast::MinTypMaxExpression>().selected());
+    }
+    if (expr.kind == ExpressionKind::UnbasedUnsizedIntegerLiteral) {
+      return 1;
+    }
+    if (expr.kind == ExpressionKind::IntegerLiteral) {
+      const auto& literal = expr.as<slang::ast::IntegerLiteral>();
+      return literal.isDeclaredUnsized && literal.getValue().hasUnknown()
+                 ? std::numeric_limits<size_t>::max()
+                 : expr.type->getBitWidth();
+    }
+    if (expr.kind == ExpressionKind::Conversion) {
+      const auto& conversion = expr.as<slang::ast::ConversionExpression>();
+      return conversion.conversionKind == slang::ast::ConversionKind::Propagated
+                 ? widthByItself(conversion.operand())
+                 : expr.type->getBitWidth();
+    }
+    std::vector<const Expression*> operands;
+    if (!takesContext(expr, &operands)) {
+      return expr.type->getBitWidth();
+    }
+    size_t width = 0;
+    for (const Expression* operand : operands) {
+      width = std::max(width, widthByItself(*operand));
+    }
+    return width;
+  }
+
   // `value inside {items}` (IEEE 1800-2017, 11.4.13): the value is compared
   // with each item apart, as `==?` compares two operands, or as `>=` and
   // `<=` do for a range. The frontend gives the value and all the items one
   // type. The two readings give one result when no operator takes its size
   // from the set, and when no pair is signed in a set that is not: the other
-  // forms are refused. Without a match the result is ambiguous when one of
-  // the comparisons is. An unpacked array in the set stands for the values
-  // in it.
+  // forms are refused. An operator that takes its size from its context
+  // (11.6.1) has one result when the context of its own pair, the larger
+  // width of the two and signed when both are (11.8.1), is the one of the
+  // set. Without a match the result is ambiguous when one of the
+  // comparisons is. An unpacked array in the set stands for the values in
+  // it.
   Truth isInside(const Expression& value,
                  std::span<const Expression* const> items) {
-    const auto sizedBySet = [](const Expression& expr) {
-      return expr.kind == ExpressionKind::UnaryOp ||
-             expr.kind == ExpressionKind::BinaryOp ||
-             expr.kind == ExpressionKind::ConditionalOp ||
-             expr.kind == ExpressionKind::MinTypMax;
-    };
+    const std::function<bool(const Expression&)> sizedBySet =
+        [&](const Expression& expr) {
+          return expr.kind == ExpressionKind::MinTypMax
+                     ? sizedBySet(
+                           expr.as<slang::ast::MinTypMaxExpression>().selected())
+                     : expr.kind != ExpressionKind::Conversion && takesContext(expr);
+        };
     const bool onePair =
         items.size() == 1 && items[0]->kind != ExpressionKind::ValueRange;
     const bool mixed = !value.type->isSigned() && signedByItself(value);
+    // `$` as a bound, also under the cast that the frontend puts around it.
+    const auto unbounded = [](const Expression& expr) {
+      const Expression* inner = &expr;
+      while (inner->kind == ExpressionKind::Conversion) {
+        inner = &inner->as<slang::ast::ConversionExpression>().operand();
+      }
+      return inner->kind == ExpressionKind::UnboundedLiteral;
+    };
+    // Whether the context of the pair of the value and this item is the one
+    // of the set.
+    const auto contextOfSet = [&](const Expression& item) {
+      return !item.type->isUnpackedArray() &&
+             std::max(widthByItself(value), widthByItself(item)) ==
+                 value.type->getBitWidth() &&
+             (signedByItself(value) && signedByItself(item)) ==
+                 value.type->isSigned();
+    };
     const auto sameResult = [&](const Expression& item) {
-      if (!onePair && (sizedBySet(value) || sizedBySet(item))) {
+      if (unbounded(item)) {
+        return;
+      }
+      if (!onePair && (sizedBySet(value) || sizedBySet(item)) &&
+          !contextOfSet(item)) {
         throw Unsupported{"`inside` with an operator whose size depends on "
                           "the other values of the set"};
       }
@@ -2739,6 +2800,20 @@ class ExpressionCompiler {
                  : Truth{andExpr(holds, notExpr(unknown)),
                          andExpr(notExpr(holds), notExpr(unknown)), false};
     };
+    // The comparison with one bound of a range. `$` is the lowest or the
+    // highest value of the type of the value (11.4.13): it holds, and is
+    // ambiguous with an unknown bit as the others are.
+    const auto withinBound = [&](const Expression& bound, bool low) {
+      if (unbounded(bound)) {
+        BoolExpr* unknown = anyUnknown(left);
+        return unknown == constFalse()
+                   ? exactly(constTrue())
+                   : Truth{notExpr(unknown), constFalse(), false};
+      }
+      const Pair pair = widen(valuesIn(bound).front());
+      return low ? atLeast(pair.value, pair.other, pair.isSigned)
+                 : atLeast(pair.other, pair.value, pair.isSigned);
+    };
     Truth result = exactly(constFalse());
     for (const auto* item : items) {
       if (item->kind != ExpressionKind::ValueRange) {
@@ -2758,11 +2833,8 @@ class ExpressionCompiler {
       if (range.rangeKind != slang::ast::ValueRangeKind::Simple) {
         throw Unsupported{"a tolerance range"};
       }
-      const Pair low = widen(valuesIn(range.left()).front());
-      const Pair high = widen(valuesIn(range.right()).front());
-      result = orOf(result,
-                    andOf(atLeast(low.value, low.other, low.isSigned),
-                          atLeast(high.other, high.value, high.isSigned)));
+      result = orOf(result, andOf(withinBound(range.left(), true),
+                                  withinBound(range.right(), false)));
     }
     return result;
   }
@@ -4091,6 +4163,29 @@ class ExpressionCompiler {
     if (whenFalse.value == nullptr) {
       whenFalse = unset(symbol);
     }
+    // A side that is never taken where the statement stands sets nothing: the
+    // value is the one of the other side. So a function whose `case` or `if`
+    // covers every value of its selector has no path that ends without a
+    // value, and keeps nothing from an earlier call (IEEE 1800-2017, 13.4.1).
+    const auto neverTaken = [&](BoolExpr* side) {
+      BoolExpr* taken = andExpr(path_, side);
+      if (!calls_.empty()) {
+        taken = andExpr(taken, notExpr(calls_.back()->returned));
+      }
+      const auto [known, isNew] = neverTaken_.try_emplace(taken, false);
+      if (isNew) {
+        known->second = neverHolds(taken);
+      }
+      return known->second;
+    };
+    if (whenFalse.value == nullptr && whenTrue.value != nullptr &&
+        neverTaken(notExpr(select))) {
+      return whenTrue;
+    }
+    if (whenTrue.value == nullptr && whenFalse.value != nullptr &&
+        neverTaken(select)) {
+      return whenFalse;
+    }
     return whenTrue.value != nullptr && whenFalse.value != nullptr
                ? muxOf(select, whenTrue, whenFalse)
                : Bit();
@@ -4277,14 +4372,18 @@ class ExpressionCompiler {
     const auto side = [&](Call& values, const std::function<void()>& statements,
                           BoolExpr* taken) {
       Reach narrowed(*this, andExpr(here(), taken));
+      BoolExpr* const outerPath = path_;
+      path_ = andExpr(path_, taken);
       calls_.back() = &values;
       try {
         statements();
       } catch (...) {
         calls_.back() = outer;
+        path_ = outerPath;
         throw;
       }
       calls_.back() = outer;
+      path_ = outerPath;
     };
     side(yes, whenTrue, condition);
     side(no, whenFalse, notExpr(condition));
@@ -5294,6 +5393,25 @@ class ExpressionCompiler {
            (edgeOnly || event_->iffCondition == nullptr) &&
            onEdgeOf(given, event_);
   }
+  // Whether the clocking event is the one in force, with its condition: the
+  // same edge of the same signal under the same `iff`. The two events are
+  // identical, so what they clock is a singly clocked sequence (IEEE
+  // 1800-2017, 16.13.1; the example of 16.16.1 tells identical events from
+  // events of the same value).
+  bool isClockInForce(const slang::ast::TimingControl& given) {
+    const auto& clocking = resolved(given);
+    if (event_ == nullptr || event_->iffCondition == nullptr ||
+        clocking.kind != slang::ast::TimingControlKind::SignalEvent) {
+      return false;
+    }
+    const auto& event = clocking.as<slang::ast::SignalEventControl>();
+    return event.edge == event_->edge && event.iffCondition != nullptr &&
+           notSampled([&] {
+             return compile(event.expr) == compile(event_->expr) &&
+                    compile(*event.iffCondition) ==
+                        compile(*event_->iffCondition);
+           });
+  }
   // Whether the clocking event is each edge of the signal that `clock` is on,
   // or with `some` the ones of them that its condition lets through.
   bool onEdgeOf(const slang::ast::TimingControl& given,
@@ -5331,6 +5449,10 @@ class ExpressionCompiler {
   bool following_ = false;
   std::vector<Arrival> arrivals_;
   BoolExpr* reach_ = constTrue();
+  // The branches taken to the statement being run, in every call, and the
+  // conditions that were tried for a side that is never taken.
+  BoolExpr* path_ = constTrue();
+  mutable std::unordered_map<BoolExpr*, bool> neverTaken_;
   std::unordered_map<const slang::ast::Symbol*, Bits> fixed_;
   const std::function<BoolExpr*(BoolExpr*, BoolExpr*)>& previous_;
   // The value that each name of a pattern was given by the last match.
@@ -5743,7 +5865,8 @@ class Transcriber {
         // at its nearest tick at or after the point where it is reached
         // (IEEE 1800-2017, 16.13).
         const auto& clocked = expr.as<slang::ast::ClockingAssertionExpr>();
-        if (compiler_.isPropertyClock(clocked.clocking)) {
+        if (compiler_.isPropertyClock(clocked.clocking) ||
+            compiler_.isClockInForce(clocked.clocking)) {
           return property(clocked.expr, locals);
         }
         // A local variable is assigned where it is written, whatever the
@@ -6351,7 +6474,8 @@ class Transcriber {
     switch (expr.kind) {
       case AssertionExprKind::Clocking: {
         const auto& clocked = expr.as<slang::ast::ClockingAssertionExpr>();
-        if (compiler_.isPropertyClock(clocked.clocking)) {
+        if (compiler_.isPropertyClock(clocked.clocking) ||
+            compiler_.isClockInForce(clocked.clocking)) {
           return sequence(clocked.expr, std::move(locals));
         }
         lose(locals, Loss{nullptr, true});
@@ -9027,6 +9151,80 @@ void translateFreeVariable(const slang::ast::VariableSymbol& variable,
   result.leaves = {first, holds};
 }
 
+// The semantic leading clocks of a sequence or of a property (IEEE 1800-2017,
+// 16.16.1). `inherited` is set when a part begins on the clock around it.
+void leadingClocks(const AssertionExpr& expr,
+                   std::vector<const slang::ast::TimingControl*>& clocks,
+                   bool& inherited) {
+  switch (expr.kind) {
+    case AssertionExprKind::Clocking: {
+      const auto& clocked = expr.as<slang::ast::ClockingAssertionExpr>();
+      bool open = false;
+      leadingClocks(clocked.expr, clocks, open);
+      if (open) {
+        clocks.push_back(&clocked.clocking);
+      }
+      return;
+    }
+    case AssertionExprKind::Simple: {
+      const auto& simple = expr.as<slang::ast::SimpleAssertionExpr>();
+      if (simple.expr.kind == ExpressionKind::AssertionInstance) {
+        leadingClocks(
+            simple.expr.as<slang::ast::AssertionInstanceExpression>().body,
+            clocks, inherited);
+        return;
+      }
+      break;
+    }
+    case AssertionExprKind::SequenceConcat:
+      // The first part: `##0` and `##1` keep the leading clock.
+      leadingClocks(
+          *expr.as<slang::ast::SequenceConcatExpr>().elements.front().sequence,
+          clocks, inherited);
+      return;
+    case AssertionExprKind::StrongWeak:
+      leadingClocks(expr.as<slang::ast::StrongWeakAssertionExpr>().expr, clocks,
+                    inherited);
+      return;
+    case AssertionExprKind::Unary: {
+      const auto& unary = expr.as<slang::ast::UnaryAssertionExpr>();
+      if (unary.op == slang::ast::UnaryAssertionOperator::Not) {
+        leadingClocks(unary.expr, clocks, inherited);
+        return;
+      }
+      break;
+    }
+    case AssertionExprKind::Binary: {
+      const auto& binary = expr.as<slang::ast::BinaryAssertionExpr>();
+      switch (binary.op) {
+        case slang::ast::BinaryAssertionOperator::And:
+        case slang::ast::BinaryAssertionOperator::Or:
+          leadingClocks(binary.left, clocks, inherited);
+          leadingClocks(binary.right, clocks, inherited);
+          return;
+        case slang::ast::BinaryAssertionOperator::OverlappedImplication:
+        case slang::ast::BinaryAssertionOperator::NonOverlappedImplication:
+          leadingClocks(binary.left, clocks, inherited);
+          return;
+        default:
+          break;
+      }
+      break;
+    }
+    case AssertionExprKind::Abort: {
+      const auto& abort = expr.as<slang::ast::AbortAssertionExpr>();
+      if (!abort.isSync) {
+        leadingClocks(abort.expr, clocks, inherited);
+        return;
+      }
+      break;
+    }
+    default:
+      break;
+  }
+  inherited = true;
+}
+
 TranslatedProperty translate(const PropertyTranslationRequest& request) {
   TranslatedProperty result;
   try {
@@ -9143,6 +9341,9 @@ TranslatedProperty translate(const PropertyTranslationRequest& request) {
     std::vector<std::pair<size_t, ExpressionCompiler::Arrival>> arrivals;
     // The automatic variables that the property names.
     Names automatic;
+    // An edge that is not the clock of the block also brings the block to
+    // the assertion, which the block reaches at every tick of its clock.
+    bool atEveryTick = false;
     // `always assert property (...)` is the assertion written as a module
     // item (IEEE 1800-2017, 16.14.5).
     if (!block.isFromAssertion &&
@@ -9269,9 +9470,16 @@ TranslatedProperty translate(const PropertyTranslationRequest& request) {
       // also when another edge than its clock woke it (IEEE 1800-2017,
       // 16.14.6). Attempts begin at the ticks of the clock only here, so the
       // conditions around the assertion must rule that edge out, as the
-      // `else` of a reset test does.
+      // `else` of a reset test does. An attempt that the other edge puts on
+      // the queue begins at the next tick of the clock (16.14.6): where the
+      // block reaches the assertion at every tick of that clock and keeps no
+      // value of its run for it, an attempt begins at that tick in any case
+      // and samples the same values, so the other one adds nothing.
+      atEveryTick = !followed && read.empty() && automatic.empty() &&
+                    run.clockEvent != nullptr && run.wakes.size() == 1 &&
+                    enables.front() == constTrue() && !run.otherEdges.empty();
       for (const auto* edge : run.otherEdges) {
-        if (!isRuledOut(*edge, compiler, [&] {
+        if (!atEveryTick && !isRuledOut(*edge, compiler, [&] {
               return followed ? reachedBy().empty() : reached() == constFalse();
             })) {
           throw Unsupported{"a concurrent assertion that its block also "
@@ -9352,6 +9560,22 @@ TranslatedProperty translate(const PropertyTranslationRequest& request) {
         Transcriber::hasLocals(assertion->propertySpec, true));
     if (clocking == nullptr) {
       clocking = atStatement;
+    }
+    if (clocking == nullptr && !peeled.empty()) {
+      // Without a clock in front, at the statement or by default, the
+      // property is an instance whose declaration gives one leading clock
+      // (IEEE 1800-2017, 16.16, rule f, and 16.16.1).
+      std::vector<const slang::ast::TimingControl*> leading;
+      bool inherited = false;
+      leadingClocks(*body, leading, inherited);
+      if (!inherited && !leading.empty() &&
+          std::all_of(leading.begin() + 1, leading.end(),
+                      [&](const slang::ast::TimingControl* other) {
+                        return other == leading.front() ||
+                               compiler.sameEvent(*leading.front(), *other);
+                      })) {
+        clocking = leading.front();
+      }
     }
     if (clocking == nullptr) {
       // IEEE 1800-2017, 16.16: a concurrent assertion needs a clock.
@@ -9461,6 +9685,13 @@ TranslatedProperty translate(const PropertyTranslationRequest& request) {
         !(blockClock != nullptr &&
           (!ownClock || compiler.isPropertyClock(*blockClock) ||
            compiler.sameEvent(*blockClock, *clocking)));
+    if (carried && atEveryTick) {
+      // The attempts begin at the ticks of another clock than the one of
+      // the block: the one that the other edge puts on the queue is not one
+      // of them.
+      throw Unsupported{"a concurrent assertion that its block also reaches "
+                        "when another edge than its clock wakes it"};
+    }
     std::vector<BoolExpr*> wakeTicks;
     if (carried) {
       for (const Wake& wake : run.wakes) {
@@ -9763,6 +9994,123 @@ std::string letArgumentOfTheDesign(slang::ast::Compilation& compilation) {
   return {};
 }
 
+// What the declaration of a net, of a port or of a module says of a signal
+// that nothing drives. A variable of four-state bits that nothing sets holds
+// x (IEEE 1800-2017, Table 6-7) and a net without a driver holds z (6.6):
+// an unknown value, which a property check takes as any value in every step
+// (Yosys documentation, "Symbolic model checking", `setundef -undriven
+// -anyseq`; NuSMV 2.1 User Manual, tutorial: a variable without an
+// assignment is unconstrained). So are a free variable of a checker (17.7)
+// and each output of a module without a body (Yosys, `cutpoint -blackbox`).
+// A constant variable keeps the value of its declaration (6.20, 6.20.6), a supply
+// net its level (6.6.6). Any other declaration is left as it is.
+TranslatedProperty declaredValue(const naja::NL::NLObject& object) {
+  using Undriven = TranslatedProperty::Undriven;
+  TranslatedProperty result;
+  const auto* module = dynamic_cast<const naja::NL::SNLDesign*>(&object);
+  const auto* part = dynamic_cast<const naja::NL::SNLDesignObject*>(&object);
+  const auto* owner = module != nullptr ? module
+                      : part != nullptr ? part->getDesign()
+                                        : nullptr;
+  const auto* link = owner != nullptr
+                         ? naja::NL::SNLSVLiveASTLinkRegistry::get(owner->getDB())
+                         : nullptr;
+  const auto* symbol = link != nullptr ? link->getSymbol(&object) : nullptr;
+  if (symbol == nullptr) {
+    return result;
+  }
+  if (module != nullptr) {
+    // A module without a body declares its ports and parameters only.
+    if (symbol->kind != SymbolKind::InstanceBody) {
+      return result;  // LCOV_EXCL_LINE
+    }
+    const auto& body = symbol->as<slang::ast::InstanceBodySymbol>();
+    std::unordered_set<const slang::ast::Symbol*> ofPorts;
+    for (const auto* port : body.getPortList()) {
+      if (port->kind != SymbolKind::Port) {
+        return result;
+      }
+      ofPorts.insert(port->as<slang::ast::PortSymbol>().internalSymbol);
+    }
+    for (const auto& member : body.members()) {
+      if (member.kind != SymbolKind::Port && member.kind != SymbolKind::Parameter &&
+          member.kind != SymbolKind::TypeParameter &&
+          ofPorts.find(&member) == ofPorts.end()) {
+        return result;
+      }
+    }
+    result.undriven = Undriven::Free;
+    return result;
+  }
+  if (symbol->kind == SymbolKind::Port) {
+    const auto& port = symbol->as<slang::ast::PortSymbol>();
+    symbol = port.getInitializer() == nullptr ? port.internalSymbol : nullptr;
+    if (symbol == nullptr) {
+      return result;
+    }
+  }
+  if (symbol->kind == SymbolKind::Net) {
+    const auto& net = symbol->as<slang::ast::NetSymbol>();
+    if (net.getInitializer() != nullptr || !net.getType().isIntegral()) {
+      return result;  // LCOV_EXCL_LINE
+    }
+    switch (net.netType.netKind) {
+      case slang::ast::NetType::Supply0:
+      case slang::ast::NetType::Supply1:
+        result.undriven = Undriven::Constant;
+        result.constant.assign(net.getType().getBitWidth(),
+                               net.netType.netKind == slang::ast::NetType::Supply1);
+        break;
+      case slang::ast::NetType::Wire:
+      case slang::ast::NetType::Tri:
+      case slang::ast::NetType::UWire:
+      case slang::ast::NetType::WAnd:
+      case slang::ast::NetType::WOr:
+      case slang::ast::NetType::TriAnd:
+      case slang::ast::NetType::TriOr:
+        result.undriven = Undriven::Free;
+        break;
+      default:
+        break;
+    }
+    return result;
+  }
+  if (symbol->kind != SymbolKind::Variable) {
+    return result;
+  }
+  const auto& variable = symbol->as<slang::ast::VariableSymbol>();
+  const auto& type = variable.getType();
+  const bool isConst = variable.flags.has(slang::ast::VariableFlags::Const);
+  if (variable.lifetime != slang::ast::VariableLifetime::Static ||
+      !type.isIntegral()) {
+    return result;
+  }
+  if (variable.flags.has(slang::ast::VariableFlags::CheckerFreeVariable)) {
+    // The frontend keeps what the declaration of a constant or initialized
+    // one says as an assumption, which names the variable itself.
+    if (!isConst && variable.getInitializer() == nullptr) {
+      result.undriven = Undriven::Free;
+    }
+    return result;
+  }
+  if (variable.getInitializer() != nullptr) {
+    slang::ast::EvalContext context(variable);
+    const auto value = variable.getInitializer()->eval(context);
+    if (isConst && value.isInteger() && !value.integer().hasUnknown() &&
+        value.integer().getBitWidth() == type.getBitWidth()) {
+      result.undriven = Undriven::Constant;
+      for (uint32_t i = 0; i < type.getBitWidth(); ++i) {
+        result.constant.push_back(value.integer()[static_cast<int32_t>(i)].value == 1);
+      }
+    }
+    return result;
+  }
+  if (!isConst && type.isFourState()) {
+    result.undriven = Undriven::Free;
+  }
+  return result;
+}
+
 }  // namespace
 
 PropertyTranslator makeSvaPropertyTranslator() {
@@ -9772,6 +10120,9 @@ PropertyTranslator makeSvaPropertyTranslator() {
     std::string refused;
   };
   return [looked = std::make_shared<Looked>()](const PropertyTranslationRequest& request) {
+    if (request.declaration != nullptr) {
+      return declaredValue(*request.declaration);
+    }
     const auto* link =
         naja::NL::SNLSVLiveASTLinkRegistry::get(request.instance->getDesign()->getDB());
     auto* design = link != nullptr ? link->getCompilation() : nullptr;

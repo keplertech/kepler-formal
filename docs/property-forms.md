@@ -128,7 +128,7 @@ earlier steps. A bit of a signal is 0 or 1. A bit that the expression makes
 | `<<`, `>>`, `<<<`, `>>>` | The bits moved left or right by the amount. The emptied positions are filled with 0; `>>>` of a signed value fills them with the sign bit. | A constant amount only moves the bits. A variable amount takes one multiplexer stage per bit of the amount. |
 | `?:` | The second operand when the condition is true, the third when it is false. When it is unknown, each bit that both operands agree on, and `x` for the others (IEEE 1800-2017, 11.4.11). | One multiplexer per bit. |
 | `x matches pattern` as the condition of `?:`, also with `&&& condition` | `x` has the value of the pattern: a constant, `.*` for any value, `.v` for any value, which the name `v` then stands for, `'{member: pattern, ...}` with a pattern for each member of a structure, or `tagged Member pattern` for a packed tagged union that holds that member. `&&&` adds a condition that must hold as well, and that is evaluated only when what comes before it holds (IEEE 1800-2017, 12.6.2). | One equality per constant and one for the tag, then the AND of all. |
-| `inside` | The value is equal to one of the listed values, or lies in one of the listed ranges. A listed value with `x`, `z` or `?` bits is compared like `==?`. Each listed value is compared apart, with the size and the sign of that pair (IEEE 1800-2017, 11.4.13). Two forms where that could differ from one size for the whole set are not supported: an operator, as in `a + b`, as the value or in a list of more than one plain value; and a signed value with a list of signed and unsigned values. An unpacked array in the list stands for the values in it. | One equality per value and two comparisons per range, then the OR of all. |
+| `inside` | The value is equal to one of the listed values, or lies in one of the listed ranges. A listed value with `x`, `z` or `?` bits is compared like `==?`. Each listed value is compared apart, with the size and the sign of that pair (IEEE 1800-2017, 11.4.13). An operator, as in `a + b`, is read where its own pair has the size and the sign of the whole set, as in `(a + b) inside {4'd3, 4'd9}` with `a` and `b` of 4 bits. Two forms where the two could differ are not supported: an operator whose pair is narrower than the set, or signed in a set that is not, as in `(a + b) inside {4'd3, 8'd20}`; and a signed value with a list of signed and unsigned values. `$` as a bound of a range is the lowest or the highest value of the type of the value: `a inside {[3:$]}` is `a >= 3`. An unpacked array in the list stands for the values in it. | One equality per value and two comparisons per range, then the OR of all. |
 | `x dist {a := 2, [b:c] :/ 1}` | Same as `x inside {a, [b:c]}`: a weight says how often a simulator draws a value, which has no meaning in a proof. | The logic of `inside`. |
 | Concatenation, replication, constant bit and part selects, fields of a packed structure | The chosen bits, in the order written. The bits outside the vector are 0 for a vector of two-state bits and `x` for a four-state one (IEEE 1800-2017, 11.5.1). | A choice of bits: no logic. |
 | A streaming concatenation under a cast, `T'({<<n{a, b}})`, or assigned to a variable of a function | `>>` keeps the order of the bits. `<<` cuts them into blocks of `n` bits from the right and reverses the order of the blocks (IEEE 1800-2017, 11.4.14). In a variable that is wider the stream is on the left, with zeros after it. | A choice of bits: no logic. |
@@ -195,8 +195,10 @@ input or a `const ref`. Variables, arguments and the returned value can be
 
 The call is not supported when the function has an output, inout or `ref`
 argument, a static variable with a start value, a static variable that is
-read before it is set or a static function that ends without a value (it
-would return what an earlier call left), a write to a signal of the module,
+read before it is set or a static function that can end without a value (it
+would return what an earlier call left; one whose `case` or `if` has a
+branch for every value of what it tests cannot, which is tried for tests
+that read up to 12 signal bits), a write to a signal of the module,
 a system call that can write its arguments (`$cast`, `$sscanf`,
 `std::randomize`), a `disable` of anything but a named block of the function
 around it, or calls nested more than 16 deep, as in a function that calls
@@ -1012,7 +1014,11 @@ and 16.12). Without one it is the value of the last tick of the property,
 which these conditions cannot count, and the property is `unsupported`.
 
 A property needs a clock (IEEE 1800, 16.16): the one written in it, the one
-of the `always` block that holds it, or the `default clocking`. With none of
+of the `always` block that holds it, or the `default clocking`. A named
+property without any of them takes the clock of the sequence that leads it,
+as `property p; s |=> r; endproperty` with
+`sequence s; @(posedge clk) a ##1 b; endsequence` (16.16, rule f, and
+16.16.1). With none of
 them it is `unsupported`: `the property has no clocking event: none is
 written, and there is no default clocking`.
 
@@ -1347,6 +1353,13 @@ so (IEEE 1800, 16.13.1):
   `(@(posedge c1) a ##1 @(posedge c2) b)[*2]`.
 - A property whose first parts are on two clocks, as in
   `@(posedge c1) a and (@(posedge c2) b)` (IEEE 1800, 16.16).
+
+Two clocking events are one clock when they are written with the same edge,
+the same signal and the same condition, as `@(posedge clk iff en)` in a
+property and again in a sequence that it uses: the parts under them are on
+one clock, and any delay or sequence operator may join them. The same signal
+under another condition is another clock, and so is another signal that has
+the same value (IEEE 1800-2017, 16.13.1 and the example of 16.16.1).
 
 ### Values of the next tick of the global clock
 
@@ -2077,9 +2090,12 @@ The standard reads the conditions when the block runs and the property from
 the tick on (IEEE 1800-2017, 16.14.6). Both are the values just before the
 clock edge, as long as the block itself has not changed what a condition
 reads. Each run of the block that reaches the statement starts an attempt,
-also a run at the edge of an asynchronous reset. Here only the clock edges
-start one, so the statement must not be reached at another edge: under the
-`else` of the reset test it is not.
+also a run at the edge of an asynchronous reset: that attempt begins at the
+next tick of the clock. Here only the clock edges start one. So either the
+statement is not reached at another edge, as under the `else` of the reset
+test, or the block reaches it at every tick of its clock and keeps no value
+of its run for it: an attempt begins at that tick in any case, on the same
+sampled values, and the other one adds nothing.
 
 When the block has changed what a condition reads, or when the turns of a
 loop depend on a signal, the block is run statement by statement on the
@@ -2149,7 +2165,8 @@ A concurrent assertion of a block is `unsupported`, with the reason, when:
   whose right side calls a function that writes a variable of the block;
 - its block also reaches it when another edge than its clock wakes the
   block, as a statement written before the reset test of a block with an
-  asynchronous reset;
+  asynchronous reset, and it stands under a condition, reads a `const'` cast
+  or an `automatic` variable, or is on another clock than its block;
 - a `const'` cast or an `automatic` variable is read inside a sampled value
   function such as `$past`, in an assertion on another clock than the one of
   its block, or a `const'` cast is in the disable condition;

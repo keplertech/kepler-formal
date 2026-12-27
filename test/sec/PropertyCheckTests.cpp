@@ -2375,15 +2375,63 @@ endmodule
 )sv";
 
 const char* kHollow = R"sv(
-// w comes out of a module without contents.
-module hollow(input logic a, output logic y);
-endmodule
+// w reads a variable of two-state bits that nothing sets, behind a gate.
 module top(input logic clk, input logic a, output logic q);
+  bit low;
   logic w;
-  hollow u_h(.a(a), .y(w));
+  assign w = a | low;
   always_ff @(posedge clk) q <= a;
   a_copy: assert property (@(posedge clk) a |=> q);   // true
-  a_open: assert property (@(posedge clk) w || !w);   // reads the hollow module
+  a_open: assert property (@(posedge clk) w || !w);   // reads `low`
+endmodule
+)sv";
+
+// What nothing drives, behind the logic that the properties read. A variable
+// of four-state bits that nothing sets, an input port left open and each
+// output of a module without a body have any value in every step. A
+// constant variable and a supply net keep their value. A free variable of a
+// checker has any value, also for the logic of the checker.
+const char* kUndrivenBehindLogic = R"sv(
+module stub(input logic a, output logic y);
+endmodule
+module gate(input logic a, input logic b, output logic y, output logic idle);
+  assign y = a & b;
+endmodule
+checker any_bit(event tick, logic a, output logic o);
+  rand bit pick;
+  logic kept = 1'b0;
+  always_ff @tick kept <= pick;
+  assign o = pick & a;
+  p_free_low: assert property (@tick !a |-> !o);
+  f_free_bad: assert property (@tick !kept);
+endchecker
+module top(input logic clk, input logic a, output logic q, output logic r);
+  logic loose, from_stub, gated, idle, o;
+  const logic [3:0] six = 4'd6;
+  supply1 high;
+  supply0 low;
+  stub u_stub(.a(a), .y(from_stub));
+  gate u_gate(.a(a), .b(), .y(gated), .idle(idle));
+  any_bit u_any(posedge clk, a, o);
+  always_ff @(posedge clk) begin
+    q <= a & loose;
+    r <= (a & high) | low;
+  end
+  default clocking cb @(posedge clk); endclocking
+  p_loose_low:  assert property (!a |=> !q);
+  f_loose_bad:  assert property (a |=> q);
+  c_loose:      cover property (a ##1 q);
+  p_stub:       assert property (from_stub || !from_stub);
+  f_stub_bad:   assert property (!(from_stub ^ a));
+  c_stub:       cover property (from_stub ##1 !from_stub);
+  p_open_low:   assert property (!a |-> !gated);
+  f_open_bad:   assert property (a |-> gated);
+  c_idle:       cover property (idle);
+  p_const:      assert property (six == 4'd6);
+  p_const_gate: assert property (((six & {4{a}}) == 4'd6) == a);
+  p_supply:     assert property (a |=> r);
+  p_supply_low: assert property (!a |=> !r);
+  f_const_bad:  assert property (six[0]);
 endmodule
 )sv";
 
@@ -12107,7 +12155,9 @@ TEST_F(PropertyCheckTests, StreamsEnumStepsLogarithmAndDisable) {
 
 // `inside` compares its value with each item of the set apart (IEEE
 // 1800-2017, 11.4.13). Where that can differ from one comparison at the type
-// of the whole set, the form is not translated.
+// of the whole set, the form is not translated. An operator is read where
+// its own pair has the size and the sign of the set. `$` as a bound is the
+// lowest or the highest value of the type of the value.
 const char* kInsideSetsOfMixedKinds = R"sv(
 module top(input logic clk, input logic signed [3:0] s, input logic signed [3:0] t,
            input logic [3:0] a, input logic [3:0] b, input logic [7:0] w,
@@ -12117,10 +12167,29 @@ module top(input logic clk, input logic signed [3:0] s, input logic signed [3:0]
   // A signed value with a signed and an unsigned item.
   x_mixed:       assert property ((s == -1 && t == -1) |-> (s inside {t, a}));
   x_mixed_range: assert property ((s == -1 && t == -1) |-> (s inside {[t:t], a}));
-  // An operator as the value or as an item, in a set of more than one value.
-  x_sized:       assert property (((a + b) inside {w, 8'd0}) || w != {4'd0, a + b});
-  x_sized_item:  assert property ((w inside {a + b, 8'd0}) || w != 8'd1);
-  x_sized_cond:  assert property ((w inside {(a[0] ? a : b), 8'd0}) || w != 8'd255);
+  // An operator whose own pair is narrower than the set, or signed in a set
+  // that is not.
+  x_sized:       assert property (((a + b) inside {4'd3, w}) || w != {4'd0, a + b});
+  x_sized_item:  assert property ((a inside {b + 4'd1, w}) || w != 8'd1);
+  x_sized_cond:  assert property ((a inside {(a[0] ? a : b), w}) || w != 8'd255);
+  x_sized_sign:  assert property (((s + t) inside {4'sd1, a}) || a != 4'd1);
+  // An operator whose own pair has the size of the set: the sum has 8 bits
+  // next to w, and 4 bits next to values of 4 bits.
+  p_pair:        assert property (((a + b) inside {w, 8'd0}) ==
+                                  ({4'd0, a} + {4'd0, b} == w || {a, b} == 8'd0));
+  p_pair_item:   assert property ((w inside {a + b, 8'd0}) ==
+                                  (w == {4'd0, a} + {4'd0, b} || w == 8'd0));
+  p_pair_cond:   assert property ((w inside {(a[0] ? a : b), 8'd0}) ==
+                                  (w == {4'd0, (a[0] ? a : b)} || w == 8'd0));
+  p_pair_narrow: assert property ((a == 4'd0 && b == 4'd15) |-> (a inside {b + 4'd1, 4'd2}));
+  p_pair_bounds: assert property ((a inside {[b - 4'd1 : b + 4'd1]}) ==
+                                  (a >= b - 4'd1 && a <= b + 4'd1));
+  f_pair_bad:    assert property ((a == 4'd15 && b == 4'd1) |-> ((a + b) inside {w, 8'd0}));
+  // An open range.
+  p_open_high:   assert property ((a inside {[4'd3:$]}) == (a >= 4'd3));
+  p_open_low:    assert property ((a inside {[$:4'd5]}) == (a <= 4'd5));
+  p_open_signed: assert property ((s inside {[$:-4'sd1]}) == (s < 4'sd0));
+  f_open_bad:    assert property (a inside {[4'd3:$]});
   // One pair of values, signed values only, and plain values are read.
   p_alone:       assert property ((s == -1 && t == -1) |-> (s inside {t}));
   p_range:       assert property ((s == -1 && t == -1) |-> (s inside {[t:t]}));
@@ -12135,7 +12204,7 @@ endmodule
 
 TEST_F(PropertyCheckTests, InsideWithOperatorsOrMixedSigns) {
   const auto outcomes = check(kInsideSetsOfMixedKinds, SecResetSpec{});
-  EXPECT_EQ(12u, outcomes.size());
+  EXPECT_EQ(23u, outcomes.size());
   const char* mixed = "`inside` with a signed value and both signed and unsigned values in "
                       "its set";
   const char* sized = "`inside` with an operator whose size depends on the other values of "
@@ -12144,7 +12213,8 @@ TEST_F(PropertyCheckTests, InsideWithOperatorsOrMixedSigns) {
                           {"x_mixed_range", mixed},
                           {"x_sized", sized},
                           {"x_sized_item", sized},
-                          {"x_sized_cond", sized}});
+                          {"x_sized_cond", sized},
+                          {"x_sized_sign", sized}});
 }
 
 // A clause of `&&&` is evaluated only when the clauses before it hold (IEEE
@@ -12215,9 +12285,11 @@ TEST_F(PropertyCheckTests, BlockOnAnEdgeWithACondition) {
 
 // A block with a clock and a second edge in its event control. A concurrent
 // assertion in the `else` of the test of that edge is never reached when the
-// edge wakes the block. One that the block also reaches then is not
-// translated. A `const'` cast in an assertion of a block is the value at the
-// tick where the attempt begins.
+// edge wakes the block. One that the block also reaches then begins at the
+// next tick of the clock (IEEE 1800-2017, 16.14.6): it is checked at every
+// tick when the block reaches it at every tick without a value kept from its
+// run, and is not translated otherwise. A `const'` cast in an assertion of a
+// block is the value at the tick where the attempt begins.
 const char* kBlockWithASecondEdge = R"sv(
 module top(input logic clk, input logic rst, input logic a, input logic d,
            output logic q, output logic en);
@@ -12228,6 +12300,12 @@ module top(input logic clk, input logic rst, input logic a, input logic d,
       p_else: assert property (d |=> q);
     end
     if (a) x_both: assert property (a |-> a);
+    p_every:     assert property (d |=> d || !d);
+    f_every_bad: assert property (d);
+    c_every:     cover property (d ##1 !d);
+    p_own_clock: assert property (@(posedge clk) d |-> d);
+    x_kept:      assert property (const'(d) |-> d);
+    x_other:     assert property (@(negedge clk) d |-> d);
   end
   always @(posedge clk or negedge a) begin
     if (!a) en <= 1'b0;
@@ -12245,10 +12323,11 @@ endmodule
 
 TEST_F(PropertyCheckTests, ConcurrentAssertionInABlockWithASecondEdge) {
   const auto outcomes = check(kBlockWithASecondEdge, resetBy("rst", true, 1));
-  EXPECT_EQ(5u, outcomes.size());
-  expectByName(outcomes,
-               {{"x_both", "a concurrent assertion that its block also reaches when another "
-                           "edge than its clock wakes it"}});
+  EXPECT_EQ(11u, outcomes.size());
+  const char* woken = "a concurrent assertion that its block also reaches when another "
+                      "edge than its clock wakes it";
+  expectByName(outcomes, {{"x_both", woken}, {"x_kept", woken}, {"x_other", woken}},
+               {{"c_every", kCovered}});
 }
 
 // A value goes through three registers, with a mark beside it.
@@ -16951,4 +17030,104 @@ endmodule
 
 TEST_F(PropertyCheckTests, ConditionOfAClockingEventReadsTheClock) {
   expectBySuffix(check(kConditionsOnTheClock, SecResetSpec{}));
+}
+
+// A clocking event written again with the same edge, signal and condition is
+// the clock in force: what it clocks is a sequence of one clock (IEEE
+// 1800-2017, 16.13.1). The same signal under another condition is another
+// clock.
+const char* kClockWrittenAgain = R"sv(
+module top(input logic clk, input logic en);
+  logic [1:0] n;
+  always_ff @(posedge clk) if (en) n <= n + 2'd1;
+  sequence s_at(v); @(posedge clk iff en) n == v; endsequence
+  sequence s_off; @(posedge clk iff !en) 1'b1; endsequence
+  p_delay:     assert property (@(posedge clk iff en) s_at(2'd1) |-> ##2 s_at(2'd3));
+  p_both:      assert property (@(posedge clk iff en)
+                                (s_at(2'd1) and s_at(2'd1)) |=> s_at(2'd2));
+  f_delay_bad: assert property (@(posedge clk iff en) s_at(2'd1) |-> ##2 s_at(2'd2));
+  c_either:    cover property (@(posedge clk iff en) s_at(2'd3) or s_at(2'd0) ##2 s_at(2'd2));
+  x_other:     assert property (@(posedge clk iff en) s_at(2'd1) |-> ##2 s_off);
+endmodule
+)sv";
+
+TEST_F(PropertyCheckTests, ClockingEventWrittenAgainIsTheSameClock) {
+  const auto outcomes = check(kClockWrittenAgain, SecResetSpec{});
+  EXPECT_EQ(5u, outcomes.size());
+  expectByName(outcomes,
+               {{"x_other", "the standard lets only ##0 and ##1 join sequences of "
+                            "different clocks"}},
+               {{"c_either", kCovered}});
+}
+
+// A named property without a clock in front of it, at its statement or by
+// default takes the clock of the sequence that leads it (IEEE 1800-2017,
+// 16.16, rule f, and 16.16.1).
+const char* kClockOfTheLeadingSequence = R"sv(
+module top(input logic clk, input logic a, output logic q, output logic r);
+  always_ff @(posedge clk) begin
+    q <= a;
+    r <= q;
+  end
+  sequence s_then; @(posedge clk) a ##1 q; endsequence
+  sequence s_never; @(posedge clk) a ##1 !q; endsequence
+  property p_never; not s_never; endproperty
+  property p_follows; s_then |=> r; endproperty
+  property p_wrong; s_then |=> !r; endproperty
+  property p_none; a |-> a; endproperty
+  p_led_not: assert property (p_never);
+  p_led:     assert property (p_follows);
+  f_led_bad: assert property (p_wrong);
+  x_none:    assert property (p_none);
+endmodule
+)sv";
+
+TEST_F(PropertyCheckTests, NamedPropertyTakesTheClockOfItsLeadingSequence) {
+  const auto outcomes = check(kClockOfTheLeadingSequence, SecResetSpec{});
+  EXPECT_EQ(4u, outcomes.size());
+  expectByName(outcomes, {{"x_none", "the property has no clocking event"}});
+}
+
+// A function whose `case` or `if` has a branch for every value of what it
+// tests has no path that ends without a value (IEEE 1800-2017, 13.4.1).
+const char* kFunctionThatCoversEveryValue = R"sv(
+module top(input logic clk, input logic [1:0] a);
+  function logic odd(logic [1:0] x);
+    case (x)
+      2'd0: return 1'b0;
+      2'd1: return 1'b1;
+      2'd2: return 1'b0;
+      2'd3: return 1'b1;
+    endcase
+  endfunction
+  function logic low(logic x);
+    if (x) low = 1'b0;
+    else if (!x) low = 1'b1;
+  endfunction
+  function logic some(logic [1:0] x);
+    case (x)
+      2'd0: return 1'b0;
+      2'd1: return 1'b1;
+      2'd2: return 1'b0;
+    endcase
+  endfunction
+  default clocking cb @(posedge clk); endclocking
+  p_case:     assert property (odd(a) == a[0]);
+  p_if:       assert property (low(a[0]) == !a[0]);
+  f_case_bad: assert property (odd(a));
+  x_open:     assert property (some(a) == a[0]);
+endmodule
+)sv";
+
+TEST_F(PropertyCheckTests, FunctionWithABranchForEveryValue) {
+  const auto outcomes = check(kFunctionThatCoversEveryValue, SecResetSpec{});
+  EXPECT_EQ(4u, outcomes.size());
+  expectByName(outcomes, {{"x_open", "function `some` can end without a value"}});
+}
+
+TEST_F(PropertyCheckTests, UndrivenSignalsBehindLogicHaveTheirDeclaredValue) {
+  const auto outcomes = check(kUndrivenBehindLogic, SecResetSpec{});
+  EXPECT_EQ(16u, outcomes.size());
+  expectByName(outcomes, {},
+               {{"c_loose", kCovered}, {"c_stub", kCovered}, {"c_idle", kCovered}});
 }

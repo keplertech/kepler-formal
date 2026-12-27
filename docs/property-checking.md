@@ -295,10 +295,21 @@ A [free signal](#model) gets one added input per level in the same way.
   register keeps its own initial value up to the first clock edge, where the
   block runs and finds the reset. With several clocks a register whose initial
   value differs from its reset value is unsupported under such a reset.
-- **Free signals.** A signal that nothing drives and that a property reads
-  is a free input: it can take any value in every step, apart from what the
-  assumptions say about it, and each instance of its module has its own. The
-  run lists these signals, and a counterexample shows their values.
+- **Free signals.** A signal that nothing drives and that a property reads,
+  itself or through the logic of the design, has the value that its
+  declaration gives it. A variable of four-state bits that nothing sets and a
+  net without a driver hold an unknown value (IEEE 1800-2017, Table 6-7 and
+  6.6). Such a signal is a free input: it can take any value in every step,
+  apart from what the assumptions say about it, and each instance of its
+  module has its own. So are an input port that an instance leaves open, a
+  free variable of a checker (17.7) and each output of a module without a
+  body. A constant variable keeps the value of its declaration (6.20) and a
+  supply net its level (6.6.6). A variable of two-state bits that nothing
+  sets is a free input when a property reads it itself; behind logic it is
+  left as it is, and the property is `unsupported`. The run lists the free
+  signals, and a counterexample shows their values. A property that needs
+  such a signal to keep one value from step to step fails. Equivalence
+  checking does not use this rule.
 - **Nothing is assumed about any step.** In particular, the first step after
   reset is checked like every other one.
 - **Signals are two-valued.** A bit of a signal is 0 or 1, never `x` or `z`.
