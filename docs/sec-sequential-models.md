@@ -126,8 +126,15 @@ clock that is no recognized clock event stays ungated. Without it a write that
 the design blocks, during reset for example, would still change the modeled
 memory. This applies to memory primitives with an asynchronous read, no memory
 reset and one clock for all write ports; other memories keep writing on every
-step. The edge of the clock is not modeled for the cells: a memory on the
-falling edge takes its writes from the registers as they are before the step.
+step. Ports with a clock pin each are on one clock when the pins carry the same
+signal, and a port whose enable is always 0 does not count.
+
+A memory on the falling edge takes its writes from the registers as the rising
+edge leaves them, and a register on the falling edge reads the word that the
+rising edge has written (IEEE 1800-2017, 4.9.4). A memory with write ports on
+both edges of one clock, or behind different clock gates, is left out: one step
+does not show which port has written last. An output that reads it is reported
+as not compared.
 
 ## X Constant Literals
 

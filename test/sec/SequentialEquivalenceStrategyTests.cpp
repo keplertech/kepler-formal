@@ -6843,6 +6843,11 @@ TEST_F(SequentialEquivalenceStrategyTests,
         writtenCell = stateKey;
       }
     }
+    // The falling edge comes after the rising one, which loads `en` into
+    // `en_q`: a write there is enabled by that new value (IEEE 1800-2017, 4.9.4).
+    if (writeClock == WriteClock::GatedLow) {
+      enableVar = model.inputVarByKey.at(findKeyByDisplayName(model, "en[0]"));
+    }
     ASSERT_TRUE(enableVar.has_value());
     ASSERT_TRUE(writtenCell.has_value());
     const size_t cellVar = model.inputVarByKey.at(*writtenCell);

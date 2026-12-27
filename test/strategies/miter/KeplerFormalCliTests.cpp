@@ -2484,6 +2484,168 @@ TEST_F(KeplerFormalCliTests, ConfigSystemVerilogAccepted) {
   std::filesystem::remove_all(fixture.tmpDir);
 }
 
+// A register on the falling edge reads the memory word that the rising edge
+// before it has written.
+TEST_F(KeplerFormalCliTests, ConfigSecMemoryReadOnTheOtherClockEdge) {
+  const auto tmpDir = makeUniqueTempDir("kepler_formal_cli_memory_edges");
+  const auto write = [&](const char* name, const std::string& body) {
+    const auto path = tmpDir / name;
+    std::ofstream(path) << "module top(input logic clk, a, d, output logic q);\n" << body
+                        << "endmodule\n";
+    return path;
+  };
+  const auto memory = write("memory.sv",
+                            "  logic m [2];\n"
+                            "  always_ff @(posedge clk) m[a] <= d;\n"
+                            "  always_ff @(negedge clk) q <= m[a];\n");
+  const std::string words = "  logic [1:0] m;\n"
+                            "  always_ff @(posedge clk) if (a) m[1] <= d; else m[0] <= d;\n";
+  const auto registers =
+      write("registers.sv", words + "  always_ff @(negedge clk) q <= a ? m[1] : m[0];\n");
+  const auto oldWord = write("old_word.sv", words +
+                                                "  logic old;\n"
+                                                "  always_ff @(posedge clk) old <= a ? m[1] : m[0];\n"
+                                                "  always_ff @(negedge clk) q <= old;\n");
+  const auto runSec = [&](const std::filesystem::path& design0,
+                          const std::filesystem::path& design1) {
+    const auto cfgPath = writeTempConfig(
+        "format: systemverilog\n"
+        "verification: sec\n"
+        "sec_engine: pdr\n"
+        "max_k: 8\n"
+        "input_paths:\n"
+        "  - " + design0.string() + "\n"
+        "  - " + design1.string() + "\n");
+    const int rc = runWithConfigFile(cfgPath);
+    std::filesystem::remove(cfgPath);
+    return rc;
+  };
+  EXPECT_EQ(runSec(memory, registers), kSecProvedExitCode);
+  EXPECT_EQ(runSec(memory, oldWord), kSecCounterexampleExitCode);
+  std::filesystem::remove_all(tmpDir);
+}
+
+// Two write ports are compared when they are on one edge of one clock. With one of
+// them behind a gate, or on the other edge, the memory is left out.
+TEST_F(KeplerFormalCliTests, ConfigSecMemoryWithTwoWritePorts) {
+  const auto tmpDir = makeUniqueTempDir("kepler_formal_cli_memory_ports");
+  const auto write = [&](const char* name, const std::string& body) {
+    const auto path = tmpDir / name;
+    std::ofstream(path) << "module top(input logic clk, en, wa, wb, a, b, d, e, output logic q);\n"
+                        << body << "endmodule\n";
+    return path;
+  };
+  const auto ports = [](const std::string& second) {
+    return "  logic m [2];\n"
+           "  always @(posedge clk) if (wa) m[a] <= d;\n"
+           "  always @(" + second + ") if (wb) m[b] <= e;\n"
+           "  assign q = m[0];\n";
+  };
+  const auto oneEdge = write("one_edge.sv", ports("posedge clk"));
+  const auto registers = write("registers.sv",
+                               "  logic [1:0] m;\n"
+                               "  always_ff @(posedge clk) begin\n"
+                               "    if (wa) m[a] <= d;\n"
+                               "    if (wb) m[b] <= e;\n"
+                               "  end\n"
+                               "  assign q = m[0];\n");
+  const auto gated = write("gated.sv", "  logic l;\n"
+                                       "  always_latch if (!clk) l = en;\n"
+                                       "  wire g = clk & l;\n" + ports("posedge g"));
+  const auto bothEdges = write("both_edges.sv", ports("negedge clk"));
+  const auto switchedOff = write("switched_off.sv",
+                                 "  two_ports u(clk, wa, a, d, clk, 1'b0, b, e, q);\n"
+                                 "endmodule\n"
+                                 "module two_ports(input logic ca, wa, a, d, cb, wb, b, e, "
+                                 "output logic q);\n"
+                                 "  logic m [2];\n"
+                                 "  always @(posedge ca) if (wa) m[a] <= d;\n"
+                                 "  always @(negedge cb) if (wb) m[b] <= e;\n"
+                                 "  assign q = m[0];\n");
+  const auto onePort = write("one_port.sv", "  logic m [2];\n"
+                                            "  always @(posedge clk) if (wa) m[a] <= d;\n"
+                                            "  assign q = m[0];\n");
+  const auto runSec = [&](const std::filesystem::path& design0,
+                          const std::filesystem::path& design1) {
+    const auto cfgPath = writeTempConfig(
+        "format: systemverilog\n"
+        "verification: sec\n"
+        "sec_engine: pdr\n"
+        "max_k: 8\n"
+        "input_paths:\n"
+        "  - " + design0.string() + "\n"
+        "  - " + design1.string() + "\n");
+    const int rc = runWithConfigFile(cfgPath);
+    std::filesystem::remove(cfgPath);
+    return rc;
+  };
+  EXPECT_EQ(runSec(oneEdge, registers), kSecProvedExitCode);
+  EXPECT_NE(runSec(oneEdge, gated), kSecProvedExitCode);
+  EXPECT_NE(runSec(oneEdge, bothEdges), kSecProvedExitCode);
+  EXPECT_EQ(runSec(switchedOff, onePort), kSecProvedExitCode);
+  std::filesystem::remove_all(tmpDir);
+}
+
+// A latch that is open while the clock is high passes its data to what the
+// falling edge loads: a register that reads a memory word addressed through it,
+// and a memory word written through it.
+TEST_F(KeplerFormalCliTests, ConfigSecMemoryNextToALatchOpenWhileTheClockIsHigh) {
+  const auto tmpDir = makeUniqueTempDir("kepler_formal_cli_memory_latch");
+  const auto write = [&](const char* name, const std::string& body) {
+    const auto path = tmpDir / name;
+    std::ofstream(path) << "module top(input logic clk, w, a, b, d, output logic q);\n" << body
+                        << "endmodule\n";
+    return path;
+  };
+  const std::string words =
+      "  logic [1:0] m;\n"
+      "  always_ff @(posedge clk) if (w) begin if (a) m[1] <= d; else m[0] <= d; end\n";
+  const auto read = write("read.sv", "  logic m [2], ah;\n"
+                                     "  always_latch if (clk) ah = b;\n"
+                                     "  always_ff @(posedge clk) if (w) m[a] <= d;\n"
+                                     "  always_ff @(negedge clk) q <= m[ah];\n");
+  const auto readSame =
+      write("read_same.sv", words + "  always_ff @(negedge clk) q <= b ? m[1] : m[0];\n");
+  const auto readLate = write("read_late.sv",
+                              words + "  logic ah;\n"
+                                      "  always_ff @(negedge clk) ah <= b;\n"
+                                      "  always_ff @(negedge clk) q <= ah ? m[1] : m[0];\n");
+  const std::string memory = "  logic m [2];\n"
+                             "  wire n = ~clk;\n"
+                             "  assign q = m[b];\n";
+  const auto written = write("write.sv", memory + "  logic r, l;\n"
+                                                  "  always_ff @(posedge clk) r <= d;\n"
+                                                  "  always_latch if (clk) l = r;\n"
+                                                  "  always_ff @(posedge n) if (w) m[a] <= l;\n");
+  const auto writtenSame =
+      write("write_same.sv", memory + "  logic r;\n"
+                                      "  always_ff @(posedge clk) r <= d;\n"
+                                      "  always_ff @(posedge n) if (w) m[a] <= r;\n");
+  const auto writtenLate = write(
+      "write_late.sv", memory + "  logic r, older;\n"
+                                "  always_ff @(posedge clk) begin r <= d; older <= r; end\n"
+                                "  always_ff @(posedge n) if (w) m[a] <= older;\n");
+  const auto runSec = [&](const std::filesystem::path& design0,
+                          const std::filesystem::path& design1) {
+    const auto cfgPath = writeTempConfig(
+        "format: systemverilog\n"
+        "verification: sec\n"
+        "sec_engine: pdr\n"
+        "max_k: 8\n"
+        "input_paths:\n"
+        "  - " + design0.string() + "\n"
+        "  - " + design1.string() + "\n");
+    const int rc = runWithConfigFile(cfgPath);
+    std::filesystem::remove(cfgPath);
+    return rc;
+  };
+  EXPECT_EQ(runSec(read, readSame), kSecProvedExitCode);
+  EXPECT_EQ(runSec(read, readLate), kSecCounterexampleExitCode);
+  EXPECT_EQ(runSec(written, writtenSame), kSecProvedExitCode);
+  EXPECT_EQ(runSec(written, writtenLate), kSecCounterexampleExitCode);
+  std::filesystem::remove_all(tmpDir);
+}
+
 TEST_F(KeplerFormalCliTests, ConfigSystemVerilogLecRejected) {
   const auto fixture = createEquivalentDesignFixture(
       "sv",

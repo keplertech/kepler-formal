@@ -131,6 +131,9 @@ struct PropertyTranslationRequest {
   // `clock`, by variable: the latch may have been open in either half of the
   // cycle, and the clock is left free in the value.
   std::function<bool(size_t clock, BoolExpr* value)> clockIsSignal;
+  // In a model of one clock: whether `value` reads a register that changes
+  // with the level of the clock, between two of its edges.
+  std::function<bool(BoolExpr* value)> followsClockLevel;
   // The variables that tell the first step and the reset window, which the
   // value of any signal may read.
   std::unordered_set<size_t> sequenceVars;
@@ -203,19 +206,24 @@ class PropertyCheckStrategy {
   PropertyCheckResult check(size_t maxK) const;
   // With `severalClocksWanted` one step of the model is an instant at which
   // any clock may change, even in a design on one clock. With `only`, checks
-  // the properties it marks and uses every assumption. With `wanted`, marks
-  // there the properties that need several clocks in a design on one clock,
-  // and sets `everyProperty` when one of them is an assumption.
+  // the properties it marks and uses every assumption, and sets
+  // `everyProperty` when the design has a second clock. With `wanted`, marks
+  // there the properties that need several clocks in a design on one clock.
   // `clockInputs` names the top-level inputs that clock no register but a
   // property: with several clocks they are clocks of the model too. With
-  // `delayEvery` every property reads its values one step late.
+  // `delayEvery` every property reads its values one step late. Together with
+  // `wanted`, `freeInputs` marks the properties that need inputs that may
+  // change in any step. Without it, the inputs keep their value from one
+  // falling edge of the one clock to the next, and `freeInputs` gets the
+  // properties that are not checked for that reason.
   PropertyCheckResult check(size_t maxK,
                             bool severalClocksWanted,
                             const std::vector<bool>* only,
                             std::vector<bool>* wanted,
                             bool* everyProperty,
                             std::vector<std::string> clockInputs = {},
-                            bool delayEvery = false) const;
+                            bool delayEvery = false,
+                            std::vector<bool>* freeInputs = nullptr) const;
 
   naja::NL::SNLDesign* top_;
   PropertyTranslator translator_;

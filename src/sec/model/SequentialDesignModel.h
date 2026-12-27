@@ -4,11 +4,13 @@
 #pragma once
 
 #include <memory>
+#include <set>
 #include <string>
 #include <unordered_map>
 #include <vector>
 
 #include "BoolExpr.h"
+#include "NLDB0.h"
 #include "clocks/SecClockModel.h"
 #include "common/SignalKey.h"
 #include "../../utils/DesignBoundary.h"
@@ -29,6 +31,36 @@ struct ComplementedStateRelation {  // LCOV_EXCL_LINE
 struct AsyncStateControl {  // LCOV_EXCL_LINE
   BoolExpr* active = nullptr;
   BoolExpr* value = nullptr;
+};
+
+// A register on a clock with a gate: the clock pin as built, with the clock in
+// it, and the value that the register takes when the pin rises.
+struct GatedClock {  // LCOV_EXCL_LINE
+  BoolExpr* pin = nullptr;
+  BoolExpr* data = nullptr;
+};
+
+// A register or latch that the reader of the source marks as changing at
+// another moment of a time step than the registers of the design (IEEE
+// 1800-2017, 4.4.2). For a register: where an edge of the clock input counts,
+// for a clock with a gate, the condition of its clocking event, and the value
+// that it loads, without an asynchronous clear.
+struct RegionUpdate {  // LCOV_EXCL_LINE
+  naja::NL::NLDB0::UpdateRegion region =
+      naja::NL::NLDB0::UpdateRegion::Design;
+  BoolExpr* gate = nullptr;
+  BoolExpr* condition = nullptr;
+  BoolExpr* data = nullptr;
+};
+
+// One of the writes of a memory cell that several clocks write: at an edge of
+// its clock, a clock input or a signal `pin` that rises, the cell takes `data`
+// if `condition` is 1.
+struct ClockedWrite {  // LCOV_EXCL_LINE
+  std::optional<ClockEvent> event;
+  BoolExpr* pin = nullptr;
+  BoolExpr* condition = nullptr;
+  BoolExpr* data = nullptr;
 };
 
 enum class ConnectivitySkipOrigin {
@@ -91,6 +123,16 @@ struct SequentialDesignModel {  // LCOV_EXCL_LINE
   // whether a memory is also written on a clock that is not a clock input.
   std::vector<SignalKey> memoryClockDomains;
   bool memoryClockUnknown = false;
+  // The clocks of the state that the model leaves out (skippedStateBits).
+  std::set<SignalKey, SignalKeyLess> skippedStateClockDomains;
+  // The edge that writes each memory cell, for a memory with one write clock.
+  std::unordered_map<SignalKey, ClockEvent, SignalKeyHash> memoryClockEventByKey;
+  // The next value of each register on the falling edge of a clock that also
+  // has registers on the rising edge, as a formula of the values at that
+  // falling edge. nextStateExprByStateKey has it as a formula of the values
+  // of the step, which end with the rising edge.
+  std::unordered_map<SignalKey, BoolExpr*, SignalKeyHash>
+      nextStateAtFallingEdgeByKey;
   // Clock inputs, by display name, whose edges the design reads, and inputs
   // that only open latches of it, which are read as data. See clockInputs of
   // extract().
@@ -106,6 +148,24 @@ struct SequentialDesignModel {  // LCOV_EXCL_LINE
   // effect between edges.
   std::unordered_map<SignalKey, AsyncStateControl, SignalKeyHash>
       asyncControlByStateKey;
+  // The registers whose clock event has an enable. The next-state formula has
+  // the gate as it is at the edge of the clock input; a gate can also open
+  // while the clock has the level that it passes.
+  std::unordered_map<SignalKey, GatedClock, SignalKeyHash> gatedClockByStateKey;
+  // The latches of the model by variable: `value` is the data input, which the
+  // latch follows while `active`, the enable with the clock in it, is 1. The
+  // formulas of the two maps above, and of this one, read a latch by its
+  // variable. The other formulas of the model have what the latch shows at the
+  // clock edge in place of it, so the variable may have no state bit.
+  std::unordered_map<size_t, AsyncStateControl> latchByVar;
+  // The registers and latches that change after those of the design. The
+  // formulas read a latch by its variable.
+  std::unordered_map<SignalKey, RegionUpdate, SignalKeyHash>
+      regionUpdateByStateKey;
+  // With `clockEdgesApart`, the cells of a memory that several clocks write,
+  // with their writes in the order of the write ports.
+  std::unordered_map<SignalKey, std::vector<ClockedWrite>, SignalKeyHash>
+      writesByMemoryCell;
   // Clock inputs read as the edge of their domain in each step, sorted. Empty
   // when every step is an edge of all clocks. See docs/sec-clock-handling.md.
   std::vector<SignalKey> clockEdgeInputs;
@@ -116,6 +176,9 @@ struct SequentialDesignModel {  // LCOV_EXCL_LINE
   // sees it by clock phase, so a value at the falling edge is not derived
   // from the step values of such a model.
   bool hasLatches = false;
+  // Whether a memory has write ports on both edges of one clock, or behind
+  // different gates.
+  bool hasMemoryOnSeveralEdges = false;
   std::unordered_map<SignalKey, ConnectivitySkipInfo, SignalKeyHash>
       connectivitySkipInfoByKey;
   std::vector<ComplementedStateRelation> complementedStateRelations;
@@ -139,6 +202,12 @@ struct SequentialDesignModel {  // LCOV_EXCL_LINE
                                        bool clockEdgesApart = false,
                                        const std::vector<std::string>&
                                            clockInputs = {});
+
+  // Whether some state changes in both phases of its one clock, which a step
+  // of one clock cycle does not show whole.
+  bool hasStateOfBothPhases() const {
+    return hasLatches || hasMemoryOnSeveralEdges;
+  }
 
   bool hasUnsupportedFeatures() const {
     return !unsupportedReasons.empty();

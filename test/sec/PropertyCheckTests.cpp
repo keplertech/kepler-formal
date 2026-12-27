@@ -6372,9 +6372,10 @@ module top(input logic clk, input logic rst, input logic en, input logic d,
            input logic [1:0] v, output logic half, output logic q, output logic h);
   always_ff @(posedge clk) half <= rst ? 1'b0 : ~half;
   always_ff @(posedge clk) q <= rst ? 1'b0 : d;
+  // half rises after the registers of the clk edge have their new values.
   always_ff @(posedge half) h <= q;
-  e_half_ok:   assert property (@(posedge half) 1'b1 |=> h == $past(q));
-  e_half_bad:  assert property (@(posedge half) 1'b1 |=> h == q);
+  e_half_ok:   assert property (@(posedge clk) 1'b1 ##1 $rose(half) |-> h == q);
+  e_half_bad:  assert property (@(posedge half) 1'b1 |=> h == $past(q));
   // The expression also rises when en rises while clk is high.
   e_gated_ok:  assert property (@(posedge (clk & en)) !(clk & en));
   e_gated_bad: assert property (@(posedge (clk & en)) en != 1'b0);
@@ -9419,26 +9420,21 @@ TEST_F(PropertyCheckTests, TwoClockDomains) {
   EXPECT_NE(std::string::npos, outcomes.at("a_catches_bad").detail.find("Loop: cycle "));
 }
 
-// A memory has no clock in the model of several clocks: a property that
-// reads one is not supported there, and the other properties are checked.
+// A memory next to a register on another clock.
 TEST_F(PropertyCheckTests, MemoryInADesignWithTwoClocks) {
-  expectProvedExcept(
-      check(kWordsAndTwoClocks, resetBy("rst", true, 2)),
-      {{"w_keep", "a memory in a design checked with several clocks"}});
+  expectProvedExcept(check(kWordsAndTwoClocks, resetBy("rst", true, 2)), {});
 }
 
-// A memory is state on the clock that writes it. A property on another clock
-// that reads it is not supported, whatever clock the registers are on, and a
-// property on its clock is checked as with registers.
+// A memory is state on the clock that writes it: a property on another clock
+// sees each write at its next tick.
 TEST_F(PropertyCheckTests, MemoryWrittenOnAnotherClockThanTheProperty) {
-  const std::string memory = "a memory in a design checked with several clocks";
-  expectProvedExcept(check(kWordsOnAnotherClock, resetBy("rst", true, 2)),
-                     {{"w_seen", memory}});
+  expectProvedExcept(check(kWordsOnAnotherClock, resetBy("rst", true, 2)), {},
+                     {"w_seen"});
   expectProvedExcept(check(kWordsWithResetOnAnotherClock, resetBy("rst", true, 2)),
-                     {{"w_seen", memory}});
-  expectProvedExcept(check(kWordsAlone, SecResetSpec{}), {{"w_other", memory}});
-  expectProvedExcept(check(kWordsOnAHalvedClock, resetBy("rst", true, 2)),
-                     {{"w_now", memory}});
+                     {}, {"w_seen"});
+  expectProvedExcept(check(kWordsAlone, SecResetSpec{}), {}, {"w_other"});
+  expectProvedExcept(check(kWordsOnAHalvedClock, resetBy("rst", true, 2)), {},
+                     {"w_now"});
 }
 
 // A register that takes the read data of a memory is a register: its value is
@@ -9698,19 +9694,17 @@ TEST_F(PropertyCheckTests, PropertiesOnTheFallingClockEdge) {
   // A design with all its state on the falling edge.
   expectProvedExcept(check(kAllFalling, resetBy("rst", true, 1)), {}, {"n_step_bad"});
 
-  // A latch is read by clock phase, which the values of a step do not keep.
-  const char* const latches = "falling clock edge is not supported in a design with latches";
-  expectProvedExcept(check(kLatchBesideARegister, SecResetSpec{}),
-                     {{"l_fall", latches}, {"l_none", "a block without a clock is not supported"}});
-  expectProvedExcept(check(kLatchAlone, SecResetSpec{}), {{"o_fall", latches}});
+  // Next to a latch.
+  expectProvedExcept(check(kLatchBesideARegister, SecResetSpec{}), {});
+  expectProvedExcept(check(kLatchAlone, SecResetSpec{}), {});
 }
 
 TEST_F(PropertyCheckTests, LatchOpenedByAnInputWithoutAnEdge) {
   expectProvedExcept(check(kLatchByLevel, SecResetSpec{}), {},
                      {"open_bad", "late_bad"});
   expectProvedExcept(check(kLatchClocksTheProperty, SecResetSpec{}), {});
-  expectProvedExcept(check(kLatchOnAnotherClock, SecResetSpec{}),
-                     {{"c_open", "state in another clock domain"}});
+  // Not true of the design: clk may rise while clk2 is high.
+  expectProvedExcept(check(kLatchOnAnotherClock, SecResetSpec{}), {}, {"c_open"});
 }
 
 TEST_F(PropertyCheckTests, VacuityOfProvedImplications) {
@@ -14488,7 +14482,8 @@ TEST_F(PropertyCheckTests, PropertiesThatReadTheirClock) {
                       "b_sync", "k_cast_bad"});
 }
 
-// The same next to a latch, where no model of several clocks is available.
+// The same next to a latch. The disable condition is 1 at the start of each
+// attempt of x_off (IEEE 1800-2017, 16.12).
 const char* kClockReadNextToALatch = R"sv(
 module top(input logic clk, input logic d);
   logic l, q;
@@ -14501,9 +14496,7 @@ endmodule
 )sv";
 
 TEST_F(PropertyCheckTests, ClockReadNextToALatch) {
-  expectProvedExcept(check(kClockReadNextToALatch, SecResetSpec{}),
-                     {{"x_off", "a condition that is seen between the ticks of the clock, and "
-                                "reads that clock"}});
+  expectProvedExcept(check(kClockReadNextToALatch, SecResetSpec{}), {});
 }
 
 // Attempts begin on the clock of the first part of the property.
@@ -15213,4 +15206,1749 @@ endmodule
 
 TEST_F(PropertyCheckTests, CastsInConditions) {
   expectProvedExcept(check(kCastsInConditions, SecResetSpec{}), {}, {"k_any_bad"});
+}
+
+// An asynchronous reset is an event of its own (IEEE 1800-2017, 9.4.2): while it
+// is active the register has its reset value, and what reads the register sees
+// it.
+const char* kResetAtOnce = R"sv(
+module top(input logic clk, rst, rn, en, x, input logic [2:0] d, output wire w);
+  logic q, r, s;
+  logic [2:0] v;
+  always_ff @(posedge clk or posedge rst) if (rst) q <= 0; else if (en) q <= x;
+  always_ff @(posedge clk or negedge rn) if (!rn) v <= 3'b101; else if (en) v <= d;
+  // What reads them: logic, a register, a condition.
+  assign w = q ^ x;
+  always_ff @(posedge clk) r <= q;
+  always_ff @(posedge clk) if (q) s <= 1; else s <= 0;
+  n_reset:     assert property (@(posedge clk) rst |-> !q && w == x);
+  n_set:       assert property (@(posedge clk) !rn |-> v == 3'b101);
+  n_read:      assert property (@(posedge clk) rst |=> !r && !s);
+  n_load:      assert property (@(posedge clk) !rst && en ##1 !rst |-> q == $past(x));
+  n_vector:    assert property (@(posedge clk) rn && en ##1 rn |-> v == $past(d));
+  n_hold:      assert property (@(posedge clk) rn && !en ##1 rn |-> $stable(v));
+  n_hold_bad:  assert property (@(posedge clk) rn && !en ##1 1 |-> $stable(v));
+  n_load_bad:  assert property (@(posedge clk) rn && en ##1 1 |-> v == $past(d));
+  n_first_bad: assert property (@(posedge clk) $rose(rn) |-> v != 3'b101);
+  n_disabled:  assert property (@(posedge clk) disable iff (rst) !rst && en |=> q == $past(x));
+  n_late_never: cover property (@(posedge clk) rst && q);
+  n_fell_hit:  cover property (@(posedge clk) q ##1 !q && rst);
+endmodule
+)sv";
+
+// A clear that is active for a moment within a time step has acted.
+const char* kResetOfAMoment = R"sv(
+module top(input logic clk, rst, in, x, y);
+  logic r, q;
+  wire c = r & in;
+  always_ff @(posedge clk or posedge rst) if (rst) r <= 0; else r <= y;
+  always_ff @(posedge clk or posedge c) if (c) q <= 0; else q <= x;
+  // in and rst rise together while r is 1: the clear of q is active until r has
+  // its reset value, and q stays 0.
+  t_clear:  assert property (@(posedge clk) ##1 c |-> !q);
+  t_moment: assert property (@(posedge clk) !rst && x && y && !in && !r ##1 rst && in |-> !q);
+  t_moment_bad: assert property (@(posedge clk) !rst && x && !y && !in && !r ##1 rst && in |-> !q);
+endmodule
+)sv";
+
+TEST_F(PropertyCheckTests, AsynchronousResetActsAtOnce) {
+  expectBySuffix(check(kResetAtOnce, SecResetSpec{}));
+  expectBySuffix(check(kResetOfAMoment, SecResetSpec{}));
+}
+
+// Clears that registers make: they act in the time step of the clock edge that
+// changes the register.
+const char* kResetSynchroniser = R"sv(
+module top(input logic clk, rst, in, x, y);
+  logic r1, r2, q, r, p;
+  always_ff @(posedge clk or posedge rst) if (rst) {r2, r1} <= 2'b00; else {r2, r1} <= {r1, 1'b1};
+  always_ff @(posedge clk or negedge r2) if (!r2) q <= 0; else q <= x;
+  s_active:     assert property (@(posedge clk) ##1 !r2 |-> !q);
+  s_input:      assert property (@(posedge clk) rst |-> !q);
+  s_leaves:     assert property (@(posedge clk) ##1 $rose(r2) |-> !q);
+  s_after:      assert property (@(posedge clk) ##1 $fell(rst) |-> !r2 && !q ##1 !r2 && !q ##1 !q);
+  s_leaves_bad: assert property (@(posedge clk) $rose(r2) |=> !q);
+  s_first_bad:  assert property (@(posedge clk) !r2 |-> !q);
+  // Right after a clock edge the clear has the new register and the old input.
+  always_ff @(posedge clk) r <= y;
+  wire c = r & in;
+  always_ff @(posedge clk or posedge c) if (c) p <= 0; else p <= x;
+  s_logic:      assert property (@(posedge clk) ##1 c |-> !p);
+  s_old_input:  assert property (@(posedge clk) ##1 r && $past(in) |-> !p);
+  s_logic_bad:  assert property (@(posedge clk) ##1 r |-> !p);
+  s_moment_bad: assert property (@(posedge clk) x ##1 !c |-> p);
+  s_free:       assert property (@(posedge clk) x && !c ##1 !r |-> p);
+endmodule
+)sv";
+
+const char* kClearsOnBothEdges = R"sv(
+module top(input logic clk, rst, x, y);
+  logic a, q, n, s, t;
+  always_ff @(posedge clk) a <= x;
+  always_ff @(posedge clk or posedge a) if (a) q <= 0; else q <= y;
+  always_ff @(negedge clk) n <= q;
+  always_ff @(negedge clk or posedge a) if (a) s <= 1; else s <= y;
+  always_ff @(posedge clk) t <= n;
+  a_ok:  assert property (@(posedge clk) 1 ##1 a |-> !q);
+  b_ok:  assert property (@(posedge clk) x ##1 1 |-> !n && !q);
+  d_ok:  assert property (@(posedge clk) !x && y && !a ##1 1 |-> q && n);
+  e_ok:  assert property (@(posedge clk) x ##1 1 |-> s);
+  f_ok:  assert property (@(posedge clk) !x && !a ##1 1 |-> s == $past(y));
+  g_ok:  assert property (@(posedge clk) x ##2 1 |-> !t);
+  h_bad: assert property (@(posedge clk) 1 ##1 1 |-> n == $past(y));
+  i_bad: assert property (@(posedge clk) 1 ##1 1 |-> !q);
+  j_ok:  assert property (@(negedge clk) 1 ##1 a |-> !q);
+  k_ok:  assert property (@(negedge clk) a |-> !q && s);
+  l_bad: assert property (@(negedge clk) !a |-> !q);
+endmodule
+)sv";
+
+const char* kClearsOfClears = R"sv(
+module top(input logic clk, rst, x, y, z);
+  logic a, b, c, d, e;
+  always_ff @(posedge clk or posedge rst) if (rst) a <= 1; else a <= x;
+  always_ff @(posedge clk or posedge a) if (a) b <= 1; else b <= y;
+  always_ff @(posedge clk or posedge b) if (b) c <= 1; else c <= z;
+  always_ff @(posedge clk or negedge c) if (!c) d <= 0; else d <= y;
+  wire one = b & ~c;
+  always_ff @(posedge clk or posedge one) if (one) e <= 0; else e <= z;
+  a_ok:  assert property (@(posedge clk) rst |-> a && b && c);
+  b_ok:  assert property (@(posedge clk) 1 ##1 a |-> b && c);
+  c_ok:  assert property (@(posedge clk) 1 ##1 b |-> c);
+  d_ok:  assert property (@(posedge clk) 1 ##1 !c |-> !d);
+  e_bad: assert property (@(posedge clk) 1 ##1 c |-> d);
+  // b rises while c is still 0, which clears e.
+  f_ok:  assert property (@(posedge clk) 1 ##1 !rst && !a && !b && !c && x ##1 1 |-> e == 0 || $past(z));
+  g_bad: assert property (@(posedge clk) 1 ##1 $rose(b) && !$past(c) |-> e);
+endmodule
+)sv";
+
+const char* kClearsOfRegistersAndInputs = R"sv(
+module top(input logic clk, x, y, z);
+  logic a, q, r;
+  wire both = a & y;
+  always_ff @(posedge clk) a <= x;
+  always_ff @(posedge clk or posedge both) if (both) q <= 0; else q <= z;
+  always_ff @(negedge clk or posedge both) if (both) r <= 0; else r <= z;
+  // after the edge a is new and y still old
+  a_ok:  assert property (@(posedge clk) x && y ##1 1 |-> !q);
+  b_ok:  assert property (@(posedge clk) x ##1 y |-> !q && !r);
+  c_ok:  assert property (@(posedge clk) !x && z && !(a && y) ##1 1 |-> q && r);
+  d_ok:  assert property (@(posedge clk) x && z && !y && !(a && y) ##1 !y |-> q && r);
+  e_bad: assert property (@(posedge clk) x && z && !y ##1 1 |-> q);
+  f_bad: assert property (@(posedge clk) x && y && z ##1 !y |-> q);
+  g_ok:  assert property (@(posedge clk) x && y ##1 1 |-> !r);
+  h_ok:  assert property (@(negedge clk) a && y |-> !q && !r);
+endmodule
+)sv";
+
+const char* kClearsOfMemoryWords = R"sv(
+module top(input logic clk, we, input logic [1:0] a, b, input logic d, y);
+  logic m [4]; logic [1:0] n; logic q, r;
+  always_ff @(posedge clk) if (we) m[a] <= d;
+  always_ff @(posedge clk) n <= n + 1;
+  wire hit = m[b];
+  wire same = n == a;
+  always_ff @(posedge clk or posedge hit) if (hit) q <= 0; else q <= y;
+  always_ff @(posedge clk or posedge same) if (same) r <= 0; else r <= y;
+  a_ok:  assert property (@(posedge clk) 1 ##1 m[b] |-> !q);
+  b_ok:  assert property (@(posedge clk) 1 ##1 n == a |-> !r);
+  // right after the edge the old address is still there
+  c_ok:  assert property (@(posedge clk) we && d && a == b ##1 1 |-> !q);
+  d_ok:  assert property (@(posedge clk) n + 2'd1 == a ##1 1 |-> !r);
+  e_bad: assert property (@(posedge clk) y && n != a ##1 n != a |-> r);
+  f_ok:  assert property (@(posedge clk) y && n != a && n + 2'd1 != a ##1 n != a |-> r);
+endmodule
+)sv";
+
+const char* kClearsOfTheFallingEdge = R"sv(
+module top(input logic clk, rst, x, y);
+  logic a, q, r;
+  always_ff @(negedge clk or posedge rst) if (rst) a <= 0; else a <= x;
+  always_ff @(negedge clk or posedge a) if (a) q <= 0; else q <= y;
+  always_ff @(negedge clk) r <= q;
+  a_ok:  assert property (@(posedge clk) rst |-> !a);
+  b_ok:  assert property (@(posedge clk) 1 ##1 a |-> !q);
+  c_ok:  assert property (@(negedge clk) rst |-> !a);
+  d_ok:  assert property (@(negedge clk) 1 ##1 a |-> !q);
+  e_ok:  assert property (@(negedge clk) !rst && x ##1 !rst |-> a && !q);
+  f_ok:  assert property (@(negedge clk) !rst && x ##1 1 |-> !q);
+  g_bad: assert property (@(negedge clk) !x && y ##1 1 |-> q && a);
+  h_ok:  assert property (@(negedge clk) rst && y ##1 1 |-> q);
+endmodule
+)sv";
+
+TEST_F(PropertyCheckTests, ClearsThatRegistersMake) {
+  expectBySuffix(check(kResetSynchroniser, SecResetSpec{}));
+  expectBySuffix(check(kClearsOnBothEdges, SecResetSpec{}));
+  expectBySuffix(check(kClearsOfClears, SecResetSpec{}));
+  expectBySuffix(check(kClearsOfRegistersAndInputs, SecResetSpec{}));
+  expectBySuffix(check(kClearsOfMemoryWords, SecResetSpec{}));
+  expectBySuffix(check(kClearsOfTheFallingEdge, SecResetSpec{}));
+}
+
+// A clear that reads its own register ends itself.
+const char* kClearsOfTheirOwn = R"sv(
+module top(input logic clk, en);
+  logic [3:0] n = 0, m = 0, k = 0;
+  logic p = 0, t = 0;
+  // Counters that clear themselves, before anything else reads them.
+  wire full = n == 4'd6;
+  always_ff @(posedge clk or posedge full) if (full) n <= 0; else n <= n + 4'(en);
+  wire ten = k[3] & k[1];
+  always_ff @(posedge clk or posedge ten) if (ten) k <= 0; else k <= k + 1;
+  always_ff @(negedge clk) m <= n;
+  // A pulse that lasts no time.
+  always_ff @(posedge clk or posedge p) if (p) p <= 0; else p <= en;
+  always_ff @(posedge p) t <= ~t;
+  o_below:     assert property (@(posedge clk) n < 6 && k < 10 && !p);
+  o_wraps:     assert property (@(posedge clk) n == 5 && en |=> n == 0);
+  o_counts:    assert property (@(posedge clk) k != 9 |=> k == $past(k) + 1);
+  o_falling:   assert property (@(posedge clk) ##1 m == n);
+  o_half:      assert property (@(negedge clk) n < 6 && !p);
+  o_pulse:     assert property (@(posedge clk) ##1 t == $past(t ^ en));
+  o_last_hit:  cover property (@(posedge clk) n == 5);
+  o_full_never: cover property (@(posedge clk) n == 6);
+  o_last_bad:  assert property (@(posedge clk) n < 5);
+endmodule
+)sv";
+
+const char* kClearsInACircle = R"sv(
+module top(input logic clk, x, y);
+  logic p, q, r;
+  always_ff @(posedge clk or posedge q) if (q) p <= 1'b0; else p <= x;
+  always_ff @(posedge clk or posedge p) if (p) q <= 1'b0; else q <= y;
+  always_ff @(posedge clk or posedge x) if (x) r <= 1'b0; else r <= y;
+  c_circle:   assert property (@(posedge clk) !(p && q));
+  c_other:    assert property (@(posedge clk) x |-> !r);
+  c_free_bad: assert property (@(posedge clk) !r);
+endmodule
+)sv";
+
+// A register that starts at its reset value, and a clear that reads it.
+const char* kClearAtTheResetValue = R"sv(
+module top(input logic clk, rst);
+  logic [1:0] n;
+  wire c = rst | (n == 2'd3);
+  always_ff @(posedge clk or posedge c) if (c) n <= 0; else n <= n + 1;
+  n_ok:   assert property (@(posedge clk) n != 3);
+  n_hit:  cover property (@(posedge clk) n == 2 ##1 n == 0);
+  n_bad:  assert property (@(posedge clk) n != 2);
+endmodule
+)sv";
+
+const char* kClearThroughALatch = R"sv(
+module top(input logic clk, x, y);
+  logic r0 = 1'b1, r1, r2 = 1'b0;
+  wire c0 = r1 | x;
+  always_ff @(posedge clk or posedge c0) if (c0) r0 <= 1'b0; else r0 <= y;
+  always_ff @(posedge clk) r2 <= y;
+  always_latch if (!clk) r1 = ~x & ~r2;              // follows the new x
+  x_ok:  assert property (@(posedge clk) x |-> !r0);
+  c_ok:  assert property (@(posedge clk) !r2 |-> !r0);
+  c_bad: assert property (@(posedge clk) !r0);
+endmodule
+)sv";
+
+// Clears that read one another's registers in a circle are not followed.
+TEST_F(PropertyCheckTests, ClearsThatReadTheirOwnRegister) {
+  expectBySuffix(check(kClearsOfTheirOwn, SecResetSpec{}));
+  expectBySuffix(check(kClearAtTheResetValue, resetBy("rst", true, 2)));
+  expectBySuffix(check(kClearThroughALatch, SecResetSpec{}));
+  expectBySuffix(check(kClearsInACircle, SecResetSpec{}),
+                 {{"c_circle", "asynchronous clears that read one another's registers"}});
+}
+
+// A clear made of the clock and a register is active in one half of the period.
+const char* kClearsInHalfAPeriod = R"sv(
+module top(input logic clk, x, y);
+  logic a, q, r, s;
+  wire h = clk & a, l = ~clk & a;
+  always_ff @(posedge clk) a <= x;
+  always_ff @(posedge clk or posedge h) if (h) q <= 0; else q <= y;
+  always_ff @(posedge clk or posedge l) if (l) r <= 0; else r <= y;
+  always_ff @(negedge clk or posedge h) if (h) s <= 0; else s <= y;
+  a_ok:  assert property (@(posedge clk) x ##1 1 |-> !q);
+  b_ok:  assert property (@(posedge clk) x ##1 x ##1 1 |-> !q);
+  c_ok:  assert property (@(posedge clk) x ##1 !x ##1 1 |-> !q);
+  d_ok:  assert property (@(posedge clk) !x ##1 !x && y ##1 1 |-> q);
+  e_ok:  assert property (@(posedge clk) x ##1 1 |-> !r);
+  f_ok:  assert property (@(posedge clk) !x && y && !a ##1 1 |-> r);
+  // h ends at the edge that clocks s: a race (4.7), read as still active
+  g_bad: assert property (@(posedge clk) 1 ##1 1 |-> s == $past(y));
+  h_bad: assert property (@(posedge clk) x ##1 !x && y ##1 1 |-> q);
+  i_bad: assert property (@(posedge clk) x ##1 !x && y ##1 1 |-> r);
+endmodule
+)sv";
+
+TEST_F(PropertyCheckTests, ClearsThatReadTheClock) {
+  expectBySuffix(check(kClearsInHalfAPeriod, SecResetSpec{}));
+}
+
+// At the start an input that makes a clear active is an edge, and the start value
+// of a register is none (IEEE 1800-2017, 6.8 and 10.5).
+const char* kClearsAtTheStart = R"sv(
+module top(input logic clk, rst, x, y);
+  logic por = 1'b1, a = 1'b0, b = 1'b1, c;
+  logic q, r = 1'b1, s = 1'b0, t = 1'b1, u, v;
+  wire mix = rst | c;
+  always_ff @(posedge clk) begin por <= 1'b0; a <= x; b <= x; c <= x; end
+  always_ff @(posedge clk or posedge por) if (por) q <= 0; else q <= y;       // free, then 0
+  always_ff @(posedge clk or posedge a) if (a) r <= 0; else r <= y;           // 1 at the start
+  always_ff @(posedge clk or posedge b) if (b) s <= 0; else s <= y;           // 0 either way
+  always_ff @(posedge clk or posedge b) if (b) t <= 0; else t <= y;           // 1 at the start
+  always_ff @(posedge clk or posedge mix) if (mix) u <= 0; else u <= y;
+  always_ff @(posedge clk or posedge rst) if (rst) v <= 0; else v <= y;
+  a_ok:  assert property (@(posedge clk) por ##1 1 |-> !q);
+  b_bad: assert property (@(posedge clk) por |-> !q);
+  c_ok:  assert property (@(posedge clk) por |-> r);
+  d_ok:  assert property (@(posedge clk) por |-> !s);
+  e_ok:  assert property (@(posedge clk) por |-> t);
+  j_ok:  assert property (@(posedge clk) por ##1 1 |-> !t);
+  f_ok:  assert property (@(posedge clk) rst |-> !u && !v);
+  g_ok:  assert property (@(posedge clk) 1 ##1 c |-> !u);
+  h_ok:  assert property (@(posedge clk) 1 ##1 a |-> !r);
+  i_ok:  assert property (@(posedge clk) !por && $past(por) |-> !q);
+endmodule
+)sv";
+
+TEST_F(PropertyCheckTests, ClearsAndStartValues) {
+  expectBySuffix(check(kClearsAtTheStart, SecResetSpec{}));
+}
+
+// A clear that reads the clock is 1 for a part of the period: what looks at each
+// time step sees it there (IEEE 1800-2017, 16.12 and 16.12.14), the clock ticks
+// of the other edge do not.
+const char* kClearInHalfAPeriod = R"sv(
+module top(input logic clk, go);
+  logic busy = 0;
+  wire done = busy & ~clk;                       // 1 for a moment, once the clock has fallen
+  always_ff @(posedge clk or posedge done) if (done) busy <= 1'b0; else busy <= go;
+  always_comb now_bad: assert (!busy);
+  always_comb now_hit: cover (busy);
+  a_ok:  assert property (@(posedge clk) !busy);
+  b_bad: assert property (@(negedge clk) !busy);
+  c_bad: assert property (@(posedge clk) go |-> reject_on (busy) 1'b1 ##1 1'b1);
+  d_ok:  assert property (@(posedge clk) go |-> accept_on (busy) 1'b1 ##1 1'b0);
+  e_ok:  assert property (@(posedge clk) disable iff (busy) go |=> 1'b0);
+  f_bad: assert property (@(posedge clk) go |-> sync_accept_on (busy) 1'b1 ##1 1'b0);
+endmodule
+)sv";
+
+TEST_F(PropertyCheckTests, ClearSeenBetweenTheTicks) {
+  expectBySuffix(check(kClearInHalfAPeriod, SecResetSpec{}));
+}
+
+// A latch without a start value is x: a clear that reads it has no edge in the
+// first step (IEEE 1800-2017, 9.4.2, table 9-2).
+const char* kClearOfALatchAtTheStart = R"sv(
+module top(input logic clk, d);
+  logic q = 1'b1, l, first = 1'b1;
+  always_ff @(posedge clk) first <= 1'b0;
+  always_latch if (d) l = 1'b0;
+  always_ff @(posedge clk or negedge l) if (!l) q <= 1'b0; else q <= 1'b1;
+  a_ok:  assert property (@(posedge clk) first && !d |-> q);
+  b_bad: assert property (@(posedge clk) first |-> !q);
+endmodule
+)sv";
+
+// A clear that is 1 from the declarations has no edge before the first clock
+// edge (6.8 and 10.5).
+const char* kPowerUpClear = R"sv(
+module top(input logic clk);
+  logic por = 1'b1, q = 1'b1;
+  always_ff @(posedge clk) por <= 1'b0;
+  always_ff @(posedge clk or posedge por) if (por) q <= 1'b0; else q <= 1'b1;
+  a_ok:  assert property (@(posedge clk) por |-> q);
+  b_bad: assert property (@(posedge clk) por |-> !q);
+  c_ok:  assert property (@(posedge clk) $fell(por) |-> !q);
+endmodule
+)sv";
+
+// A clear made by a register of the falling edge: both edges of the first
+// period find the register as it started.
+const char* kClearAtTheFallingEdge = R"sv(
+module top(input logic clk, y);
+  logic r, s;
+  always_ff @(negedge clk) s <= y;
+  always_ff @(negedge clk or posedge s) if (s) r <= 1'b0; else r <= y;
+  a_hit: cover property (@(posedge clk) r && s);
+  b_hit: cover property (@(negedge clk) r && s);
+  c_ok:  assert property (@(posedge clk) 1 |=> !(r && s));
+  d_bad: assert property (@(negedge clk) !(r && s));
+endmodule
+)sv";
+
+TEST_F(PropertyCheckTests, ClearsWithoutAnEdgeAtTheStart) {
+  expectBySuffix(check(kClearOfALatchAtTheStart, SecResetSpec{}));
+  expectBySuffix(check(kPowerUpClear, SecResetSpec{}));
+  expectBySuffix(check(kClearAtTheFallingEdge, SecResetSpec{}));
+}
+
+// The latch of the second gate is open while the first gate is closed, and
+// holds while that one passes the clock (IEEE 1800-2017, 9.2.2.3).
+const char* kClockGatesInSeries = R"sv(
+module top(input logic clk, ea, eb, d);
+  logic la, lb, q;
+  always_latch if (!clk) la = ea;
+  wire ga = clk & la;
+  always_latch if (!ga) lb = eb;
+  wire gb = ga & lb;
+  always_ff @(posedge gb) q <= d;
+  a_ok:  assert property (@(posedge clk) ea && eb |=> q == $past(d));
+  b_ok:  assert property (@(posedge clk) !(ea && eb) |=> $stable(q));
+  c_bad: assert property (@(posedge clk) ea |=> q == $past(d));
+endmodule
+)sv";
+
+// A latch with a clear keeps its value in the branch that assigns nothing: it
+// does not read itself while it is open.
+const char* kLatchWithAClear = R"sv(
+module top(input logic clk, ck2, rn, en, d);
+  logic l, q, r;
+  always_latch if (!rn) l = 1'b0; else if (en) l = d;
+  always_ff @(posedge ck2) q <= l;
+  always_ff @(posedge clk) r <= d;
+  a_ok:  assert property (@(posedge clk) !rn |-> !l);
+  b_ok:  assert property (@(posedge clk) rn && en |-> l == d);
+  c_bad: assert property (@(posedge clk) rn |-> !(l ^ d));
+endmodule
+)sv";
+
+TEST_F(PropertyCheckTests, ClockGatesInSeriesAndALatchWithAClear) {
+  expectBySuffix(check(kClockGatesInSeries, SecResetSpec{}));
+  expectBySuffix(check(kLatchWithAClear, SecResetSpec{}));
+}
+
+// An immediate assertion that reads a memory of the falling edge and a register
+// of the rising edge sees both halves of the period.
+const char* kMemoryAndRegisterOnTwoEdges = R"sv(
+module top(input logic clk, a);
+  logic r = 0, go = 0;
+  logic m [2];
+  wire n = ~clk;
+  wire z = m[0];
+  always_ff @(posedge n) m[a] <= r;
+  always_ff @(posedge clk) begin r <= ~r; go <= 1'b1; end
+  m_low: assume property (@(posedge clk) !a);
+  always_comb if (go) differ_bad: assert (z != r);
+  always_comb if (go) same_bad: assert (z == r);
+endmodule
+)sv";
+
+// The address of a read comes through a latch that is open while the clock is
+// high: the register of the falling edge reads the word of this period.
+const char* kMemoryReadThroughALatch = R"sv(
+module top(input logic clk, w, a, b, d);
+  logic m [2], r, ah;
+  always_latch if (clk) ah = b;
+  always_ff @(posedge clk) if (w) m[a] <= d;
+  always_ff @(negedge clk) r <= m[ah];
+  a_ok:  assert property (@(posedge clk) 1 |=> r == m[$past(b)]);
+  b_bad: assert property (@(posedge clk) ##1 1 |=> r == m[$past(b, 2)]);
+endmodule
+)sv";
+
+// The same for the data of a write on the falling edge.
+const char* kMemoryWrittenThroughALatch = R"sv(
+module top(input logic clk, w, a, d);
+  logic m [2];
+  logic r, l;
+  wire n = ~clk;
+  always_ff @(posedge clk) r <= d;
+  always_latch if (clk) l = r;
+  always_ff @(posedge n) if (w) m[a] <= l;
+  a_ok:  assert property (@(posedge clk) w && !a |=> m[0] == $past(d));
+  b_bad: assert property (@(posedge clk) ##1 w && !a |=> m[0] == $past(d, 2));
+endmodule
+)sv";
+
+TEST_F(PropertyCheckTests, MemoriesNextToLatchesOnTheOtherEdge) {
+  expectBySuffix(check(kMemoryAndRegisterOnTwoEdges, SecResetSpec{}));
+  expectBySuffix(check(kMemoryReadThroughALatch, SecResetSpec{}));
+  expectBySuffix(check(kMemoryWrittenThroughALatch, SecResetSpec{}));
+}
+
+// The registers of a checker change after those of the design (IEEE 1800-2017,
+// 17.7.3): a register on a clock that the design makes reads them from before.
+// A clear without an edge leaves a register of a checker as it started, and an
+// event control tells the value of what it reads (17.5).
+const char* kCheckerRegistersAndTheDesign = R"sv(
+checker follow(logic clk, a, output logic o = 0);
+  always_ff @(posedge clk) o <= a;
+endchecker
+checker cleared(logic clk, r, d, output logic c);
+  always_ff @(posedge clk or posedge r) if (r) c <= 1'b0; else c <= d;
+endchecker
+checker gated(logic c, d, output logic q = 0);
+  always_ff @(posedge c) q <= d;
+endchecker
+module top(input logic clk, x, y, en);
+  logic half = 0, t = 0, n;
+  always_ff @(posedge clk) half <= !half;
+  follow u(clk, x, n);
+  always_ff @(posedge half) t <= n;               // reads the checker before it changes
+  a_ok:  assert property (@(posedge clk) ##1 $rose(half) |-> t == $past(n));
+  b_bad: assert property (@(posedge clk) ##1 $rose(half) |-> t == n);
+
+  logic r = 1'b1, m, c, s = 1'b1;
+  always_ff @(posedge clk) begin s <= 1'b0; r <= y; end
+  always_ff @(posedge clk or posedge r) if (r) m <= 1'b0; else m <= x;
+  cleared v(clk, r, x, c);                         // no edge of r before the first clock edge
+  c_hit: cover property (@(posedge clk) s && m);
+  d_hit: cover property (@(posedge clk) s && c);
+  e_bad: assert property (@(posedge clk) s |-> !c);
+
+  logic e, k, p = 0, held = 0;
+  always_latch if (!clk) e = en;
+  always_ff @(posedge clk) held <= x;
+  gated w(clk & e, held & clk, k);                 // clk is 1 where the event has come
+  wire g = clk & e;
+  always_ff @(posedge g) p <= held;
+  f_ok:  assert property (@(posedge clk) k == p);
+  g_bad: assert property (@(posedge clk) k == 0);
+endmodule
+)sv";
+
+TEST_F(PropertyCheckTests, CheckerRegistersAfterTheDesign) {
+  expectBySuffix(check(kCheckerRegistersAndTheDesign, SecResetSpec{}));
+}
+
+const char* kClearsOnTwoClocks = R"sv(
+module top(input logic ca, cb, rst, x, y);
+  logic a, q, r, s;
+  logic [2:0] n = 0;
+  always_ff @(posedge ca or posedge rst) if (rst) a <= 1; else a <= x;
+  always_ff @(posedge ca or posedge a) if (a) q <= 0; else q <= y;
+  always_ff @(posedge cb or posedge a) if (a) r <= 0; else r <= y;
+  always_ff @(posedge cb) s <= y;
+  wire full = n == 3'd5;
+  always_ff @(posedge cb or posedge full) if (full) n <= 0; else n <= n + 1;
+  a_ok:  assert property (@(posedge ca) rst |-> a && !q && !r);
+  b_ok:  assert property (@(posedge ca) 1 ##1 a |-> !q && !r);
+  c_ok:  assert property (@(posedge cb) n < 5);
+  d_ok:  assert property (@(posedge cb) n == 4 |=> n == 0);
+  e_bad: assert property (@(posedge cb) n < 4);
+  f_bad: assert property (@(posedge cb) 1 ##1 1 |-> r == $past(y));
+endmodule
+)sv";
+
+const char* kClearOfARegisterAndAnInput = R"sv(
+module top(input logic ca, cb, x, y);
+  logic s = 1, r = 0, q = 0;
+  wire c = s ^ x;                                          // low clears
+  always_ff @(posedge ca) s <= y;
+  always_ff @(posedge cb or negedge c) if (!c) r <= 1; else r <= 0;
+  always_ff @(posedge cb) q <= r;
+  a_ok:  assert property (@(posedge ca) s == x |-> r);
+  c_hit: cover property (@(posedge ca) s != x && !r);
+  // With y == x at the edge, s == x for a moment, whatever x does then.
+  logic v = 0;
+  always_ff @(posedge cb or negedge c) if (!c) v <= 1; else v <= v;
+  d_ok:  assert property (@(posedge ca) y == x |=> v);
+  d_bad: assert property (@(posedge ca) y != x |=> v);
+endmodule
+)sv";
+
+TEST_F(PropertyCheckTests, ClearsWithSeveralClocks) {
+  expectBySuffix(check(kClearsOnTwoClocks, SecResetSpec{}));
+  expectBySuffix(check(kClearOfARegisterAndAnInput, SecResetSpec{}));
+}
+
+const char* kClearsInOtherPlaces = R"sv(
+module cell1(input logic c, r, d, output logic q);
+  always_ff @(posedge c or negedge r) if (!r) q <= 1'b0; else q <= d;
+endmodule
+checker watch(logic c, r, d, output logic o);
+  logic k;
+  always_ff @(posedge c or posedge r) if (r) k <= 1'b0; else k <= d;
+  assign o = k;
+  w_ok: assert property (@(posedge c) r |-> !k);
+endchecker
+module top(input logic clk, rst, en, x, y);
+  logic q, i, o, e;
+  clocking cb @(posedge clk); input rst, q; endclocking
+  cell1 u(.c(clk), .r(~rst), .d(x), .q(q));
+  cell1 v(.c(clk), .r(q), .d(y), .q(i));
+  watch w(clk, rst, x, o);
+  always_ff @(posedge clk iff en or posedge rst) if (rst) e <= 0; else e <= x;
+  a_ok:  assert property (@(posedge clk) rst |-> !u.q && !e);
+  b_ok:  assert property (@(cb) cb.rst |-> !cb.q);
+  c_ok:  assert property (@(posedge clk) rst ##0 1 |-> !i);
+  d_ok:  assert property (@(posedge clk) !rst && en ##1 !rst |-> e == $past(x));
+  e_ok:  assert property (@(posedge clk) !rst && !en ##1 !rst |-> e == $past(e));
+  f_bad: assert property (@(posedge clk) !rst && !en ##1 1 |-> e == $past(e));
+  g_ok:  assert property (@(posedge clk) 1 ##1 !q |-> !i);
+endmodule
+)sv";
+
+const char* kClearsAndLiveness = R"sv(
+module top(input logic clk, rst, go, output logic [1:0] n, output logic busy);
+  always_ff @(posedge clk or posedge rst)
+    if (rst) begin n <= 0; busy <= 0; end
+    else if (go) begin n <= 3; busy <= 1; end
+    else if (n != 0) begin n <= n - 1; busy <= n != 1; end
+    else busy <= 0;
+  m_go:  assume property (@(posedge clk) busy |-> !go);
+  a_ok:  assert property (@(posedge clk) go |-> s_eventually !busy);
+  b_ok:  assert property (@(posedge clk) rst |-> !busy && n == 0);
+  c_hit: cover property (@(posedge clk) busy && n == 3 ##1 rst && !busy ##1 !rst);
+  d_never: cover property (@(posedge clk) rst && busy);
+  e_bad: assert property (@(posedge clk) busy && n == 3 |-> ##1 busy);
+  f_ok:  assert property (@(posedge clk) 1 ##1 busy && n > 1 && !rst ##1 !rst |-> busy);
+  g_bad: assert property (@(posedge clk) s_eventually busy);
+endmodule
+)sv";
+
+const char* kClearsAndImmediateAssertions = R"sv(
+module top(input logic clk, rst, x);
+  logic q, w; logic [1:0] n;
+  always_ff @(posedge clk or posedge rst) if (rst) q <= 1'b0; else q <= x;
+  always_ff @(posedge clk or posedge rst) if (rst) n <= 0; else n <= n + 1;
+  always_comb begin w = q; if (rst) a_ok: assert (!q); if (rst) b_ok: assert (n == 0); end
+  always_ff @(posedge clk) begin if (rst) c_ok: assert (!q); else d_bad: assert (!q); end
+  e_ok: assert final (!(rst && q));
+endmodule
+)sv";
+
+const char* kMemoryWithAClear = R"sv(
+module top(input logic clk, input logic rst, input logic we, input logic [1:0] a, input logic [1:0] b, input logic [1:0] d);
+  logic [1:0] m [4];
+  logic [1:0] r;
+  integer i;
+  always_ff @(posedge clk or posedge rst)
+    if (rst) for (i = 0; i < 4; i = i + 1) m[i] <= 2'd0;
+    else if (we) m[a] <= d;
+  always_ff @(posedge clk) r <= m[b];
+  a_ok:  assert property (@(posedge clk) rst |-> m[b] == 2'd0);
+  b_ok:  assert property (@(posedge clk) rst |=> r == 2'd0);
+  c_ok:  assert property (@(posedge clk) we && !rst ##1 !rst |-> m[$past(a)] == $past(d));
+  c_bad: assert property (@(posedge clk) we && !rst ##1 1'b1 |-> m[$past(a)] == $past(d));
+  d_bad: assert property (@(posedge clk) ##1 m[b] == 2'd0);
+endmodule
+)sv";
+
+TEST_F(PropertyCheckTests, ClearsOfModulesCheckersAndMemories) {
+  expectBySuffix(check(kClearsInOtherPlaces, SecResetSpec{}));
+  expectBySuffix(check(kClearsAndLiveness, SecResetSpec{}));
+  expectBySuffix(check(kClearsAndImmediateAssertions, SecResetSpec{}));
+  expectBySuffix(check(kMemoryWithAClear, SecResetSpec{}));
+}
+
+const char* kLatchesAndClears = R"sv(
+module top(input logic clk, rst, en, x, y);
+  logic a, q, r, l, h, g, w;
+  always_ff @(posedge clk or posedge rst) if (rst) q <= 0; else q <= x;
+  always_latch if (!clk) l = q;                 // open while the clock is low
+  always_latch if (clk) h = q;                  // open while the clock is high
+  always_ff @(posedge clk) r <= l;
+  always_ff @(posedge clk) a <= x;
+  always_ff @(posedge clk or posedge a) if (a) w <= 0; else w <= y;    // a clear made by a register
+  always_ff @(posedge clk) g <= h;
+  a_ok:  assert property (@(posedge clk) rst |-> !q && !l);
+  b_ok:  assert property (@(posedge clk) rst ##1 1 |-> !r);
+  c_ok:  assert property (@(posedge clk) 1 ##1 a |-> !w);
+  d_ok:  assert property (@(posedge clk) !rst && x ##1 1 |-> h);          // captured in the high phase
+  e_bad: assert property (@(posedge clk) !rst && x ##1 1 |-> l);
+  f_ok:  assert property (@(posedge clk) rst ##1 1 |-> !h);
+  g_bad: assert property (@(posedge clk) 1 ##1 rst |-> !h);
+  h_ok:  assert property (@(posedge clk) !rst && x ##2 1 |-> g);
+endmodule
+)sv";
+
+const char* kLatchesThatClear = R"sv(
+module top(input logic clk, x, y, z);
+  logic a, w, h, s, l, q, t;
+  always_ff @(posedge clk) a <= x;
+  always_ff @(posedge clk or posedge a) if (a) w <= 0; else w <= y;
+  always_latch if (clk) h = w;
+  always_ff @(posedge clk) s <= h;
+  always_latch if (!clk) l = z;
+  always_ff @(posedge clk or posedge l) if (l) q <= 0; else q <= y;
+  always_ff @(posedge clk) t <= q;
+  a_ok:  assert property (@(posedge clk) x ##1 1 |-> !h && !w);
+  b_ok:  assert property (@(posedge clk) !x && !a && y ##1 1 |-> h && w);
+  c_ok:  assert property (@(posedge clk) x ##2 1 |-> !s);
+  d_ok:  assert property (@(posedge clk) z |-> !q);
+  e_bad:  assert property (@(posedge clk) t == t && $past(t) == 0);
+  f_bad: assert property (@(posedge clk) 1 ##1 1 |-> h == $past(y));
+endmodule
+)sv";
+
+const char* kLatchOpenAfterTheEdge = R"sv(
+module top(input logic clk, x, y);
+  logic a, m, q, n;
+  always_ff @(posedge clk) a <= x;
+  always_latch if (clk) m = a;             // follows a right after the edge
+  always_ff @(posedge clk or posedge m) if (m) q <= 0; else q <= 1;
+  always_latch if (!clk) n = x;            // open while the clock is low
+  a_ok:  assert property (@(posedge clk) x ##1 1 |-> !q);
+  b_ok:  assert property (@(posedge clk) !x ##1 !x ##1 1 |-> q);
+  c_bad: assert property (@(posedge clk) x ##1 !x ##1 1 |-> !m && q);
+endmodule
+)sv";
+
+// A latch follows while it is open, in the time step too.
+// The start value of r opens the latches, and the input y clears r at once.
+const char* kLatchOpenAtTheStart = R"sv(
+module top(input logic clk, y, d);
+  logic r = 1, l, m;
+  always_ff @(posedge clk or posedge y) r <= 0;
+  always_latch if (r) l = 0;
+  always_latch if (r) m = d;
+  a_ok:  assert property (@(posedge clk) !l);
+  b_bad: assert property (@(posedge clk) !m);
+endmodule
+)sv";
+
+TEST_F(PropertyCheckTests, LatchesNextToClears) {
+  expectBySuffix(check(kLatchOpenAtTheStart, SecResetSpec{}));
+  expectBySuffix(check(kLatchesAndClears, SecResetSpec{}));
+  expectBySuffix(check(kLatchesThatClear, SecResetSpec{}));
+  expectBySuffix(check(kLatchOpenAfterTheEdge, SecResetSpec{}));
+}
+
+// A clock gate with its latch on each of two clocks (Paykin, Huffman, Zimmerman and
+// Beerel, arXiv 2004.10655, III.B: a latch follows while it is open and holds
+// otherwise).
+const char* kGatesOnTwoClocks = R"sv(
+module gate(input logic c, en, output logic g);
+  logic l;
+  always_latch if (!c) l = en;
+  assign g = c & l;
+endmodule
+module block_on(input logic ck, d, output logic q);
+  always_ff @(posedge ck) q <= d;
+  in_ok:  assert property (@(posedge ck) d |=> q);
+  in_bad: assert property (@(posedge ck) d |=> !q);
+endmodule
+module top(input logic c1, c2, e1, e2, d1, d2);
+  logic g1, g2, q1 = 0, q2;
+  gate a(c1, e1, g1);
+  gate b(c2, e2, g2);
+  always_ff @(posedge g1) q1 <= d1;
+  block_on u(g2, d2, q2);
+  hold_ok:  assert property (@(posedge c1) !e1 |=> $stable(q1));
+  load_ok:  assert property (@(posedge c2) e2 && d2 |=> q2);
+  still_bad: assert property (@(posedge c1) $stable(q1));
+  gate_bad: assert property (@(posedge c2) d2 |=> q2);
+endmodule
+)sv";
+
+// Registers of two clocks that read one another, next to a latch: an input may change
+// while clk is high.
+const char* kLatchNextToTwoClocks = R"sv(
+module top(input logic clk, ckb, x, y);
+  logic r0 = 1'b1, r2 = 1'b0, r3;
+  always_ff @(posedge ckb) r0 <= ~r2;
+  always_ff @(posedge clk) r2 <= ~r0 | ~x | ~y;
+  always_latch if (clk && x) r3 = ~y;
+  a_hit: cover property (@(negedge clk) !r2 && x && !y);
+  b_hit: cover property (@(negedge clk) $fell(y) && x && r3);
+  c_bad: assert property (@(negedge clk) !r2 && x |-> y);
+  d_ok:  assert property (@(negedge clk) x |-> r3 == !y);
+endmodule
+)sv";
+
+// Latches that read one another in a ring, of which one is open at a time.
+const char* kRingsOfLatches = R"sv(
+module top(input logic clk, a, rst);
+  logic m, s, x, y, t = 0;
+  always_latch if (!clk) m = rst ? 1'b0 : ~s;
+  always_latch if (clk) s = m;                                // a toggle
+  always_ff @(posedge clk) t <= !t;
+  always_latch if (!clk && t) x = rst ? 1'b0 : y ^ a;
+  always_latch if (!clk && !t) y = rst ? 1'b0 : x;
+  t_ok:   assert property (@(posedge clk) !rst ##1 !rst |-> ##1 s == !$past(s));
+  z_ok:   assert property (@(posedge clk) rst |=> !s);
+  x_ok:   assert property (@(posedge clk) t |-> x == (rst ? 1'b0 : y ^ a));
+  y_ok:   assert property (@(posedge clk) !t && !rst |-> x == y);
+  h_ok:   assert property (@(posedge clk) ##1 !t |-> $stable(x));
+  t_bad:  assert property (@(posedge clk) $stable(s));
+  y_bad:  assert property (@(posedge clk) x == y);
+endmodule
+)sv";
+
+// Words made of latches with one gated clock each.
+const char* kWordsOfLatches = R"sv(
+module top(input logic clk, we, a, d);
+  logic [1:0] m; logic wq, aq, dq;
+  always_ff @(posedge clk) begin wq <= we; aq <= a; dq <= d; end
+  for (genvar i = 0; i < 2; i++) begin : w
+    logic g;
+    always_latch if (!clk) g = wq && aq == i;
+    always_latch if (clk & g) m[i] = dq;
+  end
+  w_ok:  assert property (@(posedge clk) ##1 we && a ##2 1'b1 |-> m[1] == $past(d));
+  w_bad: assert property (@(posedge clk) ##1 we && a ##2 1'b1 |-> m[1] == $past(d, 2));
+  k_ok:  assert property (@(posedge clk) ##1 !we ##1 1'b1 |=> $stable(m));
+  m_bad: assert property (@(posedge clk) $stable(m));
+endmodule
+)sv";
+
+// Properties with one clock and latches in series: an input changes once in a clock
+// period, after the falling edge.
+const char* kLatchesInSeries = R"sv(
+module top(input logic clk, en, d);
+  logic m, s, h;
+  always_latch if (!clk && en) m = d;
+  always_latch if (clk) s = m;
+  always_latch if (clk) h = d;
+  a_ok:  assert property (@(posedge clk) en |=> s == $past(d));
+  b_ok:  assert property (@(posedge clk) ##1 !en |=> $stable(s));
+  c_ok:  assert property (@(posedge clk) 1'b1 |=> h == $past(d));
+  n_ok:  assert property (@(negedge clk) h == d && s == m);
+  l_ok:  assert property (@(posedge clk) en && d |-> s_eventually m);
+  c_bad: assert property (@(posedge clk) h == d);
+  d_bad: assert property (@(posedge clk) s == m);
+endmodule
+)sv";
+
+// The assumption reads latches in series; the other properties do not.
+const char* kAssumptionOnLatchesInSeries = R"sv(
+module top(input logic clk, en, d, x);
+  logic m, s; logic [1:0] n = 0;
+  always_latch if (!clk && en) m = d;
+  always_latch if (clk) s = m;
+  always_ff @(posedge clk) n <= s ? 0 : n + 1;
+  held:  assume property (@(posedge clk) ##1 !en |-> s);
+  low:   assume property (@(posedge clk) !x);
+  a_ok:  assert property (@(posedge clk) ##1 !en |=> n == 0);
+  x_ok:  assert property (@(posedge clk) !x);
+  b_bad: assert property (@(posedge clk) n != 3);
+endmodule
+)sv";
+
+// Events and conditions between the ticks of the clock, next to a latch.
+const char* kEventsNextToALatch = R"sv(
+module top(input logic clk, d, en);
+  logic l, m, r = 0, q = 0, n = 0;
+  always_ff @(posedge clk) begin r <= d; q <= !q; end
+  always_latch if (!clk) l = en;
+  always_latch if (!clk && en) m = r;
+  always_ff @(posedge m) n <= !n;                            // a latch as a clock
+  g_ok:   assert property (@(posedge (clk & l)) l && en);
+  q_ok:   assert property (@(posedge q) 1'b1 ##1 $past(q, 1) == q);
+  o_ok:   assert property (@(posedge clk) disable iff (clk) r || !r);
+  h_ok:   assert property (@(posedge clk) en |-> !(m ^ r));
+  n_ok:   assert property (@(posedge clk) ##1 !$rose(m) |-> $stable(n));
+  t_ok:   assert property (@(posedge clk) ##1 $rose(m) |-> !$stable(n));
+  h_bad:  assert property (@(posedge clk) m == r);
+  l_bad:  assert property (@(posedge clk) l);
+  always_comb c_ok: assert final (clk || !en || m == r);
+endmodule
+)sv";
+
+// A gate that its own register closes, and one with an enable from its own registers.
+const char* kGatesOfTheirOwn = R"sv(
+module top(input logic clk, ckb, d, rst, go, stop);
+  logic r = 0, n = 0, p = 0, q = 0, l; logic [1:0] k = 0;
+  wire c = clk & ~r;
+  always_ff @(posedge c) r <= d;
+  always_ff @(negedge c) n <= ~n;
+  wire e = ckb & ~p;
+  always_ff @(posedge e or posedge rst) if (rst) p <= 1'b0; else p <= d;
+  always_ff @(posedge clk) q <= p;
+  always_latch if (!clk) l = go | (k != 0);
+  wire g = clk & l;
+  always_ff @(posedge g) k <= stop ? 2'd0 : k + 2'd1;
+  o_ok:  assert property (@(posedge clk) r |=> r);
+  t_ok:  assert property (@(posedge clk) !r |=> n != $past(n));
+  h_ok:  assert property (@(posedge clk) r |=> $stable(n));
+  c_ok:  assert property (@(posedge clk) rst |-> !p);
+  k_ok:  assert property (@(posedge clk) !go && k == 0 |=> k == 0);
+  u_ok:  assert property (@(posedge clk) (go || k != 0) && !stop |=> k == $past(k) + 2'd1);
+  r_bad: assert property (@(posedge clk) !r);
+  p_bad: assert property (@(posedge clk) !p);
+  k_bad: assert property (@(posedge ckb) k != 2'd3);
+endmodule
+)sv";
+
+// A ripple counter that its last value clears: its clocks and its clear read one
+// another's registers.
+const char* kRippleCounterThatClearsItself = R"sv(
+module top(input logic clk, output logic [1:0] q);
+  logic a = 0, b = 0;
+  wire c = a & b;
+  always_ff @(negedge clk or posedge c) if (c) a <= 1'b0; else a <= ~a;
+  always_ff @(negedge a or posedge c) if (c) b <= 1'b0; else b <= ~b;
+  assign q = {b, a};
+  q_last: assert property (@(posedge clk) q != 2'd3);
+endmodule
+)sv";
+
+TEST_F(PropertyCheckTests, LatchesOnSeveralClocks) {
+  expectBySuffix(check(kGatesOnTwoClocks, SecResetSpec{}));
+  expectBySuffix(check(kLatchNextToTwoClocks, SecResetSpec{}));
+  expectBySuffix(check(kGatesOfTheirOwn, SecResetSpec{}));
+  expectBySuffix(check(kRippleCounterThatClearsItself, SecResetSpec{}),
+                 {{"q_last", "read one another"}});
+}
+
+TEST_F(PropertyCheckTests, LatchesReadInEachPhase) {
+  expectBySuffix(check(kRingsOfLatches, SecResetSpec{}));
+  expectBySuffix(check(kWordsOfLatches, SecResetSpec{}));
+  expectBySuffix(check(kLatchesInSeries, SecResetSpec{}));
+  expectBySuffix(check(kEventsNextToALatch, SecResetSpec{}));
+  auto outcomes = check(kAssumptionOnLatchesInSeries, SecResetSpec{});
+  for (const char* name : {"held", "low"}) {
+    EXPECT_EQ(kAssumed, outcomes.at(name).status) << outcomes.at(name).detail;
+    outcomes.erase(name);
+  }
+  expectBySuffix(outcomes);
+}
+
+// A register on a clock that a register makes has its edge after the registers of
+// the first clock have changed (IEEE 1800-2017, 4.4 and 4.5), and reads their new
+// values.
+const char* kDividedClock = R"sv(
+module top(input logic clk, x);
+  logic div = 0, a = 0, b = 0, c = 0, e = 0;
+  always_ff @(posedge clk) begin a <= x; div <= ~div; end
+  always_ff @(posedge div) b <= a;                          // sees the new a
+  always_ff @(posedge div) c <= b;                          // the old b
+  always_ff @(negedge div) e <= a;
+  a_ok:  assert property (@(posedge clk) $rose(div) |-> b == a);
+  b_bad: assert property (@(posedge clk) $rose(div) |-> b == $past(a));
+  c_ok:  assert property (@(posedge clk) 1 ##1 $rose(div) |-> c == $past(b));
+  d_ok:  assert property (@(posedge clk) $fell(div) |-> e == a);
+  e_ok:  assert property (@(posedge clk) div |-> !(b ^ a));
+endmodule
+)sv";
+
+const char* kRippleCounter = R"sv(
+module top(input logic clk, output logic [2:0] n);
+  initial n = 0;
+  always_ff @(posedge clk) n[0] <= ~n[0];
+  always_ff @(negedge n[0]) n[1] <= ~n[1];
+  always_ff @(negedge n[1]) n[2] <= ~n[2];
+  a_ok:  assert property (@(posedge clk) 1 ##1 1 |-> n == $past(n) + 3'd1);
+  b_hit: cover property (@(posedge clk) n == 7 ##1 n == 0);
+  c_bad: assert property (@(posedge clk) n != 6);
+endmodule
+)sv";
+
+const char* kClearsAndDividedClocks = R"sv(
+module top(input logic clk, rst, x);
+  logic d2 = 0, d4 = 0, q = 0, p = 0;
+  logic [1:0] n = 0;
+  wire full = n == 2'd3;
+  always_ff @(posedge clk or posedge rst) if (rst) d2 <= 0; else d2 <= ~d2;
+  always_ff @(posedge d2 or posedge rst) if (rst) d4 <= 0; else d4 <= ~d4;
+  always_ff @(posedge d2 or posedge full) if (full) n <= 0; else n <= n + 1;
+  always_ff @(posedge clk or posedge d4) if (d4) q <= 0; else q <= x;
+  always_ff @(posedge d4) p <= q;
+  a_ok:  assert property (@(posedge clk) rst |-> !d2 && !d4);
+  b_ok:  assert property (@(posedge clk) n < 3);
+  c_ok:  assert property (@(posedge clk) d4 |-> !q);
+  d_bad: assert property (@(posedge clk) !p);
+  e_hit: cover property (@(posedge clk) n == 2);
+endmodule
+)sv";
+
+// An input that makes the edge of a clock has its new value there, and the other
+// inputs what they were before (IEEE 1800-2017, 4.6 and 9.4.2).
+const char* kInputsThatMakeAClock = R"sv(
+module top(input logic clk, x, y);
+  logic en = 1'b0, held = 1'b1, q = 1'b0, both = 1'b0, never = 1'b0, late = 1'b0;
+  always_ff @(posedge clk) en <= !en;
+  // `other` rises when one of `en` and `x` has become 1.
+  wire other = en ^ x;
+  always_ff @(posedge other) held <= en | x;
+  wire gate = en & x;
+  always_ff @(posedge gate) begin q <= x; both <= x & en; late <= x & y; end
+  always_ff @(posedge gate iff !x) never <= 1'b1;
+  held_ok:   assert property (@(posedge clk) held);
+  low_never: cover property (@(posedge clk) !held);
+  q_hit:     cover property (@(posedge clk) q);
+  both_ok:   assert property (@(posedge clk) both == q);
+  never_ok:  assert property (@(posedge clk) !never);
+  late_bad:  assert property (@(posedge clk) q |-> late);
+  late_hit:  cover property (@(posedge clk) late);
+endmodule
+)sv";
+
+const char* kInputsThatMakeAClockBesideAnother = R"sv(
+module top(input logic clk, clk2, x);
+  logic en = 1'b0, held = 1'b1, q = 1'b0, half = 1'b0;
+  always_ff @(posedge clk2) half <= !half;
+  always_ff @(posedge clk) en <= !en;
+  wire other = en ^ x;
+  always_ff @(posedge other) begin held <= en | x; q <= x; end
+  held_ok:   assert property (@(posedge clk) held);
+  low_never: cover property (@(posedge clk) !held);
+  q_hit:     cover property (@(posedge clk) q);
+  q_bad:     assert property (@(posedge clk2) q || half);
+endmodule
+)sv";
+
+// The edge that x makes on a comes after x has cleared b too (IEEE 1800-2017, 4.4).
+const char* kEdgeOfAClear = R"sv(
+module top(input logic clk, x);
+  logic a = 0, b = 0, n = 0, s;
+  wire y = x & s;
+  always_ff @(posedge clk) s <= s;                      // the same in the whole run
+  always_ff @(posedge clk or posedge x) if (x) a <= 0; else a <= 1;
+  always_ff @(posedge clk or posedge y) if (y) b <= 0; else b <= 1;
+  always_ff @(negedge a) if (b) n <= !n;                // finds b as y has left it
+  h_ok:  assert property (@(posedge clk) s |-> !n);
+  t_ok:  assert property (@(posedge clk) 1 ##1 !s && $fell(a) |-> $changed(n));
+  b_bad: assert property (@(posedge clk) 1 ##1 $fell(a) |-> $changed(n));
+endmodule
+)sv";
+
+TEST_F(PropertyCheckTests, RegistersOnClocksThatTheDesignMakes) {
+  expectBySuffix(check(kEdgeOfAClear, SecResetSpec{}));
+  expectBySuffix(check(kDividedClock, SecResetSpec{}));
+  expectBySuffix(check(kRippleCounter, SecResetSpec{}));
+  expectBySuffix(check(kClearsAndDividedClocks, SecResetSpec{}));
+  expectBySuffix(check(kInputsThatMakeAClock, SecResetSpec{}));
+  expectBySuffix(check(kInputsThatMakeAClockBesideAnother, SecResetSpec{}));
+}
+
+// A gate that opens after the edge, while the clock passes, makes a further edge.
+const char* kGateOfARegister = R"sv(
+module top(input logic clk, e, d);
+  logic en = 0, r = 0, s = 0;
+  logic [1:0] n = 0;
+  wire g = clk & en;
+  always_ff @(posedge clk) begin en <= e; s <= d; end
+  always_ff @(posedge g) begin r <= s; n <= n + 1; end
+  a_ok:  assert property (@(posedge clk) $rose(en) |-> r == s);       // the glitch loads the new s
+  b_ok:  assert property (@(posedge clk) en && !$rose(en) |-> r == $past(s));
+  c_ok:  assert property (@(posedge clk) 1 ##1 $rose(en) |-> n == $past(n) + 2'd1);
+  d_ok:  assert property (@(posedge clk) 1 ##1 en |-> n == $past(n) + 2'd1);
+  e_ok:  assert property (@(posedge clk) 1 ##1 !en && !$past(en) |-> $stable(n));
+  f_ok:  assert property (@(posedge clk) 1 ##1 !en && $past(en) |-> n == $past(n) + 2'd1);
+endmodule
+)sv";
+
+const char* kGateOfALatch = R"sv(
+module top(input logic clk, e, d);
+  logic en, r = 0, s = 0, en0 = 0;
+  logic [1:0] n = 0;
+  wire g = clk & en;
+  always_latch if (!clk) en = en0;
+  always_ff @(posedge clk) begin en0 <= e; s <= d; end
+  always_ff @(posedge g) begin r <= s; n <= n + 1; end
+  a_ok:  assert property (@(posedge clk) 1 ##1 $past(en0) |-> r == $past(s) && n == $past(n) + 2'd1);
+  b_ok:  assert property (@(posedge clk) 1 ##1 !$past(en0) |-> $stable(r) && $stable(n));
+endmodule
+)sv";
+
+const char* kGateOfAnInput = R"sv(
+module top(input logic ca, g, d);
+  logic r = 0, s = 0;
+  wire k = ca & g;
+  always_ff @(posedge k) r <= d;
+  always_ff @(posedge ca) s <= r;
+  b_hit: cover property (@(posedge ca) r ##1 !r);
+  c_hit: cover property (@(posedge ca) r && !s);
+endmodule
+)sv";
+
+const char* kGateAndTwoClocks = R"sv(
+module top(input logic clk, ckb, e, d);
+  logic en = 0, r = 0, s = 0, w = 0;
+  wire g = clk & en;
+  always_ff @(posedge clk) begin en <= e; s <= d; end
+  always_ff @(posedge g) r <= s;
+  always_ff @(posedge ckb) w <= r;
+  a_ok:  assert property (@(posedge clk) $rose(en) |-> r == s);
+  b_ok:  assert property (@(posedge clk) en && !$rose(en) |-> r == $past(s));
+endmodule
+)sv";
+
+const char* kGatesOfLatches = R"sv(
+module top(input logic clk, e, d);
+  logic l, m, en = 0;
+  logic [2:0] c0 = 0, c1 = 0, c2 = 0, c3 = 0;
+  always_latch if (!clk) l = e;
+  always_latch if (clk) m = en;
+  always_ff @(posedge clk) en <= e;
+  wire g0 = clk & l, g1 = clk & m, g2 = clk | en, g3 = clk | ~e;
+  always_ff @(posedge g0) c0 <= c0 + 1;
+  always_ff @(posedge g1) c1 <= c1 + 1;
+  always_ff @(posedge g2) c2 <= c2 + 1;
+  always_ff @(posedge g3) c3 <= c3 + 1;
+  a_ok:  assert property (@(posedge clk) 1 ##1 $past(e) |-> c0 == $past(c0) + 3'd1);
+  b_ok:  assert property (@(posedge clk) 1 ##1 !$past(e) |-> c0 == $past(c0));
+  c_late: assert property (@(posedge clk) 1 ##1 $rose(en) |-> c1 == $past(c1) + 3'd1);
+  d_late: assert property (@(posedge clk) 1 ##1 1 ##1 !en |-> c1 == $past(c1));
+endmodule
+)sv";
+
+const char* kGatesThatPassTheLowPhase = R"sv(
+module top(input logic clk, e, d);
+  logic dn = 0, dp = 0;
+  logic [2:0] c0 = 0, c1 = 0, c2 = 0;
+  logic r = 0;
+  always_ff @(negedge clk) dn <= e;
+  always_ff @(posedge clk) dp <= e;
+  wire g0 = clk | dn, g1 = clk | dp, g2 = clk | e;
+  always_ff @(posedge g0) c0 <= c0 + 1;
+  always_ff @(posedge g1) c1 <= c1 + 1;
+  always_ff @(posedge g2) begin c2 <= c2 + 1; r <= d; end
+  // dn rises after the falling edge: one more edge of g0 in that low phase
+  a_ok:  assert property (@(posedge clk) 1 ##1 $rose(dn) |-> c0 == $past(c0) + 3'd2);
+  b_ok:  assert property (@(posedge clk) 1 ##1 !$rose(dn) && !$past(dn) |-> c0 == $past(c0) + 3'd1);
+  c_ok:  assert property (@(posedge clk) 1 ##1 $past(dn) && dn |-> c0 == $past(c0));
+  d_ok:  assert property (@(posedge clk) 1 ##1 $past(dn) && !dn |-> c0 == $past(c0));
+  // dp changes at the rising edge only: the falling edge of the clock lets g1 fall
+  e_ok:  assert property (@(posedge clk) 1 ##1 !$past(dp) |-> c1 == $past(c1) + 3'd1);
+  f_ok:  assert property (@(posedge clk) 1 ##1 $past(dp) |-> c1 == $past(c1));
+  // e changes while the clock is low
+  g_ok:  assert property (@(posedge clk) 1 ##1 $rose(e) |-> c2 == $past(c2) + 3'd2);
+  h_ok:  assert property (@(posedge clk) 1 ##1 e && $past(e) |-> c2 == $past(c2));
+  i_ok:  assert property (@(posedge clk) 1 ##1 !e && !$past(e) |-> c2 == $past(c2) + 3'd1 && r == $past(d));
+  j_ok:  assert property (@(posedge clk) 1 ##1 $fell(e) |-> c2 == $past(c2) && $stable(r));
+endmodule
+)sv";
+
+// A register behind a latch that is open while the clock passes is not followed.
+TEST_F(PropertyCheckTests, ClocksWithAGateThatOpensLate) {
+  expectBySuffix(check(kGateOfARegister, SecResetSpec{}));
+  expectBySuffix(check(kGateOfALatch, SecResetSpec{}));
+  expectBySuffix(check(kGateOfAnInput, SecResetSpec{}));
+  expectBySuffix(check(kGateAndTwoClocks, SecResetSpec{}));
+  expectBySuffix(check(kGatesOfLatches, SecResetSpec{}),
+                 {{"c_late", "gated by a latch that is open"}, {"d_late", "gated by a latch that is open"}});
+  expectBySuffix(check(kGatesThatPassTheLowPhase, SecResetSpec{}));
+}
+
+// A register reads the word that the other edge of the clock has just written.
+const char* kMemoriesOnBothEdges = R"sv(
+module top(input logic clk, input logic we, input logic [1:0] a, input logic [1:0] d);
+  logic [1:0] q, r, s;
+  logic [1:0] m [4];
+  logic [1:0] n [4];
+  logic wq; logic [1:0] aq;
+  always_ff @(posedge clk) begin q <= d; wq <= we; aq <= a; end
+  // falling edge write of the value that the rising edge has just loaded
+  always_ff @(negedge clk) if (wq) m[aq] <= q;
+  always_ff @(posedge clk) r <= m[aq];
+  // rising edge write, falling edge read
+  always_ff @(posedge clk) if (we) n[a] <= d;
+  always_ff @(negedge clk) s <= n[aq];
+  a_ok:  assert property (@(posedge clk) we ##1 1'b1 |-> m[$past(a)] == $past(d));
+  b_ok:  assert property (@(posedge clk) we ##2 1'b1 |-> r == $past(d,2));
+  b_bad: assert property (@(posedge clk) we ##1 1'b1 |-> r == $past(d));
+  c_ok:  assert property (@(posedge clk) we ##1 1'b1 |-> s == $past(d));
+  c_bad: assert property (@(posedge clk) we ##2 1'b1 |-> s == $past(d,2));
+  d_ok:  assert property (@(negedge clk) we |-> n[a] == d);
+  e_bad: assert property (@(negedge clk) we |-> m[a] == d);
+endmodule
+)sv";
+
+TEST_F(PropertyCheckTests, MemoriesOnTheOtherEdge) {
+  expectBySuffix(check(kMemoriesOnBothEdges, SecResetSpec{}));
+}
+
+// Words written on the clock of each write port (IEEE 1800-2017, 9.4.2).
+const char* kWordsOnTwoClocks = R"sv(
+module top(input logic c1, c2, wa, wb, a, b, d, e);
+  logic m [2]; logic p, q; logic n = 0;
+  always @(posedge c1) begin if (wa) m[a] <= d; p <= m[a]; end
+  always @(posedge c2) begin if (wb) m[b] <= e; q <= m[b]; end
+  always @(posedge c2) if (wb) n <= 1;                       // c2 has written
+  h_ok:  assert property (@(posedge c1) disable iff (wb) ##1 !wa ##1 1'b1 |-> $stable(m[0]));
+  d_ok:  assert property (@(posedge c1) wa && a ##1 !n |-> m[1] == $past(d));
+  p_ok:  assert property (@(posedge c1) 1'b1 |=> p == $past(m[a]));
+  s_bad: assert property (@(posedge c1) !wa |=> $stable(m[0]));
+  d_bad: assert property (@(posedge c1) wa && a |=> m[1] == $past(d));
+endmodule
+)sv";
+
+const char* kWordsOnAClockAndARegister = R"sv(
+module top(input logic clk, rst, wa, wb, a, b, d, e);
+  logic m [2]; logic w [2]; logic h = 0;
+  always_ff @(posedge clk) h <= !h;
+  always @(posedge clk) if (wa) m[a] <= d;
+  always @(posedge h) if (wb) m[b] <= e;                     // h rises after clk
+  wire g = clk & h;                                          // opens late when h rises
+  always @(posedge g or posedge rst)
+    if (rst) begin w[0] <= 0; w[1] <= 0; end else if (wa) w[a] <= d;
+  w_ok:  assert property (@(posedge clk) h && wa && a |=> m[1] == $past(d));
+  l_ok:  assert property (@(posedge clk) !h && wb && b |=> m[1] == $past(e));
+  s_ok:  assert property (@(posedge clk) h && !wa |=> $stable(m[1]));
+  g_ok:  assert property (@(posedge clk) disable iff (rst) ##1 wa && a |=> w[1] == $past(d));
+  r_ok:  assert property (@(posedge clk) rst |-> !w[0] && !w[1]);
+  s_bad: assert property (@(posedge clk) !wa |=> $stable(m[1]));
+  w_bad: assert property (@(posedge clk) wa && a |=> m[1] == $past(d));
+endmodule
+)sv";
+
+const char* kWordsBehindAGate = R"sv(
+module top(input logic c1, c2, rst, en, we, input logic [1:0] a, input logic d);
+  logic m [4]; logic k [4]; logic t = 0, l;
+  always_latch if (!c1) l = en;
+  wire g = c1 & l;
+  always_ff @(posedge g or posedge rst)
+    if (rst) begin for (int i = 0; i < 4; i++) m[i] <= 1'b0; end else if (we) m[a] <= d;
+  always_ff @(posedge g)
+    if (rst) begin for (int i = 0; i < 4; i++) k[i] <= 1'b0; end else if (we) k[a] <= d;
+  always_ff @(posedge c2) t <= !t;
+  r_ok:  assert property (@(posedge c2) rst |-> !m[2]);
+  w_ok:  assert property (@(posedge c1) disable iff (rst) en && we && a == 1 |=> m[1] == $past(d));
+  h_ok:  assert property (@(posedge c1) disable iff (rst) !en |=> $stable(m[1]));
+  k_ok:  assert property (@(posedge c1) !en |=> $stable(k[0]));
+  z_ok:  assert property (@(posedge c1) en && rst |=> !k[0]);
+  w_bad: assert property (@(posedge c1) disable iff (rst) we && a == 1 |=> m[1] == $past(d));
+  z_bad: assert property (@(posedge c1) rst |=> !k[0]);
+endmodule
+)sv";
+
+// Both edges of one clock write the words.
+const char* kWordsOnBothEdges = R"sv(
+module top(input logic clk, wa, wb, a, b, d, e);
+  logic m [2];
+  always @(posedge clk) if (wa) m[a] <= d;
+  always @(negedge clk) if (wb) m[b] <= e;
+  a_ok:  assert property (@(posedge clk) wb && b |=> m[1] == $past(e));
+  b_ok:  assert property (@(posedge clk) wa && a && !wb |=> m[1] == $past(d));
+  e_ok:  assert property (@(negedge clk) wa && a |-> m[1] == d);
+  h_ok:  assert property (@(negedge clk) ##1 !wa |-> $stable(m[0]) || $past(wb));
+  w_bad: assert property (@(posedge clk) ##1 wb && b |-> m[1] == e);
+  h_bad: assert property (@(negedge clk) wb && !b |-> m[0] == e);
+endmodule
+)sv";
+
+// Two ports on one edge, the second behind a clock gate.
+const char* kWordsWithAGatedPort = R"sv(
+module top(input logic clk, en, wa, wb, a, b, d, e);
+  logic m [2]; logic l;
+  always_latch if (!clk) l = en;
+  wire g = clk & l;
+  always @(posedge clk) if (wa) m[a] <= d;
+  always @(posedge g) if (wb) m[b] <= e;
+  a_ok:  assert property (@(posedge clk) !en && !wa |=> $stable(m[0]));
+  b_ok:  assert property (@(posedge clk) en && wb && b |=> m[1] == $past(e));
+  c_bad: assert property (@(posedge clk) wb && b |=> m[1] == $past(e));
+endmodule
+)sv";
+
+// A write port that is switched off for good has no part in the memory.
+const char* kWordsWithAPortSwitchedOff = R"sv(
+module two_ports(input logic ca, wa, input logic [1:0] aa, input logic [2:0] da,
+                 input logic cb, wb, input logic [1:0] ab, input logic [2:0] db,
+                 input logic [1:0] ra, output logic [2:0] q);
+  logic [2:0] words [0:3];
+  always_ff @(posedge ca) if (wa) words[aa] <= da;
+  always_ff @(negedge cb) if (wb) words[ab] <= db;
+  assign q = words[ra];
+endmodule
+module top(input logic clk, clk2, we, input logic [1:0] a, input logic [2:0] d);
+  logic [2:0] q, was; logic [1:0] at; logic wrote;
+  two_ports u(.ca(clk), .wa(we), .aa(a), .da(d), .cb(clk), .wb(1'b0), .ab(a), .db(d), .ra(at), .q(q));
+  always_ff @(posedge clk) begin was <= d; wrote <= we; at <= a; end
+  p1_ok: assert property (@(posedge clk) 1 |=> (wrote |-> q == was));
+  p2_bad: assert property (@(posedge clk) 1 |=> (q == was));
+  p3_ok: assert property (@(posedge clk) 1 |=> (!we && $stable(at) |=> $stable(at) |-> $stable(q)) );
+endmodule
+)sv";
+
+TEST_F(PropertyCheckTests, MemoriesOnSeveralClocks) {
+  expectBySuffix(check(kWordsWithAPortSwitchedOff, SecResetSpec{}));
+  expectBySuffix(check(kWordsOnTwoClocks, SecResetSpec{}));
+  expectBySuffix(check(kWordsOnAClockAndARegister, SecResetSpec{}));
+  expectBySuffix(check(kWordsBehindAGate, SecResetSpec{}));
+  expectBySuffix(check(kWordsOnBothEdges, SecResetSpec{}));
+  expectBySuffix(check(kWordsWithAGatedPort, SecResetSpec{}));
+}
+
+// A block without a clock is checked on the values of every step, also when the step is
+// a change of one of several clocks, or half a period of the one clock.
+const char* kBlocksWithoutAClockOnTwoClocks = R"sv(
+module top(input logic c1, c2, d);
+  logic a = 0, b = 0;
+  always_ff @(posedge c1) a <= d;
+  always_ff @(posedge c2) b <= a;
+  always_comb begin
+    x_ok:  assert (a || !a);
+    y_bad: assert (a == b);
+  end
+  always @(a or b) z_bad: assert (a == b);
+endmodule
+)sv";
+
+const char* kBlocksWithoutAClockOnBothEdges = R"sv(
+module top(input logic clk, d);
+  logic a = 0, b = 0;
+  always_ff @(posedge clk) a <= d;
+  always_ff @(negedge clk) b <= a;
+  always_comb begin
+    x_ok:  assert #0 (clk || a == b);            // the falling edge has copied a
+    y_bad: assert (a == b);
+  end
+  always_comb z_bad: assert final (!(a && !b));
+endmodule
+)sv";
+
+const char* kBlocksWithoutAClockNextToALatch = R"sv(
+module top(input logic c1, c2, en, d);
+  logic a = 0, l;
+  always_ff @(posedge c1) a <= d;
+  always_latch if (!c2 && en) l = a;
+  always_comb begin
+    x_ok:  assert (c2 || !en || l == a);
+    y_bad: assert (a == l);
+  end
+endmodule
+)sv";
+
+// With one clock an input changes once per period, after the falling edge, for a block
+// without a clock as well.
+const char* kBlocksWithoutAClockInOnePeriod = R"sv(
+module top(input logic clk, a, b);
+  logic q, l, f = 0;
+  always_ff @(posedge clk) begin q <= a; f <= 1; end
+  always_latch if (!clk) l = b;
+  always_comb begin
+    hold_ok:  assert (!f || !clk || q == a);
+    low_bad:  assert (!f || clk || q == a);
+    latch_ok: assert (!f || !clk || l == b);
+    open_ok:  assert (clk || l == b);
+  end
+endmodule
+)sv";
+
+TEST_F(PropertyCheckTests, BlocksWithoutAClockOnSeveralClocks) {
+  expectBySuffix(check(kBlocksWithoutAClockOnTwoClocks, SecResetSpec{}));
+  expectBySuffix(check(kBlocksWithoutAClockOnBothEdges, SecResetSpec{}));
+  expectBySuffix(check(kBlocksWithoutAClockNextToALatch, SecResetSpec{}));
+  expectBySuffix(check(kBlocksWithoutAClockInOnePeriod, SecResetSpec{}));
+}
+
+// A clock that reaches the design through a gate only, or opens a latch, is a clock of
+// the design like that of a register: it runs in the reset cycles, and in the loop of a
+// counterexample. A clock that only properties read does neither.
+const char* kMemoryBehindAGateBesideAnotherClock = R"sv(
+module top(input logic clk, ckb, rst, en, d);
+  logic l;
+  always_latch if (!clk) l = en | rst;
+  wire g = clk & l;
+  logic m [2];
+  always @(posedge g)
+    if (rst) begin m[0] <= 0; m[1] <= 0; end
+    else m[d] <= m[!d];
+  logic q;
+  always_ff @(posedge ckb) if (rst) q <= 0; else q <= q | m[0];
+  w_ok: assert property (@(posedge clk) !m[0] && !m[1]);
+  q_ok: assert property (@(posedge ckb) !q);
+endmodule
+)sv";
+
+const char* kLatchOnAClockWithoutARegister = R"sv(
+module top(input logic clk, ckb, rst, d);
+  logic l, q;
+  always_latch if (clk) l = rst ? 1'b0 : q;
+  always_ff @(posedge ckb) if (rst) q <= 0; else q <= q & d;
+  l_ok: assert property (@(posedge clk) !l);
+  n_ok: assert property (@(negedge clk) !l);
+endmodule
+)sv";
+
+const char* kGateOfTwoInputs = R"sv(
+module top(input logic clk, rst, en, d);
+  wire g = clk & (en | rst);
+  logic q;
+  always_ff @(posedge g) if (rst) q <= 0; else q <= q & d;
+  q_ok: assert property (@(posedge clk) !q);
+endmodule
+)sv";
+
+const char* kClocksThatMayStop = R"sv(
+module top(input logic strobe, clk, ckb, rst, d);
+  logic run, r;
+  always_ff @(negedge ckb) if (rst) run <= 1;
+  wire g = clk & run;
+  logic m [2];
+  always @(posedge g) if (rst) m[0] <= 0; else m[0] <= !m[0];
+  always_ff @(posedge ckb) if (rst) r <= 0; else r <= d;
+  live_ok:  assert property (@(posedge clk) s_eventually m[0]);
+  live_bad: assert property (@(posedge strobe) s_nexttime 1);
+  r_bad:    assert property (@(posedge strobe) !r);
+endmodule
+)sv";
+
+// Two clocks that have their edges at one time: the registers of both read the values from
+// before it (IEEE 1800-2017, 4.4 and 9.4.2), so a and b can swap. Whether ckb is read as
+// data, inverted, or goes through a gate changes nothing.
+const char* kEdgesAtOneTime = R"sv(
+module top(input logic clk, ckb, en, h, clr, output logic s, t);
+  logic a = 0, b = 1, c = 0, d = 1, e = 0, f = 1, g = 0, r, run = 1;
+  always_ff @(posedge clk) begin a <= b; c <= d; e <= f; g <= r; s <= ckb; t <= en; run <= h; end
+  always_ff @(negedge ckb) b <= a;
+  wire k = ckb & run;
+  always_ff @(posedge k) d <= c;
+  wire m = ckb & en;
+  always_ff @(posedge m) f <= e;
+  always_ff @(negedge ckb or posedge clr) if (clr) r <= 1; else r <= g;
+  a_bad: assert property (@(posedge clk) !(a && !b));
+  c_bad: assert property (@(posedge clk) !(c && !d));
+  e_bad: assert property (@(posedge clk) !(e && !f));
+  g_hit: cover property (@(posedge clk) !g && r && !clr ##1 g && !r);
+endmodule
+)sv";
+
+const char* kMemoryEdgesAtOneTime = R"sv(
+module top(input logic clk, ckb, i, output logic s);
+  logic a = 0;
+  logic m [2];
+  initial begin m[0] = 1; m[1] = 1; end
+  always_ff @(posedge clk) begin a <= m[i]; s <= ckb; end
+  always @(negedge ckb) m[i] <= a;
+  a_hit: cover property (@(posedge clk) a && !m[0] && m[1]);
+  a_bad: assert property (@(posedge clk) (m[0] || m[1]) && a |-> m[0]);
+endmodule
+)sv";
+
+// In a gate without a known clock each input may be the clock: its edge can come at the time
+// of another one, in the first step and in the reset cycles too, and it may stay away.
+const char* kGateWithoutAKnownClock = R"sv(
+module top(input logic clk, ckb, en, output logic s);
+  logic a = 0, b = 1, c = 0;
+  always_ff @(posedge clk) begin a <= b; s <= ckb ^ en; end
+  wire g = ckb & en;
+  always_ff @(posedge g) begin b <= a; c <= 1; end
+  a_bad: assert property (@(posedge clk) !(a && !b));
+  c_bad: assert property (@(posedge clk) s_eventually c);
+endmodule
+)sv";
+
+const char* kGateThatIsOpenFromTheStart = R"sv(
+module top(input logic clk, ckb, rst, x, y);
+  logic a = 1, b;
+  wire g = clk | ~a;
+  always_ff @(posedge g) if (rst) b <= 0;
+  wire k = ckb | x;
+  always_ff @(posedge k) a <= 0;
+  a_hit: cover property (@(posedge clk) a);
+  a_bad: assert property (@(posedge clk) a);
+endmodule
+)sv";
+
+// An enable beside a clock changes after it, as every input does: what a property samples
+// of it is what the edge has seen.
+const char* kEnableBesideAClock = R"sv(
+module top(input logic clk, ckb, en, eb, d, output logic s);
+  logic a = 0, b = 0;
+  always_ff @(posedge clk) s <= d;
+  wire g = clk & en;
+  always_ff @(posedge g) a <= 1;
+  wire h = ckb & eb;
+  always_ff @(posedge h) b <= 1;
+  a_ok: assert property (@(posedge clk) ##1 $past(en) |-> a);
+  b_ok: assert property (@(posedge ckb) ##1 $past(eb) |-> b);
+endmodule
+)sv";
+
+TEST_F(PropertyCheckTests, EdgesOfTwoClocksAtOneTime) {
+  expectBySuffix(check(kEdgesAtOneTime, SecResetSpec{}));
+  expectBySuffix(check(kMemoryEdgesAtOneTime, SecResetSpec{}));
+  expectBySuffix(check(kGateWithoutAKnownClock, SecResetSpec{}));
+  expectBySuffix(check(kGateThatIsOpenFromTheStart, resetBy("rst", true, 1)));
+  expectBySuffix(check(kEnableBesideAClock, SecResetSpec{}));
+}
+
+TEST_F(PropertyCheckTests, ClocksWithoutARegisterRunInTheResetCycles) {
+  const auto reset = resetBy("rst", true, 2);
+  expectBySuffix(check(kMemoryBehindAGateBesideAnotherClock, reset));
+  expectBySuffix(check(kLatchOnAClockWithoutARegister, reset));
+  expectBySuffix(check(kGateOfTwoInputs, reset));
+  expectBySuffix(check(kClocksThatMayStop, reset));
+}
+
+// A property on both edges of the one clock reads an input at each of them, with a value
+// of its own (IEEE 1800-2017, 16.5.1), with and without a liveness part. So does every
+// property next to an assumption on both edges, or in a design with a second clock.
+const char* kBothEdgesOfTheClock = R"sv(
+module top(input logic clk, a, b);
+  logic q = 0;
+  always_ff @(posedge clk) q <= b;
+  a_bad: assert property (@(posedge clk) a |-> (@(negedge clk) a));
+  b_bad: assert property (@(posedge clk) a |-> (@(negedge clk) (a or (s_eventually 1'b0))));
+  c_bad: assert property (@(posedge clk) a |-> (@(negedge clk) (s_eventually [0:3] a)));
+  d_bad: assert property (@(posedge clk) a |-> (@(negedge clk) (s_eventually a)));
+  e_bad: assert property (@(posedge clk) a |-> (@(negedge clk) (1 s_until a)));
+  f_ok:  assert property (@(posedge clk) b |-> (@(negedge clk) q));
+  g_ok:  assert property (@(posedge clk) b |-> (@(negedge clk) (s_eventually q)));
+  h_bad: assert property (@(negedge clk) a |=> (@(posedge clk) a));
+  i_bad: assert property (@(posedge clk) 1 |-> (@(negedge clk) a));
+  j_bad: assert property (@(posedge clk) 1 |-> (@(negedge clk) (s_eventually a)));
+endmodule
+)sv";
+
+const char* kBothEdgesNextToAnotherClock = R"sv(
+module top(input logic clk, k, a, b);
+  logic q = 0, z = 0;
+  always_ff @(posedge clk) q <= b;
+  always_ff @(posedge k) z <= b;
+  a_bad: assert property (@(posedge clk) a |-> (@(negedge clk) a));
+  b_bad: assert property (@(posedge clk) a |-> (@(negedge clk) (a or (s_eventually 1'b0))));
+endmodule
+)sv";
+
+const char* kAssumptionOnBothEdges = R"sv(
+module top(input logic clk, a, b, c);
+  logic q = 0;
+  always_ff @(posedge clk) q <= a;
+  held: assume property (@(posedge clk) b);
+  both: assume property (@(posedge clk) 1 |-> (@(negedge clk) (b || c)));
+  a_bad: assert property (@(negedge clk) b);
+  b_bad: assert property (@(posedge clk) 1 |-> (@(negedge clk) b));
+  c_bad: assert property (@(posedge clk) 1 |-> (@(negedge clk) (b or (s_eventually 1'b0))));
+  d_ok:  assert property (@(posedge clk) a |-> (@(negedge clk) q));
+  e_bad: assert property (@(posedge clk) 1 |-> (@(negedge clk) c));
+endmodule
+)sv";
+
+TEST_F(PropertyCheckTests, PropertiesOnBothEdgesOfTheClock) {
+  expectBySuffix(check(kBothEdgesOfTheClock, SecResetSpec{}));
+  expectBySuffix(check(kBothEdgesNextToAnotherClock, SecResetSpec{}));
+  auto outcomes = check(kAssumptionOnBothEdges, SecResetSpec{});
+  for (const char* name : {"held", "both"}) {
+    EXPECT_EQ(kAssumed, outcomes.at(name).status) << outcomes.at(name).detail;
+    outcomes.erase(name);
+  }
+  expectBySuffix(outcomes);
+}
+
+// A block that waits for a clocking block runs after the registers of the design
+// (IEEE 1800-2017, 14.13): it reads their new values, and the sampled ones through
+// the clocking block.
+const char* kBlocksAfterTheEvent = R"sv(
+module top(input logic clk, input logic x, input logic [1:0] a, input logic [3:0] d);
+  logic q = 0, w = 0, v = 0, l, u = 0, s = 0;
+  logic [3:0] m [4];
+  logic [3:0] r = 0;
+  always_ff @(posedge clk) begin q <= x; m[a] <= d; end
+  always_latch if (clk) l = q;                     // open right after the edge
+  clocking cb @(posedge clk); input q, x; endclocking
+  always @(cb) begin
+    w <= q;                                        // the new q
+    v <= x;                                        // the input keeps its value during the time step
+    u <= cb.q;                                     // the sampled, old q
+    r <= m[a];                                     // the word that the edge has written
+    s <= l;                                        // the open latch follows the new q
+  end
+  w_ok:  assert property (@(posedge clk) ##1 w == q);
+  w_bad: assert property (@(posedge clk) ##1 w == $past(q));
+  v_ok:  assert property (@(posedge clk) ##1 v == $past(x));
+  u_ok:  assert property (@(posedge clk) ##1 u == $past(q));
+  u_bad: assert property (@(posedge clk) ##1 u == q);
+  r_ok:  assert property (@(posedge clk) ##1 r == $past(d));
+  s_ok:  assert property (@(posedge clk) ##1 s == q);
+endmodule
+)sv";
+
+const char* kBlocksAfterADividedClock = R"sv(
+module top(input logic clk, input logic x, en);
+  logic div = 0, q = 0, w = 0, u = 0, c = 0, z = 0;
+  always_ff @(posedge clk) begin div <= ~div; q <= x; c <= en; end
+  clocking cb @(posedge div); input q; endclocking
+  clocking ce @(posedge div iff c); input q; endclocking
+  always @(cb) begin w <= q; u <= cb.q; end
+  always @(ce) z <= ~z;                            // c as it is when div rises: the new one
+  w_ok:  assert property (@(posedge clk) $rose(div) |-> w == q);
+  u_ok:  assert property (@(posedge clk) $rose(div) |-> u == $past(q));
+  u_bad: assert property (@(posedge clk) $rose(div) |-> u == q);
+  h_ok:  assert property (@(posedge clk) ##1 !$rose(div) |-> $stable(w) && $stable(u) && $stable(z));
+  z_ok:  assert property (@(posedge clk) $rose(div) |-> (z != $past(z)) == c);
+  z_bad: assert property (@(posedge clk) $rose(div) |-> (z != $past(z)) == $past(c));
+endmodule
+)sv";
+
+const char* kBlocksAndTwoClocks = R"sv(
+module top(input logic ca, cb, input logic x, y);
+  logic p = 0, q = 0, w = 0, t = 0;
+  always_ff @(posedge ca) p <= x;
+  always_ff @(posedge cb) q <= y;
+  clocking k @(posedge ca); input p, q; endclocking
+  always @(k) begin w <= q; t <= k.q; end
+  // Where both clocks rise together w has the new q and t the old one.
+  w_hit: cover property (@(posedge ca) w != t);
+  t_hit: cover property (@(posedge ca) w == t && w);
+endmodule
+)sv";
+
+const char* kClockingBlocksOnBothEdges = R"sv(
+module top(input logic clk, x, output logic r, s, t);
+ logic div = 0; logic q, p;
+ clocking cb @(posedge clk); endclocking
+ clocking cd @(posedge div); input x, q; endclocking
+ clocking cn @(negedge div); input x; endclocking
+ always_ff @(posedge clk) begin div <= ~div; q <= x; end
+ always @(cd) p <= cd.q;
+ always @(cn) r <= cn.x;
+ assign s = cd.q;
+ always_ff @(negedge div) t <= cd.x;
+ a_ok: assert property (@(posedge clk) ##2 $rose(div) |-> p == $past(x,2) && s == p);
+ b_ok: assert property (@(posedge clk) ##2 $fell(div) |-> r == $past(x));
+ c_ok: assert property (@(posedge clk) ##3 $fell(div) |-> t == $past(x,2));
+ d_ok: assert property (@(posedge clk) ##3 $rose(div) |-> t == $past(x,3));
+ e_bad: assert property (@(posedge clk) ##3 $rose(div) |-> p == $past(x));
+endmodule
+)sv";
+
+TEST_F(PropertyCheckTests, BlocksThatWaitForAClockingBlock) {
+  expectBySuffix(check(kBlocksAfterTheEvent, SecResetSpec{}));
+  expectBySuffix(check(kBlocksAfterADividedClock, SecResetSpec{}));
+  expectBySuffix(check(kBlocksAndTwoClocks, SecResetSpec{}));
+  expectBySuffix(check(kClockingBlocksOnBothEdges, SecResetSpec{}));
+}
+
+// A checker changes last, and its registers load sampled values (IEEE 1800-2017,
+// 17.5 and 17.7.3). Its clear is read as it is when the block runs.
+const char* kCheckerOnADividedClock = R"sv(
+checker watch(logic c, d, r, output logic o, output logic [1:0] n);
+  logic k = 0;
+  logic [1:0] m = 0;
+  always_ff @(posedge c) k <= d;
+  always_ff @(posedge c or posedge r) if (r) m <= 0; else m <= m + 1;
+  assign o = k; assign n = m;
+endchecker
+module top(input logic clk, input logic x, y);
+  logic div = 0, q = 0, o, r = 0; logic [1:0] n;
+  always_ff @(posedge clk) begin div <= ~div; q <= x; r <= y; end
+  watch w(div, q, r, o, n);
+  k_ok:  assert property (@(posedge clk) $rose(div) |-> o == $past(q));
+  k_bad: assert property (@(posedge clk) $rose(div) |-> o == q);
+  h_ok:  assert property (@(posedge clk) ##1 !$rose(div) |-> $stable(o));
+  r_ok:  assert property (@(posedge clk) r |-> n == 0);
+  // the clear is read as it is when the block runs, after r has changed
+  s_ok:  assert property (@(posedge clk) $rose(div) && $fell(r) |-> n == 1);
+  t_ok:  assert property (@(posedge clk) $rose(div) && !r && !$past(r) |-> n == $past(n) + 2'd1);
+endmodule
+)sv";
+
+const char* kCheckerLatchOfARegister = R"sv(
+checker ck(logic clk, en, a, output logic q);
+  always_latch if (clk && en) q = a;
+endchecker
+module top(input logic clk, input logic x, e);
+  logic q; logic d = 0, en = 0, g = 0, h = 0;
+  always_ff @(posedge clk) begin en <= e; g <= x; h <= d; end
+  always_ff @(negedge clk) d <= g;
+  ck u (clk, en, d, q);
+  // d changes at the falling edge: h has what the latch follows.
+  a1_ok: assert property (@(posedge clk) ##2 en |-> q == h);
+  // The latch is closed when the clock rises and en falls in one time step.
+  a2_ok: assert property (@(posedge clk) ##2 en ##1 !en |-> q == $past(h));
+  a3_bad: assert property (@(posedge clk) ##2 en ##1 !en |-> q == $past(d));
+endmodule
+)sv";
+
+TEST_F(PropertyCheckTests, CheckersAfterTheDesign) {
+  expectBySuffix(check(kCheckerOnADividedClock, SecResetSpec{}));
+  expectBySuffix(check(kCheckerLatchOfARegister, SecResetSpec{}));
+}
+
+// An input that gates a clock is free in each step and no clock: the trace has
+// it.
+const char* kInputThatGatesAClock = R"sv(
+module top(input logic clk, x);
+  logic r = 0;
+  wire k = clk & x;
+  always_ff @(posedge k) r <= ~r;
+  i_gate_hit: cover property (@(posedge clk) r && !x);
+endmodule
+)sv";
+
+TEST_F(PropertyCheckTests, InputThatGatesAClockIsInTheTrace) {
+  const auto outcomes = check(kInputThatGatesAClock, SecResetSpec{});
+  expectBySuffix(outcomes);
+  EXPECT_NE(std::string::npos, outcomes.at("i_gate_hit").detail.find("x[0]=1"));
+}
+
+// A block of a checker reads sampled values, but the variables of its event control
+// as they are when it runs (IEEE 1800-2017, 17.5). Another name of the clock is
+// sampled.
+const char* kCheckersThatReadTheirClock = R"sv(
+checker ck(logic clk, output bit q = 0);
+  always_ff @(posedge clk) q <= clk;
+endchecker
+checker cn(logic clk, output bit q = 1);
+  always_ff @(negedge clk) q <= clk;
+endchecker
+checker ce(event c, logic v, output bit q = 0);
+  always_ff @c q <= v;
+endchecker
+checker ci(logic clk, d, output bit q = 0);
+  always_ff @(posedge clk) if (clk) q <= d; else q <= 1;
+endchecker
+module top(input logic clk, input logic d);
+  bit q, n, e, a, i;
+  wire k = clk;
+  ck u (clk, q);
+  cn w (clk, n);
+  ce v (posedge clk, clk, e);
+  ce x (posedge clk, k, a);
+  ci y (clk, d, i);
+  q_ok: assert property (@(posedge clk) ##1 q == 1);
+  n_ok: assert property (@(posedge clk) ##2 n == 0);
+  e_ok: assert property (@(posedge clk) ##1 e == 1);
+  // another signal than the clock: sampled
+  k_ok: assert property (@(posedge clk) a == 0);
+  k_bad: assert property (@(posedge clk) ##1 a == 1);
+  i_ok: assert property (@(posedge clk) ##1 i == $past(d));
+endmodule
+)sv";
+
+const char* kCheckerThatReadsADividedClock = R"sv(
+checker ck(logic c, d, output bit q = 0, p = 0);
+  always_ff @(posedge c) begin q <= c; p <= d; end
+endchecker
+module top(input logic clk, input logic d);
+  logic div = 0, y = 0; bit q, p;
+  always_ff @(posedge clk) begin div <= ~div; y <= d; end
+  ck u (div, y, q, p);
+  q_ok: assert property (@(posedge clk) $rose(div) |-> q == 1);
+  p_ok: assert property (@(posedge clk) ##1 $rose(div) |-> p == $past(y));
+  p_bad: assert property (@(posedge clk) ##1 $rose(div) |-> p == y);
+endmodule
+)sv";
+
+const char* kCheckerThatReadsItsClear = R"sv(
+checker ck(logic clk, rst, d, output bit q = 0, p = 0);
+  always_ff @(posedge clk or negedge rst)
+    if (!rst) begin q <= 0; p <= 0; end
+    else begin q <= rst; p <= rst & d; end
+endchecker
+module top(input logic clk, input logic arst, input logic d);
+  logic r = 0; bit q, p;
+  always_ff @(posedge clk) r <= arst;
+  ck u (clk, r, d, q, p);
+  // Where r rises with the clock the block reads r as 1, and d sampled.
+  q_ok: assert property (@(posedge clk) ##1 r |-> q == 1);
+  p_ok: assert property (@(posedge clk) ##1 r |-> p == $past(d));
+  z_ok: assert property (@(posedge clk) ##1 !r |-> q == 0 && p == 0);
+endmodule
+)sv";
+
+TEST_F(PropertyCheckTests, CheckersReadTheirEventControlAsItIs) {
+  expectBySuffix(check(kCheckersThatReadTheirClock, SecResetSpec{}));
+  expectBySuffix(check(kCheckerThatReadsADividedClock, SecResetSpec{}));
+  expectBySuffix(check(kCheckerThatReadsItsClear, SecResetSpec{}));
+}
+
+// The condition of an event is read as the event comes (IEEE 1800-2017, 9.4.2.3):
+// its clock has the new level.
+const char* kConditionsOnTheClock = R"sv(
+module top(input logic clk, x, output logic o, p, n);
+  clocking on @(posedge clk iff clk); input x; endclocking
+  clocking off @(posedge clk iff !clk); input x; endclocking
+  clocking low @(negedge clk iff !clk); input x; endclocking
+  assign o = on.x;
+  assign p = off.x;
+  assign n = low.x;
+  a_on:    assert property (@(posedge clk) ##1 o == $past(x));
+  b_off:   assert property (@(posedge clk) ##1 $stable(p));
+  c_low:   assert property (@(posedge clk) ##1 n == $past(x));
+  d_bad:   assert property (@(posedge clk) ##1 $stable(o));
+endmodule
+)sv";
+
+TEST_F(PropertyCheckTests, ConditionOfAClockingEventReadsTheClock) {
+  expectBySuffix(check(kConditionsOnTheClock, SecResetSpec{}));
 }

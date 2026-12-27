@@ -114,10 +114,16 @@ next-state values.
     for a latch open while the clock is low;
   - readers of both kinds: no single replacement serves both, and the latch
     is opaque with the reason `latch open while the clock is high is read on
-    both clock edges`.
+    both clock edges`;
+  - it gates the write clock of a memory word: the latch is not replaced, it
+    is opaque with the reason `latch open while the clock is high gates the
+    write clock of a memory`, and the memory is left out.
 
-  Observed outputs and asynchronous memory reads count as rising-edge
-  readers, since outputs are compared with the positive-edge state. This is
+  Observed outputs count as rising-edge readers, since outputs are compared
+  with the positive-edge state. A memory word counts with the edge that
+  writes it, and an asynchronous memory read with whatever reads its data:
+  a register on the falling edge that reads a word addressed through such a
+  latch is a falling-edge reader of the latch. This is
   the gated falling-edge clock case: an OR gate holds the clock high while
   disabled, behind a latch open while the clock is high, and the flop's clock
   enable becomes the latch data input.
@@ -140,8 +146,8 @@ next-state values.
   as state of its own clock domain, also where it is a wire: a register, a
   memory word or an output that reads it and is on another clock, or on a
   clock SEC does not recognize, is skipped as a clock crossing. So is a word
-  of a memory that SEC keeps as a memory and that is written on the falling
-  edge.
+  of a memory that SEC keeps as a memory, that is written on the falling
+  edge and that reads a latch open while the clock is low.
 - **Open while the clock is low with a gated enable** `!clk & g`, as in a
   latch-based storage array with a registered write enable. When the
   positive-edge state samples, the latch holds `g ? data : q`, the same

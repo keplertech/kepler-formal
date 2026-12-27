@@ -641,6 +641,7 @@ class ExpressionCompiler {
         align_(request.align),
         future_(request.future),
         clockIsSignal_(request.clockIsSignal),
+        followsClockLevel_(request.followsClockLevel),
         sequenceVars_(request.sequenceVars) {}
 
   // In a model of one clock, where each step ends with the edge of `level`
@@ -2104,6 +2105,18 @@ class ExpressionCompiler {
       for (const auto& bit : bits) {
         const auto read = bit.value->getSupportVars();
         conditionReads_->insert(read.begin(), read.end());
+      }
+    }
+    if (betweenTicks_ && followsClockLevel_) {
+      // A step shows such a register just before a clock edge only (IEEE
+      // 1800-2017, 16.12 and 16.12.14: the condition counts in every time
+      // step).
+      for (const auto& bit : bits) {
+        if (followsClockLevel_(bit.value)) {
+          throw NeedsSeveralClocks{"a condition that is seen between the ticks "
+                                   "of the clock, and reads a register that "
+                                   "changes with the level of that clock"};
+        }
       }
     }
     if (clockBefore_.empty() || clockAsItIs_ ||
@@ -5361,6 +5374,7 @@ class ExpressionCompiler {
   const std::function<BoolExpr*(BoolExpr*, BoolExpr*, bool, std::string&)>&
       future_;
   const std::function<bool(size_t, BoolExpr*)>& clockIsSignal_;
+  const std::function<bool(BoolExpr*)>& followsClockLevel_;
   const std::unordered_set<size_t>& sequenceVars_;
   // In a model of one clock: that clock, by variable, and the value that it
   // has just before the edge of the property. Set while the clocking event

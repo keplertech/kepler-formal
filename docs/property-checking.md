@@ -131,11 +131,8 @@ An input that only opens latches is no clock of the design state, unless a
 property reads its edge: the latch keeps its value while it is closed
 ([SEC Latch Support](sec-latch-support.md)).
 
-In a design with latches, a property on the falling clock edge, a property
-with a clock that is not the one of the design state, and an immediate
-assertion of a block without a clock are not supported yet. What an immediate
-assertion can read, and on which events its block can run, is listed in
-[Property Forms](property-forms.md#immediate-assertions).
+What an immediate assertion can read, and on which events its block can run, is
+listed in [Property Forms](property-forms.md#immediate-assertions).
 
 Sizes are limited: 4096 steps for a delay, a repetition count or the depth of
 `$past`, 128 steps and 16384 registers for matches that are followed by their
@@ -228,21 +225,29 @@ A [free signal](#model) gets one added input per level in the same way.
   with the clock that writes it, a step is an instant where
   any clock may change, and each clock may change at any step: the clocks
   run at any rate against each other. Registers change at the edges of their
-  clock. A memory is not modelled there: a property whose logic reads one is
-  unsupported, as when it reads a memory written on one clock and a register
-  on another. A counterexample with a loop keeps every clock of a register
+  clock, and a word of a memory at the edges of the clock of each port that
+  writes it. A counterexample with a loop keeps every clock of the design
   running. The reset window of `N` cycles takes `2N` steps. The model is in
   [Property Forms](property-forms.md#several-clocks).
 - **Falling edge.** A property on `@(negedge clk)` is read on the falling
   edge of the same clock period, half a period later. A register that the
   rising edge updates has its new value there. Inputs and all other signals
   have the value of the step: an input changes once per clock period, after
-  the falling edge. A property with a liveness part on that edge is checked
-  over the model of several clocks, where the falling edge ends a step of its
-  own, on the traces where every input keeps its value from one falling edge
-  to the next. A clock that only properties read is a signal of that model:
-  a property on its falling edge is read there like one on its rising edge,
-  with or without a liveness part.
+  the falling edge. A clock that only properties read is a signal of the model
+  of several clocks: a property on its falling edge is read there like one on
+  its rising edge.
+- **Both phases of the clock.** The values of a step do not answer every
+  property of a design with one clock. Such a property is checked over the
+  model of several clocks, where the falling edge ends a step of its own, on
+  the traces where every input keeps its value from one falling edge to the
+  next. These are a property with a liveness part on the falling edge, one on
+  the falling edge in a design with latches, one that reads latches in series,
+  and one that reads a memory with write ports on both edges or behind
+  different clock gates. A property that waits for both edges of the clock, or
+  for the edge of another signal, sees inputs that may change in any step (IEEE
+  1800-2017, 16.5.1), and so does every property next to an assumption that
+  waits for them. So does one that reads the clock as a value, in a design
+  without latches and without such a memory.
 - **Immediate assertions.** An immediate assertion of a clocked block is
   checked at each edge of the clock of the block that reaches the statement,
   on the values the edge samples and on what the block has assigned by then.
@@ -252,9 +257,44 @@ A [free signal](#model) gets one added input per level in the same way.
   the first `N` steps and inactive afterwards. Properties are checked from the
   first step after that window. During the window, properties and assumptions
   make no claim and their pending attempts are dropped.
+- **Asynchronous reset.** A register with an asynchronous reset or set takes
+  its reset value when the reset becomes active, not at the next clock edge
+  (IEEE 1800-2017, 9.4.2). A step in which the reset is active shows that
+  value already. A reset that registers make acts right after the edge that
+  changes them, before anything reads the register again, and also when it is
+  active for a moment only: a counter that clears itself at 6 is never seen
+  at 6. Resets, or resets and clocks that the design makes, that read one
+  another's registers in a circle are not followed: a property that depends on
+  one is unsupported.
+- **Clocks that the design makes.** The edge of a clock that a register or
+  logic makes comes after the change that makes it, in the same time step (4.4
+  and 4.5). So a register on a divided clock reads what the registers of the
+  main clock have become, and a gate that opens while the clock is high gives
+  its registers an edge of their own. When an input makes the edge, the
+  register reads the new value of that input, and what the other inputs were
+  before.
+- **Latches.** A latch follows its data while it is open and keeps its value
+  otherwise, in both halves of a clock period (9.2.2.3). An edge that opens or
+  closes it finds the registers as they were before that edge. Latches may read
+  one another in a ring when no two neighbours are ever open together. A
+  property that depends on a latch that reads itself while it is open, or on a
+  register whose clock gate reads a latch that is open while the gate passes the
+  clock, is unsupported.
+- **After the registers.** At a clock edge the registers of the design change
+  first, then the signals of a clocking block and the blocks that wait for it,
+  and checkers last (4.4.2, 14.13 and 17.7.3): see
+  [Property Forms](property-forms.md#clocking-blocks-read-by-the-design).
 - **Initial state.** A register with an initial value starts there. Every other
   register starts from an arbitrary value, before the reset window. Without a
-  reset, properties are therefore checked from every possible state.
+  reset, properties are therefore checked from every possible state. In the
+  first step an input can make an asynchronous reset active. A reset that
+  depends on a register without an initial value does not act there, as an
+  unknown value is no edge (table 9-2). From the second step on it acts by its
+  value. A reset that is active from the initial values alone, as a power-up
+  register that starts at 1, has no edge either (6.8): with one clock its
+  register keeps its own initial value up to the first clock edge, where the
+  block runs and finds the reset. With several clocks a register whose initial
+  value differs from its reset value is unsupported under such a reset.
 - **Free signals.** A signal that nothing drives and that a property reads
   is a free input: it can take any value in every step, apart from what the
   assumptions say about it, and each instance of its module has its own. The
@@ -734,13 +774,14 @@ a_grant: assert property (@(posedge clk) disable iff (rst) req |=> gnt);
    - A liveness part on the falling edge is checked over the model of
      several clocks, where the clock is a signal and each of its edges ends
      a step. The model of one clock gives an input one value per clock
-     period. The same is asked there: the property makes no claim on a trace
-     where an input changes at another time than just after a falling edge,
-     the condition that T. Melham, "Formalizing Abstraction Mechanisms for
-     Hardware Verification in Higher Order Logic" (1990), section 6.3.5.2,
-     puts on an input that is read at the edges of a clock. A clock that only
-     properties read is already a signal of that model, with both of its
-     edges (IEEE 1800-2017, 9.4.2): nothing is asked of the inputs for it.
+     period. For a property that waits for that edge only the inputs are the
+     same there: a register keeps the value of an input from one falling edge
+     to the next, the condition that T. Melham, "Formalizing Abstraction
+     Mechanisms for Hardware Verification in Higher Order Logic" (1990),
+     section 6.3.5.2, puts on an input that is read at the edges of a clock.
+     A clock that only properties read is already a signal of that model, with
+     both of its edges (IEEE 1800-2017, 9.4.2): the inputs may change in any
+     step for it.
 
 Set `KEPLER_FPV_DIAG=1` to print the transcribed expression and the monitor
 size of every property.

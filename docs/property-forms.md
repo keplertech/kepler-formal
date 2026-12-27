@@ -987,10 +987,10 @@ it changes at that edge, after the property has read it. A property on the
 falling edge with a liveness part is checked over the model of
 [several clocks](#several-clocks), where the falling edge ends a step of its
 own. An input keeps its value there from one falling edge to the next, as it
-does in a clock period here. A property on the falling edge is
-`unsupported` in a design with latches: a latch changes within the clock
-period, and the values of a step do not tell what it holds at the falling
-edge.
+does in a clock period here. So is every property on the falling edge in a
+design with latches: a latch changes within the clock period. A property on both
+edges is checked there too, and reads an input at each edge with a value of its
+own: `@(posedge clk) a |-> (@(negedge clk) a)` fails for an input `a`.
 
 A strong operator on such a clock also asks that the ticks it waits for come
 (IEEE 1800, Annex F). `s_eventually b`, `s_until` and `s_until_with` wait for
@@ -1051,8 +1051,7 @@ through an inverter or a gate.
 A `disable iff` condition, and that of `accept_on` or `reject_on`, is also seen
 between two edges, where the clock has both values. When it reads the clock,
 the property is checked over the model of [several clocks](#several-clocks),
-where the clock is a value of its own. With latches in the design there is no
-such model, and the property is `unsupported`.
+where the clock is a value of its own.
 
 A `const'` cast in a block has the value from when the block runs, after the
 edge: `const'(clk)` in a block on `posedge clk` is 1 (16.14.6.1).
@@ -1147,11 +1146,13 @@ such moment. These stop the run, with the reason:
   reads the current value and not the sampled one, on the same edge;
 - `cb.x` where `x` and the clock of `cb` follow the same signal, as `clk & x`,
   or where `x` is a path into another module;
-- a block on `cb` that reads an input of the module, also as the asynchronous
-  reset of a register that it reads, a register of another clock, a latch, a
-  memory, an output of an instance below, a signal behind a delay, a signal of
-  a clocking block on another event, logic that follows `cb.x`, or what another
-  such block assigns with `=`;
+- a block on `cb` that reads a signal behind a delay, logic that follows `cb.x`,
+  what a checker of another module computes, or what another such block assigns
+  with `=`. In an equivalence check also one that reads an input of the module,
+  also as the asynchronous reset of a register that it reads, a register of
+  another clock, a latch, a memory, an output of an instance below, or a signal
+  of a clocking block on another event. A property check gives it the value that
+  they have once the registers of the event have changed;
 - a block on `cb` with a `disable` statement, with a static variable that has an
   initial value, or with a path to a signal of another module;
 - a clock or a latch enable that a block on `cb` or a checker makes: it changes
@@ -1177,21 +1178,36 @@ clock that is not the clock of the design, the check runs on a finer model.
   of its own that may rise or fall at any step, with no rate against the
   others: one may change many times while another stays. A register takes
   its new value at the edge of its clock, and an asynchronous clear acts in
-  the step where it is active. A clock that clocks no register but that a
+  the time step in which it becomes active. The edge of a clock that a
+  register or logic makes comes in the time step of the change that makes it,
+  after that change. A clock that clocks no register but that a
   property names, such as a strobe input, is one more clock of the model.
 - **The clocks keep running.** In a counterexample with a loop, every clock
-  of a register rises and falls within the loop: a run where one stops is
-  not a counterexample. A clock that only properties read may stop. Its
+  of the design rises and falls within the loop: a run where one stops is
+  not a counterexample. A clock of the design is an input that clocks a
+  register or a memory, alone or through a gate. So is an input that a
+  property names as its clock when the logic of another clock or the enable
+  of a latch reads it.
+- **Clocks that may stop.** A clock that only properties read may stop. Its
   falling edge ends a step as its rising edge does, and a property on it
   reads the value before the edge: for a strobe input `s`,
   `@(negedge s) s_eventually s` is proved and `@(negedge s) s_eventually !s`
-  fails.
+  fails. In a gate without a clock of the design, each input may be the
+  clock: it can change at the same time as the other clocks, and it may stop.
+  An input that the design also reads as data counts here when it reaches
+  registers through gates only. An enable beside a clock of the design is an
+  ordinary input, which changes after the clocks.
 - **Reset.** The reset window of `N` cycles takes `2N` steps, where every
-  clock of a register rises `N` times.
-- **Memories.** A memory is state on the clock that writes it, so a memory
+  clock of the design rises `N` times. A clock that may stop may change in
+  any step of the window.
+- **Memories.** A memory is state on the clocks that write it, so a memory
   on another clock than the registers, or than the property, brings this
-  model. A memory is not modelled here: a property whose logic reads one is
-  `unsupported`.
+  model. Each write port acts at the edges of its own clock. When two ports
+  write one word at one time, the value of the port that comes later in the
+  source stays. The standard leaves the order open (IEEE 1800-2017, 4.7).
+- **Latches.** A latch is open wherever its enable is 1, whatever clock or
+  logic makes the enable. A design with latches and registers on more than one
+  clock is checked here.
 - **Ticks.** A property moves at the ticks of its clocking event, read on the
   values just before the edge. The traces show the clocks in each cycle.
 
@@ -1331,10 +1347,6 @@ so (IEEE 1800, 16.13.1):
   `(@(posedge c1) a ##1 @(posedge c2) b)[*2]`.
 - A property whose first parts are on two clocks, as in
   `@(posedge c1) a and (@(posedge c2) b)` (IEEE 1800, 16.16).
-
-Not taken: a design with
-latches: a latch is read by clock phase, which the model of several clocks
-does not give yet.
 
 ### Values of the next tick of the global clock
 
@@ -2323,9 +2335,6 @@ its clock cannot be told from the block:
   a condition around it reads, has an `iff`, or has an edge too.
 - Its block runs on the edges of two signals and tests both, or it has a delay
   or no event control.
-- Its block has no clock, and the design has latches, registers on both clock
-  edges or more than one clock: a step then does not show every value that
-  the block sees.
 
 An immediate assertion of a function has no block of its own. It is checked
 for each statement of a block that calls the function, with the arguments of
@@ -2539,6 +2548,12 @@ run, with the reason:
   registers: it changes after the registers of the design (17.7.3), and the
   model has it change with them. A clock that a latch of a checker makes stops
   the run everywhere;
+- a signal that a checker computes from registers of the design, where the
+  design reads it later than the edge of the clock input in the same time
+  step: in a register or a memory on a clock that the design makes, in a
+  latch, or as an asynchronous reset. It still has its value from before
+  there (17.7.3 and 4.5), and the model would give the new one. A register on
+  the clock input can read it, and so can a property;
 - a latch whose enable can change later in a clock period than its data, or
   twice. The latch would close on data of another part of the period than the
   one that the model has. So an enable from the falling edge of the clock or
@@ -2547,9 +2562,15 @@ run, with the reason:
 - an `always_latch` procedure that reads a variable that it assigns, as
   `if (en) q = !q;`. A branch that keeps the value, as `q = a ? d : q`, can be
   used;
-- an `always_ff` procedure that reads a variable of the `iff` condition of its
-  own event: it reads the sampled value (17.5), and the condition the current
-  one;
+- an `always_ff` procedure that reads a variable of its own event control
+  where the event does not tell its value: a variable of the `iff` condition,
+  another bit of the vector that holds the clock, a reset tested at the other
+  level than the one of its edge. Such a read is of the current value (17.5),
+  and the model has the sampled one. Where the event tells the value, the
+  model uses it: in a block on `@(posedge clk)` the clock is 1, and in one on
+  `@(posedge (clk & en))` both are;
+- an `always_ff` procedure that assigns a variable of its own event control,
+  as a register that its own output clears;
 - a path into an instance of an array, as `u[0].q`: no name reaches into a
   checker (23.6);
 - an array of checker instances with a connection that is neither of the size
