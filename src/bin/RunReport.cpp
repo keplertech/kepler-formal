@@ -180,6 +180,12 @@ bool reportPropertyRun(const SEC::PropertyCheckResult& result,
     callsNotRun.insert(property.callsNotRun.begin(), property.callsNotRun.end());
   }
   for (const auto& name : callsNotRun) {
+    if (name == "$finish" || name == "$stop" || name == "$fatal") {
+      SPDLOG_WARN("`{}` comes with a match of a sequence. It is not run: a "
+                  "proof has no end of run, and the checks go on after the "
+                  "match.", name);
+      continue;
+    }
     SPDLOG_WARN("`{}` comes with a match of a sequence. It is not run: it "
                 "gives nothing back to the property.", name);
   }

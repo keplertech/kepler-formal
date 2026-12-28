@@ -7000,7 +7000,7 @@ module top(input logic clk, input logic rst, input logic a, input logic b,
   p_mix: assert property (@(cb) disable iff (rst) cb.a |=> q);
   x_skew: assert property (cb.b |-> cb.b);
   p_clock: assert property (@(negedge clk) cb.a |-> cb.a);
-  x_disable: assert property (disable iff (cb.a) q |-> q);
+  p_disable: assert property (disable iff (cb.a) q |-> q);
   always_comb x_block: assert (cb.a || !cb.a);
 endmodule
 )sv";
@@ -7776,7 +7776,8 @@ endmodule
 
 const char* kCallsOnAMatch = R"sv(
 // Subroutine calls on a match of a sequence (IEEE 1800-2017, 16.11): one
-// that only writes a message is passed over, any other is not supported.
+// that only writes a message or that ends the run is passed over, any other
+// is not supported.
 module top(input logic clk, input logic rst, input logic a, input logic b,
            output logic q);
   always_ff @(posedge clk) begin
@@ -7791,6 +7792,10 @@ module top(input logic clk, input logic rst, input logic a, input logic b,
   task automatic show(input logic x);
     $display("show %b", x);
   endtask
+  task automatic give_up(input logic x);
+    $display("give up %b", x);
+    $fatal(1, "g");
+  endtask
 
   default clocking cb @(posedge clk); endclocking
   default disable iff (rst);
@@ -7804,9 +7809,15 @@ module top(input logic clk, input logic rst, input logic a, input logic b,
   c_cover:     cover property ((a, $display("c")) ##1 q);
   // So is a task of the design that does nothing but write messages.
   k_task:      assert property ((a, show(b)) |=> q);
-  // Anything else that is called.
+  // So is a task that ends or halts a simulation (20.2 and 20.10): a proof
+  // has no end of run, and the checks go on after the match.
+  k_ends:      assert property ((a, $fatal(1, "f")) |=> q);
+  k_ends_bad:  assert property ((a, $finish) |=> !q);
+  k_halts:     assert property ((a, $stop) |=> q);
+  k_gives_up:  assert property ((a, give_up(b)) |=> q);
+  // Anything else that is called, a task that switches assertions too (20.12).
   x_function:  assert property ((a, note(b)) |=> q);
-  x_stops:     assert property ((a, $fatal(1, "f")) |=> q);
+  x_switch:    assert property ((a, $assertoff) |=> q);
 endmodule
 )sv";
 
@@ -10058,8 +10069,7 @@ TEST_F(PropertyCheckTests, SignalsOfClockingBlocks) {
   expectProvedExcept(
       check(kClockingBlockSignals, resetBy("rst", true, 1)),
       {{"x_skew", "signal `b` of a clocking block with another input skew than #1step"},
-       {"x_disable", "of a clocking block in an immediate assertion, a disable condition"},
-       {"x_block", "of a clocking block in an immediate assertion, a disable condition"}},
+       {"x_block", "of a clocking block in an immediate assertion"}},
       {"bad_back"});
 }
 
@@ -11226,10 +11236,10 @@ TEST_F(PropertyCheckTests, LetArgumentsInTheCodeOfTheDesign) {
 
 TEST_F(PropertyCheckTests, SubroutineCallsOnAMatch) {
   const auto outcomes = check(kCallsOnAMatch, resetBy("rst", true, 1));
-  EXPECT_EQ(9u, outcomes.size());
+  EXPECT_EQ(13u, outcomes.size());
   const char* reason = "a subroutine call on a match of a sequence, other than a system "
                        "task that only writes a message";
-  expectByName(outcomes, {{"x_function", reason}, {"x_stops", reason}},
+  expectByName(outcomes, {{"x_function", reason}, {"x_switch", reason}},
                {{"c_cover", kCovered}});
   // The run names the tasks that it passed over.
   PropertyCheckStrategy strategy(load(kCallsOnAMatch), makeSvaPropertyTranslator(),
@@ -11242,7 +11252,28 @@ TEST_F(PropertyCheckTests, SubroutineCallsOnAMatch) {
   EXPECT_EQ(std::vector<std::string>{"$display"}, calls.at("k_print"));
   EXPECT_EQ((std::vector<std::string>{"$display", "$error"}), calls.at("k_two"));
   EXPECT_EQ(std::vector<std::string>{"show"}, calls.at("k_task"));
+  EXPECT_EQ(std::vector<std::string>{"$fatal"}, calls.at("k_ends"));
+  EXPECT_EQ(std::vector<std::string>{"$finish"}, calls.at("k_ends_bad"));
+  EXPECT_EQ(std::vector<std::string>{"$stop"}, calls.at("k_halts"));
+  EXPECT_EQ(std::vector<std::string>{"give_up"}, calls.at("k_gives_up"));
   EXPECT_TRUE(calls.at("x_function").empty());
+}
+
+// An assertion action control task changes which action blocks run, and no
+// verdict (IEEE 1800-2017, 20.12): in an initial block it is passed over.
+TEST_F(PropertyCheckTests, ActionControlTasksInAnInitialBlock) {
+  const auto outcomes = check(R"sv(
+module top(input logic clk, input logic a);
+  initial begin $assertpassoff; $assertfailoff; $assertvacuousoff; end
+  initial $assertcontrol(7);
+  initial begin $assertpasson(0, top); $assertfailon; $assertnonvacuouson; end
+  default clocking at_clk @(posedge clk); endclocking
+  p_holds: assert property (a || !a) $display("pass");
+  p_bad:   assert property (a) else $error("fail");
+endmodule
+)sv", SecResetSpec{});
+  EXPECT_EQ(2u, outcomes.size());
+  expectByName(outcomes, {});
 }
 
 TEST_F(PropertyCheckTests, ActionBlocksThatWriteAreNamed) {
@@ -14894,8 +14925,9 @@ endmodule
 )sv";
 
 TEST_F(PropertyCheckTests, ClockingBlockSignalsOnAnotherClock) {
-  const char* place = "in an immediate assertion, a disable condition, the condition of a "
-                      "clocking event or a `const'` cast";
+  const char* place = "in an immediate assertion, the condition of a clocking event, a "
+                      "`const'` cast, or a disable condition that is not on the clock "
+                      "of the block";
   expectProvedExcept(check(kClockingBlockOnAnotherClock, SecResetSpec{}),
                      {{"x_off", place},
                       {"x_iff", place},
@@ -15408,8 +15440,64 @@ TEST_F(PropertyCheckTests, ClockingBlockSignalsReadNow) {
   const std::string reason = "of a clocking block in an immediate assertion";
   expectProvedExcept(check(kClockingBlockSignalsNow, SecResetSpec{}),
                      {{"s_now", reason}, {"s_kept", reason}, {"s_cover", reason},
-                      {"s_under", reason}, {"s_iff", reason}, {"s_disable", reason}},
+                      {"s_under", reason}, {"s_iff", reason}},
                      {});
+}
+
+// A disable condition of a property on the clock of a clocking block reads
+// the sample that the block took at the tick, from the tick where the attempt
+// starts to the one where it ends (IEEE 1800-2017, 14.13 and 16.12).
+const char* kClockingBlockSignalThatDisables = R"sv(
+module top(input logic clk, a, d);
+  clocking cb @(posedge clk); input d; endclocking
+  default clocking cb;
+  d_now:     assert property (disable iff (cb.d) !d);
+  d_sampled: assert property (disable iff ($sampled(cb.d)) !d);
+  d_before:  assert property (disable iff (cb.d) !$past(d));
+  d_end:     assert property (disable iff (cb.d) 1'b1 |=> !d);
+  d_start:   assert property (disable iff (cb.d) 1'b1 |=> !$past(d));
+  d_other:   assert property (disable iff (cb.d) a);
+  d_two:     assert property (disable iff (cb.d) a |=> a);
+  d_cover:   cover property (disable iff (cb.d) a ##1 a);
+  d_never:   cover property (disable iff (cb.d) d);
+endmodule
+)sv";
+
+// The same beside a register on a second clock, and the conditions that are
+// not on the clock of the block.
+const char* kClockingBlockSignalThatDisablesBesideAClock = R"sv(
+module top(input logic clk, clk2, a, d, output logic r);
+  clocking cb @(posedge clk); input d; endclocking
+  default clocking cb;
+  always_ff @(posedge clk2) r <= a;
+  d_now:    assert property (disable iff (cb.d) !d);
+  d_before: assert property (disable iff (cb.d) !$past(d));
+  d_end:    assert property (disable iff (cb.d) 1'b1 |=> !d);
+  d_other:  assert property (disable iff (cb.d) a);
+  p_second: assert property (@(posedge clk2) r || !r);
+  x_second: assert property (@(posedge clk2) disable iff (cb.d) a || !a);
+  x_gated:  assert property (@(posedge clk iff a) disable iff (cb.d) !d);
+endmodule
+)sv";
+
+TEST_F(PropertyCheckTests, ClockingBlockSignalInADisableCondition) {
+  expectStatuses(check(kClockingBlockSignalThatDisables, SecResetSpec{}),
+                 {{"d_now", kProved},
+                  {"d_sampled", kProved},
+                  // The sample of the tick before does not disable.
+                  {"d_before", kFailed},
+                  // The samples of the last and of the first tick do.
+                  {"d_end", kProved},
+                  {"d_start", kProved},
+                  {"d_other", kFailed},
+                  {"d_two", kFailed},
+                  {"d_cover", kCovered},
+                  {"d_never", kUnreachable}});
+
+  const std::string reason = "a disable condition that is not on the clock of the block";
+  expectProvedExcept(
+      check(kClockingBlockSignalThatDisablesBesideAClock, SecResetSpec{}),
+      {{"x_second", reason}, {"x_gated", reason}}, {"d_before", "d_other"});
 }
 
 // A past value of a clocking block signal at ticks of another clock is the one
@@ -18301,6 +18389,39 @@ TEST_F(PropertyCheckTests, QueryFunctionsAndPrintOnlyCalls) {
   EXPECT_EQ(13u, outcomes.size());
   expectByName(outcomes,
                {{"u_keep", "other than a system task that only writes a message"}});
+}
+
+// The name of the type of a signal (IEEE 1800-2017, 20.6.1) does not depend on
+// a value: a path into an instance gives the text that a name gives.
+const char* kTypeNameOfAPath = R"sv(
+package pk;
+  typedef struct packed { logic [3:0] hi; logic lo; } pair_t;
+endpackage
+module sub(input logic clk, input logic [5:0] x, input pk::pair_t p);
+  typedef enum logic [1:0] {A, B, C} e_t;
+  e_t st;
+  int total;
+  always_ff @(posedge clk) begin st <= A; total <= 0; end
+endmodule
+module top(input logic clk, input logic [5:0] a, input pk::pair_t b);
+  sub u0(clk, a, b);
+  default clocking at_clk @(posedge clk); endclocking
+  t_name:   assert property ($typename(a) == "logic[5:0]");
+  t_path:   assert property ($typename(u0.x) == "logic[5:0]");
+  t_other:  assert property ($typename(u0.x) == "logic[4:0]");
+  t_same:   assert property ($typename(u0.x) == $typename(a));
+  t_pair:   assert property ($typename(u0.p) == $typename(b));
+  t_int:    assert property ($typename(u0.total) == "int");
+  t_differ: assert property ($typename(u0.total) == $typename(u0.x));
+  t_enum:   assert property ($typename(u0.st) != $typename(u0.x));
+  t_part:   assert property ($typename(u0.x[2:1]) == $typename(a[2:1]));
+endmodule
+)sv";
+
+TEST_F(PropertyCheckTests, TypeNameOfAPathIntoAnInstance) {
+  const auto outcomes = check(kTypeNameOfAPath, SecResetSpec{});
+  EXPECT_EQ(9u, outcomes.size());
+  expectProvedExcept(outcomes, {}, {"t_other", "t_differ"});
 }
 
 // The end point of a sequence that a clocking block declares is followed on

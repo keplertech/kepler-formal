@@ -135,6 +135,7 @@ earlier steps. A bit of a signal is 0 or 1. A bit that the expression makes
 | `tagged Member value` | The tag of the member in the top bits of the packed union and the value in the low bits (IEEE 1800-2017, 7.3.2). The bits between them have no defined value: a member that leaves some, as a `void` one does, is not supported. | A choice of bits: no logic. |
 | `e.next(n)`, `e.prev(n)` | The member of the enumeration `n` places after or before the value of `e`, from the last back to the first. The default value of the type when `e` is none of the members (IEEE 1800-2017, 6.19.5). | One equality per member. |
 | `$bits(x)`, `$size(x)`, `$left(x)`, `$right(x)`, `$low(x)`, `$high(x)`, `$increment(x)`, `$dimensions(x)`, `$unpacked_dimensions(x)` | What the type of `x` says (IEEE 1800-2017, 20.6.2 and 20.7), also for a name inside another instance, as `$size(u.x)`. A second argument picks the dimension and can be a signal: a dimension that the type does not have gives x. A type whose size is not fixed is not supported. | A constant, or one choice per dimension. |
+| `$typename(x)` | The name of the type of `x`, a string (IEEE 1800-2017, 20.6.1). No value changes it: a name inside another instance, as `$typename(u.x)`, gives the text that a signal of that type gives. | A constant. |
 | `$clog2(x)` | The base 2 logarithm of `x`, rounded up, and 0 for 0 (IEEE 1800-2017, 20.8.1). A value that can be unknown is not supported. | A subtraction, and one choice per bit from the top one down. |
 | An assignment pattern of a packed type: `t'{a, b}`, `t'{hi: a, lo: b}`, `t'{default: a}`, `t'{2{a}}` | The members in the order of the type, the first one in the highest bits. | A choice of bits: no logic. |
 | A cast to a size, to a sign or to a packed type: `4'(x)`, `signed'(x)`, `unsigned'(x)`, `int'(x)` | The value of `x`, cut or extended to the new width and read with the new sign. An extension copies the sign bit when `x` is signed, and adds zeros when it is not. | A choice of bits: no logic. |
@@ -828,7 +829,7 @@ launch on: in cycle 2, where `t` is 2, and in cycle 3, where it is 3.
 | `eventually [M:N] b` | Same as the sequence `##[M:N] b` as a property: `b` is 1 in one of the steps `M` to `N` after the `start` step. | The monitor of that window. It fails at the deadline, when `b` was 0 in every step of the window. |
 | `eventually [M:N] s`, for a sequence `s` whose matches all have one length | A match of `s` begins in one of the steps `M` to `N` after the `start` step. | One chain of registers follows the matches of `s` that are under way, whichever step they began in. A second chain follows the attempt for as long as a match begun in its range is possible. It fails in the first step, from the end of the range on, where none is left. |
 | `s.triggered`, for a named sequence `s` | A Boolean: 1 in a step where a match of `s` ends, whichever step it began in. | The match detector of `s`, started in every step. A clocking event written in `s` must be the one in force where `triggered` is read (IEEE 1800, 16.13.5); with another one the property is `unsupported`, and `s.matched` is the form that reads an end point from another clock. A sequence with [local variables](#local-variables) has one detector for each way they tell its matches apart. |
-| `(s, f(x))`, `(s, $display(...))`: a subroutine call on a match of `s` | The sequence `s`. The call runs when `s` matches and gives nothing back to the property (IEEE 1800, 16.11). | A system task that only writes a message (`$display`, `$write`, `$strobe`, their file forms such as `$fdisplay`, `$info`, `$warning`, `$error`, with arguments that change nothing) is passed over, as an action block is: the run names it in a warning. So is a task that only steers what a simulation prints or dumps, as `$monitor` (21.2.3) or `$dumpoff` (21.7.1). So is a method of a covergroup that gives no value back, as `cg.sample(a, x)` (19.8.1): a covergroup counts what a simulation samples and is not part of the model. So is `$fflush` (21.3.6). So is a function or a task of the design that does nothing but call such tasks. An argument of such a task can call a function of the design that only computes a value: one with inputs only, which assigns its own variables only and calls nothing but such functions and such tasks. With any other call the property is `unsupported`. An assignment to a local variable in that place is followed: see [Local variables](#local-variables). |
+| `(s, f(x))`, `(s, $display(...))`: a subroutine call on a match of `s` | The sequence `s`. The call runs when `s` matches and gives nothing back to the property (IEEE 1800, 16.11). | A system task that only writes a message (`$display`, `$write`, `$strobe`, their file forms such as `$fdisplay`, `$info`, `$warning`, `$error`, with arguments that change nothing) is passed over, as an action block is: the run names it in a warning. So is a task that only steers what a simulation prints or dumps, as `$monitor` (21.2.3) or `$dumpoff` (21.7.1). So is a method of a covergroup that gives no value back, as `cg.sample(a, x)` (19.8.1): a covergroup counts what a simulation samples and is not part of the model. So is `$fflush` (21.3.6). So is a task that ends or halts a simulation, `$finish`, `$stop` or `$fatal` (20.2 and 20.10): a proof has no end of run, and the checks go on after the match. So is a function or a task of the design that does nothing but call such tasks. An argument of such a task can call a function of the design that only computes a value: one with inputs only, which assigns its own variables only and calls nothing but such functions and such tasks. With any other call the property is `unsupported`. An assignment to a local variable in that place is followed: see [Local variables](#local-variables). |
 
 A sequence can wait without a bound when it has an open delay `##[M:$]`, a
 goto or nonconsecutive repetition, or an open repetition `[*M:$]` before
@@ -1130,14 +1131,23 @@ the last event of the block, the one of the same step included (14.13): one
 register for each bit, loaded at that event. Before the first event it has
 any value, and there an assertion and the design may see two different ones.
 
+A `disable iff` condition is not sampled: it has its current values from the
+evaluation of the property at a tick on (16.12). The block has taken the
+sample of that tick by then and keeps it up to its next event (14.13). So in
+a property on the clock of the block, `disable iff (cb.go)` disables an
+attempt when `go` is 1 at one of its ticks, the first and the last included.
+
 A signal of a clocking block is `unsupported`, with the reason:
 
 - with another input skew, as `input #2 go` or `input negedge go`, which the
   standard does not allow in an assertion (16.5.1);
-- in a `disable iff` condition, in the `iff` condition of a clocking event,
-  in a `const'` cast and in an immediate assertion. In an immediate assertion
-  on the event of the block `$sampled(cb.x)` can stand for it; in the other
-  places the signal itself can, as `disable iff (x)`;
+- in the `iff` condition of a clocking event, in a `const'` cast and in an
+  immediate assertion: what runs at the event itself finds the old or the new
+  sample, and no order is given (14.13). In an immediate assertion on the
+  event of the block `$sampled(cb.x)` can stand for it; in the other places
+  the signal itself can, as `@(posedge clk iff x)`;
+- in a `disable iff` condition of a property that is not on the clock of the
+  block, or whose clock has an `iff` condition;
 - of a clocking block that another module declares, as `u.cb.x`. The event of
   such a block, `@(u.cb)`, can be used. What the block samples can be a path
   into an instance below, as `input x = u.q` or `input x = u.q[0]` (14.5), and
@@ -2562,6 +2572,13 @@ decided when the design is loaded. One that holds gets no result. One that
 fails is a property that fails at cycle 0, and the other properties are
 checked as usual; an equivalence check, which keeps no assertions, stops on
 it.
+
+An assertion action control task in an `initial` block, as
+`initial $assertpassoff;` or `initial $assertcontrol(9);`, changes which
+action blocks run and no result of a check (IEEE 1800-2017, 20.12): it is
+passed over, with a warning. A task that switches the checks themselves, as
+`$assertoff`, `$assertkill` or `$asserton`, is not supported: the design is
+not loaded.
 
 An assertion of a `final` block is checked when a simulation ends. No step of
 a proof is that moment: the result is `unsupported`, with that reason.

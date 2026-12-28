@@ -58,6 +58,7 @@
 #include "slang/ast/symbols/VariableSymbols.h"
 #include "slang/ast/types/AllTypes.h"
 #include "slang/ast/types/Type.h"
+#include "slang/ast/types/TypePrinter.h"
 #include "slang/numeric/ConstantValue.h"
 #include "slang/numeric/SVInt.h"
 #include "slang/syntax/AllSyntax.h"
@@ -1905,7 +1906,15 @@ class ExpressionCompiler {
                               "than #1step, which the standard does not allow "
                               "in an assertion (IEEE 1800-2017, 16.5.1)"};
           }
-          const bool onClock = isPropertyClock(block.getEvent());
+          // A disable condition has its current values from the evaluation of
+          // the property at a tick on (16.12). The block has taken the sample
+          // of that tick by then, and keeps it up to its next event (14.13):
+          // on the clock of the property the condition reads that sample.
+          const bool onClock =
+              isPropertyClock(block.getEvent()) ||
+              (disabling_ && disableClock_ != nullptr &&
+               disableClock_->iffCondition == nullptr &&
+               onEdgeOf(block.getEvent(), disableClock_));
           // A statement that runs at the event itself, without waiting for the
           // block, finds the old or the new sample: no order is given (14.13).
           if (keeping_ || (onClock ? immediate_ && !sampling_
@@ -1913,8 +1922,9 @@ class ExpressionCompiler {
                                          conditioning_)) {
             throw Unsupported{"signal `" + std::string(symbol.name) +
                               "` of a clocking block in an immediate assertion, "
-                              "a disable condition, the condition of a clocking "
-                              "event or a `const'` cast"};
+                              "the condition of a clocking event, a `const'` "
+                              "cast, or a disable condition that is not on the "
+                              "clock of the block"};
           }
           if (!onClock || elsewhere_ || (tick_ && betweenTicks_)) {
             bool endless = false;
@@ -4297,6 +4307,15 @@ class ExpressionCompiler {
     }
     if (name == "$cast") {
       return bit(dynamicCast(expr));
+    }
+    if (name == "$typename") {
+      // The name of the type of its argument (IEEE 1800-2017, 20.6.1), which
+      // no value changes: a path into an instance gives the text that the
+      // name of a signal of that type gives.
+      slang::ast::TypePrinter printer;
+      printer.append(*argument.type);
+      return resize(fromConstant(slang::ConstantValue(printer.toString()), *expr.type),
+                    width, false);
     }
     throw Unsupported{"the system function `" + name + "`"};
   }
@@ -7720,7 +7739,7 @@ class Transcriber {
       // a system task that only writes a message is not run, and the run
       // says so.
       const auto& call = written->as<slang::ast::CallExpression>();
-      if (!writesAMessage(call) && !onlyWritesMessages(call)) {
+      if (!writesAMessage(call, true) && !onlyWritesMessages(call)) {
         throw Unsupported{"a subroutine call on a match of a sequence, other "
                           "than a system task that only writes a message"};
       }
@@ -7830,7 +7849,12 @@ class Transcriber {
   // file (21.3.2 and 21.3.6). So is one that sets up or steers what a
   // simulation prints as values change (21.2.3) or writes to its waveform
   // file (21.7.1): no value of the design depends on it.
-  static bool writesAMessage(const slang::ast::CallExpression& call) {
+  static bool writesAMessage(const slang::ast::CallExpression& call,
+                             bool orEndsTheRun = false) {
+    // A task that ends or halts a simulation (IEEE 1800-2017, 20.2 and
+    // 20.10). A proof has no end of run: with a match of a sequence the task
+    // is not run, as a message is not, and the checks go on after it.
+    static const std::set<std::string_view> ending{"$finish", "$stop", "$fatal"};
     static const std::set<std::string_view> tasks{
         "$display",   "$displayb",  "$displayo",  "$displayh",  "$write",
         "$writeb",    "$writeo",    "$writeh",    "$strobe",    "$strobeb",
@@ -7852,7 +7876,9 @@ class Transcriber {
     const bool counts = counter != nullptr && counter->type->isCovergroup() &&
                         counting.count(call.getSubroutineName()) != 0;
     if (!counts &&
-        (!call.isSystemCall() || tasks.count(call.getSubroutineName()) == 0)) {
+        (!call.isSystemCall() ||
+         (tasks.count(call.getSubroutineName()) == 0 &&
+          !(orEndsTheRun && ending.count(call.getSubroutineName()) != 0)))) {
       return false;
     }
     bool reads = true;
@@ -7904,7 +7930,7 @@ class Transcriber {
           visitor.visitDefault(unary);
         },
         [&](auto&, const slang::ast::CallExpression& inner) {
-          only = only && writesAMessage(inner);
+          only = only && writesAMessage(inner, true);
         },
         [&](auto&, const slang::ast::TimedStatement&) { only = false; },
         [&](auto&, const slang::ast::WaitStatement&) { only = false; },
