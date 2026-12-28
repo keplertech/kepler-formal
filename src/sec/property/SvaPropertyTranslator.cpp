@@ -6777,8 +6777,10 @@ class Transcriber {
       actuals = *given;
     }
     // A body is read as it was bound, unless it is written for other
-    // arguments.
-    const auto* const outer = std::exchange(compiler_.exchanged, exchanged);
+    // arguments. A local variable formal argument begins with the value of
+    // its actual argument (IEEE 1800-2017, 16.8.2), which the property
+    // around the instance has as that one was bound.
+    const auto* const outer = std::exchange(compiler_.exchanged, nullptr);
     struct Restore {
       ExpressionCompiler& compiler;
       const std::vector<ExpressionCompiler::Exchanged>* outer;
@@ -6788,8 +6790,10 @@ class Transcriber {
       around_.emplace(&instance, open_.back().instance);
     }
     std::vector<std::string> terms;
-    for (auto& start : started(instance, locals, true)) {
-      Seen seen = seenBy(instance, start.locals);
+    Matches starts = started(instance, locals, true);
+    compiler_.exchanged = exchanged;
+    for (auto& start : starts) {
+      Seen seen = seenBy(instance, actuals, start.locals);
       const auto guard = [&](std::string term) {
         return start.guarded ? "(if " + leaf(start.value) + " " + term + ")" : term;
       };
@@ -8289,10 +8293,17 @@ class Transcriber {
   };
 
   // The actual argument that a formal argument of an open instance stands
-  // for.
+  // for. The ones that a body is written for are those of the formal
+  // arguments that are no local variables, in their order.
   static const Actual& argumentOf(const Open& open, size_t index) {
-    return open.given.empty() ? std::get<1>(open.instance->arguments[index])
-                              : open.given[index];
+    const auto& bound = open.instance->arguments;
+    if (open.given.empty() || std::get<0>(bound[index])->isLocalVar()) {
+      return std::get<1>(bound[index]);
+    }
+    const auto before = std::count_if(
+        bound.begin(), bound.begin() + static_cast<std::ptrdiff_t>(index),
+        [](const auto& entry) { return !std::get<0>(entry)->isLocalVar(); });
+    return open.given[static_cast<size_t>(before)];
   }
 
   // Whether an expression reads local variables whose values are constants,
@@ -8312,21 +8323,19 @@ class Transcriber {
   // where it begins: those that its arguments name, and its local variable
   // formal arguments, which `locals` has with their start values.
   Seen seenBy(const slang::ast::AssertionInstanceExpression& instance,
-              const Locals& locals) {
+              const std::vector<Actual>& actuals, const Locals& locals) {
     Named named;
-    for (const auto& [formal, actual] : instance.arguments) {
-      if (!formal->isLocalVar()) {
-        std::visit(
-            [&](const auto* given) {
-              using Given = std::remove_cv_t<std::remove_pointer_t<decltype(given)>>;
-              if constexpr (!std::is_same_v<Given, slang::ast::TimingControl>) {
-                if (given != nullptr) {
-                  namedBy(*given, named);
-                }
+    for (const Actual& actual : actuals) {
+      std::visit(
+          [&](const auto* given) {
+            using Given = std::remove_cv_t<std::remove_pointer_t<decltype(given)>>;
+            if constexpr (!std::is_same_v<Given, slang::ast::TimingControl>) {
+              if (given != nullptr) {
+                namedBy(*given, named);
               }
-            },
-            actual);
-      }
+            }
+          },
+          actual);
     }
     Seen seen;
     const auto tell = [&](const slang::ast::Symbol& as, const slang::ast::Symbol& variable) {
@@ -8365,10 +8374,12 @@ class Transcriber {
   // instance that this same call made, one level out, begun again: there
   // the arguments are written over the local variables of the property
   // around it, which now have the values that the local variables of this
-  // one have at the call.
+  // one have at the call. Where that instance has other arguments than the
+  // call, its body is written for the ones of the call.
   std::string called(const slang::ast::AssertionInstanceExpression& call,
                      const Locals& locals) {
-    const std::vector<Actual> actuals = actualsOfCall(call);
+    std::vector<const slang::syntax::SyntaxNode*> values;
+    const std::vector<Actual> actuals = actualsOfCall(call, &values);
     const auto& ports = call.symbol.as<slang::ast::PropertySymbol>().ports;
     bool told = std::any_of(ports.begin(), ports.end(),
                             [](const auto* port) { return port->isLocalVar(); });
@@ -8403,16 +8414,39 @@ class Transcriber {
     }
     const auto& within = *open_.back().instance;
     const auto* const body =
-        made != open_.rend() ? made->instance : madeBy(call, actuals, within);
+        made != open_.rend() ? made->instance : madeBy(call, within);
     if (body == nullptr) {
       throw Unsupported{kRecursiveLocals};
     }
     const auto& instance = *body;
+    // Where it was bound with other arguments than the ones of the call, its
+    // body is written for those.
+    const std::vector<ExpressionCompiler::Exchanged> places =
+        exchangedIn(instance, actuals);
     const auto outer = around_.find(&instance);
     if (outer == around_.end() || outer->second == &within ||
         &outer->second->symbol != &within.symbol ||
-        outer->second->localVars.size() != within.localVars.size()) {
+        outer->second->localVars.size() != within.localVars.size() ||
+        outer->second->arguments.size() != within.arguments.size()) {
       throw Unsupported{kRecursiveLocals};  // LCOV_EXCL_LINE
+    }
+    // A local variable formal argument begins with the value that its actual
+    // argument has where the call stands (IEEE 1800-2017, 16.8.2). The
+    // instance that begins again has that argument as the property around
+    // it bound it, so a formal argument that it names has to stand for the
+    // same there as here.
+    std::set<std::string_view> moved;
+    for (size_t i = 0; i < within.arguments.size(); ++i) {
+      const auto* formal = std::get<0>(within.arguments[i]);
+      if (!formal->isLocalVar() &&
+          !sameActual(argumentOf(open_.back(), i),
+                      std::get<1>(outer->second->arguments[i]))) {
+        moved.insert(formal->name);
+      }
+    }
+    if (std::any_of(values.begin(), values.end(),
+                    [&](const auto* value) { return names(*value, moved); })) {
+      throw Unsupported{kMovedValue};
     }
     Locals given = locals;
     for (size_t i = 0; i < within.localVars.size(); ++i) {
@@ -8429,9 +8463,10 @@ class Transcriber {
     for (const auto* own : instance.localVars) {
       given.erase(*own);
     }
-    return named(instance, given, [&](const Locals& inside) {
-      return property(instance.body, inside);
-    });
+    return named(
+        instance, given,
+        [&](const Locals& inside) { return property(instance.body, inside); },
+        places.empty() ? nullptr : &actuals, places.empty() ? nullptr : &places);
   }
 
   // The instance that a call made, when the property around the call was
@@ -8441,7 +8476,6 @@ class Transcriber {
   // is the same declaration, bound once for each of its calls.
   const slang::ast::AssertionInstanceExpression* madeBy(
       const slang::ast::AssertionInstanceExpression& call,
-      const std::vector<Actual>& actuals,
       const slang::ast::AssertionInstanceExpression& within) {
     const auto around = around_.find(&within);
     if (around == around_.end()) {
@@ -8452,18 +8486,8 @@ class Transcriber {
       using Item = std::decay_t<decltype(item)>;
       if constexpr (std::is_same_v<Item, slang::ast::AssertionInstanceExpression>) {
         // What another instance holds is no call of this body.
-        if (found != nullptr || item.syntax != call.syntax ||
-            &item.symbol != &call.symbol || item.isRecursiveProperty) {
-          return;
-        }
-        std::vector<Actual> own;
-        for (const auto& [formal, actual] : item.arguments) {
-          if (!formal->isLocalVar()) {
-            own.push_back(actual);
-          }
-        }
-        if (std::equal(actuals.begin(), actuals.end(), own.begin(), own.end(),
-                       sameActual)) {
+        if (found == nullptr && item.syntax == call.syntax &&
+            &item.symbol == &call.symbol && !item.isRecursiveProperty) {
           found = &item;
         }
       } else {
@@ -8505,13 +8529,38 @@ class Transcriber {
         instance.arguments.size() != ports.size()) {
       throw Unsupported{kOtherArguments};
     }
-    if (!instance.localVars.empty()) {
-      throw Unsupported{kRecursiveLocals};
-    }
     if (open_.size() >= kMaxNested) {
       throw Unsupported{"a recursive property with more than " +
                         std::to_string(kMaxNested) +
                         " instances inside one another"};
+    }
+    const std::vector<ExpressionCompiler::Exchanged> places =
+        exchangedIn(instance, actuals);
+    if (places.empty()) {
+      throw Unsupported{kOtherArguments};  // LCOV_EXCL_LINE
+    }
+    // A variable that the body declares is a new one in each instance
+    // (IEEE 1800-2017, 16.10).
+    Locals fresh = locals;
+    for (const auto* own : instance.localVars) {
+      fresh.erase(*own);
+    }
+    return named(
+        instance, fresh,
+        [&](const Locals& inside) { return property(instance.body, inside); },
+        &actuals, &places);
+  }
+
+  // The places in the body of an instance where a formal argument is written
+  // that now stands for another actual argument than the one the body was
+  // bound with. `actuals` has the arguments of now for the formal arguments
+  // that are no local variables, in their order.
+  std::vector<ExpressionCompiler::Exchanged> exchangedIn(
+      const slang::ast::AssertionInstanceExpression& instance,
+      const std::vector<Actual>& actuals) {
+    const auto& ports = instance.symbol.as<slang::ast::PropertySymbol>().ports;
+    if (instance.arguments.size() != ports.size()) {
+      throw Unsupported{kOtherArguments};  // LCOV_EXCL_LINE
     }
     const auto plain = [](const Actual& actual) -> const Expression* {
       const auto* const* expr = std::get_if<const Expression*>(&actual);
@@ -8519,16 +8568,21 @@ class Transcriber {
     };
     std::vector<ExpressionCompiler::Exchanged> table;
     std::vector<std::string_view> names;
+    size_t next = 0;
     for (size_t i = 0; i < ports.size(); ++i) {
+      if (ports[i]->isLocalVar()) {
+        continue;
+      }
       const Actual& bound = std::get<1>(instance.arguments[i]);
-      if (std::get<0>(instance.arguments[i]) != ports[i]) {
+      if (std::get<0>(instance.arguments[i]) != ports[i] || next == actuals.size()) {
         throw Unsupported{kOtherArguments};  // LCOV_EXCL_LINE
       }
-      if (sameActual(bound, actuals[i])) {
+      const Actual& actual = actuals[next++];
+      if (sameActual(bound, actual)) {
         continue;
       }
       const Expression* was = plain(bound);
-      const Expression* now = plain(actuals[i]);
+      const Expression* now = plain(actual);
       if (was == nullptr || now == nullptr || !was->type->isMatching(*now->type) ||
           compiler_.isConstant(*was) || compiler_.isConstant(*now)) {
         throw Unsupported{kExchangedArguments};
@@ -8544,8 +8598,11 @@ class Transcriber {
       table.push_back({slang::SourceRange(), was, now});
       names.push_back(ports[i]->name);
     }
+    if (table.empty()) {
+      return {};
+    }
     const auto* declaration = instance.symbol.getSyntax();
-    if (table.empty() || declaration == nullptr) {
+    if (declaration == nullptr) {
       throw Unsupported{kOtherArguments};  // LCOV_EXCL_LINE
     }
     // One entry for each place where the name of such a formal argument is
@@ -8616,6 +8673,13 @@ class Transcriber {
       }
     });
     instance.body.visit(reads);
+    for (const auto* variable : instance.localVars) {
+      // The start value of a variable that the body declares.
+      if (const Expression* start = variable->getInitializer();
+          start != nullptr && variable->formalPort == nullptr) {
+        start->visit(reads);
+      }
+    }
     for (const auto& place : places) {
       apart = apart ||
               (std::find(read.begin(), read.end(), place.at) == read.end() &&
@@ -8626,10 +8690,7 @@ class Transcriber {
     if (apart) {
       throw Unsupported{kExchangedArguments};
     }
-    return named(
-        instance, locals,
-        [&](const Locals& inside) { return property(instance.body, inside); },
-        &actuals, &places);
+    return places;
   }
 
   static constexpr const char* kExchangedArguments =
@@ -8638,6 +8699,10 @@ class Transcriber {
       "values of different types, an operator given to a wider formal "
       "argument, or an argument that is used in a clock or given on to "
       "another named sequence or property or to a `let`";
+
+  static constexpr const char* kMovedValue =
+      "a local variable argument of a recursive property whose value names a "
+      "formal argument that does not stand for the same in every instance";
 
   static constexpr const char* kOtherArguments =
       "a recursive property whose innermost instance has arguments that no "
@@ -8681,7 +8746,8 @@ class Transcriber {
   // is the same expression in every copy: where the property around was
   // made by this same instance, it is the argument that one has.
   std::vector<Actual> actualsOfCall(
-      const slang::ast::AssertionInstanceExpression& call) const {
+      const slang::ast::AssertionInstanceExpression& call,
+      std::vector<const slang::syntax::SyntaxNode*>* values = nullptr) const {
     using namespace slang::syntax;
     const auto& ports = call.symbol.as<slang::ast::PropertySymbol>().ports;
     std::vector<Actual> result;
@@ -8736,6 +8802,9 @@ class Transcriber {
       if (ports[i]->isLocalVar()) {
         // It begins with a value of its own in each instance: any
         // expression may give it (IEEE 1800-2017, 16.12.17, restriction 4).
+        if (values != nullptr) {
+          values->push_back(bound[i]);
+        }
         continue;
       }
       const SyntaxNode* written = bound[i];
@@ -8761,11 +8830,17 @@ class Transcriber {
                        [&](const auto& entry) {
                          return std::get<0>(entry)->name == name;
                        });
-      if (!name.empty() && passed != around.arguments.end()) {
+      // A local variable formal argument that is given on is the variable
+      // itself: in the instance that this call made, it is the one of the
+      // property around, which has the value of now when that instance
+      // begins again.
+      const bool variable = !name.empty() && passed != around.arguments.end() &&
+                            std::get<0>(*passed)->isLocalVar();
+      if (!name.empty() && passed != around.arguments.end() && !variable) {
         result.push_back(argumentOf(
             open_.back(), static_cast<size_t>(passed - around.arguments.begin())));
-      } else if (!names(*written, formals) && call.syntax == around.syntax &&
-                 i < around.arguments.size() &&
+      } else if ((variable || !names(*written, formals)) &&
+                 call.syntax == around.syntax && i < around.arguments.size() &&
                  std::get<0>(around.arguments[i]) == ports[i]) {
         result.push_back(argumentOf(open_.back(), i));
       } else {

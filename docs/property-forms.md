@@ -1940,11 +1940,14 @@ These are `unsupported`, with the reason:
   uses are fixed by the arguments it was read with;
 - a property whose arguments do not come back to an order they had within
   128 instances inside one another;
-- two properties that name each other with arguments that change places,
-  and one whose innermost name leaves out an argument that has a default
-  value, when the arguments change from one round to the next;
-- a recursive property with local variables whose other arguments are not
-  the same in every instance, as arguments that change places;
+- two properties without local variables that name each other with
+  arguments that change places, and one whose innermost name leaves out an
+  argument that has a default value, when the arguments change from one
+  round to the next;
+- a `local input` argument whose value is computed from another argument
+  that does not stand for the same in every instance, as in
+  `p(y, x, n + x)`: the value is read once, with the arguments of one
+  instance;
 - a recursive property whose local variables do not come back to values
   they had within 128 instances inside one another, as an 8-bit count that
   never ends.
@@ -1983,6 +1986,20 @@ endproperty
 Each of the two begins the body again with its value, and both have to
 hold. The arguments of such a name can be given by name, in any order
 (16.8), and the name can stand in parentheses.
+
+Local variables go together with arguments that change places:
+
+```systemverilog
+property in_turn(x, y, local input logic [1:0] n);
+  (n != 2'd0) |-> (x and (1'b1 |=> in_turn(y, x, n - 2'd1)));
+endproperty
+```
+
+`in_turn(a, b, 2'd3)` is `a`, then `b` one step later, then `a` again. A
+`local input` argument begins with the value of its actual argument where
+the instance stands (IEEE 1800-2017, 16.8.2), and a variable that the body
+declares is new in each instance (16.10), whatever the order of the other
+arguments is.
 
 ### Statements
 

@@ -7367,12 +7367,14 @@ module top(input logic clk, input logic rst, output logic [2:0] one,
   property p_first(a, b, c); a and nexttime p_second(b, c, a); endproperty
   property p_second(a, b, c); a and nexttime p_first(b, c, a); endproperty
   x_pair:      assert property (one[0] |-> p_first(one[0], one[1], one[2]));
-  // A variable of its own, which is new in each instance.
+  // A variable of its own, which is new in each instance: what the second
+  // argument is at a step, the third is one step later.
   property p_own(a, b, c);
     logic v;
-    (a, v = b) |=> ((v || !v) and p_own(b, c, a));
+    (a, v = b) |=> (!(v ^ c) and p_own(b, c, a));
   endproperty
-  x_own:       assert property (one[0] |-> p_own(one[0], one[1], one[2]));
+  k_var:       assert property (one[0] |-> p_own(one[0], one[1], one[2]));
+  k_var_bad:   assert property (one[0] |-> p_own(one[0], one[1], one[1]));
   // An argument that is given to a let leaves no place where it is read.
   let as_given(v) = v;
   property p_let(a, b, c); as_given(a) and nexttime p_let(b, c, a); endproperty
@@ -11143,7 +11145,7 @@ TEST_F(PropertyCheckTests, RecursiveProperties) {
 
 TEST_F(PropertyCheckTests, RecursivePropertiesWithExchangedArguments) {
   const auto outcomes = check(kRecursiveExchange, resetBy("rst", true, 1));
-  EXPECT_EQ(41u, outcomes.size());
+  EXPECT_EQ(42u, outcomes.size());
   const char* fixed = "exchange arguments that are not values of one type";
   expectByName(
       outcomes,
@@ -11156,7 +11158,6 @@ TEST_F(PropertyCheckTests, RecursivePropertiesWithExchangedArguments) {
        {"x_parts", fixed},
        {"x_wide", "where the operator around one of them widens it"},
        {"x_pair", "whose innermost instance has arguments that no instance around it has"},
-       {"x_own", "local variables in a recursive property whose other arguments are not"},
        {"x_long", "more than 128 instances inside one another"}},
       {{"c_turn", kCovered}});
 }
@@ -13038,19 +13039,23 @@ module top(input logic clk, input logic rst, input logic start, input logic [1:0
   // Other arguments that change places.
   property p_rot(a, b, local input logic x); (a || b || x) and nexttime p_rot(b, a, x); endproperty
   n_rot:      assert property (@(posedge clk) disable iff (rst) p_rot(busy, !busy, 1'b0));
+  // With a value that decides it: the local variable argument is kept.
+  property p_rot_from(logic x);
+    @(posedge clk) disable iff (rst) p_rot(busy, first, x);
+  endproperty
+  k_rot:      assert property (p_rot_from(1'b1));
+  k_rot_bad:  assert property (p_rot_from(1'b0));
 endmodule
 )sv";
 
 TEST_F(PropertyCheckTests, LocalVariablesInRecursiveProperties) {
   const auto outcomes = check(kLocalVariablesInRecursiveProperties, resetBy("rst", true, 1));
-  EXPECT_EQ(21u, outcomes.size());
+  EXPECT_EQ(23u, outcomes.size());
   expectByName(outcomes,
                {{"n_int", "local variable `n` of 32 bits read at a distance from its "
                           "assignment that is not fixed"},
                 {"n_far", "a recursive property whose local variables do not come back to "
-                          "values they had within 128 instances"},
-                {"n_rot", "local variables in a recursive property whose other arguments are "
-                          "not the same in every instance"}});
+                          "values they had within 128 instances"}});
 }
 
 const char* kRecursiveCallForms = R"sv(
@@ -13141,6 +13146,140 @@ TEST_F(PropertyCheckTests, RecursiveCallForms) {
   const auto outcomes = check(kRecursiveCallForms, SecResetSpec{});
   EXPECT_EQ(20u, outcomes.size());
   expectByName(outcomes, {});
+}
+
+const char* kRecursiveLocalsWithOtherArguments = R"sv(
+// A step counter t, a counter r of three steps, and zr: what t[1] was one
+// step before where t[0] was 1 there, else 0.
+module top(input logic clk);
+  logic [3:0] t = 4'd0;
+  always_ff @(posedge clk) t <= t + 4'd1;
+  logic [1:0] r = 2'd0;
+  always_ff @(posedge clk) r <= r == 2'd2 ? 2'd0 : r + 2'd1;
+  logic zr = 1'b0;
+  always_ff @(posedge clk) zr <= t[0] ? t[1] : 1'b0;
+  wire [1:0] u = 2'd1;
+  wire [1:0] w = 2'd2;
+  wire o = t[0];
+  wire e = !t[0];
+  wire h = t[1];
+  wire g = t != 4'd2;
+  wire q1 = t[1:0] == 2'd1;
+  wire p6 = t != 4'd6;
+  wire z5 = r == 2'd2 && t != 4'd5;
+  wire zb = t == 4'd4 ? !zr : zr;
+  default clocking cb @(posedge clk); endclocking
+
+  // x at step s, y at s + 1, x at s + 2: n checks.
+  property p_swap(x, y, local input logic [1:0] n);
+    (n != 0) |-> (x and (1 |=> p_swap(y, x, n - 1)));
+  endproperty
+  s_two:        assert property ((t == 4'd0) |-> p_swap(e, o, 2));
+  s_three:      assert property (e |-> p_swap(e, o, 3));
+  s_first_bad:  assert property ((t == 4'd0) |-> p_swap(o, e, 2));
+  s_second_bad: assert property ((t == 4'd0) |-> p_swap(e, t != 4'd1, 3));
+  s_third_bad:  assert property ((t == 4'd0) |-> p_swap(g, o, 3));
+  // The same with the local variable argument first.
+  property p_lead(local input logic [1:0] n, untyped x, y);
+    (n != 0) |-> (x and (1 |=> p_lead(n - 1, y, x)));
+  endproperty
+  l_three:      assert property ((t == 4'd0) |-> p_lead(3, e, o));
+  l_third_bad:  assert property ((t == 4'd0) |-> p_lead(3, g, o));
+  // Without an end: of each four steps, x at the first and the third, y at
+  // the second, nothing at the fourth.
+  property p_ring(x, y, local input logic [1:0] n);
+    (x || n == 3) and nexttime p_ring(y, x, n + 2'd1);
+  endproperty
+  r_ring:       assert property ((t[1:0] == 2'd0) |-> p_ring(e, q1, 2'd0));
+  r_x_bad:      assert property ((t == 4'd0) |-> p_ring(p6, q1, 2'd0));
+  r_y_bad:      assert property ((t == 4'd0) |-> p_ring(e, q1 && t != 4'd5, 2'd0));
+  // A variable that the body declares. h at s + 1 is not o at s for s = 2 and
+  // 3 of each four: from step 2, x at 2, y at 3, z at 4.
+  property p_keep(x, y, z);
+    logic v;
+    (1, v = o) |-> (x and (1 |=> (!(h ^ v) or p_keep(y, z, x))));
+  endproperty
+  k_keep:       assert property ((t == 4'd2) |-> p_keep(t == 4'd2, t == 4'd3, t == 4'd4));
+  k_keep_bad:   assert property ((t == 4'd2) |-> p_keep(t == 4'd2, t == 4'd3, t == 4'd5));
+  // Its value is never the one of the step after: x, y, z in turn for ever.
+  property p_round(x, y, z);
+    logic [1:0] v;
+    (1, v = t[1:0]) |-> (x and (1 |=> ((t[1:0] ^ v) == 2'd0 or p_round(y, z, x))));
+  endproperty
+  n_round:      assert property ((r == 2'd0) |-> p_round(r == 2'd0, r == 2'd1, r == 2'd2));
+  n_round_bad:  assert property ((t == 4'd0) |-> p_round(r == 2'd0, r == 2'd1, z5));
+  // A variable that begins as an argument: z is what x, then y, then x was
+  // one step before.
+  property p_from(x, y, z);
+    logic v = x;
+    1'b1 |=> (!(z ^ v) and p_from(y, x, z));
+  endproperty
+  f_from:       assert property ((t == 4'd0) |-> p_from(o, h, zr));
+  f_from_bad:   assert property ((t == 4'd0) |-> p_from(o, h, zb));
+  // Two instances, one of them with the arguments in the other order: for
+  // n = 3, x at s to s + 2 and y at s + 1 and s + 2.
+  property p_both(x, y, local input logic [1:0] n);
+    (n != 0) |-> (x and (1 |=> (p_both(y, x, n - 2'd1) and p_both(x, y, n - 2'd1))));
+  endproperty
+  b_both:       assert property ((t == 4'd0) |-> p_both(t != 4'd5, t >= 4'd1, 2'd3));
+  b_early_bad:  assert property ((t == 4'd0) |-> p_both(t != 4'd5, t >= 4'd2, 2'd3));
+  b_late_bad:   assert property ((t == 4'd0) |-> p_both(t != 4'd9, t != 4'd2, 2'd3));
+  // Two properties that name each other: x at s, y at s + 1 and s + 2.
+  property p_ping(x, y, local input logic [1:0] n);
+    (n != 0) |-> (x and (1 |=> p_pong(y, x, n - 2'd1)));
+  endproperty
+  property p_pong(x, y, local input logic [1:0] n);
+    (n != 0) |-> (x and (1 |=> p_ping(x, y, n - 2'd1)));
+  endproperty
+  j_ping:       assert property ((t == 4'd0) |-> p_ping(t == 4'd0, t == 4'd1 || t == 4'd2, 2'd3));
+  j_ping_bad:   assert property ((t == 4'd0) |-> p_ping(t == 4'd0, t == 4'd1, 2'd3));
+  // An argument that reads a variable of the property around: y at steps 1
+  // and 3.
+  property p_alt(x, y);
+    x and ((t >= 4'd3) or nexttime p_alt(y, x));
+  endproperty
+  property p_set(y, logic [1:0] k);
+    logic [1:0] v;
+    (t == 4'd0, v = t[1:0] + 2'd1) |-> p_alt((v ^ k) == 2'd0, y);
+  endproperty
+  v_set:        assert property (p_set(o, 2'd1));
+  v_late_bad:   assert property (p_set(t == 4'd1, 2'd1));
+  v_first_bad:  assert property (p_set(o, 2'd2));
+  // A local variable that is given on as another argument: y where x is 1,
+  // at s and at s + 2.
+  property p_give(untyped x, y, local input logic [1:0] n);
+    (n != 2'd3) |-> ((x != 2'd1 || y) and (1'b1 |=> p_give(n, y, n + 2'd1)));
+  endproperty
+  g_give:       assert property ((t == 4'd0) |-> p_give(u, e, 2'd0));
+  g_give_bad:   assert property ((t == 4'd0) |-> p_give(u, t == 4'd0, 2'd0));
+  // A value computed from an argument that stays. For a step of 1: y at
+  // s + 1 and x at s + 2. For a step of 2: y at every odd step.
+  property p_stay(untyped k, x, y, local input logic [1:0] n);
+    (n != 2'd3) |-> ((x || n == 2'd0) and (1'b1 |=> p_stay(k, y, x, n + k)));
+  endproperty
+  y_one:        assert property ((t == 4'd0) |-> p_stay(u, t == 4'd2, t == 4'd1, 2'd0));
+  y_one_bad:    assert property ((t == 4'd0) |-> p_stay(u, t == 4'd1, t == 4'd1, 2'd0));
+  y_two:        assert property ((t == 4'd0) |-> p_stay(w, t == 4'd9, o, 2'd0));
+  y_two_bad:    assert property ((t == 4'd0) |-> p_stay(w, t == 4'd9, o && t != 4'd5, 2'd0));
+  // Not followed: a value computed from an argument that changes places.
+  property p_moved(logic [1:0] k, untyped x, y, local input logic [1:0] n);
+    (t != 4'd2 || n == k) and ((t >= 4'd2) or nexttime p_moved(k, y, y, n + x));
+  endproperty
+  x_moved:      assert property ((t == 4'd0) |-> p_moved(2'd3, u, w, 2'd0));
+endmodule
+)sv";
+
+// A recursive property with local variables whose other arguments change
+// places (IEEE 1800-2017, 16.12.17): a local variable argument, which begins
+// with the value of its actual argument where the instance stands (16.8.2),
+// and a variable that the body declares, which is new in each instance
+// (16.10).
+TEST_F(PropertyCheckTests, RecursiveLocalsWithOtherArguments) {
+  const auto outcomes = check(kRecursiveLocalsWithOtherArguments, SecResetSpec{});
+  EXPECT_EQ(31u, outcomes.size());
+  expectByName(outcomes,
+               {{"x_moved", "whose value names a formal argument that does not stand for "
+                            "the same in every instance"}});
 }
 
 const char* kCoverWithALocalVariable = R"sv(
