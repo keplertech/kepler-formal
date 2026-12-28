@@ -732,6 +732,11 @@ class ExpressionCompiler {
   // body of a property.
   void outside(std::string why) { outside_ = std::move(why); }
 
+  // A procedure of a checker runs after the sequences of the time step were
+  // evaluated (IEEE 1800-2017, 17.7.3): its statements read of `triggered`
+  // the end point of the tick that woke the procedure, on its clock.
+  void endPointsInBlock() { blockEndPoints_ = true; }
+
   // Whether the assertion has an item on the match of a sequence: a value
   // of the next tick of the global clock is not read in such an assertion
   // (IEEE 1800-2017, 16.9.4).
@@ -938,13 +943,61 @@ class ExpressionCompiler {
   // each time a call gets there: the condition to get there, and the
   // condition of the assertion with the values of that call.
   bool ranItsFunction() const { return ranItsFunction_; }
+  bool leftOutItsFunction() const { return leftOutItsFunction_; }
+  // The calls in `expr` of the function of the assertion looked for, and of
+  // the functions that call it.
+  void callsOfItsFunction(const Expression& expr,
+                          std::set<const slang::ast::CallExpression*>& calls) const {
+    std::set<const slang::ast::SubroutineSymbol*> seen;
+    const std::function<bool(const slang::ast::CallExpression&)> runsIt =
+        [&](const slang::ast::CallExpression& call) {
+          const auto* const* called =
+              std::get_if<const slang::ast::SubroutineSymbol*>(&call.subroutine);
+          if (called == nullptr || !seen.insert(*called).second) {
+            return false;
+          }
+          bool found = false;
+          (*called)->getBody().visit(slang::ast::makeVisitor(
+              // Its condition and its action blocks can hold a call too.
+              [&](auto& visitor, const slang::ast::ImmediateAssertionStatement& inner) {
+                found = found || &inner == sought_;
+                visitor.visitDefault(inner);
+              },
+              [&](auto& visitor, const slang::ast::CallExpression& inner) {
+                found = found || runsIt(inner);
+                visitor.visitDefault(inner);
+              }));
+          return found;
+        };
+    expr.visit(slang::ast::makeVisitor(
+        [&](auto& visitor, const slang::ast::CallExpression& call) {
+          seen.clear();
+          if (runsIt(call)) {
+            calls.insert(&call);
+          }
+          visitor.visitDefault(call);
+        }));
+  }
   std::vector<std::pair<BoolExpr*, BoolExpr*>> reaches(
       const slang::ast::Statement& caller,
       const slang::ast::ImmediateAssertionStatement& assertion) {
     sought_ = &assertion;
     hits_.clear();
+    leftOut_.clear();
+    leftOutItsFunction_ = false;
+    // Whether a constant leaves out every call of the statement: the calls
+    // of the conditions of an `if`, and of both sides of an assignment.
+    const auto allLeftOut = [&](const std::vector<const Expression*>& evaluated) {
+      std::set<const slang::ast::CallExpression*> all;
+      for (const auto* expr : evaluated) {
+        callsOfItsFunction(*expr, all);
+      }
+      return !all.empty() &&
+             std::includes(leftOut_.begin(), leftOut_.end(), all.begin(), all.end());
+    };
     if (caller.kind == slang::ast::StatementKind::Conditional) {
       predicate(caller.as<slang::ast::ConditionalStatement>().conditions);
+      leftOutItsFunction_ = allLeftOut(evaluatedBy(caller));
       sought_ = nullptr;
       return std::move(hits_);
     }
@@ -960,6 +1013,10 @@ class ExpressionCompiler {
       } else {
         compile(*expr);
       }
+    }
+    if (caller.kind == slang::ast::StatementKind::ExpressionStatement) {
+      leftOutItsFunction_ =
+          allLeftOut({&caller.as<slang::ast::ExpressionStatement>().expr});
     }
     sought_ = nullptr;
     return std::move(hits_);
@@ -1556,6 +1613,13 @@ class ExpressionCompiler {
                                ? evaluated(expr)
                                : slang::ConstantValue();
         value && (value.isInteger() || !expr.type->isIntegral())) {
+      // A constant gives the value without the operands that it leaves out,
+      // as the right side of `1'b0 && f(a)` and the side of `?:` that is not
+      // chosen: they are not evaluated, so a function called there is not
+      // run (IEEE 1800-2017, 11.3.5, 11.4.7 and 11.4.11).
+      if (sought_ != nullptr) {
+        callsOfItsFunction(expr, leftOut_);
+      }
       return fromConstant(value, *expr.type);
     }
     Bits bits = compileNonConstant(expr, width);
@@ -5976,8 +6040,12 @@ class ExpressionCompiler {
   // outermost block of the procedure being followed.
   bool queued_ = false;
   const slang::ast::Symbol* outermost_ = nullptr;
-  // A call has run the function that holds the assertion looked for.
+  // A call has run the function that holds the assertion looked for. The
+  // calls of it that a constant has left out, and whether these are all the
+  // calls of the statement.
   bool ranItsFunction_ = false;
+  std::set<const slang::ast::CallExpression*> leftOut_;
+  bool leftOutItsFunction_ = false;
   std::vector<std::pair<BoolExpr*, BoolExpr*>> hits_;
   // While a block is followed to one of its statements: where its values
   // are among the calls being run, and the times it has reached the
@@ -6066,6 +6134,7 @@ class ExpressionCompiler {
   // `triggered` before that.
   bool inBody_ = false;
   std::string outside_;
+  bool blockEndPoints_ = false;
   bool matchItems_ = false;
   // The ticks of the clocking events met, and those of the global clock
   // with the reason to refuse a clock outside them, once a value of its
@@ -7694,11 +7763,70 @@ class Transcriber {
          });
   }
 
+  // A function of the design that only computes a value: its arguments are
+  // inputs, it assigns its own variables only, it does not wait, and it
+  // calls nothing but such functions and the system tasks that write a
+  // message.
+  static bool onlyComputes(const slang::ast::CallExpression& call,
+                           std::set<const slang::ast::SubroutineSymbol*>& seen) {
+    const auto* const* named =
+        std::get_if<const slang::ast::SubroutineSymbol*>(&call.subroutine);
+    if (named == nullptr || call.thisClass() != nullptr) {
+      return false;
+    }
+    const auto& function = **named;
+    if (function.subroutineKind != slang::ast::SubroutineKind::Function ||
+        function.getReturnType().isVoid() ||
+        function.flags.has(slang::ast::MethodFlags::DPIImport)) {
+      return false;
+    }
+    for (const auto* argument : function.getArguments()) {
+      if (argument->direction != slang::ast::ArgumentDirection::In) {
+        return false;
+      }
+    }
+    if (!seen.insert(&function).second) {
+      return true;
+    }
+    bool only = true;
+    const auto own = [&](const Expression& target) {
+      const auto* symbol = target.getSymbolReference();
+      const auto* scope = symbol != nullptr ? symbol->getParentScope() : nullptr;
+      while (scope != nullptr && scope->asSymbol().kind != SymbolKind::Subroutine) {
+        scope = scope->asSymbol().getParentScope();
+      }
+      only = only && scope != nullptr;
+    };
+    function.getBody().visit(slang::ast::makeVisitor(
+        [&](auto& visitor, const slang::ast::AssignmentExpression& assignment) {
+          only = only && !assignment.isNonBlocking();
+          own(assignment.left());
+          visitor.visitDefault(assignment);
+        },
+        [&](auto& visitor, const slang::ast::UnaryExpression& unary) {
+          if (slang::ast::OpInfo::isLValue(unary.op)) {
+            own(unary.operand());
+          }
+          visitor.visitDefault(unary);
+        },
+        [&](auto& visitor, const slang::ast::CallExpression& inner) {
+          only = only && (inner.isSystemCall() ? writesAMessage(inner)
+                                               : onlyComputes(inner, seen));
+          visitor.visitDefault(inner);
+        },
+        [&](auto&, const slang::ast::TimedStatement&) { only = false; },
+        [&](auto&, const slang::ast::WaitStatement&) { only = false; },
+        [&](auto&, const slang::ast::EventTriggerStatement&) { only = false; },
+        [&](auto&, const slang::ast::ProceduralAssignStatement&) { only = false; },
+        [&](auto&, const slang::ast::DisableStatement&) { only = false; }));
+    return only;
+  }
+
   // A system task that writes a message and nothing else, with arguments
   // that only read: to the log (IEEE 1800-2017, 21.2.1 and 20.10) or to a
-  // file (21.3.2). So is one that sets up or steers what a simulation
-  // prints as values change (21.2.3) or writes to its waveform file
-  // (21.7.1): no value of the design depends on it.
+  // file (21.3.2 and 21.3.6). So is one that sets up or steers what a
+  // simulation prints as values change (21.2.3) or writes to its waveform
+  // file (21.7.1): no value of the design depends on it.
   static bool writesAMessage(const slang::ast::CallExpression& call) {
     static const std::set<std::string_view> tasks{
         "$display",   "$displayb",  "$displayo",  "$displayh",  "$write",
@@ -7706,7 +7834,7 @@ class Transcriber {
         "$strobeo",   "$strobeh",   "$info",      "$warning",   "$error",
         "$fdisplay",  "$fdisplayb", "$fdisplayo", "$fdisplayh", "$fwrite",
         "$fwriteb",   "$fwriteo",   "$fwriteh",   "$fstrobe",   "$fstrobeb",
-        "$fstrobeo",  "$fstrobeh",  "$monitor",   "$monitorb",  "$monitoro",
+        "$fstrobeo",  "$fstrobeh",  "$fflush",    "$monitor",   "$monitorb",  "$monitoro",
         "$monitorh",  "$monitoron", "$monitoroff", "$fmonitor", "$fmonitorb",
         "$fmonitoro", "$fmonitorh", "$dumpfile",  "$dumpvars",  "$dumpoff",
         "$dumpon",    "$dumpall",   "$dumplimit", "$dumpflush"};
@@ -7736,7 +7864,8 @@ class Transcriber {
             visitor.visitDefault(unary);
           },
           [&](auto& visitor, const slang::ast::CallExpression& inner) {
-            reads = reads && inner.isSystemCall();
+            std::set<const slang::ast::SubroutineSymbol*> seen;
+            reads = reads && (inner.isSystemCall() || onlyComputes(inner, seen));
             visitor.visitDefault(inner);
           }));
     }
@@ -8614,7 +8743,10 @@ void ExpressionCompiler::endpoints(const Expression& sequence, Transcriber& tran
     conditioning_ = conditioning;
     return;
   }
-  if (!inBody_ && !ownClock_) {
+  // Read by a statement of a block of a checker: the sequence is followed
+  // as in the body of a property, on sampled values.
+  const bool ofBlock = !inBody_ && !ownClock_;
+  if (ofBlock && !blockEndPoints_) {
     throw Unsupported{"`triggered` outside the body of the property" + outside_};
   }
   if (sequence.kind != ExpressionKind::AssertionInstance) {
@@ -8640,10 +8772,15 @@ void ExpressionCompiler::endpoints(const Expression& sequence, Transcriber& tran
   // of its own is for this instance only.
   const bool own = std::exchange(ownClock_, false);
   const bool inBody = std::exchange(inBody_, true);
+  const bool immediate = std::exchange(immediate_, immediate_ && !ofBlock);
+  const auto* const afterEdge =
+      std::exchange(afterEdge_, ofBlock ? nullptr : afterEdge_);
   const auto* const event = event_;
   const auto leave = [&] {
     ownClock_ = own;
     inBody_ = inBody;
+    immediate_ = immediate;
+    afterEdge_ = afterEdge;
     event_ = event;
   };
   const AssertionExpr* body = &instance.body;
@@ -9366,6 +9503,18 @@ Names declaredIn(const slang::ast::Statement& body) {
   return declared;
 }
 
+// Whether the block is a procedure of a checker.
+bool isOfChecker(const slang::ast::ProceduralBlockSymbol& block) {
+  for (const auto* scope = block.getParentScope();
+       scope != nullptr && scope->asSymbol().kind != SymbolKind::InstanceBody;
+       scope = scope->asSymbol().getParentScope()) {
+    if (scope->asSymbol().kind == SymbolKind::CheckerInstanceBody) {
+      return true;
+    }
+  }
+  return false;
+}
+
 // With `followed` the block is run statement by statement to find when it
 // reaches the assertion (ExpressionCompiler::arrivals): the conditions
 // around the assertion are not read here.
@@ -9383,9 +9532,15 @@ BlockReach reachOf(const slang::ast::ProceduralBlockSymbol& block,
   // blocks of the design have run in it (IEEE 1800-2017, 4.4.2 and 16.13.6):
   // what a statement of a block reads depends on the order of the events
   // inside the time step, which a step of the model does not show.
-  compiler.outside(": a block reads it as it runs, and the end points of a "
-                   "time step are set after its blocks have run (IEEE "
-                   "1800-2017, 16.13.6)");
+  // A procedure of a checker runs after them (17.7.3): an immediate
+  // assertion of one that waits for one edge of a clock reads them.
+  compiler.outside(isOfChecker(block)
+                       ? ": a procedure of a checker reads it in an immediate "
+                         "assertion, when it waits for one edge of one clock "
+                         "alone"
+                       : ": a block reads it as it runs, and the end points of "
+                         "a time step are set after its blocks have run (IEEE "
+                         "1800-2017, 16.13.6)");
   BlockReach reach;
 
   // reached: the conditions around the assertion select it.
@@ -9813,6 +9968,10 @@ void translateImmediate(
                 // holds the values that the signals settle to.
                 : "a sampled value function in an immediate assertion of a block "
                   "without a clock");
+  if (oneEdge && !request.tick && run.clockEvent->iffCondition == nullptr &&
+      isOfChecker(block)) {
+    compiler.endPointsInBlock();
+  }
 
   // The times that the block reaches the assertion, each with its condition.
   // An assertion of a function is reached by each call that gets to it.
@@ -9871,10 +10030,12 @@ void translateImmediate(
   compiler.afterEdge(nullptr);
   // A call that runs the function and never gets to the statement, as under
   // a condition that is the constant 0 or after a `return`, checks nothing:
-  // the statement is then never run (IEEE 1800-2017, 16.3). Where no call of
-  // the function was run at all, nothing is known.
+  // the statement is then never run (IEEE 1800-2017, 16.3). So does an
+  // assignment, a call statement or the condition of an `if` all of whose
+  // calls of the function a constant leaves out. Where no call of the
+  // function was run and not all were left out, nothing is known.
   if (caller != nullptr && hits.empty() && reachedAtAll &&
-      !compiler.ranItsFunction()) {
+      !compiler.ranItsFunction() && !compiler.leftOutItsFunction()) {
     throw Unsupported{"an immediate assertion of a function that no call "
                       "of the statement around it reaches"};
   }
@@ -9911,6 +10072,73 @@ void translateImmediate(
                         result.expression + ")";
     result.leaves.push_back(gate);
   }
+}
+
+// The path of the module that holds a property, with which the names of its
+// signals begin.
+std::string pathOfBody(const slang::ast::Scope* scope) {
+  for (const auto* outer = scope; outer != nullptr;
+       outer = outer->asSymbol().getHierarchicalParent()) {
+    if (outer->asSymbol().kind == SymbolKind::InstanceBody) {
+      return outer->asSymbol().getHierarchicalPath() + ".";
+    }
+  }
+  return {};  // LCOV_EXCL_LINE
+}
+
+// The signals that the frontend bound to the data of a property, by name.
+std::unordered_map<std::string, Bits> boundSignals(
+    const naja::NL::SNLInstance* instance,
+    const PropertyTranslationRequest& request) {
+  std::unordered_map<std::string, Bits> signals;
+  for (const auto& binding :
+       naja::NL::NLDB0::getFormalProperty(instance).bindings) {
+    if (binding.offset + binding.width > request.data.size()) {
+      throw Unsupported{"a signal binding outside the captured data"};  // LCOV_EXCL_LINE
+    }
+    signals.emplace(binding.name,
+                    Bits(request.data.begin() + binding.offset,
+                         request.data.begin() + binding.offset + binding.width));
+  }
+  return signals;
+}
+
+// The end point of a sequence that a procedure of a checker reads, as in
+// `always_ff @clk a <= s.triggered;`. The procedure runs after the sequences
+// of the time step were evaluated, so its register takes the end point of
+// the tick that it waits for (IEEE 1800-2017, 17.7.3), and what an
+// expression reads of `triggered` is its current value (16.5.1). The
+// sequence is followed like one that a property reads, on the clock of the
+// procedure where it has none of its own (16.13.6 with 16.9.3). The result
+// is no property: `defines` is the value of the signal that the frontend
+// left for the read.
+void translateEndPoint(const slang::ast::ProceduralBlockSymbol& block,
+                       const Expression& read,
+                       ExpressionCompiler& compiler,
+                       const PropertyTranslationRequest& request,
+                       TranslatedProperty& result) {
+  using slang::ast::EdgeKind;
+  const std::string what =
+      "the end point of a sequence that a procedure of a checker reads";
+  if (request.tick) {
+    throw Unsupported{what + ", in a model of several clocks"};
+  }
+  const BlockRun run = runOf(block, false);
+  if (run.wakes.size() != 1 || run.clockEvent == nullptr ||
+      run.clockEvent->iffCondition != nullptr ||
+      (run.clockEvent->edge != EdgeKind::PosEdge &&
+       run.clockEvent->edge != EdgeKind::NegEdge)) {
+    throw Unsupported{what + ", in a procedure that does not wait for one edge "
+                             "of a clock alone"};  // LCOV_EXCL_LINE
+  }
+  const auto& event = *run.clockEvent;
+  BoolExpr* level = compiler.clockSignal(event.expr).front();
+  const bool rising = event.edge == EdgeKind::PosEdge;
+  result.clock = rising ? level : notExpr(level);
+  result.disable = constFalse();
+  compiler.clockIs(level, rising);
+  compiler.enterBody(&event, constTrue());
+  result.defines = compiler.compile(read).front();
 }
 
 // What the declaration of a free variable of a checker says about its value,
@@ -10074,6 +10302,13 @@ TranslatedProperty translate(const PropertyTranslationRequest& request) {
     const auto& own = symbol->as<slang::ast::ProceduralBlockSymbol>();
     const auto* bound = link->getAssertion(instance);
     const auto* scope = own.getParentScope();
+    if (const auto* read = link->getDefinition(instance);
+        read != nullptr && scope != nullptr) {
+      ExpressionCompiler compiler(*scope, pathOfBody(scope),
+                                  boundSignals(instance, request), *link, request);
+      translateEndPoint(own, *read, compiler, request, result);
+      return result;
+    }
     if (bound == nullptr || scope == nullptr) {
       throw Unsupported{"no assertion was found for the instance"};  // LCOV_EXCL_LINE
     }
@@ -10117,26 +10352,8 @@ TranslatedProperty translate(const PropertyTranslationRequest& request) {
     }
 
     // Signal names are paths below the module that holds the assertion.
-    std::string bodyPrefix;
-    for (const auto* outer = scope; outer != nullptr;
-         outer = outer->asSymbol().getHierarchicalParent()) {
-      if (outer->asSymbol().kind == SymbolKind::InstanceBody) {
-        bodyPrefix = outer->asSymbol().getHierarchicalPath() + ".";
-        break;
-      }
-    }
-    std::unordered_map<std::string, Bits> signals;
-    for (const auto& binding :
-         naja::NL::NLDB0::getFormalProperty(instance).bindings) {
-      if (binding.offset + binding.width > request.data.size()) {
-        throw Unsupported{"a signal binding outside the captured data"};  // LCOV_EXCL_LINE
-      }
-      signals.emplace(binding.name,
-                      Bits(request.data.begin() + binding.offset,
-                           request.data.begin() + binding.offset + binding.width));
-    }
-    ExpressionCompiler compiler(*scope, std::move(bodyPrefix), std::move(signals),
-                                *link, request);
+    ExpressionCompiler compiler(*scope, pathOfBody(scope),
+                                boundSignals(instance, request), *link, request);
     compiler.noteArguments(*bound->statement);
 
     if (bound->statement->kind == slang::ast::StatementKind::ImmediateAssertion) {
@@ -10945,7 +11162,10 @@ TranslatedProperty translate(const PropertyTranslationRequest& request) {
           transcriber.leaf(front.ticks) + " " + result.expression + ")";
     }
     result.leaves = std::move(transcriber.leaves);
-    result.actionWrites = actionWrites(*assertion);
+    // Not those that the frontend has built as registers.
+    if (!link->hasActions(*bound->statement)) {
+      result.actionWrites = actionWrites(*assertion);
+    }
     result.callsNotRun.assign(compiler.callsNotRun.begin(), compiler.callsNotRun.end());
   } catch (const Unsupported& unsupported) {
     result = TranslatedProperty{};

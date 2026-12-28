@@ -18606,3 +18606,471 @@ TEST_F(PropertyCheckTests, StartValueOfALocalVariableOfANamedSequence) {
   expectByName(outcomes, {},
                {{"c_argument", kCovered}, {"c_whole", kCovered}, {"c_stepped", kCovered}});
 }
+
+// A procedure of a checker runs after the sequences of the time step were
+// evaluated, so its register takes the end point of a sequence, `triggered`,
+// at the tick that it waits for (IEEE 1800-2017, 17.7.3, with 16.13.6 and
+// 17.7.1). `same` is the same value built from registers alone. A sequence
+// without a clock of its own has the one of the procedure (16.9.3), and the
+// design reads what the checker gives through its output (17.3).
+const char* kCheckerProcedureReadsAnEndPoint = R"sv(
+checker follow(logic x, y, event tick, output logic seen = 1'b0);
+  logic took = 1'b0, kept = 1'b0, prior = 1'b0, same = 1'b0;
+  default clocking at_tick @tick; endclocking
+  sequence pair; @tick x ##1 y; endsequence
+  sequence apart; x ##2 y; endsequence
+  always_ff @tick begin
+    took <= pair.triggered;
+    prior <= x;
+    same <= prior && y;
+    seen <= pair.triggered;
+    if (apart.triggered) kept <= 1'b1;
+  end
+  p_same:      assert property (!(took ^ same));
+  p_took:      assert property (x ##1 y |=> took);
+  p_from:      assert property (##2 took |-> $past(y) && $past(x, 2));
+  p_none:      assert property (##1 !$past(y) |-> !took);
+  p_kept:      assert property (kept |=> kept);
+  p_apart:     assert property (x ##2 y |=> kept);
+  f_took_bad:  assert property (##1 !took);
+  f_kept_bad:  assert property (!kept);
+  c_again:     cover property (took ##1 !took ##1 took);
+  c_twice:     cover property (!$past(y) ##0 took);
+endchecker
+module top(input logic clk, input logic x, y);
+  logic w, q = 1'b0;
+  follow u(x, y, posedge clk, w);
+  always_ff @(posedge clk) q <= w;
+  default clocking at_clk @(posedge clk); endclocking
+  p_late:     assert property (q |-> $past(y, 2) && $past(x, 3));
+  f_late_bad: assert property (!q);
+endmodule
+)sv";
+
+TEST_F(PropertyCheckTests, CheckerProcedureReadsTheEndPointOfASequence) {
+  for (const auto engine : {SecEngine::Pdr, SecEngine::KInduction}) {
+    const auto outcomes = check(kCheckerProcedureReadsAnEndPoint, SecResetSpec{}, engine);
+    EXPECT_EQ(12u, outcomes.size());
+    expectByName(outcomes, {}, {{"top_u_c_again", kCovered}, {"top_u_c_twice", kUnreachable}});
+  }
+  // The signal that stands for the end point is defined: no free input.
+  PropertyCheckStrategy strategy(load(kCheckerProcedureReadsAnEndPoint),
+                                 makeSvaPropertyTranslator(), Config::SolverType::KISSAT,
+                                 SecEngine::Pdr, SecResetSpec{});
+  const auto result = strategy.run(32);
+  EXPECT_TRUE(result.error.empty()) << result.error;
+  EXPECT_TRUE(result.freeSignals.empty());
+}
+
+// The same on the falling edge of the clock, in a design whose register
+// loads on the rising edge.
+const char* kCheckerProcedureOnTheFallingEdgeReadsAnEndPoint = R"sv(
+checker falls(logic tick, x, y, output logic seen);
+  logic took = 1'b0, prior = 1'b0, same = 1'b0;
+  sequence pair; @(negedge tick) x ##1 y; endsequence
+  always_ff @(negedge tick) begin
+    took <= pair.triggered;
+    prior <= x;
+    same <= prior && y;
+  end
+  assign seen = took;
+  p_same:     assert property (@(negedge tick) !(took ^ same));
+  p_rise:     assert property (@(posedge tick) !(took ^ same));
+  p_took:     assert property (@(negedge tick) x ##1 y |=> took);
+  f_took_bad: assert property (@(negedge tick) ##1 !took);
+endchecker
+module top(input logic clk, input logic x, y);
+  logic q = 1'b0;
+  always_ff @(posedge clk) q <= x;
+  logic w;
+  falls u(clk, q, y, w);
+  p_late: assert property (@(posedge clk) w |-> $past(y) && $past(x, 2));
+  f_late_bad: assert property (@(posedge clk) w |-> $past(x, 3));
+endmodule
+)sv";
+
+TEST_F(PropertyCheckTests, CheckerProcedureOnTheFallingEdgeReadsAnEndPoint) {
+  const auto outcomes =
+      check(kCheckerProcedureOnTheFallingEdgeReadsAnEndPoint, SecResetSpec{});
+  EXPECT_EQ(6u, outcomes.size());
+  expectByName(outcomes, {});
+}
+
+// An assumption on a value of the next tick of the global clock makes the
+// run read every property one step late. The end point that the checker
+// reads is a part of the model and is not read late.
+const char* kCheckerEndPointBesideALateAssumption = R"sv(
+checker follow(logic tick, x, y);
+  logic took = 1'b0, prior = 1'b0, same = 1'b0;
+  sequence pair; @(posedge tick) x ##1 y; endsequence
+  always_ff @(posedge tick) begin
+    took <= pair.triggered;
+    prior <= x;
+    same <= prior && y;
+  end
+  p_same:     assert property (@(posedge tick) !(took ^ same));
+  p_took:     assert property (@(posedge tick) x ##1 y |=> took);
+  f_took_bad: assert property (@(posedge tick) ##1 !took);
+endchecker
+module top(input logic clk, input logic x, y);
+  global clocking at_clk @(posedge clk); endclocking
+  follow u(clk, x, y);
+  m_next: assume property (@(posedge clk) x |-> $future_gclk(y));
+  p_next: assert property (@(posedge clk) x |=> y);
+  f_free_bad: assert property (@(posedge clk) !y);
+endmodule
+)sv";
+
+TEST_F(PropertyCheckTests, CheckerEndPointBesideAnAssumptionReadLate) {
+  const auto outcomes = check(kCheckerEndPointBesideALateAssumption, SecResetSpec{});
+  EXPECT_EQ(6u, outcomes.size());
+  expectByName(outcomes, {});
+}
+
+// An immediate assertion in a procedure of a checker on one edge of a clock
+// reads the end point too (17.7.3). One in a procedure of a module runs
+// before the end points of the time step are set (16.13.6), and stays
+// refused, as does a procedure of a checker with a condition on its edge.
+const char* kImmediateAssertionOfACheckerReadsAnEndPoint = R"sv(
+checker both(logic tick, x, y);
+  sequence pair; @(posedge tick) x ##1 y; endsequence
+  always_ff @(posedge tick) begin
+    p_then: assert (!pair.triggered || y);
+    if (pair.triggered) p_inside: assert (y);
+    if (pair.triggered) f_first_bad: assert (x);
+  end
+endchecker
+module top(input logic clk, input logic x, y);
+  both u(clk, x, y);
+endmodule
+)sv";
+
+const char* kImmediateEndPointReadsRefused = R"sv(
+checker both(logic tick, x, y, en);
+  sequence pair; @(posedge tick) x ##1 y; endsequence
+  always_ff @(posedge tick iff en) begin
+    x_iff: assert (!pair.triggered || y);
+  end
+endchecker
+module top(input logic clk, input logic x, y, en);
+  sequence pair; @(posedge clk) x ##1 y; endsequence
+  both u(clk, x, y, en);
+  always_ff @(posedge clk) begin
+    x_module: assert (!pair.triggered || y);
+  end
+endmodule
+)sv";
+
+TEST_F(PropertyCheckTests, ImmediateAssertionOfACheckerReadsAnEndPoint) {
+  auto outcomes = check(kImmediateAssertionOfACheckerReadsAnEndPoint, SecResetSpec{});
+  EXPECT_EQ(3u, outcomes.size());
+  expectByName(outcomes, {});
+  outcomes = check(kImmediateEndPointReadsRefused, SecResetSpec{});
+  EXPECT_EQ(2u, outcomes.size());
+  expectByName(outcomes,
+               {{"top_u_x_iff", "when it waits for one edge of one clock alone"},
+                {"x_module", "the end points of a time step are set after its blocks have run"}});
+}
+
+// The end point is a value of a tick of the clock of the model. Where the
+// model has two clocks, or the sequence reads a value of the next tick of
+// the global clock, the signal stays a free input: the row says so, and a
+// failing trace says that it may not be valid.
+const char* kCheckerEndPointWithTwoClocks = R"sv(
+checker follow(logic tick, x, y);
+  logic took = 1'b0;
+  sequence pair; @(posedge tick) x ##1 y; endsequence
+  always_ff @(posedge tick) took <= pair.triggered;
+  f_took_bad: assert property (@(posedge tick) ##1 !took);
+endchecker
+module top(input logic clk, other, input logic x, y);
+  logic q = 1'b0, r = 1'b0;
+  always_ff @(posedge clk) q <= x;
+  always_ff @(posedge other) r <= y;
+  follow u(clk, q, r);
+endmodule
+)sv";
+
+const char* kCheckerEndPointOnANextValue = R"sv(
+checker follow(logic tick, x, y);
+  logic took = 1'b0;
+  sequence pair; @(posedge tick) x ##1 $future_gclk(y); endsequence
+  always_ff @(posedge tick) took <= pair.triggered;
+  f_took_bad: assert property (@(posedge tick) ##1 !took);
+endchecker
+module top(input logic clk, input logic x, y);
+  global clocking at_clk @(posedge clk); endclocking
+  follow u(clk, x, y);
+endmodule
+)sv";
+
+const char* kCheckerEndPointBesideASecondClock = R"sv(
+checker follow(logic tick, x, y, output logic took = 1'b0);
+  sequence pair; @(posedge tick) x ##1 y; endsequence
+  always_ff @(posedge tick) took <= pair.triggered;
+endchecker
+module top(input logic clk, clk2, input logic x, y);
+  logic t;
+  follow u(clk, x, y, t);
+  logic prior = 1'b0, same = 1'b0;
+  always_ff @(posedge clk) begin prior <= x; same <= prior && y; end
+  p_same: assert property (@(posedge clk) !(t ^ same));
+  f_other_bad: assert property (@(posedge clk2) !(t ^ same));
+  c_other: cover property (@(posedge clk2) t && !same);
+endmodule
+)sv";
+
+TEST_F(PropertyCheckTests, EndPointReadsOfACheckerThatStayFree) {
+  auto outcomes = check(kCheckerEndPointWithTwoClocks, SecResetSpec{});
+  EXPECT_EQ(2u, outcomes.size());
+  expectByName(outcomes, {{"top_u_pair_triggered", "in a model of several clocks"}});
+  EXPECT_NE(std::string::npos, outcomes.at("top_u_f_took_bad")
+                                   .detail.find("1 unsupported assumption(s) were not applied"))
+      << outcomes.at("top_u_f_took_bad").detail;
+  outcomes = check(kCheckerEndPointOnANextValue, SecResetSpec{});
+  EXPECT_EQ(2u, outcomes.size());
+  expectByName(outcomes,
+               {{"top_u_pair_triggered", "in a property that is read one step late"}});
+  // A property on a second clock is checked in the model of several clocks,
+  // where the end point is a free input. One on the first clock keeps the
+  // result that it has with the end point defined.
+  outcomes = check(kCheckerEndPointBesideASecondClock, SecResetSpec{});
+  EXPECT_EQ(4u, outcomes.size());
+  expectByName(outcomes, {{"top_u_pair_triggered", "in a model of several clocks"}},
+               {{"c_other", kCovered}});
+  for (const char* name : {"f_other_bad", "c_other"}) {
+    EXPECT_NE(std::string::npos,
+              outcomes.at(name).detail.find("1 unsupported assumption(s) were not applied"))
+        << outcomes.at(name).detail;
+  }
+}
+
+// The action blocks of an assertion statement of a checker that assign
+// constants to variables of the checker (IEEE 1800-2017, 16.14.1 and
+// 17.7.1; 17.3 prints such a checker): the variable has the constant of the
+// pass statements after a tick where the Boolean holds, the one of the fail
+// statements after a tick where it does not, and keeps its value where the
+// statements that run do not assign it. A two-state variable of a checker
+// starts at 0 (6.8), one with an initial value at that value (17.2).
+const char* kActionBlocksOfACheckerAssertion = R"sv(
+checker single(logic [3:0] sig, event tick, output bit failure);
+  f_one_bad: assert property (@tick $onehot0(sig)) failure = 1'b0; else failure = 1'b1;
+endchecker
+checker sticky(logic x, logic tick, output bit seen, output logic [2:0] code = 3'd5);
+  default clocking at_tick @(posedge tick); endclocking
+  f_x_bad: assert property (x) else begin seen <= 1'b1; $error("x is low"); end
+  f_y_bad: assert property (!x) code = 3'd2; else code <= 3'd6;
+endchecker
+checker plain(logic x, event tick, output bit copy);
+  always_ff @tick copy <= x;
+endchecker
+module top(input logic clk, input logic [3:0] v, input logic x);
+  logic bad, scan = 1'b0, first = 1'b1, s, o;
+  logic [2:0] c;
+  single m(v, posedge clk, bad);
+  sticky u(x, clk, s, c);
+  plain p(x, posedge clk, o);
+  always_ff @(posedge clk) begin scan <= bad; first <= 1'b0; end
+  default clocking at_clk @(posedge clk); endclocking
+  p_first:    assert property (first |-> !bad && !s && !o && c == 3'd5);
+  p_next:     assert property (##1 !(bad ^ !$past($onehot0(v))));
+  p_scan:     assert property (##2 !(scan ^ !$past($onehot0(v), 2)));
+  p_keep:     assert property (s |=> s);
+  p_set:      assert property (!x |=> s);
+  p_code:     assert property (##1 c == ($past(x) ? 3'd6 : 3'd2));
+  f_low_bad:  assert property (!bad);
+  f_code_bad: assert property (c == 3'd5);
+  c_back:     cover property (s ##1 !s);
+  c_both:     cover property (bad ##1 !bad ##1 bad);
+endmodule
+)sv";
+
+const char* kActionBlocksOnTheFallingEdge = R"sv(
+checker watch(logic x, logic tick);
+  bit low;
+  f_x_bad:   assert property (@(negedge tick) x) low = 1'b0; else low = 1'b1;
+  p_low:     assert property (@(negedge tick) ##1 !(low ^ !$past(x)));
+  p_start:   assert property (@(negedge tick) low |-> $past(1'b1));
+  f_low_bad: assert property (@(negedge tick) !low);
+endchecker
+module top(input logic clk, input logic x);
+  watch u(x, clk);
+endmodule
+)sv";
+
+// With a disable condition the action blocks are not run: the run says
+// which variable keeps the value that the rest of the design gives it.
+const char* kActionBlocksNotRun = R"sv(
+checker held(logic x, rst, logic tick);
+  bit low;
+  f_x_bad: assert property (@(posedge tick) disable iff (rst) x) else low = 1'b1;
+  f_low_bad: assert property (@(posedge tick) !low);
+endchecker
+module top(input logic clk, input logic x, rst);
+  held u(x, rst, clk);
+endmodule
+)sv";
+
+TEST_F(PropertyCheckTests, ActionBlocksOfACheckerAssertionAreRegisters) {
+  for (const auto engine : {SecEngine::Pdr, SecEngine::KInduction}) {
+    auto outcomes = check(kActionBlocksOfACheckerAssertion, SecResetSpec{}, engine);
+    EXPECT_EQ(13u, outcomes.size());
+    expectByName(outcomes, {}, {{"c_back", kUnreachable}, {"c_both", kCovered}});
+    outcomes = check(kActionBlocksOnTheFallingEdge, SecResetSpec{}, engine);
+    EXPECT_EQ(4u, outcomes.size());
+    expectByName(outcomes, {});
+  }
+  const auto written = [&](const char* text) {
+    PropertyCheckStrategy strategy(load(text), makeSvaPropertyTranslator(),
+                                   Config::SolverType::KISSAT, SecEngine::Pdr, SecResetSpec{});
+    std::set<std::string> names;
+    for (const auto& property : strategy.run(32).properties) {
+      names.insert(property.actionWrites.begin(), property.actionWrites.end());
+    }
+    return names;
+  };
+  EXPECT_TRUE(written(kActionBlocksOfACheckerAssertion).empty());
+  EXPECT_EQ(std::set<std::string>{"low"}, written(kActionBlocksNotRun));
+  // An assertion control task can stop the pass or the fail statements (IEEE
+  // 1800-2017, 20.12): with one in the design, the action blocks are not run.
+  std::string controlled = kActionBlocksOnTheFallingEdge;
+  const std::string instance = "  watch u(x, clk);";
+  ASSERT_NE(std::string::npos, controlled.find(instance));
+  controlled.insert(controlled.find(instance),
+                    "  always_ff @(posedge clk) if (x) $assertfailoff;\n");
+  EXPECT_EQ(std::set<std::string>{"low"}, written(controlled.c_str()));
+}
+
+// An operand that a constant leaves out is not evaluated, so a function
+// called there is not run (IEEE 1800-2017, 11.3.5, 11.4.7 and 11.4.11): an
+// immediate assertion of the function is never reached from that statement.
+// Where the statement calls the function elsewhere too, on the left side of
+// the assignment or in the condition of an assertion of another function,
+// nothing is said.
+const char* kCallsThatAConstantLeavesOut = R"sv(
+module top(input logic clk, a, b);
+  parameter bit ON = 1'b0;
+  logic q, r, s, t, e, u;
+  logic [3:0] m;
+  function automatic logic deep(input logic x); p_deep: assert (x); return x; endfunction
+  function automatic logic outer(input logic x); return deep(x); endfunction
+  function automatic logic seen(input logic x); c_seen: cover (x); return x; endfunction
+  function automatic logic both(input logic x); w_both_bad: assert (x); return x; endfunction
+  function automatic logic cond(input logic x); p_cond: assert (x); return x; endfunction
+  function automatic logic [1:0] left(input logic [1:0] x);
+    x_left: assert (x != 2'd3);
+    return x;
+  endfunction
+  function automatic logic hidden(input logic x); x_hidden: assert (x); return x; endfunction
+  function automatic logic through(input logic x);
+    f_through_bad: assert (hidden(x));
+    return x;
+  endfunction
+  always_ff @(posedge clk) begin
+    u <= (ON && hidden(a)) | through(b);
+    q <= ON && outer(a);
+    r <= ON ? seen(a) : 1'b0;
+    s <= (!ON || seen(b)) && a;
+    t <= (ON && both(a)) | both(b);
+    if (ON && cond(a)) e <= 1'b0;
+    m[left({a, b})] <= ON && (left({b, a}) == 2'd1);
+  end
+endmodule
+)sv";
+
+TEST_F(PropertyCheckTests, CallsThatAConstantLeavesOut) {
+  const auto outcomes = check(kCallsThatAConstantLeavesOut, SecResetSpec{});
+  EXPECT_EQ(8u, outcomes.size());
+  expectByName(outcomes,
+               {{"x_left", "that no call of the statement around it reaches"},
+                {"x_hidden", "that no call of the statement around it reaches"}},
+               {{"c_seen", kUnreachable}, {"c_seen_1", kUnreachable}});
+  for (const char* name : {"p_deep", "p_cond"}) {
+    EXPECT_EQ(std::optional<bool>(true), outcomes.at(name).vacuous) << name;
+  }
+}
+
+// The variable of a `for` loop can be declared before the loop (IEEE
+// 1800-2017, 12.7.1). In an unnamed block no other process reaches it
+// (6.21), so each turn is an assertion of its own with the value of the
+// turn. A variable of a named block or of the module is not followed.
+const char* kLoopVariableDeclaredBeforeTheLoop = R"sv(
+module top(input logic clk, input logic [3:0] v);
+  logic [3:0] w = 4'b0101;
+  int shared;
+  initial begin
+    int i;
+    for (i = 0; i < 4; i++) p_each: assert (w[i] == !i[0]);
+    for (i = 3; i >= 2; i--) f_high: assert (w[i]);
+  end
+  always_comb begin
+    int j;
+    for (j = 1; j < 3; j += 1) f_free_bad: assert (v[j]);
+    for (j = 0; j < 2; j++) p_any: assert (v[j] || !v[j]);
+  end
+  initial begin : named
+    int i;
+    for (i = 0; i < 2; i++) x_named: assert (v[i] || !v[i]);
+  end
+  initial for (shared = 0; shared < 2; shared++) x_shared: assert (v[shared] || !v[shared]);
+endmodule
+)sv";
+
+TEST_F(PropertyCheckTests, LoopVariableDeclaredBeforeTheLoop) {
+  const auto outcomes = check(kLoopVariableDeclaredBeforeTheLoop, SecResetSpec{});
+  EXPECT_EQ(12u, outcomes.size());
+  for (const auto& [name, outcome] : outcomes) {
+    const bool refused = name.compare(0, 2, "x_") == 0;
+    const bool fails = name == "f_high_3" || name.compare(0, 10, "f_free_bad") == 0;
+    EXPECT_STREQ(refused ? "unsupported" : fails ? "failed" : "proved",
+                 propertyStatusName(outcome.status))
+        << name << ": " << outcome.detail;
+    if (refused) {
+      EXPECT_NE(std::string::npos, outcome.detail.find("which its block assigns after it"))
+          << name << ": " << outcome.detail;
+    }
+  }
+  for (const char* name : {"p_each_0", "p_each_3", "f_high_2", "f_high_3", "f_free_bad_1",
+                           "f_free_bad_2", "p_any_0", "p_any_1", "x_named", "x_shared"}) {
+    EXPECT_EQ(1u, outcomes.count(name)) << name;
+  }
+}
+
+// A system task that writes a message on a match of a sequence is not run,
+// also with an argument that calls a function of the design, when the
+// function only computes a value, and so is the task that empties the
+// buffers of the files (IEEE 1800-2017, 16.11 and 21.3.6). A function that
+// writes a signal of the design or stops the run is not such an argument.
+const char* kMessageArgumentsThatCallFunctions = R"sv(
+module top(input logic clk, a, b);
+  default clocking at_clk @(posedge clk); endclocking
+  logic hit;
+  logic seen = 1'b0;
+  always_ff @(posedge clk) seen <= a;
+  function automatic logic [1:0] twice(logic x);
+    logic [1:0] r;
+    r = {x, 1'b0};
+    if (x) r = r + 2'd1;
+    return r;
+  endfunction
+  function automatic logic deep(logic x);
+    logic [1:0] t;
+    t = twice(x);
+    return t[0];
+  endfunction
+  function logic mark(logic x); hit = x; return x; endfunction
+  function automatic logic stop(logic x); if (x) $finish; return x; endfunction
+  p_twice: assert property ((a, $display("%d", twice(b))) |=> seen);
+  f_deep_bad: assert property ((a, $display("%d", deep(b)), $fflush) |=> b);
+  x_mark: assert property ((a, $display("%d", mark(b))) |=> seen);
+  x_stop: assert property ((a, $display("%d", stop(b))) |=> seen);
+endmodule
+)sv";
+
+TEST_F(PropertyCheckTests, MessageArgumentsThatCallFunctions) {
+  const auto outcomes = check(kMessageArgumentsThatCallFunctions, SecResetSpec{});
+  EXPECT_EQ(4u, outcomes.size());
+  expectByName(outcomes,
+               {{"x_mark", "other than a system task that only writes a message"},
+                {"x_stop", "other than a system task that only writes a message"}});
+}

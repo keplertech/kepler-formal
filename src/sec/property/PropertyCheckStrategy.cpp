@@ -83,6 +83,9 @@ struct PropertySite {
   std::string source;
   // Number of DATA bits.
   size_t width = 0;
+  // No property: the frontend left the first DATA bit without a driver and
+  // the translator gives its value.
+  bool defines = false;
 };
 
 std::string escapePathComponent(const std::string& name) {
@@ -419,6 +422,10 @@ PropertyKind toPropertyKind(NLDB0::FormalProperty::Kind kind) {
       return PropertyKind::Assume;
     case NLDB0::FormalProperty::Kind::Cover:
       return PropertyKind::Cover;
+    case NLDB0::FormalProperty::Kind::Define:
+      // A definition that cannot be made is like an assumption that is not
+      // applied: the signal keeps any value.
+      return PropertyKind::Assume;
   }
   return PropertyKind::Assert;  // LCOV_EXCL_LINE
 }
@@ -449,7 +456,9 @@ void collectProperties(SNLDesign* design,
 
     PropertySite site;
     site.instance = instance;
-    site.kind = toPropertyKind(NLDB0::getFormalProperty(instance).kind);
+    const auto kind = NLDB0::getFormalProperty(instance).kind;
+    site.kind = toPropertyKind(kind);
+    site.defines = kind == NLDB0::FormalProperty::Kind::Define;
     site.width = NLDB0::getFormalPropertyWidth(instance);
     uint32_t line = 0;
     if (const auto* infos = instance->getRTLInfos();
@@ -487,6 +496,8 @@ struct MonitorState {
 struct PreparedProperty {
   PropertyResult result;
   bool usable = false;
+  // A definition that was made: it has no result of its own.
+  bool defines = false;
   // Assert and assume: 1 in a step where a violation is detected.
   // Cover: 1 in a step where the cover is hit.
   BoolExpr* signal = nullptr;
@@ -1211,14 +1222,32 @@ PropertyCheckResult PropertyCheckStrategy::check(size_t maxK) const {
     if (again.error.empty() && !anyOf()) {
       continue;
     }
-    if (!again.error.empty() ||
-        again.properties.size() != result.properties.size()) {
+    if (!again.error.empty()) {
       return again;  // LCOV_EXCL_LINE
     }
-    const size_t first = result.properties.size() - wanted.size();
-    for (size_t i = 0; i < wanted.size(); ++i) {
-      if (only[i]) {
-        result.properties[first + i] = std::move(again.properties[first + i]);
+    if (again.properties.size() != result.properties.size()) {
+      // An end point that a procedure of a checker reads is defined in the
+      // model of one clock, where it has no row. In the model of several
+      // clocks it is a free input, with a row that says so: the rows of that
+      // model are kept, and each property that was not checked again takes
+      // its earlier result.
+      const size_t first = again.properties.size() - wanted.size();
+      for (size_t i = 0; i < wanted.size(); ++i) {
+        PropertyResult& row = again.properties[first + i];
+        const auto earlier = std::find_if(
+            result.properties.begin(), result.properties.end(),
+            [&](const PropertyResult& one) { return one.name == row.name; });
+        if (!only[i] && earlier != result.properties.end()) {
+          row = std::move(*earlier);
+        }
+      }
+      std::swap(result.properties, again.properties);
+    } else {
+      const size_t first = result.properties.size() - wanted.size();
+      for (size_t i = 0; i < wanted.size(); ++i) {
+        if (only[i]) {
+          result.properties[first + i] = std::move(again.properties[first + i]);
+        }
       }
     }
     for (auto& signal : again.freeSignals) {
@@ -1255,6 +1284,10 @@ PropertyCheckResult PropertyCheckStrategy::check(
     std::unordered_map<const SNLDesign*, bool> memo;
     collectProperties(top_, "", "", memo, sites, unaddressable);
   }
+  // The definitions come first: every property and the design read a defined
+  // signal through its definition.
+  std::stable_partition(sites.begin(), sites.end(),
+                        [](const PropertySite& site) { return site.defines; });
   if (wanted != nullptr) {
     wanted->assign(sites.size(), false);
     freeInputs->assign(sites.size(), false);
@@ -1894,6 +1927,9 @@ PropertyCheckResult PropertyCheckStrategy::check(
   bool assumesElsewhere = false;
   std::vector<PreparedProperty> prepared;
   prepared.reserve(sites.size());
+  // The values of the definitions made so far, with what their registers
+  // take.
+  std::vector<BoolExpr*> definitions;
   for (size_t siteIndex = 0; siteIndex < sites.size(); ++siteIndex) {
     const auto& site = sites[siteIndex];
     PreparedProperty property;
@@ -1942,7 +1978,8 @@ PropertyCheckResult PropertyCheckStrategy::check(
     request.instance = site.instance;
     wantsDelay = false;
     heldTicks = nullptr;
-    delayedProperty = delayEvery;
+    // A definition is a part of the model: it is never read late.
+    delayedProperty = delayEvery && !site.defines;
     // What a register of a property read at the ticks of the global clock
     // takes: `next` at a tick, and what it has, `kept`, in any other step.
     const auto atTick = [&](BoolExpr* next, BoolExpr* kept) {
@@ -2307,6 +2344,83 @@ PropertyCheckResult PropertyCheckStrategy::check(
     }
     if (clockProblem) {
       unsupported(*clockProblem);
+      continue;
+    }
+    if (site.defines) {
+      // The end point of a sequence that a procedure of a checker reads
+      // (IEEE 1800-2017, 17.7.3): the frontend left it as a signal without a
+      // driver, which is an input of the model. The translator gives its
+      // value in a step, the detector of the sequence, and the input is
+      // replaced by that value wherever the design and the properties read
+      // it: the engines get a definition, not a free input. The registers of
+      // the detector run in every step, like those of an assumption. The
+      // value is the one of a tick of the clock of the model, so it is
+      // defined in the model of one clock, on the edge of that clock.
+      const char* mode =
+          severalClocks     ? "in a model of several clocks"
+          : delayedProperty ? "in a property that is read one step late"
+                            : nullptr;
+      BoolExpr* signal = modelData.front();
+      const SignalKey* input = nullptr;
+      if (mode == nullptr && translated.defines != nullptr &&
+          signal != nullptr && signal->getOp() == Op::VAR &&
+          replacements.count(signal->getId()) == 0) {
+        for (const auto& key : model.environmentInputs) {
+          const auto var = model.inputVarByKey.find(key);
+          if (var != model.inputVarByKey.end() &&
+              var->second == signal->getId()) {
+            input = &key;
+            break;
+          }
+        }
+      }
+      if (mode != nullptr || input == nullptr) {
+        unsupported(std::string("the end point of a sequence that a "
+                                "procedure of a checker reads, ") +
+                    (mode != nullptr ? mode
+                                     : "on a signal that is not an input of "
+                                       "the model"));
+        continue;
+      }
+      // Sequences do not depend on each other in a circle through their end
+      // points (16.13.6): neither does a definition read the signal that it
+      // defines, nor one that is defined after it.
+      std::vector<BoolExpr*> made{translated.defines};
+      for (const auto& state : property.history) {
+        made.push_back(state.next);
+      }
+      definitions.insert(definitions.end(), made.begin(), made.end());
+      if (std::any_of(definitions.begin(), definitions.end(),
+                      [&](BoolExpr* value) {
+                        return value->getSupportVars().count(signal->getId()) !=
+                               0;
+                      })) {
+        // LCOV_EXCL_START: only registers of the checker read the signal.
+        definitions.resize(definitions.size() - made.size());
+        unsupported("the end point of a sequence that a procedure of a "
+                    "checker reads, and that depends on itself within one "
+                    "step");
+        continue;
+        // LCOV_EXCL_STOP
+      }
+      replacements[signal->getId()] = translated.defines;
+      substitutionMemo.clear();
+      if (const auto name = model.displayNameByKey.find(*input);
+          name != model.displayNameByKey.end()) {
+        // A defined signal is not a free one.
+        const auto free =
+            freeSignalOfPort.find(name->second.substr(0, name->second.rfind('[')));
+        if (free != freeSignalOfPort.end()) {
+          result.freeSignals.erase(
+              std::remove(result.freeSignals.begin(), result.freeSignals.end(),
+                          free->second),
+              result.freeSignals.end());
+        }
+      }
+      property.signal = constFalse();
+      property.defines = true;
+      property.usable = true;
+      prepared.push_back(std::move(property));
       continue;
     }
     property.result.actionWrites = translated.actionWrites;
@@ -3518,7 +3632,9 @@ PropertyCheckResult PropertyCheckStrategy::check(
   }
 
   for (auto& property : prepared) {
-    result.properties.push_back(std::move(property.result));
+    if (!property.defines) {
+      result.properties.push_back(std::move(property.result));
+    }
   }
   return result;
 }

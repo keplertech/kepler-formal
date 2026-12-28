@@ -174,6 +174,9 @@ struct TranslatedProperty {
   std::vector<std::string> actionWrites;
   // The system tasks that come with a match of a sequence and are not run.
   std::vector<std::string> callsNotRun;
+  // No property but a definition: the value of the first DATA bit, a signal
+  // that the design reads and that nothing drives. Null for a property.
+  BoolExpr* defines = nullptr;
 };
 
 // A frontend captures a property without giving it a meaning. The translator

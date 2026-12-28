@@ -99,7 +99,8 @@ and in expressions:
 `triggered` in a disable
 condition or in the condition of a clock on a sequence without a clocking
 event of its own, `triggered` as the signal of a clocking event, in an abort
-condition, in an immediate assertion or on a sequence whose clock is not the
+condition, in an immediate assertion outside a procedure of a
+[checker](property-forms.md#checkers) or on a sequence whose clock is not the
 one in force where it is read, a system call that can write its arguments,
 a `tagged` value whose member does not fill its union, the
 [unpacked values and strings that are not followed](property-forms.md#unpacked-values),
@@ -144,7 +145,8 @@ one-bit adders for one `*`, `/`, `%` or `**`. The exact limits are in
 
 The frontend stops the whole run, with the source position, on what it
 cannot keep at all: an `expect` statement, a checker with an output port
-that an action block assigns, a block that assigns a signal when a
+that an action block assigns in another way than with a
+[constant](property-forms.md#checkers), a block that assigns a signal when a
 sequence ends or a named event is triggered, as `always @(s) z <= a;`, and a
 clocked block whose clock or condition calls a function that the frontend
 cannot build, as `if ($countbits(v, c)) z <= 1;` with a signal `c`. A block on one edge with a
@@ -372,7 +374,9 @@ the assertion `!(one.give ^ go)` holds.
   where a register or logic writes the other bits, as bit 1 in
   `logic [1:0] k = 2'b10; always_ff @(posedge clk) k[0] <= a;` (6.8, 10.5).
   A variable that only an action block writes can have any value, with a
-  start value or without one. A variable of two-state bits that nothing
+  start value or without one, apart from a variable of a
+  [checker](property-forms.md#checkers) that the action blocks of an
+  assertion give constants. A variable of two-state bits that nothing
   sets is a free input when a property reads it itself; behind logic it is
   left as it is, and the property is `unsupported`. The run lists the free
   signals, and a counterexample shows their values. A property that needs

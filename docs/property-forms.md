@@ -204,7 +204,10 @@ input or a `const ref`. Variables, arguments and the returned value can be
   constant part of it, given to one argument only, and the expression around
   the call does not name it a second time.
 - An immediate assertion that no call of its function gets to, as one under
-  `if (1'b0)` or after a `return`, is proved vacuously: it is never run.
+  `if (1'b0)` or after a `return`, is proved vacuously: it is never run. So
+  is one whose function is called only where a constant leaves the call out,
+  as in `q <= 1'b0 && f(a);` or `ON ? f(a) : 1'b0` with a parameter `ON` at
+  0 (IEEE 1800-2017, 11.3.5, 11.4.7 and 11.4.11).
 - `$cast(e, x)` on a variable of an enumerated type is legal when `x` is the
   value of one of the names of the type. The variable is written then and
   keeps its value otherwise, and the call gives 1 or 0, also in
@@ -825,7 +828,7 @@ launch on: in cycle 2, where `t` is 2, and in cycle 3, where it is 3.
 | `eventually [M:N] b` | Same as the sequence `##[M:N] b` as a property: `b` is 1 in one of the steps `M` to `N` after the `start` step. | The monitor of that window. It fails at the deadline, when `b` was 0 in every step of the window. |
 | `eventually [M:N] s`, for a sequence `s` whose matches all have one length | A match of `s` begins in one of the steps `M` to `N` after the `start` step. | One chain of registers follows the matches of `s` that are under way, whichever step they began in. A second chain follows the attempt for as long as a match begun in its range is possible. It fails in the first step, from the end of the range on, where none is left. |
 | `s.triggered`, for a named sequence `s` | A Boolean: 1 in a step where a match of `s` ends, whichever step it began in. | The match detector of `s`, started in every step. A clocking event written in `s` must be the one in force where `triggered` is read (IEEE 1800, 16.13.5); with another one the property is `unsupported`, and `s.matched` is the form that reads an end point from another clock. A sequence with [local variables](#local-variables) has one detector for each way they tell its matches apart. |
-| `(s, f(x))`, `(s, $display(...))`: a subroutine call on a match of `s` | The sequence `s`. The call runs when `s` matches and gives nothing back to the property (IEEE 1800, 16.11). | A system task that only writes a message (`$display`, `$write`, `$strobe`, their file forms such as `$fdisplay`, `$info`, `$warning`, `$error`, with arguments that change nothing) is passed over, as an action block is: the run names it in a warning. So is a task that only steers what a simulation prints or dumps, as `$monitor` (21.2.3) or `$dumpoff` (21.7.1). So is a method of a covergroup that gives no value back, as `cg.sample(a, x)` (19.8.1): a covergroup counts what a simulation samples and is not part of the model. So is a function or a task of the design that does nothing but call such tasks. With any other call the property is `unsupported`. An assignment to a local variable in that place is followed: see [Local variables](#local-variables). |
+| `(s, f(x))`, `(s, $display(...))`: a subroutine call on a match of `s` | The sequence `s`. The call runs when `s` matches and gives nothing back to the property (IEEE 1800, 16.11). | A system task that only writes a message (`$display`, `$write`, `$strobe`, their file forms such as `$fdisplay`, `$info`, `$warning`, `$error`, with arguments that change nothing) is passed over, as an action block is: the run names it in a warning. So is a task that only steers what a simulation prints or dumps, as `$monitor` (21.2.3) or `$dumpoff` (21.7.1). So is a method of a covergroup that gives no value back, as `cg.sample(a, x)` (19.8.1): a covergroup counts what a simulation samples and is not part of the model. So is `$fflush` (21.3.6). So is a function or a task of the design that does nothing but call such tasks. An argument of such a task can call a function of the design that only computes a value: one with inputs only, which assigns its own variables only and calls nothing but such functions and such tasks. With any other call the property is `unsupported`. An assignment to a local variable in that place is followed: see [Local variables](#local-variables). |
 
 A sequence can wait without a bound when it has an open delay `##[M:$]`, a
 goto or nonconsecutive repetition, or an open repetition `[*M:$]` before
@@ -1067,9 +1070,10 @@ it: the end point is set inside its time step, and the standard reads an edge
 from the values of two steps. The `iff` condition of a clocking event is
 where an end point can gate a clock.
 
-A block gives `triggered` no step of a proof either. An immediate assertion
-reads it as its block runs, and the end points of a time step are set after
-its blocks have run (IEEE 1800, 16.13.6). A block that waits for a sequence,
+A block of a module gives `triggered` no step of a proof either. An immediate
+assertion reads it as its block runs, and the end points of a time step are
+set after its blocks have run (IEEE 1800, 16.13.6). A procedure of a
+[checker](#checkers) runs after them and can read it. A block that waits for a sequence,
 as in `always @(s)`, is a process of a simulation (IEEE 1800, 9.4.2.4). Both
 are `unsupported`, with that reason. When such a block assigns a signal of the
 design, as `always @(s) z <= a;`, the run stops: no step of the model is the
@@ -2100,7 +2104,7 @@ A concurrent assertion can be a statement of an `always` block (IEEE 1800,
 | --- | --- |
 | Clock | The one written in the assertion. Without one, the clock of the block: the edge in its event control, also `@(edge clk)`, whose signal no statement of the block reads. In a block that waits for a clocking block, as `always @(cb)`, the event of `cb`, whatever the block reads. It comes before `default clocking`. |
 | Condition | The conditions of the `if` and `case` statements around the assertion. The assertion of `p` under the condition `c` is checked as `c \|-> p`, with `c` read as the block reads it when it runs: on the values of the tick, and on what the block has assigned before with a blocking assignment. A cover under `c` is hit by an attempt that begins at a tick where `c` is 1, and an assumption under `c` limits those attempts only. |
-| Loop | A loop gives one attempt for each turn, with the value that the loop variable has in that turn. When the header of a `for` or `foreach` loop gives the turns by constants, each turn is an assertion of its own, and its name ends with that value: `a_next_3` and `a_next_4` below, `p_1_2` under two loops. When the turns depend on a signal, and in a `while`, `do while`, `repeat` or `forever` loop, the statement is one assertion: at each tick it has one attempt for each turn that the loop reaches at that tick, and all of them must hold. A cover is hit by one of them. A loop without a turn gives no assertion. |
+| Loop | A loop gives one attempt for each turn, with the value that the loop variable has in that turn. When the header of a `for` or `foreach` loop gives the turns by constants, each turn is an assertion of its own, and its name ends with that value: `a_next_3` and `a_next_4` below, `p_1_2` under two loops. The variable of a `for` loop can also be declared before the loop, in an unnamed block, as in `begin int i; for (i = 0; i < 4; i++) ... end`: no other process reaches such a variable (IEEE 1800-2017, 12.7.1 and 6.21). When the turns depend on a signal, and in a `while`, `do while`, `repeat` or `forever` loop, the statement is one assertion: at each tick it has one attempt for each turn that the loop reaches at that tick, and all of them must hold. A cover is hit by one of them. A loop without a turn gives no assertion. |
 | Kept value | A `const'` cast, and a variable that the block declares as `automatic`, have for the whole attempt the value that they have when the block reaches the statement. Anything else is read as each tick of the attempt samples it. |
 
 ```systemverilog
@@ -2547,7 +2551,9 @@ block of that module (IEEE 1800, clause 17):
 | Part of the checker | In the model |
 | --- | --- |
 | An argument | Put in the place of the port, as for a named property: a signal, an expression, a sequence, a property or a clocking event. |
-| A variable that an `always_ff` procedure assigns | A register of the module, with its initial value if it has one. |
+| A variable that an `always_ff` procedure assigns | A register of the module, with its initial value if it has one. A variable of two-state bits without one starts at 0 (IEEE 1800-2017, 6.8). |
+| `s.triggered` in an `always_ff` procedure on one edge of a clock, for a named sequence `s` | The end point of `s` at the tick that the procedure waits for: a procedure of a checker runs after the sequences of the time step were evaluated (IEEE 1800-2017, 17.7.3 and 16.13.6). `done <= s.triggered` gives `done` the value 1 in the step after a match of `s` ends. A sequence without a clock of its own has the clock of the procedure. An immediate assertion of such a procedure reads the end point in the same way. |
+| A variable or an output that the action blocks of an `assert property` statement assign with constants | A register on the clock of the assertion, when the property is one Boolean on one edge of a clock without a disable condition. It takes the constant of the pass statements after a tick where the Boolean holds and the one of the fail statements after a tick where it does not, and keeps its value where the statements that run do not assign it (IEEE 1800-2017, 16.14.1 and 17.7.1). The action blocks can also write messages. |
 | A variable with `assign` or `always_comb` | Logic of the module. |
 | A variable that an `always_latch` procedure assigns | A latch of the module (IEEE 1800-2017, 9.2.2.3 and 17.5). |
 | A `rand` variable, a *free variable* | An input of the proof, like a free signal: any value in every step, within what the assumptions allow (IEEE 1800-2017, 17.7). |
@@ -2624,6 +2630,39 @@ With `logic [2:0] n;` and the instance
 | `a_n` | proved: `n` is the output `runs` |
 | `timer_u_win_k_constant` | assumed |
 
+A register of a checker takes the end point of a sequence, and an output
+tells the design what an assertion found:
+
+```systemverilog
+checker ended(logic launch, logic [2:0] t, event clock,
+              output logic done = 1'b0, output bit last);
+  default clocking at_clock @clock; endclocking
+  sequence whole; launch ##4 (t == 3'd4); endsequence
+  always_ff @clock done <= whole.triggered;
+  a_last: assert property (t != 3'd4) last = 1'b0; else last = 1'b1;
+endchecker
+```
+
+With `logic d, l;` and the instance `ended u_end(launch, t, posedge clk, d, l);`
+in the timer, and three statements in the timer itself:
+
+| Statement | Result |
+| --- | --- |
+| `timer_u_end_a_last` | failed at cycle 4: `t` is 4 there |
+| `a_done: assert property (d \|-> t == 3'd0)` | proved: `d` is 1 in the step after a run ends |
+| `a_both: assert property (!(d ^ l))` | proved: `l` is 1 in the step after `a_last` fails |
+| `c_done: cover property (d)` | covered at cycle 5 |
+
+The sequence is followed by a match detector, as for `triggered` in a
+property, and no line of the results stands for the read. When the end point
+cannot be given, the signal that stands for it is a free input: the run names
+it, with a line that is `unsupported` and the reason, and a failing trace
+says that it may not be valid. This is so in a model of several clocks and
+for a sequence that reads a value of the next tick of the global clock. In a
+design on one clock, a property on a second clock is checked in the model of
+several clocks, with the end point free, and a property on the first clock
+keeps the result that it has with the end point defined.
+
 #### A checker instance inside a procedure
 
 What a checker instance holds exists in every step, inside a procedure as
@@ -2666,8 +2705,18 @@ end
 Some parts of a checker have no such meaning in the model. These stop the
 run, with the reason:
 
-- an output port that an action block assigns: an action block runs in a
-  simulation only;
+- an output port that an action block assigns in another way than the one
+  of the table: with a value that is not a constant, in an `assume` or a
+  `cover` statement, in an immediate assertion, with a disable condition, on
+  a property that is more than one Boolean or on a clock that is not one
+  edge, in a statement under a condition, beside another assignment of
+  the same output, or in a design that calls an assertion control task such
+  as `$assertpassoff`, which can stop the statements (IEEE 1800-2017,
+  20.12). An action block runs in a simulation only;
+- `s.triggered` in an `always_comb` procedure or in a continuous assignment:
+  the end of the time step clears an end point without an event, so such
+  logic would keep it (IEEE 1800-2017, 17.9). The same holds in a procedure
+  with more than one event or with a condition on its edge;
 - an output port connected to what is not a packed variable or net, or
   one element of an array of instances connected to a part of another width;
 - a `rand const` variable that is not a packed value, or one with an initial
