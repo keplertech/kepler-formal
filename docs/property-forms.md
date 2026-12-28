@@ -2150,7 +2150,8 @@ loop depend on a signal, the block is run statement by statement on the
 values of the tick, up to the assertion (IEEE 1800-2017, 16.14.6.1): an `if`
 or a `case` keeps the values of both sides, a blocking assignment changes
 the value that the next statements read, and a nonblocking one changes
-nothing that the block reads. A loop is unrolled turn by turn until its
+nothing that the block reads, also with a delay in it, as `q <= #1 n;`
+(9.4.5). A loop is unrolled turn by turn until its
 condition is 0 whatever the signals are, as in bounded model checking of
 programs (E. Clarke, D. Kroening, F. Lerda, "A Tool for Checking ANSI-C
 Programs", TACAS 2004), up to 4096 turns.
@@ -2262,8 +2263,9 @@ A concurrent assertion of a block is `unsupported`, with the reason, when:
   loop around it and is not declared in the header of the loop;
 - a loop around it is not known to end within 4096 turns;
 - its block has a statement that cannot be followed, when it has to be, as an
-  assignment to a value of more than 4096 bits, or a nonblocking assignment
-  whose right side calls a function that writes a variable of the block;
+  assignment to a value of more than 4096 bits, a blocking assignment with
+  a delay in it, or a nonblocking assignment whose right side calls a
+  function that writes a variable of the block;
 - its block also reaches it when another edge than its clock wakes the
   block, as a statement written before the reset test of a block with an
   asynchronous reset, and it stands under a condition, reads a `const'` cast
@@ -2307,10 +2309,14 @@ o_every_bad: assert property (!r);
 | `i_late_bad` | failed at cycle 1 |
 | `o_every_bad` | failed at cycle 1: tried at every tick |
 
-With a reset window the first step is a reset step, and the assertion is
-`unsupported`, as an immediate assertion of an `initial` block is. So is one
-with a `const'` cast on a clock that does not tick in every step. An
-`initial` block that waits, or that holds an assignment beside the
+A reset window begins with the start state, so the attempt begins at the
+first tick of the window, as an immediate assertion of an `initial` block is
+checked in its first step. A failure there is reported at a reset cycle.
+The clocks of the design tick together in the window, so no clock ticks
+before the first tick of another one. A property with a liveness part is
+`unsupported` in an `initial` block of a run with a reset window. So is an
+assertion with a `const'` cast on a clock that does not tick in every step.
+An `initial` block that waits, or that holds an assignment beside the
 assertion, stops the run.
 
 #### Inferred clock and disable condition
@@ -2531,9 +2537,26 @@ end
 | `s_cond` | proved |
 | `s_never` | unreachable |
 
-With a reset window the first step is a reset step, where no property is
-checked. The assertion is then `unsupported`: `the start state is inside the
-reset window, where no property is checked`. An assertion of an `initial`
+A reset window begins with the start state: the block runs in its first
+step (9.2.1), where the reset is active. A register with an asynchronous
+reset shows its reset value there, one with an initial value shows it, and
+any other register has any value. The other properties are not checked in
+the window; this one is, and a failure is reported at a reset cycle:
+
+```systemverilog
+logic s, t;
+always_ff @(negedge rst_n or posedge clk) if (!rst_n) s <= 1'b0; else s <= d;
+always_ff @(posedge clk) if (!rst_n) t <= 1'b0; else t <= d;
+initial w_async: assert (!s);
+initial w_sync_bad: assert (!t);
+```
+
+| Statement | Result, with `rst_n` as the reset |
+| --- | --- |
+| `w_async` | proved |
+| `w_sync_bad` | failed at reset cycle 0: the reset acts at the first clock edge |
+
+An assertion of an `initial`
 block whose condition is a constant, as `initial assert (WIDTH > 0);`, is
 decided when the design is loaded. One that holds gets no result. One that
 fails is a property that fails at cycle 0, and the other properties are
@@ -2761,9 +2784,6 @@ run, with the reason:
 
 These are `unsupported`:
 
-- the initial value of a `rand` variable in a run with a reset window: the
-  first step is inside the window, where nothing is assumed. The line of
-  the variable says so, and the variable is free in every step;
 - an assertion of a checker instance inside a procedure, where an assertion
   written at the place of the instance is unsupported: in a block without a
   clock, for one;

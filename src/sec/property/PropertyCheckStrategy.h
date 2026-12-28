@@ -133,6 +133,11 @@ struct PropertyTranslationRequest {
   // state. Null, with the reason in `problem`, when no property is checked
   // in that step.
   std::function<BoolExpr*(std::string& problem)> firstStep;
+  // The same step, also when it is inside a reset window: a statement of an
+  // initial procedure runs once, on the start state (IEEE 1800-2017, 9.2.1).
+  // The property that reads it is then checked from that step on, through
+  // the window. Not set: `firstStep` stands for it.
+  std::function<BoolExpr*(std::string& problem)> startStep;
   // Whether `value` reads a latch whose own formula reads the clock input
   // `clock`, by variable: the latch may have been open in either half of the
   // cycle, and the clock is left free in the value.

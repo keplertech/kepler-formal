@@ -5443,9 +5443,12 @@ class ExpressionCompiler {
     if (expr.kind == ExpressionKind::Assignment) {
       const auto& assignment = expr.as<slang::ast::AssignmentExpression>();
       if (following_ && assignment.isNonBlocking() &&
-          assignment.timingControl == nullptr) {
+          (assignment.timingControl == nullptr ||
+           assignment.timingControl->kind == slang::ast::TimingControlKind::Delay)) {
         // It takes effect after the block has run (IEEE 1800-2017, 10.4.2):
-        // nothing that the block reads changes.
+        // nothing that the block reads changes. So it is with a delay in it:
+        // its right side is read before the delay, and the block goes on
+        // (9.4.5).
         if (writes(assignment.right()) || writes(assignment.left())) {
           throw Unsupported{"a nonblocking assignment that also writes another "
                             "variable, by a call or an increment in it"};
@@ -9665,6 +9668,17 @@ BlockReach reachOf(const slang::ast::ProceduralBlockSymbol& block,
   return reach;
 }
 
+// The step in which a statement of an initial procedure runs: the first one
+// of the trace, where the design is in its start state (IEEE 1800-2017,
+// 9.2.1), also when a reset window begins there.
+BoolExpr* startStep(const PropertyTranslationRequest& request,
+                    std::string& problem) {
+  if (request.startStep) {
+    return request.startStep(problem);
+  }
+  return request.firstStep ? request.firstStep(problem) : nullptr;
+}
+
 // The steps in which a block on a list of signals runs, as `always @(a or b)`:
 // the first one, and each in which a listed signal is not what it was in the
 // step before. A process waits for a change of its signals and runs then,
@@ -9901,7 +9915,7 @@ void translateImmediate(
   if (initial) {
     // An initial block runs once, on the start state of the design.
     std::string problem = "the model does not show the start state";
-    BoolExpr* first = request.firstStep ? request.firstStep(problem) : nullptr;
+    BoolExpr* first = startStep(request, problem);
     if (first == nullptr) {
       throw Unsupported{"an immediate assertion in an initial block: " +
                         problem};
@@ -10168,7 +10182,7 @@ void translateFreeVariable(const slang::ast::VariableSymbol& variable,
     result.leaves = {same};
     return;
   }
-  if (!request.firstStep) {
+  if (!request.firstStep && !request.startStep) {
     throw Unsupported{"the initial value of a free variable: the model does "
                       "not show the start state"};  // LCOV_EXCL_LINE
   }
@@ -10182,7 +10196,7 @@ void translateFreeVariable(const slang::ast::VariableSymbol& variable,
                       "of bits 0 and 1"};
   }
   std::string problem;
-  BoolExpr* first = request.firstStep(problem);
+  BoolExpr* first = startStep(request, problem);
   if (first == nullptr) {
     // Without the first step the variable is free there as well: that is
     // said, not left out in silence.
@@ -10924,7 +10938,7 @@ TranslatedProperty translate(const PropertyTranslationRequest& request) {
       // one. The conditions around the statement are read as the block
       // runs: on the start state.
       std::string problem = "the model does not show the start state";
-      BoolExpr* first = request.firstStep ? request.firstStep(problem) : nullptr;
+      BoolExpr* first = startStep(request, problem);
       if (first == nullptr) {
         throw Unsupported{"a concurrent assertion in an initial block: " +
                           problem};

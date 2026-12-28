@@ -205,6 +205,35 @@ void driveFromAbove(SNLDesign* design,
   }
 }
 
+// A signal with several drivers has no value in this model. A property that
+// reads one is refused alone: its pin gets a net of its own behind an
+// assignment, so that the design is modelled and the logic behind the
+// property tells the reason.
+void isolateSharedSignals(const std::vector<PropertySite>& sites) {
+  for (const auto& site : sites) {
+    for (auto* pin : site.instance->getInstTerms()) {
+      auto* net = pin->getNet();
+      if (pin->getDirection() != SNLTerm::Direction::Input || net == nullptr ||
+          net->isConstant()) {
+        continue;
+      }
+      size_t drivers = 0;
+      for (const auto* component : net->getComponents()) {
+        drivers += isDriver(component) ? 1 : 0;
+      }
+      if (drivers < 2) {
+        continue;
+      }
+      auto* design = site.instance->getDesign();
+      auto* own = SNLScalarNet::create(design);
+      auto* assign = SNLInstance::create(design, NLDB0::getAssign());
+      assign->getInstTerm(NLDB0::getAssignInput())->setNet(net);
+      assign->getInstTerm(NLDB0::getAssignOutput())->setNet(own);
+      pin->setNet(own);
+    }
+  }
+}
+
 // A signal that nothing drives and that a property reads, itself or through
 // the logic of the design, has the value that its declaration gives it:
 // `declared` tells it for a net, a port or a module. One with an unknown
@@ -532,6 +561,9 @@ struct PreparedProperty {
   bool held = false;
   // The reset window as the property sees it.
   BoolExpr* inReset = nullptr;
+  // Of a statement of an initial procedure in a run with a reset window: it
+  // is checked from the start state on, through the window.
+  bool fromStart = false;
   // A liveness assumption in another form than the two that the tableau of
   // the liveness check takes: its term, its leaves and its disable condition,
   // to be read in one property with each liveness claim.
@@ -1312,6 +1344,7 @@ PropertyCheckResult PropertyCheckStrategy::check(
     result.freeSignals.push_back(path);
     freeSignalOfPort.emplace(port, path);
   }
+  isolateSharedSignals(sites);
 
   // Every captured property is a leaf whose input pins the extraction
   // publishes as observed signals, like a user-selected boundary instance.
@@ -2171,6 +2204,14 @@ PropertyCheckResult PropertyCheckStrategy::check(
       }
       return notExpr(propertyStarted);
     };
+    // A statement of an initial procedure runs once, at the start of the
+    // run (IEEE 1800-2017, 9.2.1): on the start state, which a reset window
+    // begins with. Its property is checked from there on, through the
+    // window, where the reset inputs have their active values.
+    request.startStep = [&](std::string&) -> BoolExpr* {
+      property.fromStart = resetSteps != 0;
+      return notExpr(propertyStarted);
+    };
     request.future = [&](BoolExpr* bit, BoolExpr* globalTicks, bool endless,
                          std::string& futureProblem) -> BoolExpr* {
       const bool everyStep = globalTicks == constTrue();
@@ -2443,6 +2484,12 @@ PropertyCheckResult PropertyCheckStrategy::check(
       unsupported(compiled.unsupportedReason);
       continue;
     }
+    if (property.fromStart && !compiled.obligations.empty()) {
+      // The search of a trace without an end begins after the window.
+      unsupported("a statement of an initial procedure with a liveness part, "
+                  "in a run with a reset window");
+      continue;
+    }
     if (property.falling && !compiled.obligations.empty()) {
       // A step of this model is a whole clock period: the falling edge is no
       // step of its own. A liveness part on that edge is checked over the
@@ -2527,7 +2574,8 @@ PropertyCheckResult PropertyCheckStrategy::check(
     }
     // A property makes no claim during the reset window or while disabled,
     // and drops its pending attempts then.
-    BoolExpr* propertyInReset = inReset;
+    BoolExpr* const window = property.fromStart ? constFalse() : inReset;
+    BoolExpr* propertyInReset = window;
     if (delayedProperty) {
       // Before its first step the property has no earlier step to read.
       MonitorState live = newState("__kepler_property_state_" +
@@ -2536,7 +2584,7 @@ PropertyCheckResult PropertyCheckStrategy::check(
                                    constTrue());
       live.next = atTick(constTrue(), BoolExpr::Var(live.var));
       propertyInReset =
-          orExpr(notExpr(BoolExpr::Var(live.var)), delay(inReset));
+          orExpr(notExpr(BoolExpr::Var(live.var)), delay(window));
       property.history.push_back(std::move(live));
       property.delayed = true;
       property.held = heldTicks != nullptr && heldTicks != constTrue();
@@ -2827,6 +2875,8 @@ PropertyCheckResult PropertyCheckStrategy::check(
   }
 
   BoolExpr* assumptionViolated = constFalse();
+  // By the assumptions of initial procedures in a run with a reset window.
+  BoolExpr* startAssumptionViolated = constFalse();
   size_t unsupportedAssumptions = 0;
   // Liveness assumptions restrict the infinite traces, so they bear on the
   // liveness part of an assertion only.
@@ -2854,6 +2904,10 @@ PropertyCheckResult PropertyCheckStrategy::check(
                                 property.obligations.end());
     }
     assumptionViolated = orExpr(assumptionViolated, property.signal);
+    if (property.fromStart) {
+      startAssumptionViolated =
+          orExpr(startAssumptionViolated, property.signal);
+    }
     for (const auto& state : property.monitor) {
       addState(base, state, false);
     }
@@ -2873,7 +2927,16 @@ PropertyCheckResult PropertyCheckStrategy::check(
     MonitorState sticky = newState("__kepler_assumption_broken[0]", nullptr);
     brokenBefore = BoolExpr::Var(sticky.var);
     constraintBroken = orExpr(BoolExpr::Var(sticky.var), assumptionViolated);
-    sticky.next = BoolExpr::simplify(andExpr(notExpr(inReset), constraintBroken));
+    sticky.next = andExpr(notExpr(inReset), constraintBroken);
+    if (startAssumptionViolated != constFalse()) {
+      // An assumption of an initial procedure is also checked in the reset
+      // window: a trace that breaks it there stays ruled out.
+      sticky.next = orExpr(
+          sticky.next,
+          andExpr(inReset, orExpr(BoolExpr::Var(sticky.var),
+                                  startAssumptionViolated)));
+    }
+    sticky.next = BoolExpr::simplify(sticky.next);
     addState(base, sticky, false);
   }
   // With an assumption on the next tick of a slower global clock, whether a
@@ -3347,7 +3410,9 @@ PropertyCheckResult PropertyCheckStrategy::check(
     request.comment.push_back(
         "Property " + failed.name + " [" + propertyKindName(failed.kind) + "]" +
         (failed.source.empty() ? "" : " " + failed.source) +
-        ": " + outcome + " at cycle " + std::to_string(failed.bound) + ".");
+        ": " + outcome +
+        (found.bound < resetSteps ? " at reset cycle " : " at cycle ") +
+        std::to_string(failed.bound) + ".");
     if (resetSteps != 0) {
       request.comment.push_back(
           "The first " + std::to_string(resetSteps) +
@@ -3442,14 +3507,22 @@ PropertyCheckResult PropertyCheckStrategy::check(
       case SequentialEquivalenceStatus::Different:
         property.result.status =
             isCover ? PropertyStatus::Covered : PropertyStatus::Failed;
-        // Steps are counted from the first cycle after the reset window.
+        // Steps are counted from the first cycle after the reset window. A
+        // statement of an initial procedure can fail inside the window: its
+        // cycle is then a reset cycle, counted from the start state.
         property.result.bound =
-            sec.bound >= resetSteps ? sec.bound - resetSteps : 0;
+            sec.bound >= resetSteps ? sec.bound - resetSteps
+                                    : (property.fromStart ? sec.bound : 0);
         property.result.detail =
             formatInputTrace(sec.reason, resetSteps, hiddenInputNames,
                              clockNames,
                              heldInputs.empty() ? nullptr : &heldInputNames) +
             unsupportedAssumptionNote;
+        if (property.fromStart && sec.bound < resetSteps) {
+          property.result.detail +=
+              "\nNote: the cycle reported is a reset cycle: a statement of an "
+              "initial procedure is checked from the start state on.";
+        }
         if (settlingTicks != nullptr) {
           property.result.detail +=
               "\nNote: an assumption reads a value of the next tick of the "

@@ -93,8 +93,7 @@ clocks, the
 the
 [limits of recursive properties](property-forms.md#recursive-properties),
 a subroutine call on a match of a sequence other than a system task that
-only writes a message, the initial value of a free variable of a checker in
-a run with a reset window,
+only writes a message,
 and in expressions:
 `triggered` in a disable
 condition or in the condition of a clock on a sequence without a clocking
@@ -259,6 +258,23 @@ A [free signal](#model) gets one added input per level in the same way. A
 parameter or a name of an enumeration read through such a path, as `u.LIMIT`,
 is the constant of that instance (23.6, 6.20 and 6.19).
 
+The code of a module reaches a signal of an instance below it in the same
+way. With `assign w = u.e;` the module reads the `e` of instance `u`, also
+when it has an `e` of its own. With `assign u.k = 1'b1;` it drives the `k`
+of that instance, which goes down through one added input per level; another
+instance of the same module keeps its `k` as declared. A signal that has a
+driver inside its module takes no second one from above, and a path to a
+signal that is not below the module is not followed: both stop the run.
+
+An output port that is a variable drives the signal outside the instance,
+and nothing comes back through it (23.3.3 and 23.3.3.2). So when two
+instances have such outputs on one signal, a property inside an instance
+still reads the output of its own instance, and is checked. The signal
+outside has two drivers and no value: a property that reads it is not
+supported, alone. An output port that is a net may be merged with the net
+outside into one net (23.3.3.7), and is here: the properties inside then read
+the two drivers too, and are not supported.
+
 The signals of an interface are signals of the module that holds its
 instance (25.3). The logic of the interface, the module, and the modules
 that take the interface as a port all drive and read the same signals, and a
@@ -310,7 +326,10 @@ the assertion `!(one.give ^ go)` holds.
 - **Reset.** With `--sec-reset-cycles N`, the listed ports are held active for
   the first `N` steps and inactive afterwards. Properties are checked from the
   first step after that window. During the window, properties and assumptions
-  make no claim and their pending attempts are dropped.
+  make no claim and their pending attempts are dropped. A statement of an
+  `initial` block is the exception: the block runs once, on the start state
+  (IEEE 1800-2017, 9.2.1), which is the first step of the window, so its
+  assertion is checked from there on and can fail at a reset cycle.
 - **Asynchronous reset.** A register with an asynchronous reset or set takes
   its reset value when the reset becomes active, not at the next clock edge
   (IEEE 1800-2017, 9.4.2). A step in which the reset is active shows that

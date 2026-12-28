@@ -6892,7 +6892,9 @@ module top(input logic clk, input logic rst, input logic [3:0] a,
   always @(a) begin
     p_event: assert property (a[0] |-> a[0]);
   end
-  initial x_initial: assert property (a[0] |-> a[0]);
+  // Checked once, from the start state, also in a run with a reset
+  // (IEEE 1800-2017, 9.2.1 and 16.14.6).
+  initial p_initial: assert property (a[0] |-> a[0]);
 endmodule
 )sv";
 
@@ -9976,8 +9978,7 @@ TEST_F(PropertyCheckTests, ConcurrentAssertionsInProceduralCode) {
 
   expectProvedExcept(
       check(kProceduralRefused, resetBy("rst", true, 1)),
-      {{"x_comb", "block that names `a` only as a sampled value"},
-       {"x_initial", "a concurrent assertion in an initial block"}},
+      {{"x_comb", "block that names `a` only as a sampled value"}},
       {"bad_other"});
 }
 
@@ -10037,13 +10038,20 @@ TEST_F(PropertyCheckTests, ImmediateAssertionsOfInitialAndFinalBlocks) {
   EXPECT_EQ(0u, outcomes.at("i_bad").bound);
   EXPECT_NE(std::string::npos, outcomes.at("f_end").detail.find("final block"));
 
-  // With a reset window no property is checked in the first step.
-  for (const auto& [name, outcome] : check(kStartAndEnd, resetBy("rst", true, 1))) {
-    EXPECT_EQ(kUnsupported, outcome.status) << name;
-    EXPECT_NE(std::string::npos,
-              outcome.detail.find(name == "f_end" ? "final block" : "reset window"))
-        << name << ": " << outcome.detail;
+  // A reset window begins with the start state, where an initial block runs
+  // (IEEE 1800-2017, 9.2.1): the same verdicts, and the failure in a reset
+  // cycle.
+  const auto window = check(kStartAndEnd, resetBy("rst", true, 1));
+  EXPECT_EQ(outcomes.size(), window.size());
+  for (const auto& [name, outcome] : outcomes) {
+    EXPECT_STREQ(propertyStatusName(outcome.status),
+                 propertyStatusName(window.at(name).status))
+        << name << ": " << window.at(name).detail;
   }
+  EXPECT_EQ(0u, window.at("i_bad").bound);
+  EXPECT_NE(std::string::npos,
+            window.at("i_bad").detail.find("the cycle reported is a reset cycle"))
+      << window.at("i_bad").detail;
 }
 
 TEST_F(PropertyCheckTests, SignalsOfClockingBlocks) {
@@ -11289,15 +11297,12 @@ TEST_F(PropertyCheckTests, FreeVariablesOfACheckerThatKeepOrStart) {
     EXPECT_EQ(kAssumed, status("w_initial_value")) << instance;
   }
 
-  // Inside a reset window the first step is not checked: the initial value
-  // is named as not applied, and the variable is free in every step.
+  // A reset window begins with the start state, where the initial value
+  // holds as well.
   const auto window = check(kFreeVariablesOfACheckerThatKeepOrStart, resetBy("rst", true, 1));
   EXPECT_EQ(24u, window.size());
   for (const std::string instance : {"top_u_h_", "top_u_g_"}) {
-    const auto& start = window.at(instance + "w_initial_value");
-    EXPECT_EQ(kUnsupported, start.status) << instance;
-    EXPECT_NE(std::string::npos, start.detail.find("the initial value of a free variable"))
-        << start.detail;
+    EXPECT_EQ(kAssumed, window.at(instance + "w_initial_value").status) << instance;
     EXPECT_EQ(kProved, window.at(instance + "r_keep").status) << instance;
     EXPECT_EQ(kFailed, window.at(instance + "bad_k").status) << instance;
     EXPECT_EQ(kProved, window.at(instance + "r_five").status) << instance;
@@ -13147,17 +13152,204 @@ TEST_F(PropertyCheckTests, ConcurrentAssertionsOfInitialBlocks) {
   const auto second = check(kInitialBlockOnASecondClock, SecResetSpec{});
   EXPECT_EQ(8u, second.size());
   expectByName(second, {}, {{"t_cond_never", kUnreachable}, {"t_cov", kCovered}});
-  // With a reset window the start state is not a state of the proof.
-  for (const auto& [name, outcome] : check(kInitialBlockAssertions, resetBy("rst", true, 1))) {
-    if (name == "o_every_bad") {
-      continue;
-    }
-    EXPECT_EQ(kUnsupported, outcome.status) << name;
-    EXPECT_NE(std::string::npos,
-              outcome.detail.find("a concurrent assertion in an initial block: the start "
-                                  "state is inside the reset window"))
-        << name << ": " << outcome.detail;
+  // A reset window begins with the start state: the one attempt begins at
+  // its first tick, as without a window (9.2.1 and 16.14.6).
+  const auto window = check(kInitialBlockAssertions, resetBy("rst", true, 1));
+  EXPECT_EQ(outcomes.size(), window.size());
+  for (const auto& [name, outcome] : outcomes) {
+    EXPECT_STREQ(propertyStatusName(outcome.status),
+                 propertyStatusName(window.at(name).status))
+        << name << ": " << window.at(name).detail;
   }
+  // The second tick is the first cycle after the one reset cycle.
+  EXPECT_EQ(1u, outcomes.at("i_late_bad").bound);
+  EXPECT_EQ(0u, window.at("i_late_bad").bound);
+  const auto secondWindow = check(kInitialBlockOnASecondClock, resetBy("rst", true, 1));
+  EXPECT_EQ(second.size(), secondWindow.size());
+  for (const auto& [name, outcome] : second) {
+    // In the reset window the clocks of the design tick together: no clock
+    // ticks before the first tick of another one.
+    EXPECT_STREQ(name == "t_other_bad" ? "proved" : propertyStatusName(outcome.status),
+                 propertyStatusName(secondWindow.at(name).status))
+        << name << ": " << secondWindow.at(name).detail;
+  }
+}
+
+const char* kInitialBlocksAndAReset = R"sv(
+// A statement of an initial procedure runs once, on the start state (IEEE
+// 1800-2017, 9.2.1). With a reset window that is its first step: the reset
+// is active, a register with an asynchronous reset shows its reset value, one
+// with an initial value shows it, and any other one has any value.
+module top(input logic clk, input logic rst_n, input logic d);
+  logic r = 1'b1;
+  logic s, t, u;
+  always_ff @(posedge clk) r <= d;
+  always_ff @(negedge rst_n or posedge clk) if (!rst_n) s <= 1'b0; else s <= d;
+  always_ff @(posedge clk) if (!rst_n) t <= 1'b0; else t <= d;
+  initial w_init: assert (r);
+  initial w_init_bad: assert (!r);
+  initial w_reset: assert (!rst_n);
+  initial w_async: assert (!s);
+  // A synchronous reset acts at the first clock edge only.
+  initial w_sync_bad: assert (!t);
+  // Nothing drives `u`.
+  initial w_free_bad: assert (u);
+  initial begin #1ps; w_late: assert (r); end
+  initial w_never: cover (!r);
+  default clocking cb @(posedge clk); endclocking
+  // One attempt, at the first tick: the two reset cycles.
+  initial w_once: assert property (!rst_n ##1 !rst_n && !t);
+  initial w_once_bad: assert property (r ##1 r);
+  initial w_third: assert property (##2 rst_n);
+  initial w_seen: cover property (!rst_n ##1 !r);
+  // Outside an initial block nothing is checked in the reset cycles.
+  o_every: assert property (rst_n);
+endmodule
+)sv";
+
+TEST_F(PropertyCheckTests, InitialBlocksInARunWithAReset) {
+  const auto outcomes = check(kInitialBlocksAndAReset, resetBy("rst_n", false, 2));
+  EXPECT_EQ(13u, outcomes.size());
+  expectByName(outcomes, {}, {{"w_never", kUnreachable}, {"w_seen", kCovered}});
+  // A failure inside the window is counted from the start state.
+  EXPECT_EQ(0u, outcomes.at("w_init_bad").bound);
+  EXPECT_EQ(0u, outcomes.at("w_sync_bad").bound);
+  EXPECT_EQ(0u, outcomes.at("w_free_bad").bound);
+  EXPECT_EQ(1u, outcomes.at("w_once_bad").bound);
+  for (const char* name : {"w_init_bad", "w_sync_bad", "w_free_bad", "w_once_bad"}) {
+    EXPECT_NE(std::string::npos,
+              outcomes.at(name).detail.find("the cycle reported is a reset cycle"))
+        << name << ": " << outcomes.at(name).detail;
+    EXPECT_NE(std::string::npos, outcomes.at(name).detail.find("reset cycle 0:"))
+        << name << ": " << outcomes.at(name).detail;
+  }
+}
+
+const char* kPathsIntoInstances = R"sv(
+// A path in the code of a module to a signal of an instance below it names
+// that signal (IEEE 1800-2017, 23.6): the module reads it, or drives it.
+module leaf(input logic clk, input logic a, output logic y);
+  logic e, k, loose;
+  logic [1:0] v;
+  assign e = a;
+  assign y = k & a;
+  default clocking at_edge @(posedge clk); endclocking
+  s_k: assert property (k);
+  s_v: assert property (v == {a, !a});
+  s_loose_bad: assert property (loose);
+endmodule
+module mid(input logic clk, input logic a, output logic y);
+  leaf l(.clk, .a, .y);
+endmodule
+module top(input logic clk, input logic rst, input logic a,
+           output logic y, output logic z, output logic x);
+  logic e, w;
+  mid m(.clk, .a, .y);
+  leaf n(.clk, .a, .y(z));
+  leaf o(.clk, .a, .y(x));
+  // The `e` of this module is another signal than the one of the leaf.
+  assign e = !a;
+  assign w = m.l.e;
+  assign m.l.k = 1'b1;
+  assign m.l.v = {a, e};
+  assign n.k = 1'b1;
+  assign n.v = {a, !a};
+  default clocking at_edge @(posedge clk); endclocking
+  p_read: assert property (!(w ^ a));
+  p_read_bad: assert property (w ^ a);
+  p_y: assert property (!(y ^ a));
+  p_z: assert property (!(z ^ a));
+  // Nothing drives `k` and `v` of the third instance: they have any value.
+  p_x: assert property (x |-> a);
+  p_x_bad: assert property (!(x ^ a));
+endmodule
+)sv";
+
+TEST_F(PropertyCheckTests, PathsIntoInstancesInTheCodeOfAModule) {
+  const auto outcomes = check(kPathsIntoInstances, resetBy("rst", true, 1));
+  expectStatuses(outcomes, {{"m/l/s_k", kProved},
+                            {"m/l/s_v", kProved},
+                            {"m/l/s_loose_bad", kFailed},
+                            {"n/s_k", kProved},
+                            {"n/s_v", kProved},
+                            {"n/s_loose_bad", kFailed},
+                            {"o/s_k", kFailed},
+                            {"o/s_v", kFailed},
+                            {"o/s_loose_bad", kFailed},
+                            {"p_read", kProved},
+                            {"p_read_bad", kFailed},
+                            {"p_y", kProved},
+                            {"p_z", kProved},
+                            {"p_x", kProved},
+                            {"p_x_bad", kFailed}});
+}
+
+const char* kSharedOutputs = R"sv(
+// The connection of an output port that is a variable is a continuous
+// assignment from the port to the signal outside (IEEE 1800-2017, 23.3.3 and
+// 23.3.3.2): a property inside the instance reads the variable, also where
+// another instance drives the same signal outside. A port that is a net may
+// be merged with the net outside (23.3.3.7), and is: it has two drivers here.
+module unit #(parameter bit INV = 0)
+    (input logic clk, input logic a, output logic y, output wire n);
+  logic q;
+  always_ff @(posedge clk) q <= INV ? !a : a;
+  assign y = q;
+  assign n = q;
+  default clocking at_edge @(posedge clk); endclocking
+  s_own: assert property (!(y ^ q));
+  s_step: assert property (a |=> y == !INV);
+  s_step_bad: assert property (a |=> y == INV);
+  x_net: assert property (!(n ^ q));
+endmodule
+module top(input logic clk, input logic rst, input logic a, output logic y, output wire n);
+  unit #(0) u0(.clk, .a, .y, .n);
+  unit #(1) u1(.clk, .a, .y, .n);
+  default clocking at_edge @(posedge clk); endclocking
+  // The signal outside has two drivers: only this property is refused.
+  x_out: assert property (a |=> y);
+endmodule
+)sv";
+
+TEST_F(PropertyCheckTests, VariableOutputPortsOnASharedSignal) {
+  const auto outcomes = check(kSharedOutputs, resetBy("rst", true, 1));
+  EXPECT_EQ(9u, outcomes.size());
+  expectByName(outcomes, {{"u0/x_net", "multiple drivers"},
+                          {"u1/x_net", "multiple drivers"},
+                          {"x_out", "multiple drivers"}});
+}
+
+const char* kDelayedAssignments = R"sv(
+// A nonblocking assignment with a delay in a block that is followed to its
+// assertions: its right side is read before the delay and the block goes on
+// (IEEE 1800-2017, 9.4.5 and 10.4.2), so nothing that the block reads
+// changes. A blocking one stops the block for a time that no step of the
+// model is.
+module top(input logic clk, input logic [3:0] a);
+  logic [3:0] q, r;
+  always_ff @(posedge clk) begin
+    automatic logic [3:0] n;
+    n = a + 1;
+    q <= #1 n;
+    d_now: assert (n == a + 4'd1);
+    d_old_bad: assert (q == n);
+    n = n + 1;
+    d_later: assert (n == a + 4'd2);
+  end
+  always @(posedge clk) begin
+    automatic logic [3:0] n;
+    n = a;
+    r = #1 n;
+    x_blocking: assert (r == n);
+  end
+  d_next: assert property (@(posedge clk) 1'b1 |=> q == $past(a) + 4'd1);
+endmodule
+)sv";
+
+TEST_F(PropertyCheckTests, NonblockingAssignmentWithADelayInAFollowedBlock) {
+  const auto outcomes = check(kDelayedAssignments, {});
+  EXPECT_EQ(5u, outcomes.size());
+  expectByName(outcomes, {{"x_blocking", "cannot be followed"}});
 }
 
 const char* kConstCasts = R"sv(
