@@ -463,6 +463,13 @@ const std::string& PropertyTerm::op() const {
 
 namespace {
 
+// Whether two terms are written the same.
+bool sameTerm(const PropertyTerm& one, const PropertyTerm& other) {
+  return one.isAtom == other.isAtom && one.atom == other.atom &&
+         std::equal(one.items.begin(), one.items.end(), other.items.begin(),
+                    other.items.end(), sameTerm);
+}
+
 // The clocks of the parts that an attempt of `term` reads first: the term of
 // each clock that is written in it, and `around` for the one that it
 // inherits. With `waits`, the clocks that the attempt first waits for: a
@@ -486,6 +493,26 @@ void firstClocks(const PropertyTerm& term, const PropertyTerm* around,
              items.size() == 3) {
     firstClocks(items[1], around, waits, clocks);
     firstClocks(items[2], around, waits, clocks);
+  } else if (op == "intersect" && items.size() == 3) {
+    // The two sides begin in one step, and the rewrite rules for clocks go
+    // into each side (IEEE 1800-2017, Annex F.5.1.1). Sides that begin on
+    // different clocks are not legal (16.13.1): they are refused later, and
+    // the clock around stands for them here.
+    std::vector<const PropertyTerm*> sides;
+    firstClocks(items[1], around, waits, sides);
+    firstClocks(items[2], around, waits, sides);
+    const bool one =
+        std::all_of(sides.begin(), sides.end(), [&](const PropertyTerm* side) {
+          return side == sides.front() ||
+                 (side != nullptr && sides.front() != nullptr &&
+                  side->op() == sides.front()->op() &&
+                  sameTerm(side->items[1], sides.front()->items[1]));
+        });
+    if (one) {
+      clocks.insert(clocks.end(), sides.begin(), sides.end());
+    } else {
+      clocks.push_back(around);
+    }
   } else if ((op == "implies" || op == "implies_next" || op == "followed_by" ||
               op == "followed_by_next") &&
              items.size() == 3) {
@@ -2686,6 +2713,143 @@ BoolExpr* PropertyCompiler::clockOfOperand(const PropertyTerm& operand,
   return around != nullptr ? boolean(*around) : constTrue();
 }
 
+// `and` and `or` of parts on different clocks join two properties: only
+// `##0` and `##1` join such sequences (IEEE 1800-2017, 16.13.1 and 16.13.2).
+// On one clock they are the sequence operators, where `and` also counts
+// ticks of the clock around it once a side has ended.
+bool PropertyCompiler::joinsProperties(const PropertyTerm& term,
+                                       const PropertyTerm* around) const {
+  const auto& op = term.op();
+  const auto& items = term.items;
+  if ((op != "and" && op != "or") || items.size() != 3 ||
+      !containsClock(term) || term.ways) {
+    return false;
+  }
+  BoolExpr* ticks = clockOfOperand(items[1], around);
+  return ticks == nullptr || ticks != clockOfOperand(items[2], around) ||
+         (op == "and" && ticks != clockOfOperand(PropertyTerm{}, around) &&
+          !admitsEmpty(items[1]) && !admitsEmpty(items[2]));
+}
+
+// A clocking event that is written on each operand of `or`, `intersect` or
+// `first_match`, or on two neighbours that `##0` or `##1` joins, stands in
+// front of the operator as well: the rewrite rules for clocks give the same
+// sequence without clocks either way (IEEE 1800-2017, Annex F.5.1.1). The
+// operands are then one sequence on one clock, which any operator takes and
+// whose empty matches count for the whole of it (16.13.1). `and`, `within`,
+// `throughout` and the other delays are made of steps of the clock around
+// them too (Annex F.3.4.2), so they stay as they are written.
+PropertyTerm PropertyCompiler::liftClocks(const PropertyTerm& term) const {
+  if (term.isAtom || !containsClock(term)) {
+    return term;
+  }
+  PropertyTerm result = term;
+  for (auto& item : result.items) {
+    item = liftClocks(item);
+  }
+  auto& items = result.items;
+  const auto& op = result.op();
+  const auto strength = [](const auto& self, const PropertyTerm& part) -> bool {
+    return part.op() == "weak" || part.op() == "strong" ||
+           std::any_of(part.items.begin(), part.items.end(),
+                       [&](const PropertyTerm& item) { return self(self, item); });
+  };
+  // The clock of an operand that is a sequence under one clock. Of two
+  // clocks in a row the second one counts.
+  const auto clockOn = [&](const PropertyTerm& operand) -> const PropertyTerm* {
+    const PropertyTerm* node = &operand;
+    while (isClockNode(*node) && isClockNode(node->items[2])) {
+      node = &node->items[2];
+    }
+    if (!isClockNode(*node) || !isBoolean(node->items[1]) ||
+        containsClock(node->items[2]) || !isSequence(node->items[2]) ||
+        strength(strength, node->items[2])) {
+      return nullptr;
+    }
+    return node;
+  };
+  const auto same = [&](const PropertyTerm* one, const PropertyTerm* other) {
+    return one != nullptr && other != nullptr && one->op() == other->op() &&
+           boolean(one->items[1]) == boolean(other->items[1]);
+  };
+  const auto under = [](const PropertyTerm& clock, PropertyTerm body) {
+    PropertyTerm node;
+    node.items = {clock.items[0], clock.items[1], std::move(body)};
+    return node;
+  };
+  if ((op == "or" || op == "intersect") && items.size() == 3 && !result.ways) {
+    const PropertyTerm* one = clockOn(items[1]);
+    const PropertyTerm* other = clockOn(items[2]);
+    if (same(one, other)) {
+      PropertyTerm joined;
+      joined.items = {items[0], one->items[2], other->items[2]};
+      return under(*one, std::move(joined));
+    }
+  }
+  if (op == "first_match" && items.size() == 2) {
+    if (const PropertyTerm* one = clockOn(items[1])) {
+      PropertyTerm first;
+      first.items = {items[0], one->items[2]};
+      return under(*one, std::move(first));
+    }
+  }
+  if (op == "concat") {
+    std::vector<PropertyTerm> merged{items[0]};
+    for (size_t i = 1; i < items.size(); ++i) {
+      const auto& element = items[i];
+      if (element.isAtom || element.items.size() != 3) {
+        malformed("concat element");
+      }
+      const auto range = parseRange(element.items[0], element.items[1]);
+      const PropertyTerm* before = nullptr;
+      const PropertyTerm* here = nullptr;
+      if (merged.size() > 1 && range && range->exact() && range->low <= 1) {
+        before = clockOn(merged.back().items[2]);
+        here = clockOn(element.items[2]);
+      }
+      if (!same(before, here)) {
+        merged.push_back(element);
+        continue;
+      }
+      PropertyTerm first;
+      first.items = {atom("0"), atom("0"), before->items[2]};
+      PropertyTerm second;
+      second.items = {element.items[0], element.items[1], here->items[2]};
+      PropertyTerm part;
+      part.items = {items[0], std::move(first), std::move(second)};
+      PropertyTerm joined = under(*before, std::move(part));
+      merged.back().items[2] = std::move(joined);
+    }
+    if (merged.size() != items.size()) {
+      const auto& only = merged[1];
+      const auto range = parseRange(only.items[0], only.items[1]);
+      if (merged.size() == 2 && range && range->exact() && range->low == 0) {
+        return only.items[2];
+      }
+      items = std::move(merged);
+    }
+  }
+  return result;
+}
+
+// Why a sequence operator other than `##0` and `##1` is not read over parts
+// with clocks. Two operands on one clock are legal (IEEE 1800-2017,
+// 16.13.1); `and`, `within` and `throughout` then also count ticks of the
+// clock around them (Annex F.3.4.2.4).
+void PropertyCompiler::refuseAcrossClocks(const PropertyTerm& sequence) const {
+  const auto& op = sequence.op();
+  if ((op == "and" || op == "within") && sequence.items.size() == 3) {
+    BoolExpr* ticks = clockOfOperand(sequence.items[1], nullptr);
+    if (ticks != nullptr && ticks != constTrue() && ticks != clock_ &&
+        ticks == clockOfOperand(sequence.items[2], nullptr)) {
+      throw Unsupported{"`" + op +
+                        "` of two sequences on one clock that is not the clock "
+                        "around them is not supported yet"};
+    }
+  }
+  throw Unsupported{kOnlyConcatAcrossClocks};
+}
+
 // A sequence with a part on another clock, matched as on the left of an
 // implication.
 BoolExpr* PropertyCompiler::matchClocked(const PropertyTerm& sequence,
@@ -2728,7 +2892,7 @@ BoolExpr* PropertyCompiler::matchClocked(const PropertyTerm& sequence,
     return match;
   }
   if (op != "concat") {
-    throw Unsupported{kOnlyConcatAcrossClocks};
+    refuseAcrossClocks(sequence);
   }
   BoolExpr* token = start;
   for (size_t i = 1; i < sequence.items.size();) {
@@ -2837,7 +3001,7 @@ BoolExpr* PropertyCompiler::failClocked(const PropertyTerm& sequence,
     return failClocked(repeatUnderClock(sequence), start, strong, match);
   }
   if (op != "concat") {
-    throw Unsupported{kOnlyConcatAcrossClocks};
+    refuseAcrossClocks(sequence);
   }
   BoolExpr* fail = constFalse();
   BoolExpr* token = start;
@@ -3896,21 +4060,7 @@ struct PropertyCompiler::Parts {
     // sequence written bare is weak in an assertion (IEEE 1800-2017,
     // 16.12.2).
     const bool written = (op == "weak" || op == "strong") && items.size() == 2;
-    // `and` and `or` of parts on different clocks join two properties: only
-    // `##0` and `##1` join such sequences (IEEE 1800-2017, 16.13.1 and
-    // 16.13.2). On one clock they are the sequence operators, where `and`
-    // also counts ticks of the clock around it once a side has ended.
-    bool sides = false;
-    if (severalClocks && (op == "and" || op == "or") && items.size() == 3 &&
-        containsClock(term) && !term.ways) {
-      BoolExpr* ticks = compiler.clockOfOperand(items[1], clock);
-      sides = ticks == nullptr ||
-              ticks != compiler.clockOfOperand(items[2], clock) ||
-              (op == "and" &&
-               ticks != compiler.clockOfOperand(PropertyTerm{}, clock) &&
-               !compiler.admitsEmpty(items[1]) &&
-               !compiler.admitsEmpty(items[2]));
-    }
+    const bool sides = severalClocks && compiler.joinsProperties(term, clock);
     if (isSequence(term) && (written || !hasStrength(term)) && !sides) {
       node.kind = Kind::Sequence;
       node.strong = op == "strong";
@@ -5456,7 +5606,8 @@ CompiledProperty PropertyCompiler::finish(BoolExpr* signal) {
 CompiledProperty PropertyCompiler::compileViolation(const PropertyTerm& property,
                                                     bool joined) {
   try {
-    const PropertyTerm& body = begin(property, joined);
+    const PropertyTerm lifted = liftClocks(property);
+    const PropertyTerm& body = begin(lifted, joined);
     return finish(failProperty(body, tick_));
   } catch (const Unsupported& unsupported) {
     CompiledProperty result;
@@ -5556,13 +5707,45 @@ std::optional<PropertyTerm> PropertyCompiler::notVacuous(
       return list("clock_gated",
                   {clock->items[1], list("strong", {clock->items[1]})});
     }
+    if (containsClock(side)) {
+      // The right side is read from the event of its leading clock (IEEE
+      // 1800-2017, 16.16.1). With more than one, the standard does not say
+      // which event the rule means: the property is refused when one of
+      // them may never come, and nothing is asked when each of them does.
+      std::vector<const PropertyTerm*> leading;
+      firstClocks(side, nullptr, false, leading);
+      const PropertyTerm* first = leading.empty() ? nullptr : leading.front();
+      bool one = true;
+      bool mayStop = false;
+      for (const PropertyTerm* other : leading) {
+        mayStop = mayStop || (other == nullptr ? ticks != nullptr
+                                               : other->op() == "clock_gated");
+        one = one && (other == nullptr) == (first == nullptr) &&
+              (other == nullptr ||
+               (other->op() == first->op() && isBoolean(other->items[1]) &&
+                isBoolean(first->items[1]) &&
+                boolean(other->items[1]) == boolean(first->items[1])));
+      }
+      if (!one) {
+        if (!mayStop) {
+          return std::nullopt;
+        }
+        throw Unsupported{"what makes an attempt not vacuous includes the "
+                          "clock event that follows a match of the left "
+                          "side, and the right side begins on more than "
+                          "one clock, where the standard does not say "
+                          "which event that is (IEEE 1800-2017, 16.14.8)"};
+      }
+      if (first != nullptr) {
+        if (first->op() != "clock_gated") {
+          return std::nullopt;
+        }
+        return list("clock_gated",
+                    {first->items[1], list("strong", {first->items[1]})});
+      }
+    }
     if (ticks == nullptr) {
       return std::nullopt;
-    }
-    if (containsClock(side)) {
-      throw Unsupported{"what makes an attempt not vacuous includes one more "
-                        "tick of a clock that may stop, before parts on "
-                        "several clocks"};
     }
     return *ticks;
   };
@@ -5725,8 +5908,12 @@ std::optional<PropertyTerm> PropertyCompiler::notVacuous(
 }
 
 // In a cover a sequence written without `weak` or `strong` is strong (IEEE
-// 1800, 16.12.2): a match is seen, not only never ruled out.
-PropertyTerm PropertyCompiler::strongInCover(const PropertyTerm& property) const {
+// 1800, 16.12.2): a match is seen, not only never ruled out. `and` and `or`
+// of parts on different clocks join two properties (16.13.2), so each side
+// is a sequence of its own there, and a clock in front of them applies to
+// each side (Annex F.5.1.2).
+PropertyTerm PropertyCompiler::strongInCover(const PropertyTerm& property,
+                                             const PropertyTerm* around) const {
   if (property.isAtom || isBoolean(property)) {
     return property;
   }
@@ -5735,6 +5922,21 @@ PropertyTerm PropertyCompiler::strongInCover(const PropertyTerm& property) const
   if (op == "weak" || op == "strong") {
     return property;
   }
+  if (joinsProperties(property, around)) {
+    PropertyTerm result = property;
+    result.items[1] = strongInCover(items[1], around);
+    result.items[2] = strongInCover(items[2], around);
+    return result;
+  }
+  if (isClockNode(property) && joinsProperties(items[2], &items[1])) {
+    PropertyTerm result = items[2];
+    for (const size_t side : {size_t{1}, size_t{2}}) {
+      PropertyTerm clocked;
+      clocked.items = {items[0], items[1], items[2].items[side]};
+      result.items[side] = strongInCover(clocked, around);
+    }
+    return result;
+  }
   if (isSequence(property) && !Parts::hasStrength(property)) {
     PropertyTerm strong;
     strong.items.emplace_back();
@@ -5742,6 +5944,12 @@ PropertyTerm PropertyCompiler::strongInCover(const PropertyTerm& property) const
     strong.items.back().atom = "strong";
     strong.items.push_back(property);
     return strong;
+  }
+  if (isClockNode(property)) {
+    // The sequences of a property under a clock are strong as well.
+    PropertyTerm result = property;
+    result.items[2] = strongInCover(items[2], &items[1]);
+    return result;
   }
   // The operands that are properties.
   size_t first = items.size();
@@ -5761,7 +5969,7 @@ PropertyTerm PropertyCompiler::strongInCover(const PropertyTerm& property) const
   }
   PropertyTerm result = property;
   for (size_t item = first; item < items.size(); ++item) {
-    result.items[item] = strongInCover(items[item]);
+    result.items[item] = strongInCover(items[item], around);
   }
   return result;
 }
@@ -5904,7 +6112,8 @@ BoolExpr* PropertyCompiler::holdOneAttempt(const PropertyTerm& property) {
 CompiledProperty PropertyCompiler::compileNotVacuous(const PropertyTerm& property,
                                                      bool& leftSideOnly) {
   try {
-    const PropertyTerm& body = begin(property);
+    const PropertyTerm lifted = liftClocks(property);
+    const PropertyTerm& body = begin(lifted);
     const bool implication =
         (body.op() == "implies" || body.op() == "implies_next") &&
         body.items.size() == 3;
@@ -5978,16 +6187,18 @@ CompiledProperty PropertyCompiler::compileCover(const PropertyTerm& property) {
     return hits;
   }
   try {
-    const PropertyTerm& body = begin(property);
+    const PropertyTerm lifted = liftClocks(property);
+    const PropertyTerm& body = begin(lifted);
     // A cover counts matches of a sequence. An implication also holds when
     // its left side never matches, which a cover must not report as a hit.
     const bool implication =
         body.op() == "implies" || body.op() == "implies_next";
     // A sequence that is seen to match: not one written weak, which a trace
-    // without an end can also meet.
-    const auto matches = [](const PropertyTerm& term) {
+    // without an end can also meet, and not two properties that `and` or
+    // `or` joins.
+    const auto matches = [&](const PropertyTerm& term) {
       return isSequence(term) &&
-             (term.op() == "strong" || !Parts::hasStrength(term));
+             strongInCover(term, tickTerm_).op() == "strong";
     };
     if (implication && body.items.size() == 3 && fixedSteps(body.items[1]) &&
         matches(body.items[2])) {
@@ -6006,7 +6217,7 @@ CompiledProperty PropertyCompiler::compileCover(const PropertyTerm& property) {
       return finishCover(matchSequence(body, tick_));
     }
     // Any other property: a hit is an attempt that holds, and not vacuously.
-    PropertyTerm read = strongInCover(body);
+    PropertyTerm read = strongInCover(body, tickTerm_);
     auto real = notVacuous(read, mayStop() ? tickTerm_ : nullptr);
     if (!real) {
       return finishHit(std::move(read));

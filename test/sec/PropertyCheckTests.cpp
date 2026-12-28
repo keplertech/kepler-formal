@@ -4476,13 +4476,46 @@ TEST_F(PropertyExpressionTests, PartsOnSeveralClocksFollowedAsAWhole) {
               unsupportedReason(term, 4).find("the standard lets only ##0 and ##1 join"))
         << term;
   }
-  // Two sequences on the same clock are allowed. `within` also counts ticks
-  // of the clock around it, so it is taken when that is their clock.
-  EXPECT_NE(std::string::npos,
-            unsupportedReason("(implies " + a + " (concat (0 0 " + b + ") (1 1 (within " + onK2 +
-                                  " " + under(k2, ab) + "))))",
-                              4)
-                .find("on one clock that is not the clock around them"));
+  // Two sequences on the same clock are allowed. `and` and `within` also
+  // count ticks of the clock around them (Annex F.3.4.2.4), so they are
+  // taken when that is their clock.
+  for (const std::string op : {"within", "and"}) {
+    const std::string joined = "(" + op + " " + onK2 + " " + under(k2, ab) + ")";
+    for (const bool cover : {false, true}) {
+      EXPECT_NE(std::string::npos,
+                unsupportedReason(top("(implies " + a + " (concat (0 0 " + b + ") (1 1 " +
+                                      joined + ")))"),
+                                  4, cover)
+                    .find("`" + op + "` of two sequences on one clock that is not the clock "
+                          "around them"))
+          << op;
+    }
+  }
+  // The leading clock of an `intersect` is the one written on both sides.
+  const PropertyTerm sameClock =
+      parsePropertyTerm("(not (intersect " + onK2 + " " + under(k2, ab) + "))");
+  ASSERT_NE(nullptr, leadingClock(sameClock));
+  EXPECT_EQ(k2, "(leaf " + leadingClock(sameClock)->items[1].items[1].atom + ")");
+  EXPECT_EQ(nullptr,
+            leadingClock(parsePropertyTerm("(not (intersect " + onK1 + " " + onK2 + "))")));
+  // For `or`, `intersect` and `first_match`, and for neighbours joined by
+  // ##1, a clock written on each operand is the same as one written in
+  // front of them (Annex F.5.1.1).
+  const std::string ba = "(concat (0 0 " + b + ") (1 1 " + a + "))";
+  const std::string bOrA = "(concat (0 0 " + a + ") (1 2 " + b + "))";
+  const auto afterB = [&](const std::string& part) {
+    return top("(implies " + a + " (concat (0 0 " + b + ") (1 1 " + part + ")))");
+  };
+  for (const std::string op : {"or", "intersect"}) {
+    expectSameViolations(afterB("(" + op + " " + under(k2, ab) + " " + under(k2, ba) + ")"),
+                         afterB(under(k2, "(" + op + " " + ab + " " + ba + ")")));
+    expectSameViolations(afterB("(" + op + " (concat (0 0 " + under(k2, a) + ") (1 1 " +
+                                under(k2, b) + ")) " + under(k2, ba) + ")"),
+                         afterB(under(k2, "(" + op + " " + ab + " " + ba + ")")));
+  }
+  expectSameViolations(afterB("(intersect (first_match " + under(k2, bOrA) + ") " +
+                              under(k2, ab) + ")"),
+                       afterB(under(k2, "(intersect (first_match " + bOrA + ") " + ab + ")")));
   for (const std::string& term :
        {"(implies " + a + " (concat (0 0 " + under(k1, "(repeat consecutive 0 1 " + b + ")") +
             ") (1 1 " + onK2 + ")))",
@@ -4621,16 +4654,15 @@ TEST_F(PropertyExpressionTests, ChangesOfClockByTheRulesOfTheStandard) {
   EXPECT_EQ("001000", violations(top("(implies " + a + " " + under(k2, b) + ")"),
                                  {"100000", "010010", "100000", "001000", "010010"}));
   // A part that begins on a clock of its own beside one that begins on k2,
-  // right after the change of clock: not read in a cover.
-  for (const std::string& body :
-       {"(or " + b + " " + under(k3, a) + ")", "(and " + b + " " + under(k3, a) + ")"}) {
-    const std::string term = top("(implies " + a + " " + under(k2, body) + ")");
-    EXPECT_NE(std::string::npos,
-              unsupportedReason(term, 5, true)
-                  .find("a part that begins on a clock of its own, beside one that begins on "
-                        "the clock around them, right after a change of clock is not "
-                        "supported yet"))
-        << term;
+  // right after the change of clock. `and` and `or` join two properties
+  // there, and the clock in front of them goes on each side (IEEE 1800-2017,
+  // Annex F.5.1.2). A cover reads them too.
+  for (const std::string op : {"or", "and"}) {
+    const std::string term =
+        top("(implies " + a + " " + under(k2, "(" + op + " " + b + " " + under(k3, a) + ")") + ")");
+    expectSameViolations(term, top("(implies " + a + " (" + op + " " + under(k2, b) + " " +
+                                   under(k2, under(k3, a)) + "))"));
+    EXPECT_EQ("", unsupportedReason(term, 5, true)) << term;
   }
 
   // A repetition or a first_match of a sequence on two clocks: the reason
@@ -11484,11 +11516,11 @@ module top(input logic clk, input logic clk2, input logic rst, input logic a,
   // Without a clock of its own it is read at a tick of clk2.
   o_outer_bad:  assert property (@(posedge clk) disable iff (rst)
                                  a |-> @(posedge clk2) a);
-  // Such a part beside one that begins on clk2 is followed in an assertion.
-  // In a cover it is not translated.
+  // Such a part beside one that begins on clk2 is followed in an assertion
+  // and in a cover.
   o_beside:     assert property (@(posedge clk) disable iff (rst)
                                  a |-> @(posedge clk2) ((b || !b) and @(posedge clk) a));
-  x_beside:     cover property (@(posedge clk)
+  c_beside:     cover property (@(posedge clk)
                                 a |-> @(posedge clk2) ((b || !b) and @(posedge clk) a));
 
   // Not translated: a repetition and a first_match of a sequence on two
@@ -11534,13 +11566,11 @@ TEST_F(PropertyCheckTests, ChangesOfClockInProperties) {
   const char* twoClocks = "the standard lets only ##0 and ##1 join sequences of different "
                           "clocks (IEEE 1800-2017, 16.13.1)";
   expectByName(outcomes,
-               {{"x_beside", "a part that begins on a clock of its own, beside one that begins "
-                             "on the clock around them, right after a change of clock is not "
-                             "supported yet"},
-                {"x_repeat", twoClocks},
+               {{"x_repeat", twoClocks},
                 {"x_first", twoClocks},
                 {"x_two", "the standard asks that a property begins on one clock only (IEEE "
-                          "1800-2017, 16.16)"}});
+                          "1800-2017, 16.16)"}},
+               {{"c_beside", kCovered}});
 }
 
 // An abort operator around a first_match that is inside intersect or within.
@@ -11673,7 +11703,7 @@ module top(input logic clk, input logic rst, input logic a, input logic b);
   // The tick after `|=>` or `#=#` is one of the clock of the right side.
   g_fb_none: cover property (@(posedge clk) a #=# @(posedge clk iff once) (q || !q));
   g_fb_some: cover property (@(posedge clk) a #=# @(posedge clk iff twice) (q || !q));
-  // Before parts on several clocks it is not one tick.
+  // A right side that begins on two clocks: the standard names no such tick.
   x_parts:   cover property (@(posedge clk iff twice) a |=>
                              ((@(posedge clk) always b) or
                               (@(posedge clk iff once) always b)));
@@ -11706,8 +11736,9 @@ TEST_F(PropertyCheckTests, NotVacuousOnAClockOfThePart) {
   const auto outcomes = check(kNotVacuousOnAClockThatStops, resetBy("rst", true, 1));
   EXPECT_EQ(25u, outcomes.size());
   expectByName(outcomes,
-               {{"x_parts", "one more tick of a clock that may stop, before parts on "
-                            "several clocks"}},
+               {{"x_parts", "the right side begins on more than one clock, where the "
+                            "standard does not say which event that is (IEEE 1800-2017, "
+                            "16.14.8)"}},
                {{"o_next", kUnreachable},
                 {"t_next", kCovered},
                 {"t_next2", kUnreachable},
@@ -11751,6 +11782,210 @@ TEST_F(PropertyCheckTests, NotVacuousOnAClockOfThePart) {
   EXPECT_NE(std::string::npos, clocks.at("c_always").detail.find("Loop: cycle "));
   EXPECT_EQ(std::optional<bool>(true), clocks.at("v_inner").vacuous);
   EXPECT_EQ(std::optional<bool>(false), clocks.at("v_some").vacuous);
+}
+
+// Covers of parts on two clocks. `and` and `or` of parts that begin on
+// different clocks join two properties (IEEE 1800-2017, 16.13.2): in a cover
+// each side is strong on its own (16.12.2), and a clock written in front of
+// them goes on each side (Annex F.5.1.2). A clock written on each operand of
+// `or`, `intersect` or `first_match`, or on neighbours joined by ##1, is the
+// same as one written in front of them (Annex F.5.1.1).
+const char* kCoversOnTwoClocks = R"sv(
+module top(input logic clk, input logic clk2, input logic rst, input logic a,
+           input logic b, input logic c, output logic q, output logic r);
+  always_ff @(posedge clk) q <= rst ? 1'b0 : (q | a);
+  always_ff @(posedge clk2) r <= rst ? 1'b0 : b;
+  wire never = q & !q;
+  default disable iff (rst);
+  // Two properties side by side.
+  c_or_hit:       cover property (@(posedge clk) a |-> ((@(posedge clk) b) or (@(posedge clk2) c)));
+  c_and_hit:      cover property (@(posedge clk)
+                                  a |-> ((@(posedge clk) b) and (@(posedge clk2) c)));
+  c_or_one_hit:   cover property (@(posedge clk)
+                                  a |-> ((@(posedge clk) never) or (@(posedge clk2) c)));
+  c_and_never:    cover property (@(posedge clk)
+                                  a |-> ((@(posedge clk) never) and (@(posedge clk2) c)));
+  c_or_never:     cover property (@(posedge clk)
+                                  a |-> ((@(posedge clk) never) or (@(posedge clk2) never)));
+  c_same_never:   cover property (@(posedge clk)
+                                  a |-> ((@(posedge clk) !a) or (@(posedge clk2) never)));
+  c_next_hit:     cover property (@(posedge clk) a |=> (b or (@(posedge clk2) c)));
+  c_next_never:   cover property (@(posedge clk) a |=> (!q or (@(posedge clk2) never)));
+  c_nexttime_hit: cover property (@(posedge clk) nexttime (b or (@(posedge clk2) c)));
+  c_until_hit:    cover property (@(posedge clk) a until (b and (@(posedge clk2) c)));
+  // Each side changes its clock.
+  c_two_hit:      cover property (@(posedge clk) (a ##1 @(posedge clk2) b) or
+                                                 (c ##1 @(posedge clk2) never));
+  c_two_never:    cover property (@(posedge clk) (a ##1 @(posedge clk2) never) or
+                                                 (c ##1 @(posedge clk2) never));
+  c_two_and_never: cover property (@(posedge clk) (a ##1 @(posedge clk2) b) and
+                                                  (c ##1 @(posedge clk2) never));
+  // A clock in front of the two.
+  c_front_hit:    cover property (@(posedge clk)
+                                  a |=> (@(posedge clk2) (b and (@(posedge clk) c))));
+  c_front_never:  cover property (@(posedge clk)
+                                  a |=> (@(posedge clk2) (b and (@(posedge clk) !q))));
+  c_front_or_hit: cover property (@(posedge clk)
+                                  a |=> (@(posedge clk2) (never or (@(posedge clk) c))));
+  c_beside_never: cover property (@(posedge clk)
+                                  a |-> @(posedge clk2) ((b || !b) and @(posedge clk) !a));
+  // A sequence inside a property under a clock is strong in a cover as well.
+  c_under_hit:    cover property (@(posedge clk) a |=> @(posedge clk2) (b |-> ##[1:$] c));
+  c_under_never:  cover property (@(posedge clk) a |=> @(posedge clk2) (b |-> ##[1:$] never));
+  c_under_if_never: cover property (@(posedge clk)
+                                    a |=> @(posedge clk2) (if (b) ##[1:$] never));
+  // The same clock on each operand of a sequence operator.
+  s_or_hit:       cover property (@(posedge clk)
+                                  a ##1 ((@(posedge clk2) b ##1 c) or (@(posedge clk2) never)));
+  s_or_never:     cover property (@(posedge clk)
+      a ##1 ((@(posedge clk2) never ##1 c) or (@(posedge clk2) never)));
+  s_int_hit:      cover property (@(posedge clk)
+      a ##1 ((@(posedge clk2) b ##1 c) intersect (@(posedge clk2) c ##1 b)));
+  s_int_never:    cover property (@(posedge clk)
+      a ##1 ((@(posedge clk2) b ##1 c) intersect (@(posedge clk2) c)));
+  s_first_hit:    cover property (@(posedge clk)
+      a ##1 (first_match(@(posedge clk2) 1 ##[1:2] 1) intersect (@(posedge clk2) 1 ##1 1)));
+  s_first_never:  cover property (@(posedge clk)
+      a ##1 (first_match(@(posedge clk2) 1 ##[1:2] 1) intersect (@(posedge clk2) 1 ##2 1)));
+  s_join_hit:     cover property (@(posedge clk)
+                                  a ##1 (@(posedge clk2) b[*0:1]) ##1 (@(posedge clk2) c));
+  s_join_never:   cover property (@(posedge clk)
+                                  a ##1 (@(posedge clk2) b[*0:1]) ##1 (@(posedge clk2) never));
+  s_or_ok:        assert property (@(posedge clk)
+                                   a |=> ((@(posedge clk2) r ##1 1) or (@(posedge clk2) !r)));
+  s_or_bad:       assert property (@(posedge clk)
+                                   a |=> ((@(posedge clk2) b ##1 1) or (@(posedge clk2) c)));
+  s_int_ok:       assert property (@(posedge clk)
+      a |=> ((@(posedge clk2) 1 ##1 1) intersect (@(posedge clk2) (b || !b) ##1 1)));
+  s_int_bad:      assert property (@(posedge clk)
+      a |=> ((@(posedge clk2) b ##1 1) intersect (@(posedge clk2) 1 ##1 c)));
+  s_left_bad:     assert property (@(posedge clk)
+      a ##1 ((@(posedge clk2) b ##1 c) or (@(posedge clk2) c)) |-> @(posedge clk2) never);
+  s_left_ok:      assert property (@(posedge clk)
+      a ##1 ((@(posedge clk2) never ##1 c) or (@(posedge clk2) never)) |-> @(posedge clk2) never);
+  // The leading clock of such a sequence is its own, not the one in front.
+  s_lead_bad:     assert property (@(posedge clk)
+                                   (@(posedge clk2) b) intersect (@(posedge clk2) c));
+  l_not_bad:      assert property (@(posedge clk)
+      not ((@(posedge clk2) b) intersect (@(posedge clk2) c)));
+  l_not_ok:       assert property (@(posedge clk)
+      not ((@(posedge clk2) b) intersect (@(posedge clk2) !b)));
+  l_lhs_bad:      assert property (@(posedge clk)
+      (@(posedge clk2) b) intersect (@(posedge clk2) c) |-> never);
+  l_lhs_ok:       assert property (@(posedge clk)
+      (@(posedge clk2) b) intersect (@(posedge clk2) c) |-> @(posedge clk2) (b && c));
+  l_next_bad:     assert property (@(posedge clk)
+      (@(posedge clk2) b) intersect (@(posedge clk2) c) |=> never);
+  l_next_ok:      assert property (@(posedge clk)
+      (@(posedge clk2) b) intersect (@(posedge clk2) c) |=> @(posedge clk2) r);
+  l_first_bad:    assert property (@(posedge clk)
+      not first_match((@(posedge clk2) b) intersect (@(posedge clk2) c)));
+  l_cov_hit:      cover property (@(posedge clk)
+      not ((@(posedge clk2) b) intersect (@(posedge clk2) c)));
+  l_cov_never:    cover property (@(posedge clk)
+      not ((@(posedge clk2) b) intersect (@(posedge clk2) (b || !b))) and (@(posedge clk2) b));
+  // `and` and `within` also count ticks of the clock around them, and the
+  // standard lets no other operator join sequences of two clocks.
+  x_and:          cover property (@(posedge clk)
+                                  a ##1 ((@(posedge clk2) b ##1 c) and (@(posedge clk2) c)));
+  x_within:       cover property (@(posedge clk)
+                                  a ##1 ((@(posedge clk2) b) within (@(posedge clk2) c ##1 c)));
+  x_other:        cover property (@(posedge clk)
+      a ##1 ((@(posedge clk2) b ##1 c) intersect (@(posedge clk) c ##1 b)));
+  x_delay:        cover property (@(posedge clk)
+                                  a ##1 ((@(posedge clk2) b) ##2 (@(posedge clk2) c)));
+  x_mixed:        assert property (@(posedge clk)
+                                   not ((@(posedge clk2) b) intersect (@(posedge clk) c)));
+endmodule
+)sv";
+
+// The clock event after `|=>` or `#=#` is an event of the one clock that
+// the right side begins on (IEEE 1800-2017, 16.14.8, 16.16.1), also when
+// that clock is written under an operator or the right side changes clock
+// later. With two such clocks, of which one may stop, the standard names no
+// event.
+const char* kNotVacuousOnTheLeadingClock = R"sv(
+module top(input logic clk, input logic rst, input logic a, input logic b);
+  logic [1:0] cnt;
+  always_ff @(posedge clk) cnt <= rst ? 2'd0 : (cnt == 2'd3 ? cnt : cnt + 2'd1);
+  wire once = cnt == 2'd0;
+  wire twice = cnt <= 2'd1;
+  default disable iff (rst);
+  // The property is on a clock that stops.
+  d_clk_hit:      cover property (@(posedge clk iff twice) (a ##[0:1] a) |=> (@(posedge clk) b));
+  d_clk_once_hit: cover property (@(posedge clk iff once) (a ##[0:1] a) |=> (@(posedge clk) b));
+  d_seq_hit:      cover property (@(posedge clk iff twice)
+                                  (a ##[0:1] a) |=> (b ##1 @(posedge clk) b));
+  d_seq_never:    cover property (@(posedge clk iff once)
+                                  (a ##[0:1] a) |=> (b ##1 @(posedge clk) b));
+  d_weak_hit:     cover property (@(posedge clk iff twice)
+                                  (a ##[0:1] a) |=> weak(b ##1 @(posedge clk) b));
+  d_weak_never:   cover property (@(posedge clk iff once)
+                                  (a ##[0:1] a) |=> weak(b ##1 @(posedge clk) b));
+  d_if_hit:       cover property (@(posedge clk iff twice)
+                                  a |=> (if (b) (@(posedge clk) b) else a));
+  d_if_never:     cover property (@(posedge clk iff once)
+                                  a |=> (if (b) (@(posedge clk) b) else a));
+  d_not_hit:      cover property (@(posedge clk iff once) a |=> not (@(posedge clk) b));
+  d_not_never:    cover property (@(posedge clk iff once) a |=> not (@(posedge clk) (b || !b)));
+  // The right side is on a clock that stops: the same verdict with that
+  // clock in front and under an operator.
+  h_front_never:  cover property (@(posedge clk) a |=> @(posedge clk iff once) (not b));
+  h_under_never:  cover property (@(posedge clk) a |=> not (@(posedge clk iff once) b));
+  h_front_hit:    cover property (@(posedge clk) a |=> @(posedge clk iff twice) (not b));
+  h_under_hit:    cover property (@(posedge clk) a |=> not (@(posedge clk iff twice) b));
+  h_weak_never:   cover property (@(posedge clk)
+      a |=> weak((@(posedge clk iff once) b) ##1 @(posedge clk) b));
+  h_weak_hit:     cover property (@(posedge clk)
+      a |=> weak((@(posedge clk iff twice) b) ##1 @(posedge clk) b));
+  h_fb_never:     cover property (@(posedge clk) a #=# not (@(posedge clk iff once) b));
+  h_fb_hit:       cover property (@(posedge clk) a #=# not (@(posedge clk iff twice) b));
+  x_two:          cover property (@(posedge clk)
+      a |=> ((not (@(posedge clk iff once) b)) or (@(posedge clk iff twice) b)));
+endmodule
+)sv";
+
+// The status that the name of each cover asks for: `_hit` is covered and
+// `_never` is unreachable.
+std::map<std::string, PropertyStatus> coversByName(const std::map<std::string, Outcome>& outcomes) {
+  std::map<std::string, PropertyStatus> covers;
+  for (const auto& [name, outcome] : outcomes) {
+    if (name.ends_with("_hit")) {
+      covers[name] = kCovered;
+    } else if (name.ends_with("_never")) {
+      covers[name] = kUnreachable;
+    }
+  }
+  return covers;
+}
+
+TEST_F(PropertyCheckTests, CoversOfPartsOnTwoClocks) {
+  const auto outcomes = check(kCoversOnTwoClocks, resetBy("rst", true, 1));
+  EXPECT_EQ(49u, outcomes.size());
+  const auto covers = coversByName(outcomes);
+  EXPECT_EQ(30u, covers.size());
+  const char* twoClocks = "the standard lets only ##0 and ##1 join sequences of different "
+                          "clocks (IEEE 1800-2017, 16.13.1)";
+  expectByName(outcomes,
+               {{"x_and", "`and` of two sequences on one clock that is not the clock around "
+                          "them is not supported yet"},
+                {"x_within", "`within` of two sequences on one clock that is not the clock "
+                             "around them is not supported yet"},
+                {"x_other", twoClocks},
+                {"x_delay", twoClocks},
+                {"x_mixed", twoClocks}},
+               covers);
+}
+
+TEST_F(PropertyCheckTests, NotVacuousOnTheLeadingClockOfTheRightSide) {
+  const auto outcomes = check(kNotVacuousOnTheLeadingClock, resetBy("rst", true, 1));
+  EXPECT_EQ(19u, outcomes.size());
+  const auto covers = coversByName(outcomes);
+  EXPECT_EQ(18u, covers.size());
+  expectByName(outcomes,
+               {{"x_two", "the right side begins on more than one clock, where the standard "
+                          "does not say which event that is (IEEE 1800-2017, 16.14.8)"}},
+               covers);
 }
 
 // The values that a property makes unknown: an operator that reads one gives

@@ -222,8 +222,16 @@ class PropertyCompiler {
   PropertyTerm partOf(const PropertyTerm& sequence, size_t first, size_t end,
                       bool fromHere) const;
   void checkAcrossClocks(const PropertyTerm& sequence) const;
+  [[noreturn]] void refuseAcrossClocks(const PropertyTerm& sequence) const;
   BoolExpr* clockOfOperand(const PropertyTerm& operand,
                            const PropertyTerm* around) const;
+  // Whether `term` is an `and` or an `or` that joins two properties, where
+  // `around` is the clock around it.
+  bool joinsProperties(const PropertyTerm& term,
+                       const PropertyTerm* around) const;
+  // The term with a clocking event that is written on each operand of a
+  // sequence operator moved in front of the operator.
+  PropertyTerm liftClocks(const PropertyTerm& term) const;
   BoolExpr* matchClocked(const PropertyTerm& sequence, BoolExpr* start);
   BoolExpr* failClocked(const PropertyTerm& sequence, BoolExpr* start,
                         bool strong, BoolExpr** match);
@@ -240,8 +248,9 @@ class PropertyCompiler {
                                          const PropertyTerm* ticks,
                                          bool begun = true) const;
   // The property with every sequence that has no strength written made
-  // strong, as a cover reads it.
-  PropertyTerm strongInCover(const PropertyTerm& property) const;
+  // strong, as a cover reads it. `around` is the clock around it.
+  PropertyTerm strongInCover(const PropertyTerm& property,
+                             const PropertyTerm* around) const;
   // The failure of the negation of the property: a hit of the property.
   CompiledProperty finishHit(PropertyTerm property);
 

@@ -1407,10 +1407,8 @@ so (IEEE 1800, 16.13.1):
   as in `@(posedge c1) a ##2 @(posedge c2) b`.
 - `intersect`, `within` and `throughout`, and `and` or `or` inside a
   sequence, with sides on different clocks. `and` and `or` of two properties
-  on different clocks are allowed: each side is then a property of its own.
-  Two sides on the same clock are joined as on one clock. For `and`, `within`
-  and `throughout` it must also be the clock of the part around them, whose
-  ticks they count.
+  on different clocks are allowed: each side is then a property of its own,
+  in an assertion and in a cover.
 - A part that can match empty next to a change of clock, as in
   `@(posedge c1) a[*0:1] ##1 @(posedge c2) b`.
 - A repetition or a `first_match` of a sequence that changes clock, as in
@@ -1424,6 +1422,21 @@ property and again in a sequence that it uses: the parts under them are on
 one clock, and any delay or sequence operator may join them. The same signal
 under another condition is another clock, and so is another signal that has
 the same value (IEEE 1800-2017, 16.13.1 and the example of 16.16.1).
+
+When that one clock is not the clock of the part around them, the result
+depends on the operator:
+
+| Written | Read as |
+| --- | --- |
+| `(@(posedge c2) r1) or (@(posedge c2) r2)`, and the same with `intersect` | `@(posedge c2) (r1 or r2)`: the clock goes into each side of these operators (IEEE 1800-2017, Annex F.5.1.1) |
+| `first_match(@(posedge c2) r)` | `@(posedge c2) first_match(r)` |
+| `(@(posedge c2) r1) ##1 (@(posedge c2) r2)`, and the same with `##0` | `@(posedge c2) (r1 ##1 r2)` |
+| `(@(posedge c2) r1) and (@(posedge c2) r2)` as a sequence, and the same with `within` | `unsupported`. The standard defines these two with steps that are counted on the clock around them (Annex F.3.4.2.4), so they are not `@(posedge c2) (r1 and r2)`. |
+| `(@(posedge c2) r1) ##2 (@(posedge c2) r2)`, or a range of delays | `unsupported`, for the same reason. |
+
+A property whose first part is such a sequence begins on its clock:
+`@(posedge c1) (@(posedge c2) x) intersect (@(posedge c2) y)` begins at each
+tick of `c2`.
 
 ### Values of the next tick of the global clock
 
@@ -2093,7 +2106,9 @@ an attempt that holds only because the clock has stopped is vacuous.
 
 A part with a clock of its own is read at the ticks of that clock (IEEE
 1800-2017, 16.13.2), and the rules count those ticks. After `|=>` the tick
-that has to come is one of the clock of the right side. A part that is not a
+that has to come is one of the clock that the right side begins on (16.16.1),
+wherever that clock is written: `s |=> not (@(posedge c2) q)` asks for the
+same tick as `s |=> @(posedge c2) (not q)`. A part that is not a
 sequence, on a clock that may stop, also needs a first tick of that clock,
 at or after the step where it is reached.
 
@@ -2111,14 +2126,20 @@ In the second row the attempt at the last tick of the run holds, as a weak
 `nexttime` does when no tick comes, and it is vacuous. In the last row no
 tick of the clock of the right side comes after the run.
 
-Before parts on several clocks, as in
-`s |=> (@(posedge c1) p) or (@(posedge c2) q)` on a clock that may stop, the
-tick that has to come is not one tick: the cover, or the report of a vacuous
-proof, is then `unsupported`.
+When the right side begins on two clocks, as in
+`s |=> (@(posedge c1) p) or (@(posedge c2) q)`, and one of them may stop, the
+standard does not say which tick has to come: the cover, or the report of a
+vacuous proof, is then `unsupported`. With clocks that never stop every such
+tick comes, and nothing more is asked.
 
 "The attempt holds and is not vacuous" is itself a property, built from the
 cover by these rules. In a cover, a sequence written without `weak` or
-`strong` is strong (IEEE 1800, 16.12.2). The negation of that property is
+`strong` is strong (IEEE 1800, 16.12.2), also inside a property under a
+clock of its own. `and` and `or` of two parts that begin on different clocks
+join two properties (16.13.2): each side is strong on its own, and a clock
+written in front of the two goes on each side (Annex F.5.1.2). So
+`a |-> ((@(posedge c1) p) or (@(posedge c2) q))` is covered by `p` at a tick
+of `c1`, or by `q` at a tick of `c2`. The negation of that property is
 checked like an assertion of
 [class 7](#class-7-operators-with-a-property-on-each-side): a failure of the
 negation is a hit of the cover.
