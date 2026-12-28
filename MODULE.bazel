@@ -29,7 +29,7 @@ bazel_dep(name = "naja", version = "0.7.26-20261031-56ddbd31")
 git_override(
     module_name = "naja",
     remote = "https://github.com/nanocoh/naja.git",
-    commit = "217d1e57c5ddacb245c533fa5d0c8b2e27f780d4",
+    commit = "9ead235c5af1afd0d51b84c4b4aa42ffecfa3b5e",
 )
 bazel_dep(name = "naja-if", version = "0.0.0-20261020-e1ce72c5")
 bazel_dep(name = "naja-verilog", version = "0.0.0-20261014-4459520a")

@@ -9526,7 +9526,7 @@ BlockRun runOf(const slang::ast::ProceduralBlockSymbol& block, bool concurrent) 
       addEvent(timed.timing);
     }
     run.implicit = timed.timing.kind == TimingControlKind::ImplicitEvent;
-    if (!run.listed.empty() && !edges.empty()) {
+    if (!run.listed.empty() && !edges.empty() && !concurrent) {
       throw Unsupported{what + " in a block that runs on a "
                         "list of signals without an edge and on an edge"};
     }
@@ -9985,10 +9985,15 @@ bool isRuledOut(const slang::ast::SignalEventControl& edge,
       edge.iffCondition != nullptr || compiler.isFixed(*signal)) {
     return false;
   }
-  compiler.fix(*signal, edge.edge == slang::ast::EdgeKind::PosEdge ? 1 : 0);
-  const bool ruledOut = unreached();
-  compiler.unfix(*signal);
-  return ruledOut;
+  // An event on both edges leaves either value (IEEE 1800-2017, 9.4.2).
+  const auto unreachedAt = [&](int64_t value) {
+    compiler.fix(*signal, value);
+    const bool ruledOut = unreached();
+    compiler.unfix(*signal);
+    return ruledOut;
+  };
+  return (edge.edge == slang::ast::EdgeKind::NegEdge || unreachedAt(1)) &&
+         (edge.edge == slang::ast::EdgeKind::PosEdge || unreachedAt(0));
 }
 
 // `caller` is the statement of the block that calls the function the
@@ -10588,6 +10593,18 @@ TranslatedProperty translate(const PropertyTranslationRequest& request) {
     // An edge that is not the clock of the block also brings the block to
     // the assertion, which the block reaches at every tick of its clock.
     bool atEveryTick = false;
+    // The other edges that bring the block to the assertion: what the block
+    // reaches at each, the times that it reaches the assertion there when it
+    // is followed, and whether the next tick of its clock brings it there in
+    // any case.
+    struct OtherWake {
+      Wake wake;
+      BoolExpr* reached;
+      bool again;
+    };
+    std::vector<OtherWake> otherWakes;
+    std::vector<std::pair<size_t, ExpressionCompiler::Arrival>> otherArrivals;
+    bool castInside = false;
     // The block has no clock and runs when a signal changes: the attempt
     // that it puts on its queue at time 0, and the one of a later run.
     bool whenChanged = false;
@@ -10638,6 +10655,7 @@ TranslatedProperty translate(const PropertyTranslationRequest& request) {
         auto casts = slang::ast::makeVisitor(
             [&](auto& visitor, const slang::ast::ConversionExpression& cast) {
               if (cast.isConstCast) {
+                castInside = true;
                 collectNamed(cast.operand(), read);
               } else {
                 visitor.visitDefault(cast);
@@ -10727,14 +10745,53 @@ TranslatedProperty translate(const PropertyTranslationRequest& request) {
       // and samples the same values, so the other one adds nothing.
       atEveryTick = !followed && read.empty() && automatic.empty() &&
                     run.clockEvent != nullptr && run.wakes.size() == 1 &&
-                    enables.front() == constTrue() && !run.otherEdges.empty();
+                    enables.front() == constTrue() &&
+                    !(run.otherEdges.empty() && run.listed.empty());
+      if (run.clocked() && !run.listed.empty() && !atEveryTick) {
+        // A change of a signal of the list brings the block to the assertion
+        // too, at a moment that no edge gives.
+        throw Unsupported{"a concurrent assertion in a block that runs on a "
+                          "list of signals without an edge and on an edge"};
+      }
       for (const auto* edge : run.otherEdges) {
-        if (!atEveryTick && !isRuledOut(*edge, compiler, [&] {
+        if (atEveryTick || isRuledOut(*edge, compiler, [&] {
               return followed ? reachedBy().empty() : reached() == constFalse();
             })) {
+          continue;
+        }
+        // The edge brings the block to the assertion, which reads the signal
+        // of the edge as the edge has left it (IEEE 1800-2017, 9.4.2).
+        const slang::ast::Symbol* signal =
+            edge->expr.type->getBitWidth() == 1 ? edge->expr.getSymbolReference()
+                                                : nullptr;
+        if (signal == nullptr || compiler.isFixed(*signal)) {
           throw Unsupported{"a concurrent assertion that its block also "
                             "reaches when another edge than its clock wakes "
-                            "it"};
+                            "it, where the signal of that edge is not a "
+                            "variable of one bit"};
+        }
+        for (const auto direction :
+             {slang::ast::EdgeKind::PosEdge, slang::ast::EdgeKind::NegEdge}) {
+          if (edge->edge == (direction == slang::ast::EdgeKind::PosEdge
+                                 ? slang::ast::EdgeKind::NegEdge
+                                 : slang::ast::EdgeKind::PosEdge)) {
+            continue;
+          }
+          compiler.afterEdge(signal, direction);
+          BoolExpr* const there = followed ? constTrue() : reached();
+          auto come = followed ? reachedBy() : decltype(reachedBy()){};
+          compiler.afterEdge(nullptr);
+          if (followed ? come.empty() : there == constFalse()) {
+            continue;
+          }
+          for (auto& arrival : come) {
+            otherArrivals.emplace_back(otherWakes.size(), std::move(arrival));
+          }
+          otherWakes.push_back(
+              {{edge, direction, signal}, there,
+               !followed && there == constTrue() &&
+                   edge->iffCondition == nullptr && automatic.empty() &&
+                   !castInside});
         }
       }
       // An initial block is not followed. The frontend refuses one that
@@ -10773,11 +10830,11 @@ TranslatedProperty translate(const PropertyTranslationRequest& request) {
         // begins at the tick of this step.
         using Kind = slang::ast::ProceduralBlockKind;
         whenChanged = true;
-        if (bound->caller != nullptr || followed || !automatic.empty()) {
+        if ((bound->caller != nullptr && held == nullptr) || followed ||
+            !automatic.empty()) {
           throw Unsupported{"a concurrent assertion in a block without a "
-                            "clock, in a checker instance or a function, or "
-                            "with a condition or a value that the block "
-                            "computes as it runs"};
+                            "clock, in a function, or with a condition or a "
+                            "value that the block computes as it runs"};
         }
         const bool startRun = block.procedureKind == Kind::AlwaysComb ||
                               block.procedureKind == Kind::AlwaysLatch;
@@ -10787,6 +10844,9 @@ TranslatedProperty translate(const PropertyTranslationRequest& request) {
         Named readByBlock;
         Named sampledOnly;
         Named namedElsewhere;
+        // What an assertion of a checker instance of the block names.
+        Named insideChecker;
+        bool inChecker = false;
         Named* into = &readByBlock;
         const auto note = [&](const slang::ast::Symbol& symbol,
                               const Expression& expr) {
@@ -10804,12 +10864,71 @@ TranslatedProperty translate(const PropertyTranslationRequest& request) {
           into->emplace(&symbol, &expr);
         };
         const auto under = [&](Named& target, const auto& visit) {
-          Named* const outer = std::exchange(into, &target);
+          Named* const outer =
+              std::exchange(into, inChecker ? &insideChecker : &target);
           visit();
           into = outer;
         };
+        // The assertions that a checker holds outside its procedures, also
+        // those of the checkers that it holds itself.
+        const auto heldBy = [&](const auto& again, auto& self,
+                                const slang::ast::Scope& scope) -> void {
+          for (const auto& member : scope.members()) {
+            if (member.kind == SymbolKind::ProceduralBlock) {
+              const auto& inner = member.as<slang::ast::ProceduralBlockSymbol>();
+              if (inner.isFromAssertion) {
+                bodyOf(inner).visit(self);
+              }
+            } else if (member.kind == SymbolKind::CheckerInstance) {
+              again(again, self,
+                    member.as<slang::ast::CheckerInstanceSymbol>().body);
+            } else if (member.kind == SymbolKind::GenerateBlock) {
+              if (!member.as<slang::ast::GenerateBlockSymbol>().isUninstantiated) {
+                again(again, self, member.as<slang::ast::GenerateBlockSymbol>());
+              }
+            } else if (member.kind == SymbolKind::GenerateBlockArray) {
+              again(again, self,
+                    member.as<slang::ast::GenerateBlockArraySymbol>());
+            }
+          }
+        };
         Names followedFunctions;
         auto visitor = slang::ast::makeVisitor(
+            [&](auto& self, const slang::ast::ProceduralCheckerStatement& holds) {
+              // An assertion that a checker holds outside its procedures is
+              // as if it stood where the instance stands (IEEE 1800-2017,
+              // 17.3). The statement names the arguments of the instance,
+              // which the assertion samples; an event among them is not a
+              // value that is read (9.4.2.2), and an output is written.
+              for (const auto* symbol : holds.instances) {
+                if (symbol->kind != SymbolKind::CheckerInstance) {
+                  continue;  // LCOV_EXCL_LINE
+                }
+                const auto& instance =
+                    symbol->as<slang::ast::CheckerInstanceSymbol>();
+                under(sampledOnly, [&] {
+                  for (const auto& connection : instance.getPortConnections()) {
+                    if (connection.formal.kind == SymbolKind::FormalArgument) {
+                      continue;
+                    }
+                    if (const auto* const* value =
+                            std::get_if<const Expression*>(&connection.actual);
+                        value != nullptr && *value != nullptr) {
+                      (*value)->visit(self);
+                    } else if (const auto* const* part =
+                                   std::get_if<const AssertionExpr*>(
+                                       &connection.actual);
+                               part != nullptr && *part != nullptr) {
+                      (*part)->visit(self);
+                    }
+                  }
+                });
+                const bool outer = std::exchange(inChecker, true);
+                under(insideChecker,
+                      [&] { heldBy(heldBy, self, instance.body); });
+                inChecker = outer;
+              }
+            },
             [&](auto& self, const slang::ast::ConcurrentAssertionStatement& inner) {
               under(sampledOnly, [&] { inner.propertySpec.visit(self); });
               under(namedElsewhere, [&] {
@@ -10899,6 +11018,28 @@ TranslatedProperty translate(const PropertyTranslationRequest& request) {
             }
           }
         } else {
+          // A name that only an assertion of a checker instance holds, not
+          // through an argument, is not written in the block: whether the
+          // block runs when it changes is not said either. The first such
+          // name of the source is reported.
+          const Expression* inside = nullptr;
+          for (const auto& [name, expr] : insideChecker) {
+            if (readByBlock.count(name) == 0 && sampledOnly.count(name) == 0 &&
+                (inside == nullptr ||
+                 expr->sourceRange.start() < inside->sourceRange.start())) {
+              inside = expr;
+            }
+          }
+          if (inside != nullptr) {
+            throw Unsupported{"a concurrent assertion in a block without a "
+                              "clock, in a checker instance whose assertions "
+                              "name `" +
+                              std::string(inside->getSymbolReference()->name) +
+                              "` otherwise than through an argument: the "
+                              "standard does not say whether a change of it "
+                              "runs the block (IEEE 1800-2017, 9.2.2.2.1 and "
+                              "17.3)"};
+          }
           Named all = readByBlock;
           if (run.implicit) {
             // Every name of the statement, apart from those that only stand
@@ -11140,17 +11281,51 @@ TranslatedProperty translate(const PropertyTranslationRequest& request) {
     // The disable condition does not clear it: only an attempt that has begun
     // is disabled. Attempts that begin at one tick are the same attempt, as
     // they sample the same values.
-    const bool carried =
+    const bool otherClock =
         run.clocked() &&
         !(blockClock != nullptr &&
           (!ownClock || compiler.isPropertyClock(*blockClock) ||
            compiler.sameEvent(*blockClock, *clocking)));
+    // An edge that is not the clock of the block brings the block to the
+    // assertion too: that attempt waits on the queue and begins at the next
+    // tick of the clock of the assertion (IEEE 1800-2017, 16.14.6). The edge
+    // is one more event of the block, kept to that tick by the same register.
+    // In a model of one clock a step is one cycle of that clock and a signal
+    // has one value in it, as the reset of a register has there (FIRRTL
+    // specification, "Registers with Reset"; Gisselquist, "Formally Verifying
+    // an Asynchronous Reset", zipcpu.com, 2018), so the edge leaves its signal
+    // as the tick that ends the step finds it. Where the block then reaches
+    // the assertion whatever else it reads, the attempt of that tick samples
+    // the same values and the one of the edge adds nothing. Any other one is
+    // told by the steps between two ticks, which a model of several clocks
+    // has.
+    bool alsoWoken = false;
+    for (size_t i = 0; i < otherWakes.size(); ++i) {
+      if (otherWakes[i].again && !request.tick && gate == constTrue() &&
+          !otherClock) {
+        continue;
+      }
+      for (auto& [wake, arrival] : otherArrivals) {
+        if (wake == i) {
+          arrivals.emplace_back(run.wakes.size(), std::move(arrival));
+        }
+      }
+      run.wakes.push_back(otherWakes[i].wake);
+      enables.push_back(otherWakes[i].reached);
+      alsoWoken = true;
+    }
+    const bool carried = otherClock || alsoWoken;
     if (carried && atEveryTick) {
       // The attempts begin at the ticks of another clock than the one of
       // the block: the one that the other edge puts on the queue is not one
       // of them.
-      throw Unsupported{"a concurrent assertion that its block also reaches "
-                        "when another edge than its clock wakes it"};
+      throw Unsupported{run.listed.empty()
+                            ? "a concurrent assertion that its block also "
+                              "reaches when another edge than its clock wakes "
+                              "it"
+                            : "a concurrent assertion in a block that runs on "
+                              "a list of signals without an edge and on an "
+                              "edge"};
     }
     std::vector<BoolExpr*> wakeTicks;
     if (carried) {
@@ -11246,9 +11421,14 @@ TranslatedProperty translate(const PropertyTranslationRequest& request) {
       compiler.afterEdge(nullptr);
       if (carried && !(casts.empty() && held.empty())) {
         // The value is the one from when the block ran.
-        throw Unsupported{"a `const'` cast or an automatic variable in a "
-                          "concurrent assertion whose clock is not the clock of "
-                          "its block"};
+        throw Unsupported{alsoWoken
+                              ? "a `const'` cast or an automatic variable in a "
+                                "concurrent assertion that its block also "
+                                "reaches when another edge than its clock "
+                                "wakes it"
+                              : "a `const'` cast or an automatic variable in a "
+                                "concurrent assertion whose clock is not the "
+                                "clock of its block"};
       }
       if (once && gate != constTrue() && !casts.empty()) {
         // The block runs at time 0, which the first tick need not be.

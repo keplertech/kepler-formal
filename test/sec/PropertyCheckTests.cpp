@@ -11359,9 +11359,12 @@ TEST_F(PropertyCheckTests, OutputsOfAChecker) {
 TEST_F(PropertyCheckTests, CheckerInstancesInsideProcedures) {
   const auto outcomes = check(kCheckersInsideProcedures, SecResetSpec{});
   EXPECT_EQ(41u, outcomes.size());
-  expectByName(outcomes,
-               {{"top_u_comb_q_v", "a concurrent assertion in a block without a clock"}},
-               {// Outside a procedure every assertion is tried in every step.
+  expectByName(outcomes, {},
+               {// In a block without a clock, the run that a change of `a`
+                // makes reaches the instance where the new `a[0]` is 1; its
+                // attempt begins at the tick that samples the old one.
+                {"top_u_comb_q_v", kFailed},
+                // Outside a procedure every assertion is tried in every step.
                 {"top_u_out_p_le", kFailed},
                 {"top_u_out_p_eq", kCovered},
                 {"top_u_out_p_9", kCovered},
@@ -12328,9 +12331,10 @@ TEST_F(PropertyCheckTests, BlockOnAnEdgeWithACondition) {
 // assertion in the `else` of the test of that edge is never reached when the
 // edge wakes the block. One that the block also reaches then begins at the
 // next tick of the clock (IEEE 1800-2017, 16.14.6): it is checked at every
-// tick when the block reaches it at every tick without a value kept from its
-// run, and is not translated otherwise. A `const'` cast in an assertion of a
-// block is the value at the tick where the attempt begins.
+// tick when the block reaches it at every tick, and the edge is one more
+// event of the block otherwise. It is not translated with a value kept from
+// the run of the block, or on another clock. A `const'` cast in an assertion
+// of a block is the value at the tick where the attempt begins.
 const char* kBlockWithASecondEdge = R"sv(
 module top(input logic clk, input logic rst, input logic a, input logic d,
            output logic q, output logic en);
@@ -12340,7 +12344,7 @@ module top(input logic clk, input logic rst, input logic a, input logic d,
       q <= d;
       p_else: assert property (d |=> q);
     end
-    if (a) x_both: assert property (a |-> a);
+    if (a) p_both: assert property (a |-> a);
     p_every:     assert property (d |=> d || !d);
     f_every_bad: assert property (d);
     c_every:     cover property (d ##1 !d);
@@ -12367,8 +12371,175 @@ TEST_F(PropertyCheckTests, ConcurrentAssertionInABlockWithASecondEdge) {
   EXPECT_EQ(11u, outcomes.size());
   const char* woken = "a concurrent assertion that its block also reaches when another "
                       "edge than its clock wakes it";
-  expectByName(outcomes, {{"x_both", woken}, {"x_kept", woken}, {"x_other", woken}},
+  expectByName(outcomes, {{"x_kept", woken}, {"x_other", woken}},
                {{"c_every", kCovered}});
+}
+
+// An assertion in the branch of an asynchronous reset. The block reaches it
+// at a tick with the reset on and when the edge of the reset wakes it; the
+// attempt of the edge begins at the next tick (IEEE 1800-2017, 16.14.6). With
+// one clock the reset has one value in a cycle, so that tick finds it on and
+// the block reaches the assertion again: `p_on` and `p_value` hold. Another
+// condition around the assertion is read at the edge, between two ticks:
+// the edge is then an event of its own, and the reset can rise in the step of
+// a tick, which samples it low (`f_cond_bad`), or with a condition that is
+// gone at the next tick (`f_before_bad`).
+const char* kAssertionsInTheResetBranch = R"sv(
+module top(input logic clk, clk2, rst, low, d, en,
+           output logic q, r, s, t, u, v);
+  always_ff @(posedge clk or posedge rst) begin
+    if (rst) begin
+      q <= 1'b0;
+      p_on:       assert property (rst);
+      p_value:    assert property (!q);
+      p_own:      assert property (@(posedge clk) rst);
+      f_free_bad: assert property (d);
+      c_on:       cover property (rst && d);
+    end else begin
+      q <= d;
+      f_off_bad:  assert property (rst);
+    end
+  end
+  always_ff @(posedge clk or negedge low) begin
+    if (!low) begin
+      r <= 1'b0;
+      p_low:      assert property (!low && !r);
+      f_low_bad:  assert property (d);
+    end else r <= d;
+  end
+  // An event on both edges leaves either value.
+  always @(posedge clk or edge rst) begin
+    if (rst) p_up: assert property (rst);
+    else f_down_bad: assert property (rst);
+  end
+  always_ff @(posedge clk or posedge rst) begin
+    if (rst) begin
+      s <= 1'b0;
+      if (en) f_cond_bad: assert property (rst);
+    end else s <= d;
+  end
+  always_ff @(posedge clk or posedge rst) begin
+    if (en) f_before_bad: assert property (en);
+    if (rst) t <= 1'b0; else t <= d;
+  end
+  always_ff @(posedge clk or posedge rst) begin
+    if (rst) begin u <= 1'b0; f_other_bad: assert property (@(posedge clk2) rst); end
+    else u <= d;
+  end
+  always_ff @(posedge clk or posedge rst) begin
+    if (rst) begin v <= 1'b0; x_cast: assert property (const'(d) || !d); end
+    else v <= d;
+  end
+endmodule
+)sv";
+
+TEST_F(PropertyCheckTests, ConcurrentAssertionsInTheResetBranch) {
+  const auto outcomes = check(kAssertionsInTheResetBranch, SecResetSpec{});
+  EXPECT_EQ(14u, outcomes.size());
+  expectByName(outcomes,
+               {{"x_cast", "a `const'` cast or an automatic variable in a concurrent "
+                           "assertion that its block also reaches when another edge "
+                           "than its clock wakes it"}},
+               {{"c_on", kCovered}});
+  // The reset rises in the step of the first tick.
+  EXPECT_EQ(0u, outcomes.at("f_cond_bad").bound);
+  // The edge is before the first tick, where the condition is gone.
+  EXPECT_EQ(1u, outcomes.at("f_before_bad").bound);
+}
+
+// A block on a list of signals and on an edge. The edge is its clock (IEEE
+// 1800-2017, 16.14.6) and wakes it at every tick; a change of a signal of
+// the list between two ticks puts one more attempt on the queue for the next
+// tick, where one begins in any case. Under a condition, with a kept value
+// or on another clock that attempt is not the one of the tick.
+const char* kBlockOnAListAndAnEdge = R"sv(
+module top(input logic clk, clk2, a, en);
+  logic q = 1'b0;
+  always_ff @(posedge clk) q <= a;
+  always @(a or posedge clk) begin
+    p_next:     assert property (a |=> q);
+    f_next_bad: assert property (a |=> !q);
+    p_own:      assert property (@(posedge clk) a |=> q);
+    c_hit:      cover property (a && !q);
+  end
+  always @(a or posedge clk) if (en) x_cond: assert property (a);
+  always @(a or posedge clk) x_other: assert property (@(posedge clk2) a);
+  always @(a or posedge clk) x_cast: assert property (const'(a) || !a);
+endmodule
+)sv";
+
+TEST_F(PropertyCheckTests, ConcurrentAssertionsInABlockOnAListAndAnEdge) {
+  const auto outcomes = check(kBlockOnAListAndAnEdge, SecResetSpec{});
+  EXPECT_EQ(7u, outcomes.size());
+  const char* mixed = "a block that runs on a list of signals without an edge and on an edge";
+  expectByName(outcomes, {{"x_cond", mixed}, {"x_other", mixed}, {"x_cast", mixed}},
+               {{"c_hit", kCovered}});
+}
+
+// A checker instance in a block without a clock: its assertions are as if
+// they stood at the instance (IEEE 1800-2017, 17.3), and are tried when a
+// run of the block reaches it. `t` is 0 in the even steps; its change to 1
+// runs the block, which then reaches the instance, so the attempts begin at
+// the even ticks, where the sampled `t` is 0. The other statements of the
+// block read every argument of `u`, `i` and `n`. `b` is only sampled, and
+// `was` is not written in the block at all: whether a change of them runs
+// the block is not said.
+const char* kCheckerInstancesInBlocksWithoutAClock = R"sv(
+checker seen_low(logic x, y, event c);
+  low:      assert property (@c !x);
+  high_bad: assert property (@c x);
+  hit:      cover property (@c !x && y);
+endchecker
+checker with_state(logic x, event c);
+  logic was = 1'b0;
+  always_ff @c was <= was | x;
+  state: assert property (@c was || !was);
+endchecker
+checker around(logic x, event c);
+  seen_low inner(x, !x, c);
+endchecker
+module top(input logic clk, a, b, output logic q, r, s, w);
+  logic t = 1'b0;
+  always_ff @(posedge clk) t <= !t;
+  always_comb begin
+    q = a & t;
+    if (t) begin seen_low u(t, a, posedge clk); end
+    if (t) direct: assert property (@(posedge clk) !t);
+    if (t) direct_bad: assert property (@(posedge clk) t);
+  end
+  always @* begin
+    r = a & t;
+    if (t) begin seen_low i(t, a, posedge clk); end
+  end
+  always_comb begin
+    if (t) begin around n(t, posedge clk); end
+  end
+  always_comb begin
+    s = t;
+    if (t) begin seen_low g(t, b, posedge clk); end
+  end
+  always_comb begin
+    w = t;
+    if (t) begin with_state h(t, posedge clk); end
+  end
+endmodule
+)sv";
+
+TEST_F(PropertyCheckTests, CheckerInstancesInBlocksWithoutAClock) {
+  const auto outcomes = check(kCheckerInstancesInBlocksWithoutAClock, SecResetSpec{});
+  EXPECT_EQ(15u, outcomes.size());
+  const char* sampled = "block that names `b` only as a sampled value";
+  expectByName(outcomes,
+               {{"top_g_low", sampled},
+                {"top_g_high_bad", sampled},
+                {"top_g_hit", sampled},
+                {"top_h_state", "in a checker instance whose assertions name `was` "
+                                "otherwise than through an argument"}},
+               {{"top_u_hit", kCovered},
+                {"top_i_hit", kCovered},
+                {"top_n_inner_hit", kCovered}});
+  EXPECT_EQ(0u, outcomes.at("top_u_high_bad").bound);
+  EXPECT_EQ(0u, outcomes.at("direct_bad").bound);
 }
 
 // A value goes through three registers, with a mark beside it.

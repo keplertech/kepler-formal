@@ -2199,11 +2199,35 @@ the tick on (IEEE 1800-2017, 16.14.6). Both are the values just before the
 clock edge, as long as the block itself has not changed what a condition
 reads. Each run of the block that reaches the statement starts an attempt,
 also a run at the edge of an asynchronous reset: that attempt begins at the
-next tick of the clock. Here only the clock edges start one. So either the
-statement is not reached at another edge, as under the `else` of the reset
-test, or the block reaches it at every tick of its clock and keeps no value
-of its run for it: an attempt begins at that tick in any case, on the same
-sampled values, and the other one adds nothing.
+next tick of the clock. Often only the clock edges start one: the statement
+is not reached at the other edge, as under the `else` of the reset test, or
+the block reaches it at every tick of its clock and keeps no value of its run
+for it. An attempt then begins at that tick in any case, on the same sampled
+values, and the other one adds nothing.
+
+A statement in the reset branch is reached at the edge of the reset. With one
+clock in the proof, the reset has one value in a cycle: the next tick finds
+it on, the block reaches the statement again, and that attempt is the same
+one.
+
+```systemverilog
+always_ff @(posedge clk or posedge rst)
+  if (rst) begin
+    q <= 1'b0;
+    a_reset: assert property (!q);
+  end else q <= d;
+```
+
+`a_reset` is proved: it is tried at the ticks where `rst` is 1, where `q`
+reads as 0. With another condition around the statement, what the block
+reads at the edge is not a value of a cycle. The edge is then an event of its
+own, as a second clock is: its attempt waits for the next tick, and the reset
+can rise in the very step of a tick, which samples the values from before it.
+
+A block on a list of signals and an edge, `always @(a or posedge clk)`, has
+that edge as its clock. A statement that it reaches at every tick is tried
+at every tick: a change of `a` between two ticks only adds an attempt at a
+tick that has one.
 
 When the block has changed what a condition reads, or when the turns of a
 loop depend on a signal, the block is run statement by statement on the
@@ -2308,12 +2332,20 @@ A concurrent assertion of a block is `unsupported`, with the reason, when:
   names a signal that the block reads nowhere else and that is in no `const'`
   cast: the standard does not say whether a change of that signal runs the
   block;
-- its block is on a list of signals that leaves out one that the block reads,
-  or on a list with an edge and a signal without one;
-- its block has no clock and the assertion is in a checker instance or a
-  function there, or under a condition that the block computes with a
-  blocking assignment, or it reads an `automatic` variable, or it has a
-  `const'` cast and a clock that does not tick in every step;
+- its block is on a list of signals that leaves out one that the block reads;
+- its block is on a list with an edge and a signal without one, and the
+  assertion is under a condition, has a `const'` cast or is on another clock
+  than that edge;
+- its block has no clock and the assertion is in a function there, or under a
+  condition that the block computes with a blocking assignment, or it reads
+  an `automatic` variable, or it has a `const'` cast and a clock that does
+  not tick in every step;
+- its block has no clock and holds a checker instance whose assertions name a
+  variable of the checker, or another signal that is not an argument of the
+  instance: the standard does not say whether a change of it runs the block;
+- its block is an `always @*` and another assertion or checker instance of
+  the block names a signal that this assertion and the other statements of
+  the block do not read;
 - its block waits for a clocking block, and the assertion is under a condition
   or has a kept value, which the block reads after the event, between two steps
   (16.14.6.1), or the event has an `iff` beside the name of the clocking block;
@@ -2327,9 +2359,11 @@ A concurrent assertion of a block is `unsupported`, with the reason, when:
   a delay in it, or a nonblocking assignment whose right side calls a
   function that writes a variable of the block;
 - its block also reaches it when another edge than its clock wakes the
-  block, as a statement written before the reset test of a block with an
-  asynchronous reset, and it stands under a condition, reads a `const'` cast
-  or an `automatic` variable, or is on another clock than its block;
+  block, as a statement in the reset branch or before the reset test of a
+  block with an asynchronous reset, and it reads a `const'` cast or an
+  `automatic` variable, or the signal of that edge is not a variable of one
+  bit, or the block reaches it at every tick and it is on another clock than
+  its block;
 - a `const'` cast or an `automatic` variable is read inside a sampled value
   function such as `$past`, in an assertion on another clock than the one of
   its block, or a `const'` cast is in the disable condition;
@@ -2765,7 +2799,10 @@ has there, once for each turn of a loop, and once in an `initial` block. The
 rules are those of an
 [assertion in procedural code](#assertions-in-procedural-code). An
 argument whose default value is `$inferred_clock` is the clock of the
-procedure (IEEE 1800-2017, 17.4).
+procedure (IEEE 1800-2017, 17.4). In a block without a clock, as
+`always_comb`, the block runs when a signal that it reads changes: an
+argument of the instance has to be read by another statement of the block
+too.
 
 ```systemverilog
 checker ends(logic busy, event clock);
@@ -2852,8 +2889,7 @@ run, with the reason:
 These are `unsupported`:
 
 - an assertion of a checker instance inside a procedure, where an assertion
-  written at the place of the instance is unsupported: in a block without a
-  clock, for one;
+  written at the place of the instance is unsupported;
 - an assertion written inside a procedure of a checker, when it names as
   its own clock an argument whose default value is `$inferred_clock` and the
   instance is inside a procedure;
