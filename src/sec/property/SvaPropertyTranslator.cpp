@@ -6414,7 +6414,7 @@ class Transcriber {
   std::string planned(bool locals, const Write& write) {
     looking_ = locals;
     while (looking_) {
-      changed_ = false;
+      changed_ = apart_ = false;
       copies_ = writes_ = recursions_ = 0;
       (void)write();
       looking_ = changed_;
@@ -6808,6 +6808,12 @@ class Transcriber {
         terms.push_back(guard("(call " + std::to_string(*again->number) + ")"));
         continue;
       }
+      if (!seen.empty() && looking_ && apart_) {
+        // The writing begins again with that value as a constant: what
+        // reads local variables is written then, not with the values of
+        // now, of which each instance inside would take its own copies.
+        return "(leaf 0)";
+      }
       if (!seen.empty() && open_.size() >= kMaxNested) {
         // Values that are no constants never come back: they are told
         // apart by one copy for each value, and the writing begins again.
@@ -6828,7 +6834,7 @@ class Transcriber {
                             "come back to values they had within " +
                             std::to_string(kMaxNested) + " instances"};
         }
-        changed_ = true;
+        changed_ = apart_ = true;
         return "(leaf 0)";
       }
       grown(seen.empty() ? 0 : 1);
@@ -7043,7 +7049,9 @@ class Transcriber {
     }
     if (value->open) {
       for (const void* site : value->sites) {
-        changed_ = perValue_.insert(site).second || changed_;
+        if (perValue_.insert(site).second) {
+          changed_ = apart_ = true;
+        }
       }
     } else {
       for (const void* node : value->lengths) {
@@ -8393,11 +8401,13 @@ class Transcriber {
     if (!told) {
       return writtenFor(call, actuals, locals);
     }
-    if (made == open_.rend()) {
+    const auto& within = *open_.back().instance;
+    const auto* const body =
+        made != open_.rend() ? made->instance : madeBy(call, actuals, within);
+    if (body == nullptr) {
       throw Unsupported{kRecursiveLocals};
     }
-    const auto& instance = *made->instance;
-    const auto& within = *open_.back().instance;
+    const auto& instance = *body;
     const auto outer = around_.find(&instance);
     if (outer == around_.end() || outer->second == &within ||
         &outer->second->symbol != &within.symbol ||
@@ -8422,6 +8432,49 @@ class Transcriber {
     return named(instance, given, [&](const Locals& inside) {
       return property(instance.body, inside);
     });
+  }
+
+  // The instance that a call made, when the property around the call was
+  // made by another call of the same declaration: a property with several
+  // instances of itself, as the standard prints one (IEEE 1800-2017,
+  // 16.12.17). It stands in the body of the property around that one, which
+  // is the same declaration, bound once for each of its calls.
+  const slang::ast::AssertionInstanceExpression* madeBy(
+      const slang::ast::AssertionInstanceExpression& call,
+      const std::vector<Actual>& actuals,
+      const slang::ast::AssertionInstanceExpression& within) {
+    const auto around = around_.find(&within);
+    if (around == around_.end()) {
+      return nullptr;
+    }
+    const slang::ast::AssertionInstanceExpression* found = nullptr;
+    auto calls = slang::ast::makeVisitor([&](auto& self, const auto& item) {
+      using Item = std::decay_t<decltype(item)>;
+      if constexpr (std::is_same_v<Item, slang::ast::AssertionInstanceExpression>) {
+        // What another instance holds is no call of this body.
+        if (found != nullptr || item.syntax != call.syntax ||
+            &item.symbol != &call.symbol || item.isRecursiveProperty) {
+          return;
+        }
+        std::vector<Actual> own;
+        for (const auto& [formal, actual] : item.arguments) {
+          if (!formal->isLocalVar()) {
+            own.push_back(actual);
+          }
+        }
+        if (std::equal(actuals.begin(), actuals.end(), own.begin(), own.end(),
+                       sameActual)) {
+          found = &item;
+        }
+      } else {
+        self.visitDefault(item);
+      }
+    });
+    around->second->body.visit(calls);
+    if (found != nullptr) {
+      around_.emplace(found, around->second);
+    }
+    return found;
   }
 
   // An instance of a recursive property that comes without a body, with
@@ -8635,9 +8688,15 @@ class Transcriber {
     if (ports.empty()) {
       return result;
     }
+    // The call may stand in parentheses.
+    const SyntaxNode* invocation = call.syntax;
+    while (invocation != nullptr &&
+           invocation->kind == SyntaxKind::ParenthesizedExpression) {
+      invocation = invocation->as<ParenthesizedExpressionSyntax>().expression;
+    }
     const ArgumentListSyntax* list =
-        call.syntax != nullptr && call.syntax->kind == SyntaxKind::InvocationExpression
-            ? call.syntax->as<InvocationExpressionSyntax>().arguments
+        invocation != nullptr && invocation->kind == SyntaxKind::InvocationExpression
+            ? invocation->as<InvocationExpressionSyntax>().arguments
             : nullptr;
     if (open_.empty() || open_.back().depth != actuals_ || list == nullptr ||
         list->parameters.size() != ports.size()) {
@@ -8649,17 +8708,37 @@ class Transcriber {
       (void)actual;
       formals.insert(formal->name);
     }
+    // An actual argument is bound to its formal argument by position or by
+    // name (IEEE 1800-2017, 16.8 and 16.12).
+    std::vector<const SyntaxNode*> bound(ports.size(), nullptr);
     for (size_t i = 0; i < ports.size(); ++i) {
       const ArgumentSyntax* argument = list->parameters[i];
-      if (argument->kind != SyntaxKind::OrderedArgument) {
+      size_t port = i;
+      const SyntaxNode* expr = nullptr;
+      if (argument->kind == SyntaxKind::OrderedArgument) {
+        expr = argument->as<OrderedArgumentSyntax>().expr;
+      } else if (argument->kind == SyntaxKind::NamedArgument) {
+        const auto& named = argument->as<NamedArgumentSyntax>();
+        port = static_cast<size_t>(
+            std::find_if(ports.begin(), ports.end(),
+                         [&](const auto* formal) {
+                           return formal->name == named.name.valueText();
+                         }) -
+            ports.begin());
+        expr = named.expr;
+      }
+      if (expr == nullptr || port == ports.size() || bound[port] != nullptr) {
         throw Unsupported{kOtherArguments};
       }
+      bound[port] = expr;
+    }
+    for (size_t i = 0; i < ports.size(); ++i) {
       if (ports[i]->isLocalVar()) {
         // It begins with a value of its own in each instance: any
         // expression may give it (IEEE 1800-2017, 16.12.17, restriction 4).
         continue;
       }
-      const SyntaxNode* written = argument->as<OrderedArgumentSyntax>().expr;
+      const SyntaxNode* written = bound[i];
       // What slang takes for an argument that is a formal one.
       const ExpressionSyntax* plain = nullptr;
       if (written->kind == SyntaxKind::SimplePropertyExpr) {
@@ -8709,6 +8788,9 @@ class Transcriber {
   // that found something new to write apart.
   bool looking_ = false;
   bool changed_ = false;
+  // Set while the reads are looked for, once a value was newly told apart
+  // by one copy for each value.
+  bool apart_ = false;
   // The windows, repetitions and `or` to write once for each length or
   // side, and the assignments to write once for each value.
   std::set<const void*> split_;

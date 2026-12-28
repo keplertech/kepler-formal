@@ -1970,6 +1970,20 @@ argument that is no constant, as a count taken from a signal, takes one copy
 for each of its values, as above: its `local input` argument has to be
 narrow.
 
+A property can name itself more than once in its body, each time with a
+value of its own, as the recursive example of the standard does (IEEE
+1800-2017, 16.12.17):
+
+```systemverilog
+property halves(local input logic [1:0] n);
+  (n != 2'd0) |-> (ok and (1'b1 |=> (halves(n - 2'd1) and halves(n >> 1))));
+endproperty
+```
+
+Each of the two begins the body again with its value, and both have to
+hold. The arguments of such a name can be given by name, in any order
+(16.8), and the name can stand in parentheses.
+
 ### Statements
 
 | Statement | Meaning | Implementation |

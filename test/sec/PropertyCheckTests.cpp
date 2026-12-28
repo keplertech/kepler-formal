@@ -13053,6 +13053,96 @@ TEST_F(PropertyCheckTests, LocalVariablesInRecursiveProperties) {
                           "not the same in every instance"}});
 }
 
+const char* kRecursiveCallForms = R"sv(
+// A counter that runs freely from 0.
+module top(input logic clk);
+  logic [3:0] t = 4'd0;
+  always_ff @(posedge clk) t <= t + 4'd1;
+  default clocking cb @(posedge clk); endclocking
+
+  // The call in parentheses: from step 2 the condition is due in steps 2, 3
+  // and 4, and no longer in step 5.
+  property p_down(c, local input logic [1:0] n);
+    (n != 2'd0) |-> (c and (1'b1 |=> (p_down(c, n - 2'd1))));
+  endproperty
+  w_par:     assert property ((t == 4'd2) |-> p_down(t != 4'd5, 2'd3));
+  w_par_bad: assert property ((t == 4'd2) |-> p_down(t != 4'd4, 2'd3));
+  property p_next(c, local input logic [1:0] n);
+    (n != 2'd0) |-> (c and nexttime (p_next(c, n - 2'd1)));
+  endproperty
+  w_next:     assert property ((t == 4'd2) |-> p_next(t != 4'd5, 2'd3));
+  w_next_bad: assert property ((t == 4'd2) |-> p_next(t != 4'd4, 2'd3));
+
+  // Arguments given by name, in another order than the declaration's.
+  property p_walk(c, local input logic [1:0] n);
+    (n != 2'd0) |-> (c and (1'b1 |=> p_walk(.n(n - 2'd1), .c(c))));
+  endproperty
+  w_name:     assert property ((t == 4'd2) |-> p_walk(t != 4'd5, 2'd3));
+  w_name_bad: assert property ((t == 4'd2) |-> p_walk(t != 4'd4, 2'd3));
+  // The two change places: `x` is due in steps 2 and 4, `y` in steps 3 and 5.
+  property p_turn(x, y);
+    x and (1'b1 |=> ((t == 4'd6) or p_turn(.y(x), .x(y))));
+  endproperty
+  w_turn:     assert property ((t == 4'd2) |-> p_turn(!t[0], t < 4'd6));
+  w_turn_bad: assert property ((t == 4'd2) |-> p_turn(!t[0], t < 4'd5));
+
+  // Two instances of itself, each with a value of its own. From 3 in step s
+  // the values are 2 and 1 in step s + 1, then 1 in step s + 2. Begun in
+  // step 5 only the first instance fails, with 2 in step 6. Begun in step 4
+  // only the second one does, with 1 in step 5.
+  property p_seek(local input logic [1:0] n);
+    (n != 2'd0) |-> ((t[1:0] != n) and (1'b1 |=> (p_seek(n - 2'd1) and p_seek(n >> 1))));
+  endproperty
+  w_seek:       assert property ((t == 4'd6) |-> p_seek(2'd3));
+  w_first_bad:  assert property ((t == 4'd5) |-> p_seek(2'd3));
+  w_second_bad: assert property ((t == 4'd4) |-> p_seek(2'd3));
+  // The same with a start value that the design gives: 3 in both.
+  w_read:       assert property ((t == 4'd6) |-> p_seek(t[2:1]));
+  w_read_bad:   assert property ((t == 4'd5) |-> p_seek(t[2:1] + 2'd1));
+
+  // One of two instances, by a condition: 2 in step 3, then 0 in step 4.
+  property p_pick(c, local input logic [1:0] n);
+    (n != 2'd0) |-> (c and (1'b1 |=> (if (t[0]) p_pick(c, n - 2'd1) else p_pick(c, 2'd0))));
+  endproperty
+  w_pick:     assert property ((t == 4'd2) |-> p_pick(t != 4'd4, 2'd3));
+  w_pick_bad: assert property ((t == 4'd2) |-> p_pick(t != 4'd3, 2'd3));
+
+  // One instance after a sequence with matches of two lengths, with a start
+  // value that the design gives: 2 in step 2, then 1 in steps 3 and 4.
+  property p_run(c, local input logic [1:0] n);
+    (n != 2'd0) |-> (c and (1'b1[*1:2] |=> p_run(c, n - 2'd1)));
+  endproperty
+  w_run:     assert property ((t == 4'd2) |-> p_run(t != 4'd5, t[1:0]));
+  w_run_bad: assert property ((t == 4'd2) |-> p_run(t != 4'd4, t[1:0]));
+
+  // A value of the property around, read after a wait without a bound, with
+  // one of two instances. From step 2 the value is compared in steps 3 and
+  // 5, with 1 and with 2. From step 6 it is compared in step 7 only: the
+  // first instance ends it in step 8, and the second one would compare it
+  // with 0 in step 9.
+  property p_wait(local input logic [1:0] want, local input logic [1:0] n);
+    (n != 2'd0) |-> ((t[0])[->1] |-> ((t[2:1] != want) and
+        (1'b1 |=> (if (t[3]) p_wait(want, 2'd0) else p_wait(want, n - 2'd1)))));
+  endproperty
+  property p_from(logic [1:0] add, logic [3:0] s);
+    logic [1:0] v;
+    (t == s, v = t[1:0] + add) |=> p_wait(v, 2'd2);
+  endproperty
+  w_wait:     assert property (p_from(2'd1, 4'd2));
+  w_wait_bad: assert property (p_from(2'd0, 4'd2));
+  w_stop:     assert property (p_from(2'd2, 4'd6));
+endmodule
+)sv";
+
+// The instances of a recursive property in its own body (IEEE 1800-2017,
+// 16.12.17): in parentheses, with arguments given by name (16.8), and several
+// of them with a local variable argument.
+TEST_F(PropertyCheckTests, RecursiveCallForms) {
+  const auto outcomes = check(kRecursiveCallForms, SecResetSpec{});
+  EXPECT_EQ(20u, outcomes.size());
+  expectByName(outcomes, {});
+}
+
 const char* kCoverWithALocalVariable = R"sv(
 // A job takes a label of several widths and gives it back when it ends.
 module top(input logic clk, input logic rst, input logic start, input logic fin, input logic [1:0] t2, input logic [2:0] t3, input logic [3:0] t4, input logic [4:0] t5, input logic [5:0] t6, input logic [7:0] t8, input logic [9:0] t10, output logic busy, output logic done);
