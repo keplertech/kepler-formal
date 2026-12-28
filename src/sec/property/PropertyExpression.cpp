@@ -3926,8 +3926,12 @@ struct PropertyCompiler::Parts {
     }
     // `s #-# p` is `not (s |-> not p)`: some match of s is followed by p.
     const bool implication = op == "implies" || op == "implies_next";
+    // A Boolean is a sequence of one tick (IEEE 1800-2017, 16.7). One that
+    // is written with `not`, as the copy of a left side for one value of a
+    // local variable is, is read as any other.
     if ((implication || op == "followed_by" || op == "followed_by_next") &&
-        items.size() == 3 && isSequence(items[1])) {
+        items.size() == 3 &&
+        (isSequence(items[1]) || compiler.isBoolean(items[1]))) {
       node.kind = Kind::Match;
       node.all = implication != negate;
       // The name of a recursive property stands for its body (IEEE

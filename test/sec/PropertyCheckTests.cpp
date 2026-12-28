@@ -12809,6 +12809,71 @@ TEST_F(PropertyCheckTests, LocalVariableAssignedInAnOpenRepetition) {
                {{"c_three", kCovered}, {"c_ten", kCovered}, {"u_never", kUnreachable}});
 }
 
+// A step number, the value of `v` at step 1, kept from step 2 on, and the
+// value of `v` one step earlier.
+const char* kLocalVariableUnderPropertyOperators = R"sv(
+module top(input logic clk, input logic [1:0] v);
+  logic [3:0] t = 4'd0;
+  logic [1:0] kept;
+  logic [1:0] earlier;
+  always_ff @(posedge clk) begin
+    t <= t + 4'd1;
+    if (t == 4'd1) kept <= v;
+    earlier <= v;
+  end
+  default clocking cb @(posedge clk); endclocking
+
+  // The right side is read at a distance that is not fixed, so each property
+  // is written once for each value of `x`. At steps 3 and 4 the kept value
+  // is the one that `x` took at step 1.
+  property p_alone;     logic [1:0] x; t == 4'd1 |-> ((1'b1, x = v) #=# ((t != 4'd4)[*1:$] ##1 !(x ^ kept))); endproperty
+  property p_alone_bad; logic [1:0] x; t == 4'd1 |-> ((1'b1, x = v) #=# ((t != 4'd4)[*1:$] ##1 |(x ^ kept))); endproperty
+  property p_both;      logic [1:0] x; t == 4'd1 |-> (((t < 4'd2) and (1'b1, x = v)) #=# ((t != 4'd4)[*1:$] ##1 !(x ^ kept))); endproperty
+  property p_both_bad;  logic [1:0] x; t == 4'd1 |-> (((t > 4'd2) and (1'b1, x = v)) #=# ((t != 4'd4)[*1:$] ##1 !(x ^ kept))); endproperty
+  // `or`: with a Boolean, and with a property that holds or fails at step 1.
+  property p_or;        logic [1:0] x; t == 4'd1 |-> (((1'b1, x = v) #=# ((t != 4'd4)[*1:$] ##1 !(x ^ kept))) or (t == 4'd9)); endproperty
+  property p_left;      logic [1:0] x; t == 4'd1 |-> (((1'b1, x = v) #=# ((t != 4'd4)[*1:$] ##1 !(x ^ kept))) or (t == 4'd1 |=> t == 4'd9)); endproperty
+  property p_right;     logic [1:0] x; t == 4'd1 |-> (((1'b1, x = v) #=# ((t != 4'd4)[*1:$] ##1 |(x ^ kept))) or (t == 4'd1 |=> t == 4'd2)); endproperty
+  property p_none_bad;  logic [1:0] x; t == 4'd1 |-> (((1'b1, x = v) #=# ((t != 4'd4)[*1:$] ##1 |(x ^ kept))) or (t == 4'd1 |=> t == 4'd9)); endproperty
+  // `not` and `iff`.
+  property p_not;       logic [1:0] x; t == 4'd1 |-> (not ((1'b1, x = v) #=# ((t != 4'd4)[*1:$] ##1 |(x ^ kept)))); endproperty
+  property p_not_bad;   logic [1:0] x; t == 4'd1 |-> (not ((1'b1, x = v) #=# ((t != 4'd4)[*1:$] ##1 !(x ^ kept)))); endproperty
+  property p_iff;       logic [1:0] x; t == 4'd1 |-> (((1'b1, x = v) #=# ((t != 4'd4)[*1:$] ##1 !(x ^ kept))) iff (t == 4'd1)); endproperty
+  property p_iff_bad;   logic [1:0] x; t == 4'd1 |-> (((1'b1, x = v) #=# ((t != 4'd4)[*1:$] ##1 !(x ^ kept))) iff (t == 4'd2)); endproperty
+  property p_neither;   logic [1:0] x; t == 4'd1 |-> (((1'b1, x = v) |=> ((t != 4'd4)[*1:$] ##1 |(x ^ kept))) iff (t == 4'd2)); endproperty
+  // `until` with a sequence on the right. With no round of the repetition
+  // the left side reads, one step later, the value of `v` one step earlier.
+  // With a `v` that stays as it is the other one never matches.
+  property p_until;     logic [1:0] x; t == 4'd1 |-> (((1'b1, x = v) |=> ((t != 4'd6)[*0:$] ##1 !(x ^ earlier))) until ((t == 4'd3) ##1 (t == 4'd4))); endproperty
+  property p_until_bad; logic [1:0] x; t == 4'd1 |-> (((1'b1, x = v) |=> ((t != 4'd6)[*0:$] ##1 |(x ^ earlier))) until ((t == 4'd3) ##1 (t == 4'd4))); endproperty
+
+  w_alone:     assert property (p_alone);
+  w_alone_bad: assert property (p_alone_bad);
+  w_both:      assert property (p_both);
+  w_both_bad:  assert property (p_both_bad);
+  w_or:        assert property (p_or);
+  w_left:      assert property (p_left);
+  w_right:     assert property (p_right);
+  w_none_bad:  assert property (p_none_bad);
+  w_not:       assert property (p_not);
+  w_not_bad:   assert property (p_not_bad);
+  w_iff:       assert property (p_iff);
+  w_iff_bad:   assert property (p_iff_bad);
+  w_neither:   assert property (p_neither);
+  w_until:     assert property (p_until);
+  w_until_bad: assert property (p_until_bad);
+endmodule
+)sv";
+
+// A property with a local variable that is read at a distance that is not
+// fixed, under the property operators (IEEE 1800-2017, 16.12.3 to 16.12.9
+// and 16.12.12): each copy for a value is a property of its own.
+TEST_F(PropertyCheckTests, LocalVariableUnderPropertyOperators) {
+  const auto outcomes = check(kLocalVariableUnderPropertyOperators, SecResetSpec{});
+  EXPECT_EQ(15u, outcomes.size());
+  expectByName(outcomes, {});
+}
+
 const char* kEndPointsWithALocalVariable = R"sv(
 // A job is taken with a label and ends after at most three more cycles.
 module top(input logic clk, input logic clk2, input logic rst, input logic start,

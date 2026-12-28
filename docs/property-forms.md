@@ -1760,6 +1760,12 @@ What is followed:
 - the sides of `or`, `and` and `intersect`: after `or` a variable is in reach
   when both sides assign it, and after `and` or `intersect` when one side
   does (IEEE 1800, 16.10);
+- a property with a variable that is read at a distance that is not fixed,
+  under the property operators: after `#-#` or `#=#`, under `not`, and as a
+  side of `or`, `iff` or `until`, as in
+  `((go, x = d) #=# (busy[*1:$] ##1 q == x)) or idle` (IEEE 1800-2017,
+  16.12.3, 16.12.4, 16.12.8, 16.12.9 and 16.12.12). Each copy for a value is
+  a property of its own;
 - a `local input` argument of a property or sequence, a `local inout` or
   `local output` argument of a sequence, and a variable given to an argument
   that is not local;
