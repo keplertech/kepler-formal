@@ -128,18 +128,20 @@ earlier steps. A bit of a signal is 0 or 1. A bit that the expression makes
 | `<<`, `>>`, `<<<`, `>>>` | The bits moved left or right by the amount. The emptied positions are filled with 0; `>>>` of a signed value fills them with the sign bit. | A constant amount only moves the bits. A variable amount takes one multiplexer stage per bit of the amount. |
 | `?:` | The second operand when the condition is true, the third when it is false. When it is unknown, each bit that both operands agree on, and `x` for the others (IEEE 1800-2017, 11.4.11). | One multiplexer per bit. |
 | `x matches pattern` as the condition of `?:`, also with `&&& condition` | `x` has the value of the pattern: a constant, `.*` for any value, `.v` for any value, which the name `v` then stands for, `'{member: pattern, ...}` with a pattern for each member of a structure, or `tagged Member pattern` for a packed tagged union that holds that member. `&&&` adds a condition that must hold as well, and that is evaluated only when what comes before it holds (IEEE 1800-2017, 12.6.2). | One equality per constant and one for the tag, then the AND of all. |
-| `inside` | The value is equal to one of the listed values, or lies in one of the listed ranges. A listed value with `x`, `z` or `?` bits is compared like `==?`. Each listed value is compared apart, with the size and the sign of that pair (IEEE 1800-2017, 11.4.13). An operator, as in `a + b`, is read where its own pair has the size and the sign of the whole set, as in `(a + b) inside {4'd3, 4'd9}` with `a` and `b` of 4 bits. Two forms where the two could differ are not supported: an operator whose pair is narrower than the set, or signed in a set that is not, as in `(a + b) inside {4'd3, 8'd20}`; and a signed value with a list of signed and unsigned values. `$` as a bound of a range is the lowest or the highest value of the type of the value: `a inside {[3:$]}` is `a >= 3`. An unpacked array in the list stands for the values in it. | One equality per value and two comparisons per range, then the OR of all. |
+| `inside` | The value is equal to one of the listed values, or lies in one of the listed ranges. A listed value with `x`, `z` or `?` bits is compared like `==?`. Each listed value is compared apart, with the size and the sign of that pair (IEEE 1800-2017, 11.4.13). An operator, as in `a + b`, is read where its own pair has the size and the sign of the whole set, as in `(a + b) inside {4'd3, 4'd9}` with `a` and `b` of 4 bits. Two forms where the two could differ are not supported: an operator whose pair is narrower than the set, or signed in a set that is not, as in `(a + b) inside {4'd3, 8'd20}`; and a signed value with a list of signed and unsigned values. `$` as a bound of a range is the lowest or the highest value of the type of the value: `a inside {[3:$]}` is `a >= 3`. An unpacked array in the list stands for the values in it, and so does a queue or a dynamic array that is a constant. | One equality per value and two comparisons per range, then the OR of all. |
 | `x dist {a := 2, [b:c] :/ 1}` | Same as `x inside {a, [b:c]}`: a weight says how often a simulator draws a value, which has no meaning in a proof. | The logic of `inside`. |
 | Concatenation, replication, constant bit and part selects, fields of a packed structure | The chosen bits, in the order written. The bits outside the vector are 0 for a vector of two-state bits and `x` for a four-state one (IEEE 1800-2017, 11.5.1). | A choice of bits: no logic. |
 | A streaming concatenation under a cast, `T'({<<n{a, b}})`, or assigned to a variable of a function | `>>` keeps the order of the bits. `<<` cuts them into blocks of `n` bits from the right and reverses the order of the blocks (IEEE 1800-2017, 11.4.14). In a variable that is wider the stream is on the left, with zeros after it. | A choice of bits: no logic. |
 | `tagged Member value` | The tag of the member in the top bits of the packed union and the value in the low bits (IEEE 1800-2017, 7.3.2). The bits between them have no defined value: a member that leaves some, as a `void` one does, is not supported. | A choice of bits: no logic. |
 | `e.next(n)`, `e.prev(n)` | The member of the enumeration `n` places after or before the value of `e`, from the last back to the first. The default value of the type when `e` is none of the members (IEEE 1800-2017, 6.19.5). | One equality per member. |
+| `$bits(x)`, `$size(x)`, `$left(x)`, `$right(x)`, `$low(x)`, `$high(x)`, `$increment(x)`, `$dimensions(x)`, `$unpacked_dimensions(x)` | What the type of `x` says (IEEE 1800-2017, 20.6.2 and 20.7), also for a name inside another instance, as `$size(u.x)`. A second argument picks the dimension and can be a signal: a dimension that the type does not have gives x. A type whose size is not fixed is not supported. | A constant, or one choice per dimension. |
 | `$clog2(x)` | The base 2 logarithm of `x`, rounded up, and 0 for 0 (IEEE 1800-2017, 20.8.1). A value that can be unknown is not supported. | A subtraction, and one choice per bit from the top one down. |
 | An assignment pattern of a packed type: `t'{a, b}`, `t'{hi: a, lo: b}`, `t'{default: a}`, `t'{2{a}}` | The members in the order of the type, the first one in the highest bits. | A choice of bits: no logic. |
 | A cast to a size, to a sign or to a packed type: `4'(x)`, `signed'(x)`, `unsigned'(x)`, `int'(x)` | The value of `x`, cut or extended to the new width and read with the new sign. An extension copies the sign bit when `x` is signed, and adds zeros when it is not. | A choice of bits: no logic. |
 | A `min:typ:max` expression, `(a:b:c)` | The middle value, `b`. | The logic of `b`. |
 | A select with a variable index | The element that the index names. An index outside the vector reads as said above for a constant one. | A multiplexer over the elements. |
 | A signal named with its path: in a generate block, in an instance below | The value of that signal. | The signal itself: no logic. |
+| A constant of a package or of the compilation unit, `const logic [3:0] limit = 4'd9;` read as `pk::limit` | The value of its declaration, where alone it is set (IEEE 1800-2017, 6.20.6). A variable of a package that is not a constant is not supported. | No logic. |
 | An unpacked array of a fixed size, an unpacked structure, and an element, a slice or a member of one | The value, or the chosen part of it. An index can be any expression ([Unpacked values](#unpacked-values)). | A choice of bits, or a multiplexer over the elements. |
 | `a.sum()`, `a.product()`, `a.and()`, `a.or()`, `a.xor()` on an unpacked array, also with `with (expression)` | The operator over all the elements, or over the value of the expression for each of them, in the type of an element or of the expression. `item` is the element and `item.index` its index (IEEE 1800-2017, 7.12.3 and 7.12.4). | The operator, once for each element. |
 | `e.name()`, `s.len()`, comparison of strings | The name of the member that an enumeration value is, empty for none (6.19.5.6); the number of characters (6.16.1); the lexicographic order (6.16). | One equality per member, or a comparison of the characters. |
@@ -183,6 +185,31 @@ input or a `const ref`. Variables, arguments and the returned value can be
   assignment pattern, `'{m, n} = v`, or a stream, `{<<4{r}} = v`: each
   variable takes its part of the value (IEEE 1800-2017, 10.9, 11.4.12 and
   11.4.14.3).
+- An assignment in parentheses and `++` or `--` can be read as a value, as in
+  `return (x = k) + 1;` or `while (k-- > 0)`: the variable is written, and
+  the value is the one written, or for `i++` and `i--` the one from before
+  (IEEE 1800-2017, 11.3.6 and 11.4.2). The same holds in an immediate
+  assertion of a block, as `assert (i++ == 0)`. The standard leaves open
+  when the write happens among the other operations of the expression, so an
+  expression that names the variable a second time, as `c++ + c`, or that
+  calls a function beside the write, is `unsupported`. A write in an operand
+  that its operator does not evaluate does not happen: the right side of
+  `&&`, `||` and `->`, a side of `?:` (11.3.5).
+- An `output` or `inout` argument is a variable of the function. When the
+  function returns, its value goes to the variable of the call; an `inout`
+  one begins with the value of that variable (IEEE 1800-2017, 13.5). So
+  `split(x, h, l);` in a function, or `assert (f(a, t) == a[3]);` in a
+  block, write `h`, `l` and `t`. Such a call is legal in a procedural
+  statement only (13.4). The variable of the call is one variable or a
+  constant part of it, given to one argument only, and the expression around
+  the call does not name it a second time.
+- An immediate assertion that no call of its function gets to, as one under
+  `if (1'b0)` or after a `return`, is proved vacuously: it is never run.
+- `$cast(e, x)` on a variable of an enumerated type is legal when `x` is the
+  value of one of the names of the type. The variable is written then and
+  keeps its value otherwise, and the call gives 1 or 0, also in
+  `if (!$cast(e, x)) return 0;` (IEEE 1800-2017, 6.24.2). On a variable of
+  another type it is `unsupported`.
 - A variable of an automatic function starts each call from the default of
   its type: 0 for a two-state type and `x` for a four-state one. So does the
   value of a function that ends without one.
@@ -193,14 +220,13 @@ input or a `const ref`. Variables, arguments and the returned value can be
   as well, and so is such a bit of the value that is compared. Any other item
   is selected when every bit is the same one of 0, 1, `x` and `z`.
 
-The call is not supported when the function has an output, inout or `ref`
-argument, a static variable with a start value, a static variable that is
+The call is not supported when the function has a `ref` argument that is not
+`const`, a static variable with a start value, a static variable that is
 read before it is set or a static function that can end without a value (it
 would return what an earlier call left; one whose `case` or `if` has a
 branch for every value of what it tests cannot, which is tried for tests
 that read up to 12 signal bits), a write to a signal of the module,
-a system call that can write its arguments (`$cast`, `$sscanf`,
-`std::randomize`), a `disable` of anything but a named block of the function
+a system call that can write its arguments (`$sscanf`, `std::randomize`), a `disable` of anything but a named block of the function
 around it, or calls nested more than 16 deep, as in a function that calls
 itself.
 
@@ -799,7 +825,7 @@ launch on: in cycle 2, where `t` is 2, and in cycle 3, where it is 3.
 | `eventually [M:N] b` | Same as the sequence `##[M:N] b` as a property: `b` is 1 in one of the steps `M` to `N` after the `start` step. | The monitor of that window. It fails at the deadline, when `b` was 0 in every step of the window. |
 | `eventually [M:N] s`, for a sequence `s` whose matches all have one length | A match of `s` begins in one of the steps `M` to `N` after the `start` step. | One chain of registers follows the matches of `s` that are under way, whichever step they began in. A second chain follows the attempt for as long as a match begun in its range is possible. It fails in the first step, from the end of the range on, where none is left. |
 | `s.triggered`, for a named sequence `s` | A Boolean: 1 in a step where a match of `s` ends, whichever step it began in. | The match detector of `s`, started in every step. A clocking event written in `s` must be the one in force where `triggered` is read (IEEE 1800, 16.13.5); with another one the property is `unsupported`, and `s.matched` is the form that reads an end point from another clock. A sequence with [local variables](#local-variables) has one detector for each way they tell its matches apart. |
-| `(s, f(x))`, `(s, $display(...))`: a subroutine call on a match of `s` | The sequence `s`. The call runs when `s` matches and gives nothing back to the property (IEEE 1800, 16.11). | A system task that only writes a message (`$display`, `$write`, `$strobe`, `$info`, `$warning`, `$error`, with arguments that change nothing) is passed over, as an action block is: the run names it in a warning. With any other call the property is `unsupported`. An assignment to a local variable in that place is followed: see [Local variables](#local-variables). |
+| `(s, f(x))`, `(s, $display(...))`: a subroutine call on a match of `s` | The sequence `s`. The call runs when `s` matches and gives nothing back to the property (IEEE 1800, 16.11). | A system task that only writes a message (`$display`, `$write`, `$strobe`, their file forms such as `$fdisplay`, `$info`, `$warning`, `$error`, with arguments that change nothing) is passed over, as an action block is: the run names it in a warning. So is a task that only steers what a simulation prints or dumps, as `$monitor` (21.2.3) or `$dumpoff` (21.7.1). So is a method of a covergroup that gives no value back, as `cg.sample(a, x)` (19.8.1): a covergroup counts what a simulation samples and is not part of the model. So is a function or a task of the design that does nothing but call such tasks. With any other call the property is `unsupported`. An assignment to a local variable in that place is followed: see [Local variables](#local-variables). |
 
 A sequence can wait without a bound when it has an open delay `##[M:$]`, a
 goto or nonconsecutive repetition, or an open repetition `[*M:$]` before
@@ -823,7 +849,7 @@ after the weak form has failed is not a failure of `not s`.
 | `launch \|-> eventually [1:3] (run ##1 !run)` | failed at cycle 4 | 5 |
 | `whole.triggered \|-> t == 3'd4` | proved | 0 |
 | `whole.triggered \|-> !go` | failed at cycle 4 | 0 |
-| `(launch, $display("launch")) \|=> run` | unsupported | |
+| `(launch, $display("launch")) \|=> run` | proved | 1 |
 
 The sequence `run ##1 !run` begins in the last step of a run, four steps after
 the launch. That is one step too late for the range `[1:3]`. The last match
@@ -1018,7 +1044,16 @@ of the `always` block that holds it, or the `default clocking`. A named
 property without any of them takes the clock of the sequence that leads it,
 as `property p; s |=> r; endproperty` with
 `sequence s; @(posedge clk) a ##1 b; endsequence` (16.16, rule f, and
-16.16.1). With none of
+16.16.1). A property that is not named takes the clock that every part that
+begins it is written with in the statement, as
+`(@(posedge clk) a |=> b) and (@(posedge clk) c |=> d)` (16.16, rule e). A
+named sequence in front of it does not give it a clock, as in `s |-> r`:
+the standard shows that form as illegal (16.16, last example). A
+property or a sequence that a clocking block declares has
+the clocking event of the block, as `cb.p` for `clocking cb @(posedge clk);
+property p; a |=> b; endproperty endclocking` (16.16, rule b); under another
+clock it is `unsupported`. The end point of such a sequence, `cb.s.triggered`,
+is followed on the event of the block as well, in a disable condition too. With none of
 them it is `unsupported`: `the property has no clocking event: none is
 written, and there is no default clocking`.
 
@@ -1096,11 +1131,13 @@ A signal of a clocking block is `unsupported`, with the reason:
 - with another input skew, as `input #2 go` or `input negedge go`, which the
   standard does not allow in an assertion (16.5.1);
 - in a `disable iff` condition, in the `iff` condition of a clocking event,
-  in a `const'` cast and in an immediate assertion, where `$sampled(cb.x)` can
-  stand for it;
-- of a clocking block that another module declares, as `u.cb.x`, or when the
-  signal is itself a path into another module, as `input x = u.q`. The event of
-  such a block, `@(u.cb)`, can be used.
+  in a `const'` cast and in an immediate assertion. In an immediate assertion
+  on the event of the block `$sampled(cb.x)` can stand for it; in the other
+  places the signal itself can, as `disable iff (x)`;
+- of a clocking block that another module declares, as `u.cb.x`. The event of
+  such a block, `@(u.cb)`, can be used. What the block samples can be a path
+  into an instance below, as `input x = u.q` or `input x = u.q[0]` (14.5), and
+  an interface port can name its clocking block through a modport (14.9).
 
 #### Clocking blocks read by the design
 
@@ -1414,6 +1451,12 @@ of the two clocks, and
 `assert property (@($global_clock) $changing_gclk(q) |-> $rising_gclk(clk))`
 is proved: `q` changes only where `clk` rises.
 
+A block of the design or of a checker can run on the global clock, as
+`always_ff @$global_clock n <= n + 1;` or `always @($global_clock iff en)`:
+it is a block on the event of the global clocking declaration of its module
+(14.14). The run stops where that event is not one edge of a signal, and
+where the declaration is in a module above.
+
 Limits:
 
 - Every clock of the property ticks only where the global clock ticks, as
@@ -1680,7 +1723,8 @@ the sides of an `or` do.
 What is followed:
 
 - a variable with a start value, which it takes when the attempt of its
-  sequence or property begins;
+  sequence or property begins, also when a named sequence reads it after an
+  open distance such as `##[1:$]`;
 - an assignment with `=`, a compound assignment such as `x += e`, and `x++`
   or `x--`, to the whole variable or to a part of it;
 - several variables, and a variable assigned from another one;
@@ -2148,10 +2192,63 @@ ran. `a_low_bad` fails: by then `a` can have changed.
 `always assert property (a |-> b);` is the module item
 `assert property (a |-> b);`.
 
+A block without a clock, `always_comb`, `always_latch`, `always @*` or
+`always @(a or b)`, runs when one of its signals gets another value, and once
+at the start (IEEE 1800-2017, 9.2.2.2 and 9.4.2). An assertion in it has an
+attempt for each run that reaches it, not one at each tick (16.14.6). The
+signals get their new values at a clock edge, so the block runs in the time
+step of that edge and the attempt begins at its tick. The attempt reads the
+values that the tick samples, which are those before the edge. A `const'`
+cast and the conditions around the statement read the values that the block
+ran on, which are those after it (16.14.6.1). When the clock of the assertion
+does not tick in that step, the attempt waits for its next tick.
+
+```systemverilog
+always_ff @(posedge clk) begin started <= 1; qa <= a; end
+always @(a) begin
+  a_moved: assert property (started |=> (qa ^ a));
+  a_moved_bad: assert property (1'b1 |=> (qa ^ a));
+end
+```
+
+`a_moved` is proved: an attempt begins where `a` changes, so one tick later
+`qa`, the old value, differs from `a`. `a_moved_bad` fails at cycle 1: the
+run at the start also begins an attempt, and `a` can keep its value after it.
+
+The signals of `always @*` are all the names of its statement, those of the
+assertion too (9.4.2.2). Those of `always_comb` and `always_latch` are what
+the block reads (9.2.2.2.1), with the operands of a `const'` cast.
+
+A `disable` of an assertion of a clocked block, written in the block itself,
+takes the attempt that this run of the block began off the queue of the block,
+and so the report of a deferred assertion. The other assertions keep theirs. A
+`disable` of the outermost block of the procedure takes all of them off; one
+of a block inside it takes none (IEEE 1800-2017, 16.14.6.4 and 16.4.4).
+
+```systemverilog
+always @(posedge clk) begin : whole
+  a_off: assert property (ready);
+  a_kept_bad: assert property (ready);
+  if (!ready) disable a_off;
+end
+```
+
+`a_off` is proved: every attempt that would fail is taken off. `a_kept_bad`
+fails. A simple immediate assertion has nothing on a queue, so a `disable`
+leaves its result as it is.
+
 A concurrent assertion of a block is `unsupported`, with the reason, when:
 
-- its block has no clock: `always_comb`, `always @*` or a list of signals
-  without an edge;
+- its block is an `always_comb` or `always_latch` and one of its assertions
+  names a signal that the block reads nowhere else and that is in no `const'`
+  cast: the standard does not say whether a change of that signal runs the
+  block;
+- its block is on a list of signals that leaves out one that the block reads,
+  or on a list with an edge and a signal without one;
+- its block has no clock and the assertion is in a checker instance or a
+  function there, or under a condition that the block computes with a
+  blocking assignment, or it reads an `automatic` variable, or it has a
+  `const'` cast and a clock that does not tick in every step;
 - its block waits for a clocking block, and the assertion is under a condition
   or has a kept value, which the block reads after the event, between two steps
   (16.14.6.1), or the event has an `iff` beside the name of the clocking block;
@@ -2249,6 +2346,10 @@ and no sequence of its own: the block says when it is checked.
 | --- | --- | --- |
 | `assert (c)`, `assume (c)`, `cover (c)`, also deferred: `assert #0 (c)`, `assert final (c)` | Each time the block runs and reaches the statement, `c` is 1. For a cover: some run of the block reaches the statement with `c` at 1. | The property `reached \|-> c` on the clock of the block. `reached` is the AND of the conditions that lead to the statement: those of the `if` and `case` statements around it. No register, except for `$past` and its like. |
 
+- `always begin @(posedge clk); s1; s2; end` is read as
+  `always @(posedge clk) begin s1; s2; end`: the statements run at each event
+  (IEEE 1800-2017, 9.2.2.1 and 9.4.2). A block that waits a second time, or
+  that has a statement in front of its wait, is not read.
 - In a clocked block, as `always_ff @(posedge clk)`, the clock is the edge of
   the block, rising or falling, and the values are those that the edge
   samples. A second edge in the event control is an asynchronous reset: the
@@ -2404,7 +2505,9 @@ An `initial` block runs once, before the first clock edge. Its immediate
 assertions are checked in the first step of the proof, on the start state:
 the initial values of the registers, any value for a register that has none,
 and any value of the inputs. The conditions around the statement are read in
-that step too.
+that step too. In a loop whose turns are given by constants, as
+`for (int i = 0; i < 4; i++)`, the statement is checked once for each turn,
+with the variable of the header as the constant of that turn.
 
 ```systemverilog
 logic r = 1'b0;
@@ -2428,8 +2531,10 @@ With a reset window the first step is a reset step, where no property is
 checked. The assertion is then `unsupported`: `the start state is inside the
 reset window, where no property is checked`. An assertion of an `initial`
 block whose condition is a constant, as `initial assert (WIDTH > 0);`, is
-decided when the design is loaded: it gets no result, and one that fails
-stops the run.
+decided when the design is loaded. One that holds gets no result. One that
+fails is a property that fails at cycle 0, and the other properties are
+checked as usual; an equivalence check, which keeps no assertions, stops on
+it.
 
 An assertion of a `final` block is checked when a simulation ends. No step of
 a proof is that moment: the result is `unsupported`, with that reason.
@@ -2448,7 +2553,7 @@ block of that module (IEEE 1800, clause 17):
 | A `rand` variable, a *free variable* | An input of the proof, like a free signal: any value in every step, within what the assumptions allow (IEEE 1800-2017, 17.7). |
 | A `rand const` variable | A free variable with one more assumption: it keeps its value from each step to the next. Its line in the results is named after the variable, with `_constant`. With an initial value it is that constant. |
 | A `rand` variable with an initial value that nothing assigns | A free variable with one more assumption: it has the value in the first step (IEEE 1800-2017, 17.7 and Annex F.3.4.6). Its line is named after the variable, with `_initial_value`. |
-| An output port | A variable of the checker, with the initial value written at the port. It drives the signal connected to it, as a continuous assignment does (IEEE 1800-2017, 17.2 and 17.3). |
+| An output port | A variable of the checker, with the initial value written at the port. It drives the signal connected to it, as a continuous assignment does (IEEE 1800-2017, 17.2 and 17.3). A signal of another width takes the low bits, or is filled with zeros, or with the sign bit of a signed port (10.7). |
 | Assertions, `default clocking`, `default disable iff`, functions, `let`, a checker instance inside | As in a module. |
 | An array of instances, as `ck u [1:0] (clk, x);` | One checker for each index, with its own results. A connection of the size of the port goes whole to each of them. A larger one is cut into parts, the lowest bits for the right hand index: `u[1]` gets `x[1]` and `u[0]` gets `x[0]`. An unpacked array gives one element to each, left index to left index. These are the rules for arrays of modules (IEEE 1800-2017, 23.3.3.5 and 28.3.6); that they hold for checkers is a reading of 17.3, which refers to modules for the connections. |
 
@@ -2563,8 +2668,8 @@ run, with the reason:
 
 - an output port that an action block assigns: an action block runs in a
   simulation only;
-- an output port connected to what is not a packed variable or net of its
-  width;
+- an output port connected to what is not a packed variable or net, or
+  one element of an array of instances connected to a part of another width;
 - a `rand const` variable that is not a packed value, or one with an initial
   value that is not a constant;
 - an initial value at an output port that an `always_latch` procedure assigns;
@@ -2592,7 +2697,9 @@ run, with the reason:
   level than the one of its edge. Such a read is of the current value (17.5),
   and the model has the sampled one. Where the event tells the value, the
   model uses it: in a block on `@(posedge clk)` the clock is 1, and in one on
-  `@(posedge (clk & en))` both are;
+  `@(posedge (clk & en))` both are. A block on a clock and one more edge can
+  read the signal of that edge anywhere, as `local_sig <= rst` in the example
+  of 17.5, where the register gets a constant while that signal is active;
 - an `always_ff` procedure that assigns a variable of its own event control,
   as a register that its own output clears;
 - a path into an instance of an array, as `u[0].q`: no name reaches into a

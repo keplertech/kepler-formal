@@ -3435,6 +3435,23 @@ void appendPendingMemoryInstance(
       pending.cellStates.push_back({key, std::move(displayName), cellIndex, bitIndex});
     }
   }
+  // A memory with a start image begins with it, as a register does with its
+  // start value: word i has the bits of the image from i * width up, which
+  // is what the `initial` loop of the primitive assigns, once, at the start
+  // (IEEE 1800-2017, 9.2.1). A digit that is x or z leaves its bit without
+  // a start value.
+  const auto* startImage = instance.getSNLInstance()->getInstParameter(
+      naja::NL::NLName("INIT_ENABLE"));
+  if (startImage != nullptr && startImage->getValue() == "1") {
+    for (const auto& cell : pending.cellStates) {
+      const char digit = readMemoryReadPortDigits(
+          instance.getSNLInstance(), "INIT", cell.cellIndex, interface.width,
+          'x')[cell.bitIndex];
+      if (digit == '0' || digit == '1') {
+        model.initialStateValueByKey.emplace(cell.key, digit == '1');
+      }
+    }
+  }
 
   const auto termIDsByBitTerm = collectInstanceTermIDByBitTerm(instance);
   for (const auto& readPort : interface.readPorts) {

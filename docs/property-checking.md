@@ -197,15 +197,34 @@ holds each earlier sample. It starts with the default sampled value (16.5.1):
 the start value of the variable, else 0 for two-state bits and `x`, which a
 proof reads as any value, for four-state ones. So at the first edge, for a
 four-state `a` without a start value, `$rose(a)` is `a`, `$fell(a)` is `!a`,
-`$stable(a)` is 0 and `$changed(a)` is 1. The run stops at such a call outside a block on one clock
-edge, in a block with a reset edge or an `iff` condition, with a clocking
-event or a gating expression of its own, and on an expression that is not a
-variable, a net or a part of one.
+`$stable(a)` is 0 and `$changed(a)` is 1. A call can name its own clock, as
+`$rose(a, @(posedge clk2))`, and `$past` can have a gating expression, as
+`$past(a, 2, en)`: the registers load at the edges where `en` is 1. Outside
+a block with an event control, as in `assign w = $rose(b);` or in
+`always_comb`, the clock is the default clocking. `$past_gclk`, `$rose_gclk`,
+`$fell_gclk`, `$stable_gclk` and `$changed_gclk` are the same functions on the
+event of the global clocking of the module (16.9.4). A part of a variable with
+a start value, as `$rose(t[0])`, starts with its own bits of that value. The
+run stops at such a
+call in a block with a reset edge or an `iff` condition, without a clock of
+its own; with a clock that is not one edge of a signal; where no clock is
+found; and on an expression that is not a variable, a net or a part of one.
 
 A block may wait for a clocking block, as `always @(cb)`, and a signal may be
 read through one, as `cb.x`. The values that they see, and the uses that stop
 the run, are in
 [Property Forms](property-forms.md#clocking-blocks-read-by-the-design).
+
+A memory begins with the values that `initial` assignments give its words,
+as a register begins with its start value. A word that no assignment fills
+begins with the default value of its type (6.8): 0 for two-state bits, and
+`x`, which a proof reads as any value, for the others.
+
+The words of a memory are counted from its lowest declared index, so `m[5]` of
+`logic [3:0] m [1:5]` is its last word. An index outside the declared range
+selects no word: a write with it changes nothing, and a read gives 0 for
+two-state words and x for others (7.4.6). An equivalence check reads the
+word at the address as it is instead.
 
 A write to a memory takes its address, data and condition as they are when the
 statement runs (10.4.1 and 10.4.2). For `i = n + 1; m[i] <= v;` in a clocked
@@ -237,6 +256,17 @@ level of the hierarchy, so the modules in between get one more port for it.
 A [free signal](#model) gets one added input per level in the same way. A
 parameter or a name of an enumeration read through such a path, as `u.LIMIT`,
 is the constant of that instance (23.6, 6.20 and 6.19).
+
+The signals of an interface are signals of the module that holds its
+instance (25.3). The logic of the interface, the module, and the modules
+that take the interface as a port all drive and read the same signals, and a
+property reads one by its path, as `one.give`, or inside the interface. A
+port with a modport has the directions of the modport, and one without has
+every signal of the interface (25.5): the module drives a signal or reads
+it. A modport that names a clocking block gives the module the signals that
+the block samples (14.9). For example, with `interface link; logic ask, give; assign give = ask;
+endinterface` and `link one();` in a module that has `assign one.ask = go;`,
+the assertion `!(one.give ^ go)` holds.
 
 ## Model
 
@@ -288,6 +318,14 @@ is the constant of that instance (23.6, 6.20 and 6.19).
   at 6. Resets, or resets and clocks that the design makes, that read one
   another's registers in a circle are not followed: a property that depends on
   one is unsupported.
+- **Set and reset.** A block that waits for a clock, a reset and a set, as
+  `always_ff @(posedge clk or posedge rst or posedge set) if (rst) q <= 0;
+  else if (set) q <= 1; else q <= a;`, runs at each of the three edges and at
+  no other moment (9.4.2). So when the reset ends while the set is still
+  active, no edge comes: `q` stays 0 until the next edge of the clock or of
+  the set, and is 1 from then on. The two leading branches give constants to
+  whole variables; with another shape the run stops. Equivalence checking does
+  not read this form.
 - **Clocks that the design makes.** The edge of a clock that a register or
   logic makes comes after the change that makes it, in the same time step (4.4
   and 4.5). So a register on a divided clock reads what the registers of the
@@ -326,7 +364,15 @@ is the constant of that instance (23.6, 6.20 and 6.19).
   module has its own. So are an input port that an instance leaves open, a
   free variable of a checker (17.7) and each output of a module without a
   body. A constant variable keeps the value of its declaration (6.20) and a
-  supply net its level (6.6.6). A variable of two-state bits that nothing
+  supply net its level (6.6.6). A variable that only `initial` procedures
+  assign, with constants, keeps the value that they leave, as `int n;
+  initial n = 3;`, and its bits of two states that they leave out are 0
+  (6.8).
+  A bit that nothing assigns keeps the start value of the declaration, also
+  where a register or logic writes the other bits, as bit 1 in
+  `logic [1:0] k = 2'b10; always_ff @(posedge clk) k[0] <= a;` (6.8, 10.5).
+  A variable that only an action block writes can have any value, with a
+  start value or without one. A variable of two-state bits that nothing
   sets is a free input when a property reads it itself; behind logic it is
   left as it is, and the property is `unsupported`. The run lists the free
   signals, and a counterexample shows their values. A property that needs
