@@ -1131,6 +1131,12 @@ the last event of the block, the one of the same step included (14.13): one
 register for each bit, loaded at that event. Before the first event it has
 any value, and there an assertion and the design may see two different ones.
 
+The block can be one of another module, read by its path as `u.cb.go` (14.7
+and 23.6), or one of an interface, read through a port of that interface as
+`b.cb.go` (14.9). What a block samples can be a path into an instance below,
+as `input x = u.q` or `input x = u.q[0]` (14.5). The same two rules give the
+value.
+
 A `disable iff` condition is not sampled: it has its current values from the
 evaluation of the property at a tick on (16.12). The block has taken the
 sample of that tick by then and keeps it up to its next event (14.13). So in
@@ -1147,11 +1153,7 @@ A signal of a clocking block is `unsupported`, with the reason:
   event of the block `$sampled(cb.x)` can stand for it; in the other places
   the signal itself can, as `@(posedge clk iff x)`;
 - in a `disable iff` condition of a property that is not on the clock of the
-  block, or whose clock has an `iff` condition;
-- of a clocking block that another module declares, as `u.cb.x`. The event of
-  such a block, `@(u.cb)`, can be used. What the block samples can be a path
-  into an instance below, as `input x = u.q` or `input x = u.q[0]` (14.5), and
-  an interface port can name its clocking block through a modport (14.9).
+  block, or whose clock has an `iff` condition.
 
 #### Clocking blocks read by the design
 
@@ -1190,6 +1192,15 @@ also changes later (17.7.3): a block of the module that waits for `cb` reads it
 before its change. A block of a checker that waits for `cb` reads sampled values,
 the ones before the edge (17.5).
 
+The block can be one of an instance below, as `assign held = u.cb.x;` and
+`always @(u.cb)` (14.7 and 23.6), or one of an interface behind a port (14.9),
+and what it samples can be a path into an instance below (14.5).
+
+Logic can make the clock of the block, as the gated clock `clk & en`. The
+block then has its event where that signal rises. With `en` a register of
+`clk`, that is each rising edge of `clk` where `en` is 1 before or after it:
+the gate follows the clock, and then the register (4.4.2.2 and 4.4.2.4).
+
 In some uses the standard leaves the value open, and in others the model has no
 such moment. These stop the run, with the reason:
 
@@ -1197,12 +1208,13 @@ such moment. These stop the run, with the reason:
   the standard calls this a race (14.13). So is a block on a clock that can
   change in the same time step (4.7). The design can read `cb.x` in a block that
   waits for `cb`, in logic, and in a register on the other edge of the clock.
+  With a clock that logic makes, both edges can come in one time step: a
+  register on either edge stops the run.
   Everything else stops the run, also when `cb.x` gets there through ports: a
   register on another clock, a latch, a memory, a register of a checker, a clock,
   as `@(posedge cb.x)`, the condition of a clocking event, and an assertion that
   reads the current value and not the sampled one, on the same edge;
-- `cb.x` where `x` and the clock of `cb` follow the same signal, as `clk & x`,
-  or where `x` is a path into another module;
+- `cb.x` where `x` and the clock of `cb` follow the same signal, as `clk & x`;
 - a block on `cb` that reads a signal behind a delay, logic that follows `cb.x`,
   what a checker of another module computes, or what another such block assigns
   with `=`. In an equivalence check also one that reads an input of the module,
@@ -1220,9 +1232,10 @@ such moment. These stop the run, with the reason:
   the last one and can be used;
 - the name of a clocking block beside another event, as `@(cb or posedge rst)`,
   and, in a checker, the name with an `iff` condition;
-- a clocking block that is not on one edge of a signal, that has the name of
-  another one as its event, that belongs to another module, or whose clock is
-  made by logic, as a gated clock;
+- a clocking block that is not on one edge of a signal, or that has the name of
+  another one as its event;
+- a clocking block of a module above, read or waited for by the design. A
+  property can read it;
 - a signal driven through a clocking block, as `cb.y <= x;` (14.16), and one with
   another input skew than `#1step`.
 

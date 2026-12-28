@@ -15388,8 +15388,10 @@ TEST_F(PropertyCheckTests, ArraysOfCheckersWithConditions) {
 }
 
 // The clocking block of another module: its event is followed, and its
-// signals, which are names of that module, are not read. A clocking block of
-// the module itself can sample a path into the instance (14.5).
+// signals are read by their path (IEEE 1800-2017, 14.7 and 23.6). On the clock
+// of the property a signal has the sample of the last event of the block, the
+// one of the step included. A clocking block of the module itself can sample a
+// path into the instance (14.5).
 const char* kClockingBlocksOfOtherModules = R"sv(
 module below(input logic clk, d);
   logic q = 0;
@@ -15406,15 +15408,18 @@ module top(input logic clk, d);
   clocking path @(posedge clk); input s = u.q; endclocking
   w_event:     assert property (@(u.cb) ##1 u.q != $past(u.q));
   w_event_bad: assert property (@(posedge clk) ##1 u.q != $past(u.q));
-  w_signal:    assert property (@(posedge clk) u.cb.d == d);
+  w_signal_bad: assert property (@(posedge clk) !(u.cb.d ^ d));
+  w_own:       assert property (@(u.cb) !(u.cb.d ^ d));
+  w_rises:     assert property (@(posedge clk) !slow |-> !(u.cb.d ^ d));
+  w_keeps:     assert property (@(posedge clk) ##1 slow |-> !(u.cb.d ^ $past(d)));
   w_path:      assert property (@(posedge clk) path.s == u.q);
 endmodule
 )sv";
 
 TEST_F(PropertyCheckTests, ClockingBlocksOfOtherModules) {
-  expectProvedExcept(check(kClockingBlocksOfOtherModules, SecResetSpec{}),
-                     {{"w_signal", "is not bound by the frontend"}},
-                     {"u/w_global_bad", "w_event_bad"});
+  const auto outcomes = check(kClockingBlocksOfOtherModules, SecResetSpec{});
+  EXPECT_EQ(8u, outcomes.size());
+  expectProvedExcept(outcomes, {}, {"u/w_global_bad", "w_event_bad", "w_signal_bad"});
 }
 
 // Where an assertion reads the signal of a clocking block as it is now, and
@@ -15498,6 +15503,162 @@ TEST_F(PropertyCheckTests, ClockingBlockSignalInADisableCondition) {
   expectProvedExcept(
       check(kClockingBlockSignalThatDisablesBesideAClock, SecResetSpec{}),
       {{"x_second", reason}, {"x_gated", reason}}, {"d_before", "d_other"});
+}
+
+// A clocking block read from another module by its path (IEEE 1800-2017, 14.7
+// and 23.6): by a property, by logic, by a register on the other edge of the
+// clock and by a block that waits for it. `path` samples a signal of the
+// instance (14.5), and logic reads it.
+const char* kClockingBlockReadByItsPath = R"sv(
+module holder(input logic clk, a, input logic [1:0] w);
+  logic kept;
+  always_ff @(posedge clk) kept <= a;
+  clocking cb @(posedge clk); input a; input pair = {w[0], a}; endclocking
+endmodule
+module top(input logic clk, a, b, input logic [1:0] w,
+           output logic q, r, y, s, t, output logic [1:0] p);
+  holder u(clk, a, w);
+  clocking path @(posedge clk); input z = u.kept; endclocking
+  logic one;
+  assign q = u.cb.a;
+  assign p = u.cb.pair;
+  assign t = path.z;
+  always_ff @(negedge clk) r <= q;
+  always_ff @(posedge clk) one <= b;
+  always @(u.cb) y <= one;
+  always @(u.cb) s <= u.cb.a;
+  default clocking at_clk @(posedge clk); endclocking
+  r_property:   assert property (!(u.cb.a ^ a));
+  r_pair:       assert property ((u.cb.pair ^ {w[0], a}) == '0);
+  r_other:      assert property (
+      @(negedge clk) ##1 !(u.cb.a ^ $past(a, 1, 1'b1, @(posedge clk))));
+  r_logic:      assert property (##1 !(q ^ $past(a)));
+  r_logic_bad:  assert property (!(q ^ a));
+  r_bits:       assert property (##1 (p ^ {$past(w[0]), $past(a)}) == '0);
+  r_edge:       assert property (##1 !(r ^ $past(a)));
+  r_edge_bad:   assert property (##2 !(r ^ $past(a, 2)));
+  r_path:       assert property (##2 !(t ^ $past(a, 2)));
+  r_path_bad:   assert property (##1 !(t ^ $past(a)));
+  r_wait:       assert property (##1 !(y ^ $past(b)));
+  r_wait_bad:   assert property (##2 !(y ^ $past(one)));
+  r_sample:     assert property (##1 !(s ^ $past(a)));
+  r_sample_bad: assert property (##2 !(s ^ $past(a, 2)));
+endmodule
+)sv";
+
+// The clocking block of an interface, read through a port of that interface
+// (14.9 and 25.5), and one of the module above, read by a property.
+const char* kClockingBlockBehindAPort = R"sv(
+interface lines(input logic clk);
+  logic req;
+  clocking cb @(posedge clk); input req; endclocking
+  modport tb(clocking cb, input clk);
+endinterface
+module user(lines.tb b, output logic z, y);
+  assign z = b.cb.req;
+  always @(b.cb) y <= b.cb.req;
+  i_inside: assert property (@(posedge b.clk) ##1 !(z ^ $past(b.cb.req)));
+  i_above:  assert property (@(posedge b.clk) !(top.above.a ^ top.a));
+endmodule
+module top(input logic clk, a, output logic z, y);
+  lines u(clk);
+  assign u.req = a;
+  user d(u, z, y);
+  clocking above @(posedge clk); input a; endclocking
+  default clocking at_clk @(posedge clk); endclocking
+  i_logic:    assert property (##1 !(z ^ $past(a)));
+  i_wait:     assert property (##1 !(y ^ $past(a)));
+  i_wait_bad: assert property (##2 !(y ^ $past(a, 2)));
+  i_same:     assert property (##1 !(y ^ z));
+endmodule
+)sv";
+
+// A register on the edge of the clocking block reads the old or the new
+// sample (14.13), also from another module.
+const char* kClockingBlockReadByPathAtItsEdge = R"sv(
+module holder(input logic clk, a);
+  clocking cb @(posedge clk); input a; endclocking
+endmodule
+module top(input logic clk, a, output logic q);
+  holder u(clk, a);
+  always_ff @(posedge clk) q <= u.cb.a;
+  e_any: assert property (@(posedge clk) 1);
+endmodule
+)sv";
+
+TEST_F(PropertyCheckTests, ClockingBlocksReadByTheirPath) {
+  auto outcomes = check(kClockingBlockReadByItsPath, SecResetSpec{});
+  EXPECT_EQ(14u, outcomes.size());
+  expectByName(outcomes, {});
+
+  outcomes = check(kClockingBlockBehindAPort, SecResetSpec{});
+  EXPECT_EQ(6u, outcomes.size());
+  expectByName(outcomes, {});
+
+  try {
+    check(kClockingBlockReadByPathAtItsEdge, SecResetSpec{});
+    FAIL() << "a register on the edge of the clocking block read its signal";
+  } catch (const std::exception& error) {
+    EXPECT_NE(std::string::npos, std::string(error.what())
+                                     .find("a register that is not on the other edge"))
+        << error.what();
+  }
+}
+
+// A clocking block on a clock that logic makes. The gate rises at a rising
+// edge of `clk` where `en` is 1 before or after it: the logic follows the
+// clock, and then the register (IEEE 1800-2017, 4.4.2.2 and 4.4.2.4). The
+// signal of the block is read by logic and by a block that waits for the
+// clocking block, which also reads a register of `clk` after that edge
+// (14.13).
+const char* kClockingBlockOnAGatedClock = R"sv(
+module top(input logic clk, x, a, output logic q, y, s);
+  logic en, r, one;
+  always_ff @(posedge clk) en <= x;
+  wire g = clk & en;
+  always_ff @(posedge clk) r <= a;
+  always_ff @(posedge g) one <= a;
+  clocking cb @(posedge g); input a; endclocking
+  assign q = cb.a;
+  always @(cb) y <= r;
+  always @(cb) s <= cb.a;
+  default clocking at_clk @(posedge clk); endclocking
+  g_logic:      assert property ((en || x) |=> !(q ^ $past(a)));
+  g_keeps:      assert property ((!en && !x) |=> $stable(q));
+  g_logic_bad:  assert property (##1 !(q ^ $past(a)));
+  g_wait:       assert property ((en || x) |=> !(y ^ $past(a)));
+  g_wait_keeps: assert property ((!en && !x) |=> $stable(y));
+  g_wait_bad:   assert property ((en || x) |=> !(y ^ $past(r)));
+  g_sample:     assert property ((en || x) |=> !(s ^ $past(a)));
+  g_same:       assert property ((en || x) |=> !(s ^ one));
+  g_own:        assert property (@(posedge g) !(cb.a ^ a));
+endmodule
+)sv";
+
+// With both edges of such a clock in one time step, a register on its other
+// edge reads the old or the new sample too.
+const char* kClockingBlockOnAGatedClockReadAtAnEdge = R"sv(
+module top(input logic clk, en, a, output logic q);
+  wire g = clk & en;
+  clocking cb @(posedge g); input a; endclocking
+  always_ff @(negedge g) q <= cb.a;
+  e_any: assert property (@(posedge clk) 1);
+endmodule
+)sv";
+
+TEST_F(PropertyCheckTests, ClockingBlockOnAClockThatLogicMakes) {
+  const auto outcomes = check(kClockingBlockOnAGatedClock, SecResetSpec{});
+  EXPECT_EQ(9u, outcomes.size());
+  expectByName(outcomes, {});
+
+  try {
+    check(kClockingBlockOnAGatedClockReadAtAnEdge, SecResetSpec{});
+    FAIL() << "a register on an edge of the gated clock read the signal";
+  } catch (const std::exception& error) {
+    EXPECT_NE(std::string::npos, std::string(error.what())
+                                     .find("logic makes the clock of the clocking block"))
+        << error.what();
+  }
 }
 
 // A past value of a clocking block signal at ticks of another clock is the one
