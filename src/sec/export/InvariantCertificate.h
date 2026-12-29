@@ -29,8 +29,15 @@ struct InvariantCertificate {
   std::vector<std::vector<StateFact>> window;
   // Outputs it covers, by index.
   std::vector<size_t> outputs;
-  // The covered outputs being right in a step is part of what one step keeps.
+  // The covered outputs being right in a step is part of what the steps keep.
   bool assumesOutputs = false;
+  // The invariant holds in a step when it holds in this many steps before it.
+  // Above 1 only with `assumesOutputs`.
+  size_t lookBack = 1;
+  // When set, all of this is about a second run of the model with the same
+  // inputs, which starts from these known register values, by state. See
+  // certifyInvariant.
+  std::vector<bool> knownStart;
   // Why the search ended early, empty otherwise.
   std::string stopped;
 };
@@ -44,6 +51,18 @@ struct InvariantCertificate {
 // clauses instead of signal pairs. What is left is an inductive invariant, the
 // certificate of E. Yu, A. Biere and K. Heljanko, "Progress in Certifying
 // Hardware Model Checking Results" (CAV 2021).
+//
+// Two more ways are tried for outputs that this leaves open:
+// - The facts are about a second run whose registers all start known. The real
+//   run allows every value of the second one, since a known value is certain, so
+//   a wrong known output of the real run would be wrong in the second one too.
+//   No start value is assumed of the real run. See section 6 of
+//   docs/sec-dual-rail-binary-passes.md, with the articles.
+// - The facts may rely on 2 or 4 steps before instead of one, the induction of
+//   M. Sheeran, S. Singh and G. Stalmarck, "Checking Safety Properties Using
+//   Induction and a SAT-Solver" (FMCAD 2000).
+// Registers that move alike in simulation are offered as equal, as in van Eijk's
+// article, and a class of them splits when a step tells its members apart.
 InvariantCertificate certifyInvariant(
     const SafetyModel& model,
     const std::vector<std::vector<std::pair<size_t, bool>>>& facts,

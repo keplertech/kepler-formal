@@ -6,6 +6,9 @@
 #include <algorithm>
 #include <functional>
 #include <limits>
+#include <map>
+#include <optional>
+#include <random>
 #include <set>
 #include <stdexcept>
 #include <unordered_map>
@@ -24,6 +27,14 @@ using SolveStatus = SATSolverWrapper::SolveStatus;
 constexpr uint64_t kConflictBudget = 2000000;
 constexpr uint64_t kDecisionBudget = 1000000000;
 constexpr uint64_t kTickBudget = 6000000000ULL;
+
+// Steps of the simulation that proposes equal registers, 64 runs at once.
+constexpr size_t kSimulatedSteps = 256;
+
+// A proof over several steps repeats the logic once per step. It is not tried
+// above this many gates in all: Lean needs about a minute and 2 GB of memory for
+// 50000 of them in one lemma.
+constexpr size_t kUnrolledGates = size_t{1} << 17;
 
 struct BudgetExhausted : std::runtime_error {
   using std::runtime_error::runtime_error;
@@ -195,115 +206,212 @@ std::vector<int> startLiterals(const SafetyModel& model, Gates& gates) {
   return literals;
 }
 
+// The values of all nodes in 64 runs at once.
+std::vector<uint64_t> evaluate(const SafetyModel& model, const std::vector<uint64_t>& states,
+                               const std::vector<uint64_t>& inputs) {
+  std::vector<uint64_t> values(model.nodes.size(), 0);
+  for (size_t i = 0; i < states.size(); ++i) {
+    values[model.states[i].node] = states[i];
+  }
+  for (size_t i = 0; i < inputs.size(); ++i) {
+    values[model.inputs[i].node] = inputs[i];
+  }
+  for (size_t id = 0; id < model.nodes.size(); ++id) {
+    const auto& node = model.nodes[id];
+    switch (node.kind) {
+      case Kind::True: values[id] = ~uint64_t{0}; break;
+      case Kind::Not: values[id] = ~values[node.left]; break;
+      case Kind::And: values[id] = values[node.left] & values[node.right]; break;
+      case Kind::Or: values[id] = values[node.left] | values[node.right]; break;
+      case Kind::Xor: values[id] = values[node.left] ^ values[node.right]; break;
+      default: break;
+    }
+  }
+  return values;
+}
+
+using Classes = std::vector<std::vector<size_t>>;
+
+// States that have the same value in every checked step of a simulation. They
+// are proposals only, and the same ones in every run of the tool.
+Classes simulatedClasses(const SafetyModel& model) {
+  std::mt19937_64 random(1);
+  std::vector<uint64_t> states;
+  for (size_t i = 0; i < model.states.size(); ++i) {
+    const auto value = model.startValues.find(i);
+    states.push_back(value == model.startValues.end() ? random()
+                     : value->second                  ? ~uint64_t{0}
+                                                      : 0);
+  }
+  std::vector<uint64_t> signatures(states.size(), 0);
+  for (size_t step = 0; step < model.resetCycles + kSimulatedSteps; ++step) {
+    const bool resetting = step < model.resetCycles;
+    std::vector<uint64_t> inputs(model.inputs.size());
+    std::generate(inputs.begin(), inputs.end(), std::ref(random));
+    for (const auto& [input, active] : model.resetInputs) {
+      inputs[input] = active == resetting ? ~uint64_t{0} : 0;
+    }
+    const auto values = evaluate(model, states, inputs);
+    for (size_t i = 0; i < states.size(); ++i) {
+      if (!resetting) {
+        // Two different histories with one signature cost a wrong proposal.
+        signatures[i] = (signatures[i] ^ states[i]) * 0x9E3779B97F4A7C15ULL;
+        signatures[i] ^= signatures[i] >> 32;
+      }
+      states[i] = values[model.next[i]];
+    }
+  }
+  std::map<uint64_t, std::vector<size_t>> bySignature;
+  for (size_t i = 0; i < states.size(); ++i) {
+    bySignature[signatures[i]].push_back(i);
+  }
+  Classes classes;
+  for (auto& [signature, members] : bySignature) {
+    if (members.size() > 1) {
+      classes.push_back(std::move(members));
+    }
+  }
+  return classes;
+}
+
+// The model with a known start value for every register that starts unknown.
+// Nothing when there is none, or when a register can lose a value although
+// every register it reads gains some: the two runs would not stay related.
+std::optional<SafetyModel> startedKnown(const SafetyModel& model) {
+  if (2 * model.rails.size() != model.states.size() || !model.startConditions.empty()) {
+    return std::nullopt;
+  }
+  const auto polarity = statePolarity(model);
+  if (std::any_of(model.next.begin(), model.next.end(),
+                  [&polarity](NodeId next) { return polarity[next] > 1; })) {
+    return std::nullopt;
+  }
+  SafetyModel known = model;
+  // What is assumed of the first checked step is about the real run only.
+  known.assumesFirstStep = false;
+  bool changed = false;
+  for (const auto& [one, zero] : model.rails) {
+    const auto canBeOne = known.startValues.find(one);
+    const auto canBeZero = known.startValues.find(zero);
+    if (canBeOne == known.startValues.end() || canBeZero == known.startValues.end() ||
+        (!canBeOne->second && !canBeZero->second)) {
+      return std::nullopt;
+    }
+    if (canBeOne->second && canBeZero->second) {
+      canBeOne->second = false;
+      changed = true;
+    }
+  }
+  return changed ? std::optional<SafetyModel>(std::move(known)) : std::nullopt;
+}
+
+// Looks for one certificate: over `lookBack` steps, and with `knownStart` for a
+// model from startedKnown.
 class Search {
  public:
-  Search(const SafetyModel& model, Config::SolverType solverType)
+  Search(const SafetyModel& model, Config::SolverType solverType, size_t lookBack,
+         bool knownStart)
       : model_(model),
+        lookBack_(lookBack),
+        knownStart_(knownStart),
         start_(solverType),
         startStates_(startLiterals(model, start_)),
         gates_(solverType),
-        states_(freeLiterals(gates_, model.states.size())),
-        inputs_(freeLiterals(gates_, model.inputs.size())),
-        step_(model, gates_, states_, inputs_) {
-    std::vector<int> nextInputs = freeLiterals(gates_, model.inputs.size());
+        proposed_(simulatedClasses(model)) {
+    const std::vector<int> firstInputs = freeLiterals(gates_, model.inputs.size());
     for (const auto& [input, active] : model.resetInputs) {
-      resetOn_.push_back(active ? inputs_[input] : -inputs_[input]);
+      resetOn_.push_back(active ? firstInputs[input] : -firstInputs[input]);
       resetOff_.push_back(-resetOn_.back());
-      // The step after a checked one is a checked one.
-      nextInputs[input] = active ? kFalse : kTrue;
     }
-    std::vector<int> nextStates;
-    for (const NodeId next : model.next) {
-      nextStates.push_back(step_.at(next));
+    states_.push_back(freeLiterals(gates_, model.states.size()));
+    for (size_t frame = 0; frame <= lookBack; ++frame) {
+      std::vector<int> inputs = firstInputs;
+      if (frame != 0) {
+        // The step after a checked one is a checked one.
+        inputs = freeLiterals(gates_, model.inputs.size());
+        for (const auto& [input, active] : model.resetInputs) {
+          inputs[input] = active ? kFalse : kTrue;
+        }
+      }
+      Step step(model, gates_, states_.back(), inputs);
+      wrong_.push_back(literalsOf(step, model.mismatch));
+      if (frame != lookBack) {
+        states_.push_back(literalsOf(step, model.next));
+      }
     }
-    Step following(model, gates_, nextStates, nextInputs);
-    for (const NodeId mismatch : model.mismatch) {
-      wrong_.push_back(step_.at(mismatch));
-      wrongNext_.push_back(following.at(mismatch));
+    if (knownStart) {
+      const std::vector<int> real = freeLiterals(gates_, model.states.size());
+      for (size_t i = 0; i < real.size(); ++i) {
+        gates_.clause({-states_.front()[i], real[i]});
+      }
+      Step step(model, gates_, real, firstInputs);
+      realWrong_ = literalsOf(step, model.mismatch);
     }
-    nextStates_ = std::move(nextStates);
   }
 
   bool hasStart() { return start_.satisfiable({}); }
 
-  void add(StateFact fact) {
-    std::sort(fact.begin(), fact.end());
-    fact.erase(std::unique(fact.begin(), fact.end()), fact.end());
-    if (!known_.insert(fact).second) {
-      return;
-    }
-    Fact entry;
-    entry.holds = gates_.variable();
-    entry.brokenNext = gates_.variable();
-    std::vector<int> now{-entry.holds};
-    for (const auto& [state, value] : fact) {
-      now.push_back(value ? states_[state] : -states_[state]);
-      const int next = nextStates_[state];
-      gates_.clause({-entry.brokenNext, value ? -next : next});
-    }
-    gates_.clause(now);
-    entry.literals = std::move(fact);
-    facts_.push_back(std::move(entry));
-  }
+  void offer(StateFact fact) { offered_.push_back(add(std::move(fact))); }
 
-  InvariantCertificate run() {
+  InvariantCertificate run(bool assumesOutputs) {
     InvariantCertificate certificate;
-    std::vector<size_t> all(facts_.size());
-    for (size_t i = 0; i < all.size(); ++i) {
-      all[i] = i;
+    certificate.assumesOutputs = assumesOutputs;
+    certificate.lookBack = lookBack_;
+    Candidates kept{offered_, proposed_, {}};
+    for (size_t output = 0; assumesOutputs && output < model_.outputs.size(); ++output) {
+      kept.outputs.push_back(output);
     }
-    // What holds after 0, 1, 2, ... steps of the reset window, from what holds
-    // one step earlier. The rest of the window adds nothing once a step leaves
-    // the set as it is.
-    std::vector<std::vector<size_t>> window{holdingAtStart(all)};
-    bool steady = false;
-    while (window.size() <= model_.resetCycles && !steady) {
-      window.push_back(keptByStep(window.back(), all, resetOn_));
-      steady = window.back() == window[window.size() - 2];
-    }
-    if (steady) {
-      window.pop_back();
-    }
-    // The first checked step.
-    std::vector<size_t> first = window.back();
-    if (model_.assumesFirstStep) {
-      first = holdingWith(window.back(), all);
-    }
-
-    Outcome outcome = close(first, window.back(), false);
-    if (outcome.outputs.size() != model_.outputs.size()) {
-      Outcome stronger = close(first, window.back(), true);
-      if (stronger.outputs.size() > outcome.outputs.size()) {
-        outcome = std::move(stronger);
+    // Everything here only drops candidates, so the order does not change what
+    // is left at the end.
+    size_t checked = 0;
+    do {
+      dropWhatTheStartBreaks(kept);
+      checked = facts_.size();
+      dropWhatAStepBreaks(kept);
+    } while (dropWhatTheRealRunBreaks(kept) || facts_.size() != checked);
+    const auto facts = factsOf(kept);
+    if (!assumesOutputs) {
+      for (size_t output = 0; output < model_.outputs.size(); ++output) {
+        std::vector<int> question = assume(facts, &Fact::holds);
+        append(question, resetOff_);
+        question.push_back(wrong_.front()[output]);
+        if (!gates_.satisfiable(std::move(question))) {
+          kept.outputs.push_back(output);
+        }
       }
     }
-    certificate.assumesOutputs = outcome.assumesOutputs;
-    certificate.outputs = outcome.outputs;
-    if (outcome.outputs.empty()) {
-      return certificate;
+    certificate.outputs = kept.outputs;
+    if (!kept.outputs.empty()) {
+      explain(facts, certificate);
     }
-    explain(outcome, window, steady, certificate);
+    if (knownStart_) {
+      for (size_t i = 0; i < model_.states.size(); ++i) {
+        certificate.knownStart.push_back(model_.startValues.at(i));
+      }
+    }
     return certificate;
   }
 
  private:
   struct Fact {
     StateFact literals;
-    // Assumed: the fact holds in the current step.
+    // Assumed: the fact holds in the first step, and in all steps before the
+    // last one.
+    int holdsFirst = 0;
     int holds = 0;
-    // Assumed: the fact is broken in the next step.
-    int brokenNext = 0;
+    // Assumed: the fact is broken in this step.
+    std::vector<int> broken;
   };
-  struct Outcome {
-    std::vector<size_t> facts;
+  struct Candidates {
+    std::vector<size_t> clauses;
+    Classes classes;
     std::vector<size_t> outputs;
-    bool assumesOutputs = false;
   };
 
-  std::vector<int> assume(const std::vector<size_t>& facts) const {
+  static std::vector<int> literalsOf(Step& step, const std::vector<NodeId>& nodes) {
     std::vector<int> literals;
-    for (const size_t fact : facts) {
-      literals.push_back(facts_[fact].holds);
+    for (const NodeId node : nodes) {
+      literals.push_back(step.at(node));
     }
     return literals;
   }
@@ -312,145 +420,251 @@ class Search {
     to.insert(to.end(), from.begin(), from.end());
   }
 
-  std::vector<size_t> holdingAtStart(const std::vector<size_t>& facts) {
-    std::vector<size_t> holding;
+  size_t add(StateFact fact) {
+    std::sort(fact.begin(), fact.end());
+    fact.erase(std::unique(fact.begin(), fact.end()), fact.end());
+    const auto [known, inserted] = known_.emplace(fact, facts_.size());
+    if (!inserted) {
+      return known->second;
+    }
+    Fact entry;
+    entry.holdsFirst = gates_.variable();
+    entry.holds = lookBack_ == 1 ? entry.holdsFirst : gates_.variable();
+    for (size_t frame = 0; frame <= lookBack_; ++frame) {
+      entry.broken.push_back(gates_.variable());
+      std::vector<int> now;
+      for (const auto& [state, value] : fact) {
+        now.push_back(value ? states_[frame][state] : -states_[frame][state]);
+        gates_.clause({-entry.broken.back(), -now.back()});
+      }
+      if (frame == lookBack_) {
+        continue;
+      }
+      now.push_back(-entry.holds);
+      gates_.clause(now);
+      if (frame == 0 && entry.holds != entry.holdsFirst) {
+        now.back() = -entry.holdsFirst;
+        gates_.clause(now);
+      }
+    }
+    entry.literals = std::move(fact);
+    facts_.push_back(std::move(entry));
+    return facts_.size() - 1;
+  }
+
+  // The clauses, and per class that its members equal the first one.
+  std::vector<size_t> factsOf(const Candidates& candidates) {
+    std::vector<size_t> facts = candidates.clauses;
+    for (const auto& members : candidates.classes) {
+      for (size_t i = 1; i < members.size(); ++i) {
+        facts.push_back(add({{members.front(), true}, {members[i], false}}));
+        facts.push_back(add({{members.front(), false}, {members[i], true}}));
+      }
+    }
+    return facts;
+  }
+
+  std::vector<int> assume(const std::vector<size_t>& facts, int Fact::*literal) const {
+    std::vector<int> literals;
     for (const size_t fact : facts) {
+      literals.push_back(facts_[fact].*literal);
+    }
+    return literals;
+  }
+
+  void appendRight(std::vector<int>& to, const std::vector<int>& wrong,
+                   const std::vector<size_t>& outputs) const {
+    for (const size_t output : outputs) {
+      to.push_back(-wrong[output]);
+    }
+  }
+
+  // True in a run where one of the facts or outputs is wrong in this step.
+  std::vector<int> brokenIn(size_t frame, const std::vector<size_t>& facts,
+                            const std::vector<size_t>& outputs) const {
+    std::vector<int> literals;
+    for (const size_t fact : facts) {
+      literals.push_back(facts_[fact].broken[frame]);
+    }
+    for (const size_t output : outputs) {
+      literals.push_back(wrong_[frame][output]);
+    }
+    return literals;
+  }
+
+  // Asks for a run in which one of these literals holds.
+  bool possible(std::vector<int> question, std::vector<int> oneOf) {
+    if (oneOf.empty()) {
+      return false;
+    }
+    question.push_back(gates_.variable());
+    oneOf.push_back(-question.back());
+    gates_.clause(std::move(oneOf));
+    return gates_.satisfiable(std::move(question));
+  }
+
+  bool value(size_t frame, size_t state) const { return gates_.value(states_[frame][state]); }
+
+  bool brokenInModel(size_t frame, size_t fact) const {
+    const auto& literals = facts_[fact].literals;
+    return std::none_of(literals.begin(), literals.end(), [&](const auto& literal) {
+      return value(frame, literal.first) == literal.second;
+    });
+  }
+
+  // Drops what the run just found breaks in this step.
+  void drop(Candidates& candidates, size_t frame) {
+    std::erase_if(candidates.clauses,
+                  [&](size_t fact) { return brokenInModel(frame, fact); });
+    std::erase_if(candidates.outputs,
+                  [&](size_t output) { return gates_.value(wrong_[frame][output]); });
+    Classes classes;
+    for (const auto& members : candidates.classes) {
+      std::vector<size_t> low;
+      std::vector<size_t> high;
+      for (const size_t state : members) {
+        (value(frame, state) ? high : low).push_back(state);
+      }
+      for (auto* part : {&low, &high}) {
+        if (part->size() > 1) {
+          classes.push_back(std::move(*part));
+        }
+      }
+    }
+    candidates.classes = std::move(classes);
+  }
+
+  // What is known of the first checked step.
+  std::vector<int> firstStep() const {
+    std::vector<int> literals = resetOff_;
+    if (model_.assumesFirstStep) {
+      for (const int wrong : wrong_.front()) {
+        literals.push_back(-wrong);
+      }
+    }
+    return literals;
+  }
+
+  // What holds after 0, 1, 2, ... steps of the reset window, from what holds
+  // one step earlier. The rest of the window adds nothing once a step leaves the
+  // set as it is.
+  void followReset() {
+    if (!window_.empty() && windowFacts_ == facts_.size()) {
+      return;
+    }
+    windowFacts_ = facts_.size();
+    std::vector<size_t> all;
+    std::vector<size_t> atStart;
+    for (size_t fact = 0; fact < facts_.size(); ++fact) {
+      all.push_back(fact);
       std::vector<int> broken;
       for (const auto& [state, value] : facts_[fact].literals) {
         broken.push_back(value ? -startStates_[state] : startStates_[state]);
       }
       if (!start_.satisfiable(broken)) {
-        holding.push_back(fact);
+        atStart.push_back(fact);
       }
     }
-    return holding;
+    window_.assign(1, std::move(atStart));
+    steady_ = false;
+    while (window_.size() <= model_.resetCycles && !steady_) {
+      std::vector<int> question = assume(window_.back(), &Fact::holdsFirst);
+      append(question, resetOn_);
+      std::vector<size_t> kept = all;
+      while (possible(question, brokenIn(1, kept, {}))) {
+        std::erase_if(kept, [this](size_t fact) { return brokenInModel(1, fact); });
+      }
+      window_.push_back(std::move(kept));
+      steady_ = window_.back() == window_[window_.size() - 2];
+    }
+    if (steady_) {
+      window_.pop_back();
+    }
   }
 
-  // Which of `facts` hold in every step where `given` holds and the outputs are
-  // right.
-  std::vector<size_t> holdingWith(const std::vector<size_t>& given,
-                                  const std::vector<size_t>& facts) {
-    const std::set<size_t> already(given.begin(), given.end());
-    std::vector<size_t> holding;
-    for (const size_t fact : facts) {
-      if (already.contains(fact) || !gates_.satisfiable(brokenNow(given, fact))) {
-        holding.push_back(fact);
+  // An induction over several steps starts from as many steps.
+  void dropWhatTheStartBreaks(Candidates& candidates) {
+    for (size_t frame = 0; frame < lookBack_;) {
+      auto facts = factsOf(candidates);
+      followReset();
+      if (frame == 0) {
+        const std::set<size_t> given(window_.back().begin(), window_.back().end());
+        std::erase_if(facts, [&given](size_t fact) { return given.contains(fact); });
+      }
+      std::vector<int> question = assume(window_.back(), &Fact::holdsFirst);
+      append(question, firstStep());
+      const bool assumed = frame == 0 && model_.assumesFirstStep;
+      if (possible(std::move(question),
+                   brokenIn(frame, facts,
+                            assumed ? std::vector<size_t>{} : candidates.outputs))) {
+        drop(candidates, frame);
+        frame = 0;
+      } else {
+        ++frame;
       }
     }
-    return holding;
   }
 
-  std::vector<int> brokenNow(const std::vector<size_t>& given, size_t fact) const {
-    std::vector<int> question = assume(given);
-    append(question, resetOff_);
-    for (const int wrong : wrong_) {
-      question.push_back(-wrong);
-    }
-    for (const auto& [state, value] : facts_[fact].literals) {
-      question.push_back(value ? -states_[state] : states_[state]);
-    }
-    return question;
-  }
-
-  // Which of `facts` hold after one step from a state where `given` holds.
-  std::vector<size_t> keptByStep(const std::vector<size_t>& given,
-                                 std::vector<size_t> facts,
-                                 const std::vector<int>& inputs) {
-    std::vector<int> question = assume(given);
-    append(question, inputs);
-    while (!facts.empty() && breaks(question, facts, {})) {
-      std::erase_if(facts, [this](size_t fact) { return brokenInModel(fact); });
-    }
-    return facts;
-  }
-
-  // Asks for a step after which one of the facts or outputs is wrong.
-  bool breaks(std::vector<int> question, const std::vector<size_t>& facts,
-              const std::vector<size_t>& outputs) {
-    const int any = gates_.variable();
-    std::vector<int> clause{-any};
-    for (const size_t fact : facts) {
-      clause.push_back(facts_[fact].brokenNext);
-    }
-    for (const size_t output : outputs) {
-      clause.push_back(wrongNext_[output]);
-    }
-    gates_.clause(clause);
-    question.push_back(any);
-    const bool found = gates_.satisfiable(std::move(question));
-    return found;
-  }
-
-  bool brokenInModel(size_t fact) const {
-    return std::none_of(facts_[fact].literals.begin(), facts_[fact].literals.end(),
-                        [this](const auto& literal) {
-                          return gates_.value(nextStates_[literal.first]) ==
-                                 literal.second;
-                        });
-  }
-
-  // Drops facts, and with `assumesOutputs` outputs, until one step keeps the
-  // rest.
-  Outcome close(std::vector<size_t> facts, const std::vector<size_t>& atStart,
-                bool assumesOutputs) {
-    Outcome outcome;
-    outcome.assumesOutputs = assumesOutputs;
-    std::vector<size_t> outputs;
-    if (assumesOutputs) {
-      for (size_t output = 0; output < wrong_.size(); ++output) {
-        std::vector<int> question = assume(atStart);
-        append(question, resetOff_);
-        question.push_back(wrong_[output]);
-        if (model_.assumesFirstStep || !gates_.satisfiable(question)) {
-          outputs.push_back(output);
-        }
-      }
-    }
+  void dropWhatAStepBreaks(Candidates& candidates) {
     while (true) {
-      std::vector<int> question = assume(facts);
-      append(question, resetOff_);
-      for (const size_t output : outputs) {
-        question.push_back(-wrong_[output]);
+      const auto facts = factsOf(candidates);
+      std::vector<int> question = assume(facts, &Fact::holds);
+      append(question, hypotheses(candidates.outputs));
+      if (!possible(std::move(question), brokenIn(lookBack_, facts, candidates.outputs))) {
+        return;
       }
-      if ((facts.empty() && outputs.empty()) ||
-          !breaks(std::move(question), facts, outputs)) {
-        break;
-      }
-      std::erase_if(facts, [this](size_t fact) { return brokenInModel(fact); });
-      std::erase_if(outputs, [this](size_t output) {
-        return gates_.value(wrongNext_[output]);
-      });
+      drop(candidates, lookBack_);
     }
-    if (!assumesOutputs) {
-      for (size_t output = 0; output < wrong_.size(); ++output) {
-        std::vector<int> question = assume(facts);
-        append(question, resetOff_);
-        question.push_back(wrong_[output]);
-        if (!gates_.satisfiable(question)) {
-          outputs.push_back(output);
-        }
-      }
-    }
-    outcome.facts = std::move(facts);
-    outcome.outputs = std::move(outputs);
-    return outcome;
   }
 
-  // Adds to `needed` the members of `given` that make the question
-  // unanswerable, asking first whether those already needed are enough.
-  // Returns the added ones.
-  std::vector<size_t> require(const std::vector<size_t>& given,
-                              std::set<size_t>& needed, std::vector<int> goal) {
+  // Returns whether an output was dropped.
+  bool dropWhatTheRealRunBreaks(Candidates& candidates) {
+    if (!knownStart_ || candidates.outputs.empty()) {
+      return false;
+    }
+    const auto facts = factsOf(candidates);
+    std::vector<int> question = assume(facts, &Fact::holdsFirst);
+    append(question, realRun(candidates.outputs));
+    return std::erase_if(candidates.outputs, [&](size_t output) {
+             auto wrong = question;
+             wrong.push_back(realWrong_[output]);
+             return gates_.satisfiable(std::move(wrong));
+           }) != 0;
+  }
+
+  // The inputs of a checked step, and right outputs in the steps before the last.
+  std::vector<int> hypotheses(const std::vector<size_t>& outputs) const {
+    std::vector<int> literals = resetOff_;
+    for (size_t frame = 0; frame < lookBack_; ++frame) {
+      appendRight(literals, wrong_[frame], outputs);
+    }
+    return literals;
+  }
+
+  std::vector<int> realRun(const std::vector<size_t>& outputs) const {
+    std::vector<int> literals = resetOff_;
+    appendRight(literals, wrong_.front(), outputs);
+    return literals;
+  }
+
+  // Adds to `needed` the members of `given` that rule out all of `oneOf`, asking
+  // first whether those already needed are enough. Returns the added ones.
+  std::vector<size_t> require(const std::vector<size_t>& given, std::set<size_t>& needed,
+                              const std::vector<int>& goal, const std::vector<int>& oneOf,
+                              int Fact::*literal) {
+    if (oneOf.empty()) {
+      return {};
+    }
     for (const auto& candidates :
          {std::vector<size_t>(needed.begin(), needed.end()), given}) {
-      std::vector<int> question = assume(candidates);
+      std::vector<int> question = assume(candidates, literal);
       append(question, goal);
-      if (gates_.satisfiable(std::move(question))) {
+      if (possible(std::move(question), oneOf)) {
         continue;
       }
       std::vector<size_t> added;
       for (const size_t fact : candidates) {
-        if (gates_.used(facts_[fact].holds) && needed.insert(fact).second) {
+        if (gates_.used(facts_[fact].*literal) && needed.insert(fact).second) {
           added.push_back(fact);
         }
       }
@@ -459,94 +673,95 @@ class Search {
     throw std::logic_error("Lean export: a certificate lost one of its facts");
   }
 
-  std::vector<StateFact> factsOf(const std::set<size_t>& needed) const {
-    std::vector<StateFact> facts;
-    for (const size_t fact : needed) {
-      facts.push_back(facts_[fact].literals);
+  // Adds the facts of `given` that keep all of `needed` up to this step.
+  void requireKept(const std::vector<size_t>& given, std::set<size_t>& needed,
+                   const std::vector<int>& goal, size_t frame, int Fact::*literal) {
+    std::vector<size_t> open(needed.begin(), needed.end());
+    while (!open.empty()) {
+      open = require(given, needed, goal, brokenIn(frame, open, {}), literal);
     }
-    return facts;
+  }
+
+  std::vector<StateFact> clausesOf(const std::set<size_t>& needed) const {
+    std::vector<StateFact> clauses;
+    for (const size_t fact : needed) {
+      clauses.push_back(facts_[fact].literals);
+    }
+    return clauses;
   }
 
   // Keeps only the facts the proof reads, so the Lean file stays small.
-  void explain(const Outcome& outcome,
-               const std::vector<std::vector<size_t>>& window, bool steady,
-               InvariantCertificate& certificate) {
-    std::vector<int> hypotheses = resetOff_;
-    if (outcome.assumesOutputs) {
-      for (const size_t output : outcome.outputs) {
-        hypotheses.push_back(-wrong_[output]);
-      }
-    }
-    // The facts of `given` that one step needs to keep all of `needed`.
-    const auto closeNeeded = [this](const std::vector<size_t>& given,
-                                    std::set<size_t>& needed,
-                                    const std::vector<int>& inputs) {
-      std::vector<size_t> open(needed.begin(), needed.end());
-      while (!open.empty()) {
-        std::vector<int> goal = inputs;
-        goal.push_back(facts_[open.back()].brokenNext);
-        open.pop_back();
-        const auto added = require(given, needed, std::move(goal));
-        open.insert(open.end(), added.begin(), added.end());
-      }
-    };
+  void explain(const std::vector<size_t>& facts, InvariantCertificate& certificate) {
+    const auto& outputs = certificate.outputs;
+    const bool assumes = certificate.assumesOutputs;
+    const auto kept = assumes ? hypotheses(outputs) : resetOff_;
     std::set<size_t> needed;
-    for (const size_t output : outcome.outputs) {
-      std::vector<int> goal = hypotheses;
-      goal.push_back(outcome.assumesOutputs ? wrongNext_[output] : wrong_[output]);
-      require(outcome.facts, needed, std::move(goal));
+    require(facts, needed, kept, brokenIn(assumes ? lookBack_ : 0, {}, outputs), &Fact::holds);
+    if (knownStart_) {
+      std::vector<int> wrong;
+      for (const size_t output : outputs) {
+        wrong.push_back(realWrong_[output]);
+      }
+      require(facts, needed, realRun(outputs), wrong, &Fact::holdsFirst);
     }
-    closeNeeded(outcome.facts, needed, hypotheses);
-    certificate.invariant = factsOf(needed);
+    requireKept(facts, needed, kept, lookBack_, &Fact::holds);
+    certificate.invariant = clausesOf(needed);
 
     // Back through the window: what each step needs for the next one.
+    const auto& end = window_.back();
+    const std::set<size_t> atEnd(end.begin(), end.end());
     std::set<size_t> earlier;
-    const std::set<size_t> last(window.back().begin(), window.back().end());
-    for (const size_t fact : needed) {
-      if (last.contains(fact)) {
-        earlier.insert(fact);
-      } else {
-        require(window.back(), earlier, brokenNow({}, fact));
+    for (size_t frame = 0; frame < lookBack_; ++frame) {
+      std::vector<size_t> open;
+      for (const size_t fact : needed) {
+        if (frame == 0 && atEnd.contains(fact)) {
+          earlier.insert(fact);
+        } else {
+          open.push_back(fact);
+        }
       }
+      const bool checked = assumes && !(frame == 0 && model_.assumesFirstStep);
+      require(end, earlier, firstStep(),
+              brokenIn(frame, open, checked ? outputs : std::vector<size_t>{}),
+              &Fact::holdsFirst);
     }
-    if (outcome.assumesOutputs && !model_.assumesFirstStep) {
-      for (const size_t output : outcome.outputs) {
-        std::vector<int> goal = resetOff_;
-        goal.push_back(wrong_[output]);
-        require(window.back(), earlier, std::move(goal));
-      }
+    if (steady_) {
+      requireKept(end, earlier, resetOn_, 1, &Fact::holdsFirst);
     }
-    if (steady) {
-      closeNeeded(window.back(), earlier, resetOn_);
-    }
-    certificate.window.assign(window.size(), {});
-    certificate.window.back() = factsOf(earlier);
-    for (size_t step = window.size() - 1; step-- > 0;) {
+    certificate.window.assign(window_.size(), {});
+    certificate.window.back() = clausesOf(earlier);
+    for (size_t step = window_.size() - 1; step-- > 0;) {
       std::set<size_t> before;
-      for (const size_t fact : earlier) {
-        std::vector<int> goal = resetOn_;
-        goal.push_back(facts_[fact].brokenNext);
-        require(window[step], before, std::move(goal));
-      }
-      certificate.window[step] = factsOf(before);
+      require(window_[step], before, resetOn_,
+              brokenIn(1, {earlier.begin(), earlier.end()}, {}), &Fact::holdsFirst);
+      certificate.window[step] = clausesOf(before);
       earlier = std::move(before);
     }
   }
 
   const SafetyModel& model_;
+  const size_t lookBack_;
+  const bool knownStart_;
   Gates start_;
   std::vector<int> startStates_;
   Gates gates_;
-  std::vector<int> states_;
-  std::vector<int> inputs_;
-  Step step_;
-  std::vector<int> nextStates_;
-  std::vector<int> wrong_;
-  std::vector<int> wrongNext_;
+  const Classes proposed_;
+  std::vector<size_t> offered_;
+  // Literals per step: the states, and one per output that is true when the
+  // output is wrong.
+  std::vector<std::vector<int>> states_;
+  std::vector<std::vector<int>> wrong_;
+  // The same for the first step of the real run.
+  std::vector<int> realWrong_;
   std::vector<int> resetOn_;
   std::vector<int> resetOff_;
   std::vector<Fact> facts_;
-  std::set<StateFact> known_;
+  std::map<StateFact, size_t> known_;
+  // What holds after each step of the reset window, for the first
+  // `windowFacts_` facts.
+  std::vector<std::vector<size_t>> window_;
+  bool steady_ = false;
+  size_t windowFacts_ = 0;
 };
 
 }  // namespace
@@ -559,42 +774,77 @@ InvariantCertificate certifyInvariant(
   for (size_t i = 0; i < model.states.size(); ++i) {
     indexBySymbol.emplace(model.states[i].symbol, i);
   }
+  std::vector<StateFact> offers;
+  for (const auto* list : {&model.encodingFacts, &facts}) {
+    for (const auto& fact : *list) {
+      StateFact indexed;
+      for (const auto& [symbol, value] : fact) {
+        const auto index = indexBySymbol.find(symbol);
+        if (index != indexBySymbol.end()) {
+          indexed.emplace_back(index->second, value);
+        }
+      }
+      if (indexed.size() == fact.size()) {
+        offers.push_back(std::move(indexed));
+      }
+    }
+  }
+  // The values at the start and after a reset, and that a register is known, are
+  // not part of what the engines report.
+  for (size_t i = 0; i < model.states.size(); ++i) {
+    offers.push_back({{i, false}});
+    offers.push_back({{i, true}});
+  }
+  for (const auto& [one, zero] : model.rails) {
+    offers.push_back({{one, false}, {zero, false}});
+  }
+
   SATSolverWrapper::CadicalWorkBudget budget(kConflictBudget, kDecisionBudget,
                                              kTickBudget);
   SATSolverWrapper::ScopedCadicalWorkBudget budgetScope(budget);
-  try {
-    Search search(model, solverType);
-    if (!search.hasStart()) {
-      InvariantCertificate none;
-      none.stopped = "the model has no start state";
-      return none;
+  InvariantCertificate best;
+  // Returns whether every output is covered.
+  const auto attempt = [&](Search& search, bool assumesOutputs) {
+    auto certificate = search.run(assumesOutputs);
+    if (certificate.outputs.size() > best.outputs.size()) {
+      best = std::move(certificate);
     }
-    for (const auto* list : {&model.encodingFacts, &facts}) {
-      for (const auto& fact : *list) {
-        StateFact indexed;
-        for (const auto& [symbol, value] : fact) {
-          const auto index = indexBySymbol.find(symbol);
-          if (index != indexBySymbol.end()) {
-            indexed.emplace_back(index->second, value);
-          }
-        }
-        if (indexed.size() == fact.size()) {
-          search.add(std::move(indexed));
-        }
+    return best.outputs.size() == model.outputs.size();
+  };
+  const auto offer = [&offers](Search& search) {
+    for (const auto& fact : offers) {
+      search.offer(fact);
+    }
+  };
+  try {
+    {
+      Search search(model, solverType, 1, false);
+      if (!search.hasStart()) {
+        best.stopped = "the model has no start state";
+        return best;
+      }
+      offer(search);
+      if (attempt(search, false) || attempt(search, true)) {
+        return best;
       }
     }
-    // The values at the start and after a reset are not part of what the engines
-    // report.
-    for (size_t i = 0; i < model.states.size(); ++i) {
-      search.add({{i, false}});
-      search.add({{i, true}});
+    const auto known = startedKnown(model);
+    for (const size_t lookBack : {1, 2, 4}) {
+      if (lookBack == 1 ? !known.has_value()
+                        : (lookBack + 1) * model.nodes.size() > kUnrolledGates) {
+        continue;
+      }
+      Search search(known.has_value() ? *known : model, solverType, lookBack,
+                    known.has_value());
+      offer(search);
+      if (attempt(search, true)) {
+        return best;
+      }
     }
-    return search.run();
   } catch (const BudgetExhausted& limit) {
-    InvariantCertificate none;
-    none.stopped = limit.what();
-    return none;
+    best.stopped = limit.what();
   }
+  return best;
 }
 
 bool findModelTrace(const SafetyModel& model,
@@ -682,23 +932,16 @@ bool findModelTrace(const SafetyModel& model,
 std::vector<bool> evaluateNodes(const SafetyModel& model,
                                 const std::vector<bool>& state,
                                 const std::vector<bool>& inputs) {
-  std::vector<bool> values(model.nodes.size(), false);
-  for (size_t i = 0; i < state.size(); ++i) {
-    values[model.states[i].node] = state[i];
-  }
-  for (size_t i = 0; i < inputs.size(); ++i) {
-    values[model.inputs[i].node] = inputs[i];
-  }
-  for (size_t id = 0; id < model.nodes.size(); ++id) {
-    const auto& node = model.nodes[id];
-    switch (node.kind) {
-      case Kind::True: values[id] = true; break;
-      case Kind::Not: values[id] = !values[node.left]; break;
-      case Kind::And: values[id] = values[node.left] && values[node.right]; break;
-      case Kind::Or: values[id] = values[node.left] || values[node.right]; break;
-      case Kind::Xor: values[id] = values[node.left] != values[node.right]; break;
-      default: break;
+  const auto words = [](const std::vector<bool>& bits) {
+    std::vector<uint64_t> values;
+    for (const bool bit : bits) {
+      values.push_back(bit ? ~uint64_t{0} : 0);
     }
+    return values;
+  };
+  std::vector<bool> values;
+  for (const uint64_t value : evaluate(model, words(state), words(inputs))) {
+    values.push_back(value != 0);
   }
   return values;
 }

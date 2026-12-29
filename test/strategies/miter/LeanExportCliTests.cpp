@@ -102,6 +102,30 @@ TEST_F(LeanExportCliTests, EquivalentPairGetsAProof) {
   EXPECT_FALSE(exists("lean/Counterexample.lean"));
 }
 
+TEST_F(LeanExportCliTests, RegisterWithoutAResetDoesNotStopTheProof) {
+  // A stack without a reset of its memory. Design 1 also keeps the top entry in
+  // a register, read through gates that depend on a register without a reset.
+  const std::string head =
+      "module top(input clk, input rst, input push, input pop, input [1:0] target,\n"
+      "           output [1:0] out);\n"
+      "reg [1:0] sp; reg [1:0] mem [0:3]; reg init; wire [1:0] pc; assign out = pc;\n"
+      "wire [1:0] up = sp + 1'b1; wire [1:0] down = sp - 1'b1;\n"
+      "always @(posedge clk) if (rst) begin sp <= 0; init <= 1; end else begin init <= 0;\n"
+      "  if (push) begin mem[sp] <= pc + 1'b1; mem[up] <= target; sp <= up; end\n"
+      "  else if (pop) sp <= down; else mem[sp] <= pc + 1'b1; end\n";
+  write("design0.sv", head + "assign pc = init ? 2'b0 : mem[sp]; endmodule\n");
+  write("copy.sv", head +
+                       "reg [1:0] top; reg valid; reg k;\n"
+                       "always @(posedge clk) begin if (pop) k <= target[0];\n"
+                       "  if (rst) valid <= 0; else begin valid <= push | ~pop;\n"
+                       "    if (push) top <= target; else if (!pop) top <= pc + 1'b1; end end\n"
+                       "wire [1:0] same = (top & {2{k}}) | (top & ~{2{k}});\n"
+                       "assign pc = init ? 2'b0 : valid ? same : mem[sp]; endmodule\n");
+  EXPECT_EQ(runConfig("copy.sv", std::string("verification: sec\nexport_lean: lean\n") + kReset), 0);
+  EXPECT_NE(read("lean/Proof.lean").find("theorem covers_step"), std::string::npos);
+  EXPECT_NE(read("lean/Proof.lean").find("theorem safe : Safe"), std::string::npos);
+}
+
 TEST_F(LeanExportCliTests, DifferentPairGetsACounterexample) {
   EXPECT_EQ(
       runConfig("different.sv", std::string("verification: sec\nexport_lean: lean\n") + kReset), 3);

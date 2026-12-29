@@ -49,6 +49,10 @@ struct SafetyModel {
   // assumptions.
   std::vector<std::vector<std::pair<size_t, bool>>> encodingFacts;
 
+  // The two signals of a register in the dual-rail encoding, "can be 1" and "can
+  // be 0", by index of the states.
+  std::vector<std::pair<size_t, size_t>> rails;
+
   // Reset window: each input of `resetInputs`, by index, holds its value in
   // the first `resetCycles` steps and the opposite value afterwards.
   size_t resetCycles = 0;
@@ -67,5 +71,9 @@ struct SafetyModel {
 SafetyModel buildSafetyModel(
     const KInductionProblem& problem,
     const std::map<size_t, std::string>& stateNames = {});
+
+// How each node follows the states: bit 0 set when it can rise with one of them,
+// bit 1 when it can fall. A node with neither reads no state.
+std::vector<uint8_t> statePolarity(const SafetyModel& model);
 
 }  // namespace KEPLER_FORMAL::SEC

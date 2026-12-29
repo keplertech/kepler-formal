@@ -59,15 +59,49 @@ which position. They hold after reset, one step keeps them, and where they hold
 both outputs agree. That covers every step of every run, without a bound.
 
 KF does not trust its own engines for the list. It collects the register
-relations and the facts that the engine reports, and the values at the start and
-after a reset. It then drops every fact that one step does not keep, until the
-rest stands by itself, and keeps only what the proof reads. This work happens on
+relations and the facts that the engine reports, the values at the start and
+after a reset, and pairs of registers that move alike in a random simulation. It
+then drops every fact that one step does not keep, until the rest stands by
+itself, and keeps only what the proof reads. This work happens on
 a copy of the obligation taken before any pass changed it. It has a counted work
 limit, and reaching it gives no certificate.
 
 With a reset sequence, a short chain of facts leads from the start states through
 the reset steps to the first checked step. Lean gets one small lemma per step of
 this argument and decides each with a SAT solver whose proof it checks.
+
+### Registers that start unknown
+
+A register without a reset can start with any value. With the default encoding
+it starts with "can be 1" and "can be 0" both true, and facts such as "these two
+registers are equal" may then not hold at the start. When outputs stay open for
+that reason, the proof uses a second run:
+
+1. The second run is the same model with the same inputs, but each of these
+   registers starts at 0.
+2. In every step, the first run allows each value that the second run has.
+3. A wrong output in the first run is a known value on both sides. The second run
+   has the same known values, so its output would be wrong too.
+4. The facts show that the second run never has a wrong output.
+
+For example, one design keeps the top of a stack in an extra register, and
+neither design resets the stack memory. The two memories are equal in the second
+run, which is all the facts need. The claim in `Model.lean` does not change: it is
+still about every run, and nothing is assumed about how the registers power up.
+Lean checks steps 2 to 4 like the rest. The method behind it, with its articles,
+is in sections 4 and 6 of
+[sec-dual-rail-binary-passes.md](sec-dual-rail-binary-passes.md).
+
+### Facts that need more than one step
+
+Some facts follow only from several steps before. Say an output is a register
+that is set when two signals are both 1, and these two are never 1 together.
+No fact in the list says so about the two signals, but a second step before
+shows it. When one step is not enough, the proof lets a fact rely on the 2 or 4
+steps before it (M. Sheeran, S. Singh and G. Stålmarck, "Checking Safety
+Properties Using Induction and a SAT-Solver", FMCAD 2000). Lean then checks the
+first 2 or 4 steps as well. Each further step repeats the logic of the design once,
+so this is only tried up to about 130,000 gates in all steps together.
 
 ## What Lean checks, and what it does not
 
@@ -91,16 +125,12 @@ Lean's kernel and the compiled checker for SAT proofs remain to be trusted.
 ## No certificate
 
 `no certificate` is not a failed proof. It says that the engine's result has no
-invariant over the registers that the export could confirm. This happens for
+list of facts about the registers that the export could confirm. This happens for
 
-- outputs that KF closes with a proof on the 0/1 functions. The claim holds for
-  them for any power-up values, for the reason in section 6 of
-  [sec-dual-rail-binary-passes.md](sec-dual-rail-binary-passes.md), but the
-  export does not write that argument yet,
 - outputs that signal correspondence proves with relations between internal
-  signals, or over several clock cycles,
-- proofs by k-induction over more than one step, and by interpolation, when the
-  register relations do not already carry the proof.
+  signals, or over more than 4 clock cycles,
+- proofs by k-induction over more than 4 steps, and by interpolation, when facts
+  of the kinds above do not already carry the proof.
 
 The liveness part of an assertion is not exported, and the log says so. The
 Python API has no option for the export yet.
@@ -109,13 +139,14 @@ Python API has no option for the export yet.
 
 Measured on one Linux machine with Lean 4.37.1:
 
-| Design pair | Gates | Outputs proved in Lean | Model | Proof |
-| --- | --- | --- | --- | --- |
-| GCD | 2,396 | 18 of 18 | 0.8 s | 2.0 s |
-| I2C | 3,396 | 15 of 15 | 1.6 s | 2.9 s |
-| c4004 CPU, RTL 01 against RTL 02 | 14,987 | 4 of 12 | 6.5 s | 25 s |
+| Design pair | Gates | Outputs proved in Lean | Model | Proof | Memory |
+| --- | --- | --- | --- | --- | --- |
+| GCD | 2,396 | 18 of 18 | 0.8 s | 1.8 s | 0.6 GB |
+| I2C | 3,396 | 15 of 15 | 1.4 s | 2.5 s | 0.7 GB |
+| Stack of 32 entries of 4 bits, against one with a copy of its top | 7,615 | 4 of 4 | 3.4 s | 69 s | 2.8 GB |
+| c4004 CPU, RTL 01 against RTL 02 | 14,987 | 8 of 12 | 7.5 s | 235 s | 7.3 GB |
 
-KF proves the other 8 outputs of the CPU pair in 0/1 logic over 4 and 16 clock
-cycles, see [No certificate](#no-certificate). The counterexample of its broken
-variant, 19 steps long, takes 2 s. The largest check used 1.1 GB of memory. For the CPU the
-export added about 4 s to a run of 71 s.
+The stack and the CPU use a second run, and the CPU's facts rely on 4 steps
+before. KF proves the other 4 outputs of the CPU over 16 clock cycles, see
+[No certificate](#no-certificate). The counterexample of its broken variant, 19
+steps long, takes 2 s. For the CPU the export adds about 35 s to a run of 71 s.

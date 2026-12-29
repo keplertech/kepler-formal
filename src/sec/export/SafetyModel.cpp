@@ -224,6 +224,7 @@ SafetyModel buildSafetyModel(const KInductionProblem& problem,
   }
   for (const auto& rails : problem.dualRailStatePairs) {
     model.encodingFacts.push_back({{rails.mayBeOne, true}, {rails.mayBeZero, true}});
+    model.rails.emplace_back(builder.index(rails.mayBeOne), builder.index(rails.mayBeZero));
     if (!startsAt(rails.mayBeOne).value_or(false) &&
         !startsAt(rails.mayBeZero).value_or(false)) {
       model.startConditions.push_back(builder.gate(
@@ -246,6 +247,24 @@ SafetyModel buildSafetyModel(const KInductionProblem& problem,
                                       : builder.gate(Kind::Xor, a, b));
   }
   return model;
+}
+
+std::vector<uint8_t> statePolarity(const SafetyModel& model) {
+  std::vector<uint8_t> polarity(model.nodes.size(), 0);
+  for (size_t id = 0; id < model.nodes.size(); ++id) {
+    const auto& node = model.nodes[id];
+    const uint8_t left = polarity[node.left];
+    const uint8_t both = left | polarity[node.right];
+    switch (node.kind) {
+      case Kind::State: polarity[id] = 1; break;
+      case Kind::Not: polarity[id] = (left & 1) << 1 | left >> 1; break;
+      case Kind::And:
+      case Kind::Or: polarity[id] = both; break;
+      case Kind::Xor: polarity[id] = both == 0 ? 0 : 3; break;
+      default: break;
+    }
+  }
+  return polarity;
 }
 
 }  // namespace KEPLER_FORMAL::SEC

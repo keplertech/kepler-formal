@@ -136,8 +136,8 @@ class LeanText {
     return text;
   }
 
-  // The blocks that the roots read, each applied once.
-  std::string applied(const std::vector<NodeId>& roots) const {
+  // The blocks that the roots read.
+  std::set<size_t> blocksOf(const std::vector<NodeId>& roots) const {
     std::set<size_t> used;
     for (const NodeId root : roots) {
       if (block_[root] != kNoBlock) {
@@ -150,8 +150,13 @@ class LeanText {
         used.insert(blocks_[k].needs.begin(), blocks_[k].needs.end());
       }
     }
+    return used;
+  }
+
+  // The same, each applied once.
+  std::string applied(const std::vector<NodeId>& roots) const {
     std::string text;
-    for (const size_t k : used) {
+    for (const size_t k : blocksOf(roots)) {
       const std::string n = std::to_string(k);
       text += "  let w" + n + " : W" + n + " := g" + n + " s i";
       for (const size_t other : blocks_[k].needs) {
@@ -238,11 +243,6 @@ class LeanText {
       all[i] = i;
       fields.push_back("o" + std::to_string(i) + " := " + handedOn(model_.mismatch[i]));
     }
-    std::vector<std::string> nextStates;
-    for (size_t i = 0; i < model_.states.size(); ++i) {
-      nextStates.push_back("s" + std::to_string(model_.states[i].node) + " := " +
-                           handedOn(model_.next[i]));
-    }
     std::string outputs = "structure Out where\n";
     for (size_t i = 0; i < all.size(); ++i) {
       outputs += "  o" + std::to_string(i) + " : Bool  -- " + comment(model_.outputs[i]) + "\n";
@@ -257,7 +257,7 @@ class LeanText {
            "\n-- The start states. A register that is not named here starts free.\n" + start() +
            "-- The logic of one clock step and of the outputs.\n" + blocks() +
            "-- One clock step.\nnoncomputable def step (s : St) (i : In) : St :=\n" +
-           applied(model_.next) + "  { " + join(nextStates, ",\n    ", "") + " }\n\n" +
+           applied(model_.next) + "  " + nextState() + "\n\n" +
            "noncomputable def mismatch (s : St) (i : In) : Out :=\n" + applied(model_.mismatch) +
            "  { " + join(fields, ",\n    ", "") + " }\n\n" + anyWrong("anyWrong", all) +
            "-- Reset ports during the reset window, and after it.\n" +
@@ -272,36 +272,124 @@ class LeanText {
            claim("anyWrong") + "\n\nend KeplerFormal\n";
   }
 
+  // One lemma, closed by bit-blasting and a checked SAT proof. All definitions
+  // are unfolded at once: Lean checks the whole statement again after every
+  // unfolding step. For the same reason nothing is substituted before the SAT
+  // solver runs.
+  static std::string blast(const std::vector<std::string>& names) {
+    return "  try delta " + join(names, " ", "") +
+           "\n  bv_decide (config := { timeout := 1000000, embeddedConstraintSubst := false "
+           "})\n\n";
+  }
+
+  // The same for a lemma that reads the logic of the steps.
+  std::string blastSteps(std::vector<std::string> names) const {
+    for (size_t k = 0; k < blocks_.size(); ++k) {
+      names.push_back("g" + std::to_string(k));
+    }
+    return blast(names);
+  }
+
+  // The second run, and that the first one allows all its values. One block of
+  // gates at a time: together they take Lean far longer.
+  std::string secondRun(const std::vector<bool>& knownStart) const {
+    std::vector<std::string> values;
+    std::vector<std::string> covered;
+    for (size_t i = 0; i < model_.states.size(); ++i) {
+      const std::string state = "s" + std::to_string(model_.states[i].node);
+      values.push_back(state + " := " + boolean(knownStart[i]));
+      covered.push_back("(!t." + state + " || s." + state + ")");
+    }
+    std::string text =
+        "-- A second run of the same model with the same inputs. All its registers\n"
+        "-- start with a known value.\nnoncomputable def t0 : St :=\n  { " +
+        join(values, ",\n    ", "") + " }\n\n"
+        "-- The first run allows every value of the second one.\n"
+        "noncomputable def covers (s t : St) : Bool :=\n  " + join(covered, " &&\n  ", "true") +
+        "\n\ntheorem covers_start : ∀ s, start s = true → covers s t0 = true := by\n  intro s\n" +
+        blast({"start", "covers", "t0"});
+
+    // Per block: its results in both runs are related if what it reads is.
+    const auto used = blocksOf(model_.next);
+    const auto polarity = statePolarity(model_);
+    std::string fields;
+    std::string results;
+    std::string steps;
+    std::string parameters;
+    std::string pairs;
+    std::string related;
+    std::string first;
+    std::string second;
+    std::string proofs;
+    std::string holes;
+    std::vector<std::string> names{"covers", "step_of"};
+    for (const size_t k : used) {
+      const std::string n = std::to_string(k);
+      std::vector<std::string> relations;
+      for (const NodeId id : blocks_[k].gates) {
+        const std::string gate = reference(id);
+        // A result that both rises and falls with the registers is read by the
+        // outputs only.
+        if (read_[id] && polarity[id] != 3) {
+          relations.push_back(polarity[id] == 0   ? "(a." + gate + " == b." + gate + ")"
+                              : polarity[id] == 1 ? "(!b." + gate + " || a." + gate + ")"
+                                                  : "(!a." + gate + " || b." + gate + ")");
+        }
+      }
+      text += "noncomputable def c" + n + " (a b : W" + n + ") : Bool :=\n  " +
+              join(relations, " &&\n  ", "true") + "\n\n";
+      std::string variables;
+      std::string conditions;
+      std::string a;
+      std::string b;
+      std::string known;
+      std::vector<std::string> read{"covers", "c" + n, "g" + n};
+      for (const size_t other : blocks_[k].needs) {
+        const std::string m = std::to_string(other);
+        variables += " (a" + m + " b" + m + " : W" + m + ")";
+        conditions += " → c" + m + " a" + m + " b" + m + " = true";
+        a += " a" + m;
+        b += " b" + m;
+        known += " h" + m;
+        read.push_back("c" + m);
+      }
+      text += "theorem g" + n + "_covers (s t : St) (i : In)" + variables +
+              " : covers s t = true" + conditions + " →\n    c" + n + " (g" + n + " s i" + a +
+              ") (g" + n + " t i" + b + ") = true := by\n" + blast(read);
+      steps += "  have h" + n + " : c" + n + " (all s i).w" + n + " (all t i).w" + n +
+               " = true := g" + n + "_covers s t i";
+      for (size_t i = 0; i < blocks_[k].needs.size(); ++i) {
+        steps += " _ _";
+      }
+      steps += " h" + known + "\n";
+      fields += "  w" + n + " : W" + n + "\n";
+      results += (results.empty() ? "w" : ", w") + n + " := w" + n;
+      parameters += " (w" + n + " : W" + n + ")";
+      pairs += " (w" + n + " v" + n + " : W" + n + ")";
+      related += " → c" + n + " w" + n + " v" + n + " = true";
+      first += " w" + n;
+      second += " v" + n;
+      proofs += " h" + n;
+      holes += " _ _";
+      names.push_back("c" + n);
+    }
+    return text + "structure All where\n" + fields +
+           "\nnoncomputable def all (s : St) (i : In) : All :=\n" + applied(model_.next) + "  { " +
+           results + " }\n\nnoncomputable def step_of (s : St) (i : In)" + parameters +
+           " : St :=\n  " + nextState() + "\n\ntheorem step_of_covers (s t : St) (i : In)" + pairs +
+           " : covers s t = true" + related + " →\n    covers (step_of s i" + first +
+           ") (step_of t i" + second + ") = true := by\n" + blast(names) +
+           "theorem covers_step (s t : St) (i : In) (h : covers s t = true) :\n"
+           "    covers (step s i) (step t i) = true := by\n" + steps +
+           "  exact step_of_covers s t i" + holes + " h" + proofs + "\n\n";
+  }
+
   std::string proof(const InvariantCertificate& certificate) const {
     const bool whole = certificate.outputs.size() == model_.outputs.size();
     const bool assumes = certificate.assumesOutputs;
+    const bool second = !certificate.knownStart.empty();
     const size_t window = model_.resetCycles;
     const std::string wrong = whole ? "anyWrong" : "covered";
-    // One lemma each, closed by bit-blasting and a checked SAT proof. A name
-    // that does not occur, in a lemma without registers for example, is passed
-    // over.
-    const auto blast = [this](const std::vector<std::string>& names) {
-      std::string text;
-      for (const auto& name : names) {
-        text += "  try unfold " + name + "\n";
-      }
-      const auto reads = [&names](const char* name) {
-        return std::find(names.begin(), names.end(), name) != names.end();
-      };
-      if (reads("step") || reads("mismatch")) {
-        for (size_t k = 0; k < blocks_.size(); ++k) {
-          text += "  try unfold g" + std::to_string(k) + "\n";
-        }
-      }
-      return text + "  bv_decide (config := { timeout := 1000000 })\n\n";
-    };
-    const auto also = [](std::vector<std::string> names, bool when,
-                         const std::vector<std::string>& more) {
-      if (when) {
-        names.insert(names.end(), more.begin(), more.end());
-      }
-      return names;
-    };
     std::string text =
         "-- A proof of the claim, or of a part of it, that Lean checks by itself.\n"
         "import Std.Tactic.BVDecide\nimport Model\n\n";
@@ -314,35 +402,51 @@ class LeanText {
       }
       text += anyWrong("covered", certificate.outputs);
     }
-    text += "-- Holds in every checked step.\n" + facts("inv", certificate.invariant);
+    if (second) {
+      text += secondRun(certificate.knownStart);
+    }
+    text += std::string("-- Holds in every checked step") + (second ? " of the second run" : "") +
+            ".\n" + facts("inv", certificate.invariant);
+    // The first checked step. What it may assume is about the first run.
+    const size_t last = certificate.window.size() - 1;
+    const std::string end = "w" + std::to_string(last);
+    const bool given = model_.assumesFirstStep && !second;
+    std::string atEnd;
+    for (size_t k = 0; k <= last; ++k) {
+      atEnd += "-- Holds after " + std::to_string(k) + (k == 1 ? " step" : " steps") +
+               " from the start.\n" + facts(("w" + std::to_string(k)).c_str(), certificate.window[k]);
+    }
     const std::string right = wrong + " (mismatch s i) = false";
-    text += "theorem inv_step : ∀ s i, inv s = true → resetOff i = true →" +
-            (assumes ? " " + right + " →" : std::string()) +
-            "\n    inv (step s i) = true := by\n  intro s i\n" +
-            blast(also({"inv", "resetOff", "step"}, assumes, {wrong, "mismatch"}));
     if (assumes) {
-      text += "theorem inv_right : ∀ s i j, inv s = true → resetOff i = true →\n    " + right +
-              " → resetOff j = true →\n    " + wrong +
-              " (mismatch (step s i) j) = false := by\n  intro s i j\n" +
-              blast({"inv", "resetOff", wrong, "mismatch", "step"});
+      text += atEnd + severalSteps(certificate.lookBack, wrong, end, given);
+      text += second ? "-- A wrong output of the first run would be one of the second run.\n"
+                       "theorem right : ∀ s t i, covers s t = true → good t i = true →\n"
+                       "    resetOff i = true → " + right + " := by\n  intro s t i\n" +
+                           blastSteps({"covers", "good", "inv", "resetOff", wrong, "mismatch"})
+                     : "theorem right : ∀ s i, good s i = true → " + right +
+                           " := by\n  intro s i\n" + blast({"good"});
     } else {
-      text += "theorem inv_right : ∀ s i, inv s = true → resetOff i = true →\n    " + right +
-              " := by\n  intro s i\n" + blast({"inv", "resetOff", wrong, "mismatch"});
+      text += "theorem inv_step : ∀ s i, inv s = true → resetOff i = true →\n"
+              "    inv (step s i) = true := by\n  intro s i\n" +
+              blastSteps({"inv", "resetOff", "step"}) +
+              "theorem right : ∀ s i, inv s = true → resetOff i = true →\n    " + right +
+              " := by\n  intro s i\n" + blastSteps({"inv", "resetOff", wrong, "mismatch"}) +
+              atEnd + "theorem first_inv : ∀ s i, " + end + " s = true → resetOff i = true →" +
+              (given ? " anyWrong (mismatch s i) = false →" : "") +
+              " inv s = true := by\n  intro s i\n" +
+              (given ? blastSteps({end, "resetOff", "inv", "anyWrong", "mismatch"})
+                     : blast({end, "resetOff", "inv"}));
     }
 
     // From the start through the reset window.
-    const size_t last = certificate.window.size() - 1;
-    for (size_t k = 0; k <= last; ++k) {
-      text += "-- Holds after " + std::to_string(k) + (k == 1 ? " step" : " steps") +
-              " from the start.\n" + facts(("w" + std::to_string(k)).c_str(), certificate.window[k]);
-    }
-    text += "theorem w0_start : ∀ s, start s = true → w0 s = true := by\n"
-            "  intro s\n" + blast({"start", "w0"});
+    text += second ? "theorem w0_start : w0 t0 = true := by\n" + blast({"w0", "t0"})
+                   : "theorem w0_start : ∀ s, start s = true → w0 s = true := by\n  intro s\n" +
+                         blast({"start", "w0"});
     const auto reset = [&](size_t from, size_t to) {
       const std::string a = "w" + std::to_string(from);
       const std::string b = "w" + std::to_string(to);
       return "theorem " + a + "_step : ∀ s i, " + a + " s = true → resetOn i = true → " + b +
-             " (step s i) = true := by\n  intro s i\n" + blast({a, b, "resetOn", "step"});
+             " (step s i) = true := by\n  intro s i\n" + blastSteps({a, b, "resetOn", "step"});
     };
     for (size_t k = 0; k < last; ++k) {
       text += reset(k, k + 1);
@@ -350,32 +454,22 @@ class LeanText {
     if (last < window) {
       text += reset(last, last);
     }
-    const std::string end = "w" + std::to_string(last);
-    // What the first checked step gives, and what it may assume.
-    const bool given = model_.assumesFirstStep;
-    text += "theorem first_inv : ∀ s i, " + end + " s = true → resetOff i = true →" +
-            (given ? " anyWrong (mismatch s i) = false →" : "") +
-            " inv s = true := by\n  intro s i\n" +
-            blast(also({end, "resetOff", "inv"}, given, {"anyWrong", "mismatch"}));
-    if (assumes) {
-      text += "theorem first_right : ∀ s i, " + end + " s = true → resetOff i = true →" +
-              (given ? " anyWrong (mismatch s i) = false →" : "") + "\n    " + right +
-              " := by\n  intro s i\n" + blast({end, "resetOff", wrong, "anyWrong", "mismatch"});
-    }
-
     const std::string w = std::to_string(window);
-    text += "theorem window_end (s : St) (ins : Nat → In) (hs : start s = true)\n"
-            "    (hi : Inputs ins) : " + end + " (run s ins " + w + ") = true := by\n"
-            "  have h0 : w0 (run s ins 0) = true := w0_start s hs\n";
+    const std::string from = second ? "t0" : "s";
+    const std::string run = "run " + from + " ins ";
+    text += std::string("theorem window_end ") + (second ? "" : "(s : St) ") + "(ins : Nat → In)" +
+            (second ? "" : " (hs : start s = true)") + "\n    (hi : Inputs ins) : " + end + " (" +
+            run + w + ") = true := by\n  have h0 : w0 (" + run + "0) = true := w0_start" +
+            (second ? "" : " s hs") + "\n";
     for (size_t k = 0; k < last; ++k) {
       const std::string a = std::to_string(k);
       const std::string b = std::to_string(k + 1);
-      text += "  have h" + b + " : w" + b + " (run s ins " + b + ") = true := w" + a +
-              "_step _ _ h" + a + " (hi.1 " + a + " (by decide))\n";
+      text += "  have h" + b + " : w" + b + " (" + run + b + ") = true := w" + a + "_step _ _ h" + a +
+              " (hi.1 " + a + " (by decide))\n";
     }
     const std::string l = std::to_string(last);
     if (last < window) {
-      text += "  have more : ∀ k, " + l + " + k ≤ " + w + " → " + end + " (run s ins (" + l +
+      text += "  have more : ∀ k, " + l + " + k ≤ " + w + " → " + end + " (" + run + "(" + l +
               " + k)) = true := by\n    intro k\n    induction k with\n"
               "    | zero => intro _; exact h" + l + "\n"
               "    | succ k ih => intro hk; exact " + end +
@@ -388,27 +482,28 @@ class LeanText {
     const std::string name = whole ? "safe" : "safe_covered";
     const std::string seen = given ? " seen" : "";
     text += "theorem " + name + " : " + (whole ? std::string("Safe") : claim("covered")) +
-            " := by\n  intro s ins hs hi" + seen + "\n"
-            "  have hw := window_end s ins hs hi\n"
-            "  have off := hi.2 " + w + " (Nat.le_refl _)\n";
-    const std::string at = "(run s ins (" + w + " + k))";
+            " := by\n  intro s ins hs hi" + (model_.assumesFirstStep ? " seen" : "") + "\n"
+            "  have hw := window_end" + (second ? "" : " s") + " ins" + (second ? "" : " hs") +
+            " hi\n  have off : ∀ k, resetOff (ins (" + w +
+            " + k)) = true := fun k => hi.2 _ (Nat.le_add_right _ _)\n";
+    const std::string at = "(" + run + "(" + w + " + k))";
     if (assumes) {
-      text += "  have all : ∀ k, inv " + at + " = true ∧\n      " + wrong + " (mismatch " + at +
-              " (ins (" + w + " + k))) = false := by\n    intro k\n    induction k with\n"
-              "    | zero => exact ⟨first_inv _ _ hw off" + seen + ", first_right _ _ hw off" + seen +
-              "⟩\n    | succ k ih =>\n      have on := hi.2 (" + w + " + k) (Nat.le_add_right _ _)\n"
-              "      exact ⟨inv_step _ _ ih.1 on ih.2,\n"
-              "        inv_right _ _ _ ih.1 on ih.2 (hi.2 (" + w + " + k + 1) (by omega))⟩\n";
+      text += inEveryStep(certificate.lookBack, run, w, seen);
     } else {
       text += "  have all : ∀ k, inv " + at + " = true := by\n    intro k\n    induction k with\n"
-              "    | zero => exact first_inv _ _ hw off" + seen + "\n"
-              "    | succ k ih => exact inv_step _ _ ih (hi.2 (" + w +
-              " + k) (Nat.le_add_right _ _))\n";
+              "    | zero => exact first_inv _ _ hw (off 0)" + seen + "\n"
+              "    | succ k ih => exact inv_step _ _ ih (off k)\n";
     }
-    text += "  intro n hn\n  obtain ⟨k, rfl⟩ : ∃ k, n = " + w +
-            " + k := ⟨n - " + w + ", by omega⟩\n" +
-            (assumes ? "  exact (all k).2\n\n"
-                     : "  exact inv_right _ _ (all k) (hi.2 _ (Nat.le_add_right _ _))\n\n");
+    if (second) {
+      text += "  have both : ∀ n, covers (run s ins n) (run t0 ins n) = true := by\n"
+              "    intro n\n    induction n with\n    | zero => exact covers_start s hs\n"
+              "    | succ n ih => exact covers_step _ _ _ ih\n";
+    }
+    text += "  intro n hn\n  obtain ⟨k, rfl⟩ : ∃ k, n = " + w + " + k := ⟨n - " + w +
+            ", by omega⟩\n" +
+            (second    ? "  exact right _ _ _ (both _) (all k) (off k)\n\n"
+             : assumes ? "  exact right _ _ (all k)\n\n"
+                       : "  exact right _ _ (all k) (off k)\n\n");
     return text + "-- What the theorem rests on besides Lean's kernel.\n#print axioms " + name +
            "\n\nend KeplerFormal\n";
   }
@@ -479,6 +574,97 @@ class LeanText {
   }
 
  private:
+  // A checked step and the ones before it. Every step has its own state name:
+  // Lean gets lost in nested steps.
+  std::string severalSteps(size_t lookBack, const std::string& wrong, const std::string& end,
+                           bool given) const {
+    std::vector<std::string> next;
+    for (size_t i = 0; i < model_.states.size(); ++i) {
+      next.push_back("(u.s" + std::to_string(model_.states[i].node) + " == " +
+                     handedOn(model_.next[i]) + ")");
+    }
+    std::string text =
+        "noncomputable def good (s : St) (i : In) : Bool :=\n  inv s && !(" + wrong +
+        " (mismatch s i))\n\n-- u is the state one step after s.\n"
+        "noncomputable def follows (s : St) (i : In) (u : St) : Bool :=\n" +
+        applied(model_.next) + "  " + join(next, " &&\n  ", "true") +
+        "\n\ntheorem next_step : ∀ s i, follows s i (step s i) = true := by\n  intro s i\n" +
+        blast({"follows", "step"});
+    const auto lemma = [&](const std::string& name, size_t steps, const std::string& before,
+                           bool goodBefore) {
+      std::string variables;
+      std::string conditions;
+      std::string earlier;
+      for (size_t k = 0; k <= steps; ++k) {
+        const std::string n = std::to_string(k);
+        variables += " s" + n + " i" + n;
+        conditions += "resetOff i" + n + " = true → ";
+        if (k < steps) {
+          earlier += "follows s" + n + " i" + n + " s" + std::to_string(k + 1) + " = true → ";
+          if (goodBefore) {
+            earlier += "good s" + n + " i" + n + " = true → ";
+          }
+        }
+      }
+      const std::string n = std::to_string(steps);
+      return "theorem " + name + " : ∀" + variables + ", " + before + conditions + "\n    " +
+             earlier + "good s" + n + " i" + n + " = true := by\n  intro" + variables + "\n" +
+             blastSteps({end, "good", "follows", "inv", "resetOff", wrong, "anyWrong", "mismatch"});
+    };
+    const std::string first =
+        end + " s0 = true → " + (given ? "anyWrong (mismatch s0 i0) = false → " : "");
+    for (size_t k = 0; k < lookBack; ++k) {
+      text += lemma("first" + std::to_string(k), k, first, false);
+    }
+    return text + lemma("later", lookBack, "", true);
+  }
+
+  // Uses these lemmas in all checked steps of a run.
+  static std::string inEveryStep(size_t lookBack, const std::string& run, const std::string& window,
+                                 const std::string& seen) {
+    const auto at = [&](const std::string& k) { return "(" + window + " + " + k + ")"; };
+    const auto step = [](const std::string& base, size_t k) {
+      return base.empty() ? std::to_string(k)
+             : k == 0     ? base
+                          : "(" + base + " + " + std::to_string(k) + ")";
+    };
+    std::string text = "  have onward : ∀ k, follows (" + run + at("k") + ") (ins " + at("k") +
+                       ")\n      (" + run + at("(k + 1)") +
+                       ") = true := fun k => next_step _ _\n"
+                       "  have all : ∀ k, good (" + run + at("k") + ") (ins " + at("k") +
+                       ") = true := by\n    intro k\n"
+                       "    induction k using Nat.strongRecOn with\n    | ind k ih =>\n"
+                       "      match k, ih with\n";
+    for (size_t steps = 0; steps <= lookBack; ++steps) {
+      const bool later = steps == lookBack;
+      const std::string base = later ? "k" : "";
+      text += later ? "      | k + " + std::to_string(steps) + ", ih => exact later"
+                    : "      | " + std::to_string(steps) + ", _ => exact first" + std::to_string(steps);
+      for (size_t k = 0; k <= steps; ++k) {
+        text += " _ _";
+      }
+      text += later ? "" : " hw" + seen;
+      for (size_t k = 0; k <= steps; ++k) {
+        text += " (off " + step(base, k) + ")";
+      }
+      for (size_t k = 0; k < steps; ++k) {
+        text += " (onward " + step(base, k) + ")";
+        text += later ? " (ih " + step(base, k) + " (by omega))" : "";
+      }
+      text += "\n";
+    }
+    return text;
+  }
+
+  std::string nextState() const {
+    std::vector<std::string> values;
+    for (size_t i = 0; i < model_.states.size(); ++i) {
+      values.push_back("s" + std::to_string(model_.states[i].node) + " := " +
+                       handedOn(model_.next[i]));
+    }
+    return "{ " + join(values, ",\n    ", "") + " }";
+  }
+
   static constexpr size_t kNoBlock = std::numeric_limits<size_t>::max();
   struct Block {
     std::vector<NodeId> gates;
