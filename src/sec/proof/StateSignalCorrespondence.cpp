@@ -818,7 +818,7 @@ size_t findHeldOnes(Machine& machine, Config::SolverType solverType, const State
   // ICCAD 2006, section 3.1); what it does not read is random.
   std::vector<uint32_t> stamp(nodes, 0), cone;
   uint32_t stamps = 0;
-  const auto near = [&](size_t i) {
+  const auto neighbours = [&](size_t i) {
     for (uint32_t node = 1; node < machine.firstGate; ++node) words[node] = random();
     ++stamps;
     cone.assign({static_cast<uint32_t>(i + 1)});
@@ -861,7 +861,7 @@ size_t findHeldOnes(Machine& machine, Config::SolverType solverType, const State
       if (down == Status::Sat && wait != 0) {
         --wait;
       } else if (down == Status::Sat) {
-        const size_t seen = near(i);
+        const size_t seen = neighbours(i);
         skip = seen >= kGain ? 0 : std::min(2 * skip + 1, kMaxSkip);
         wait = skip;
       }
