@@ -74,7 +74,7 @@
     "prim_count_tb",
     {"name": "prim_count_tb_reset_value_ones", "top": "prim_count_tb", "files": ["-GResetValue=-1"]},
     "prim_esc_rxtx_tb",
-    "prim_fifo_async_sram_adapter_tb",
+    {"name": "prim_fifo_async_sram_adapter_tb", "options": ["--sec-reset-cycles", "2", "--sec-reset-port", "rst_ni=0", "-k", "20"]},
     {"name": "prim_fifo_sync_tb", "options": ["--sec-reset-cycles", "2", "--sec-reset-port", "rst_ni=0", "-k", "400"]},
     {"name": "prim_lfsr_tb", "options": ["--sec-reset-cycles", "2", "--sec-reset-port", "rst_ni=0", "-k", "3", "--induction-steps", "3"]},
     "prim_packer_tb",
