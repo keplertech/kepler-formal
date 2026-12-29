@@ -32,6 +32,7 @@ enum class ConnectivitySkipOrigin {
   MultiClockDomain,
   OpaqueInternal,
   UnknownConstant,
+  ClockEdge,
 };
 
 struct ConnectivitySkipInfo {  // LCOV_EXCL_LINE
@@ -94,6 +95,9 @@ struct SequentialDesignModel {  // LCOV_EXCL_LINE
   // holds the level of the step before, the clock's level before the first
   // step as its initial value.
   std::vector<SignalKey> clockLevelInputs;
+  // The flip-flops and memory cells that load on the falling edge of their
+  // clock. Filled with clockEdgesAsInputs.
+  std::vector<SignalKey> fallingEdgeStateKeys;
   // With clock edges as inputs, the model where every step is an edge of all
   // clocks, for a comparison with a design whose clocks differ.
   std::shared_ptr<const SequentialDesignModel> withoutClockEdges;
@@ -109,7 +113,8 @@ struct SequentialDesignModel {  // LCOV_EXCL_LINE
   // Extract the model from the given top design. Opaque per-output cones are
   // skipped; globally unsupported structures are recorded in unsupportedReasons.
   // clockEdgesAsInputs lets a cone that reads two clock domains be modeled
-  // with the edges of each clock as inputs instead of skipped.
+  // with the edges of each clock as inputs instead of skipped, and gives a
+  // clock with state on its falling edge a step for each of its edges.
   // highImpedanceAsUnknown models a `1'bz` literal or a net without a driver
   // that logic reads as an unknown value instead of skipping the cone.
   static SequentialDesignModel extract(naja::NL::SNLDesign* top,
@@ -132,6 +137,9 @@ struct SequentialDesignModel {  // LCOV_EXCL_LINE
   // First variable ID that no formula of this model uses.
   size_t nextSyntheticVarID() const;
   static SignalKey clockLevelStateKey(const SignalKey& clock);
+  // This model without the state of fallingEdgeStateKeys and what reads it,
+  // for a comparison in which every step is an edge of all clocks.
+  SequentialDesignModel withoutFallingEdgeState() const;
 };
 
 }  // namespace KEPLER_FORMAL::SEC

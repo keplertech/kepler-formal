@@ -345,6 +345,8 @@ std::string describeConnectivitySkipOrigin(ConnectivitySkipOrigin origin) {
       return "opaque-internal";
     case ConnectivitySkipOrigin::UnknownConstant:
       return "unknown-constant";
+    case ConnectivitySkipOrigin::ClockEdge:
+      return "clock-edge";
   }
   return "connectivity";  // LCOV_EXCL_LINE
 }
@@ -4270,12 +4272,29 @@ SequentialEquivalenceResult SequentialEquivalenceStrategy::runExtractedModels(
       extracted0.clockEdgeInputs == extracted1.clockEdgeInputs &&
       extracted0.clockLevelInputs == extracted1.clockLevelInputs &&
       !resetSpec_.enabled();
-  const auto& model0 = sameClockEdges || !extracted0.withoutClockEdges
-                           ? extracted0
-                           : *extracted0.withoutClockEdges;
-  const auto& model1 = sameClockEdges || !extracted1.withoutClockEdges
-                           ? extracted1
-                           : *extracted1.withoutClockEdges;
+  const auto& stepped0 = sameClockEdges || !extracted0.withoutClockEdges
+                             ? extracted0
+                             : *extracted0.withoutClockEdges;
+  const auto& stepped1 = sameClockEdges || !extracted1.withoutClockEdges
+                             ? extracted1
+                             : *extracted1.withoutClockEdges;
+  // Where every step is an edge of all clocks, a register on a falling edge
+  // has no step of its own: it is left out with what reads it. With a latch
+  // in a design both edges of a clock stay one step, as the latch
+  // abstraction needs (docs/sec-latch-support.md).
+  std::optional<SequentialDesignModel> rising0;
+  std::optional<SequentialDesignModel> rising1;
+  if (stepped0.clockEdgeInputs.empty() && !extracted0.hasLatches &&
+      !extracted1.hasLatches) {
+    if (!stepped0.fallingEdgeStateKeys.empty()) {
+      rising0 = stepped0.withoutFallingEdgeState();
+    }
+    if (!stepped1.fallingEdgeStateKeys.empty()) {
+      rising1 = stepped1.withoutFallingEdgeState();
+    }
+  }
+  const auto& model0 = rising0 ? *rising0 : stepped0;
+  const auto& model1 = rising1 ? *rising1 : stepped1;
   // One proof for each start level of a clock with state on its falling edge
   // (Ganai and Gupta, ASP-DAC 2007, section III.A: one case of the initial
   // phases at a time). The models start with those clocks low. A difference

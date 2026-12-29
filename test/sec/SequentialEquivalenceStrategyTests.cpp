@@ -19210,6 +19210,233 @@ TEST_F(SequentialEquivalenceStrategyTests,
   }
 }
 
+namespace {
+
+// Registers on both edges of a_clk: `ff_r` on the rising edge and `ff_f` on
+// the falling edge. `out2` is `ff_f` and `out3` is `ff_r`.
+enum class TwoEdgeVariant {
+  // `ff_f` samples `ff_r`; `out` is `ff_r & !ff_f`: 1 only from a rising edge
+  // that sets `ff_r` to the falling edge after it.
+  Plain,
+  // The same with `ff_r` through two inverters.
+  DoubleInverted,
+  // `out` is `ff_r & !ff_r`, always 0.
+  WithoutPulse,
+  // `ff_f` samples `in` itself.
+  SamplesInput,
+};
+
+SNLDesign* createTwoEdgeTop(NLLibrary* library, const std::string& name,
+                            SNLDesign* invModel, SNLDesign* andModel,
+                            TwoEdgeVariant variant) {
+  ClockDomainTop top(library, name);
+  top.input("rst");
+  auto* in = top.input("in");
+  auto* rising = top.flop("ff_r", in, top.clockA());
+  auto* data = variant == TwoEdgeVariant::SamplesInput ? in : rising;
+  if (variant == TwoEdgeVariant::DoubleInverted) {
+    data = top.gate(invModel, "inv1", top.gate(invModel, "inv0", data));
+  }
+  auto* falling = top.flop("ff_f", data, top.clockA(), true);
+  auto* inverted = top.gate(
+      invModel, "inv_f",
+      variant == TwoEdgeVariant::WithoutPulse ? rising : falling);
+  top.output("out", top.instance(andModel, "pulse",
+                                 {{"A", rising}, {"B", inverted}}, "Y"));
+  top.output("out2", falling);
+  top.output("out3", rising);
+  return top.top();
+}
+
+}  // namespace
+
+TEST_F(SequentialEquivalenceStrategyTests,
+       OneClockWithFallingEdgeStateGivesItsLevelInEveryStep) {
+  NLUniverse::create();
+  auto* db = NLDB::create(NLUniverse::get());
+  auto* primitives =
+      NLLibrary::create(db, NLLibrary::Type::Primitives, NLName("prims"));
+  auto* library =
+      NLLibrary::create(db, NLLibrary::Type::Standard, NLName("designs"));
+  const auto extracted = SequentialDesignModel::extract(
+      createTwoEdgeTop(library, "top", createInvModel(primitives),
+                       createAnd2Model(primitives), TwoEdgeVariant::Plain),
+      {}, 0, true);
+
+  // No cone reads two clocks, but a_clk has a register on its falling edge:
+  // its input is its level, so each of its edges is a step.
+  ASSERT_EQ(extracted.clockLevelInputs.size(), 1u);
+  EXPECT_EQ(extracted.clockLevelInputs.front(),
+            findKeyByDisplayName(extracted, "a_clk[0]"));
+  EXPECT_EQ(extracted.clockEdgeInputs, extracted.clockLevelInputs);
+  EXPECT_EQ(extracted.coveredObservedOutputCount(), 3u);
+  ASSERT_EQ(extracted.fallingEdgeStateKeys.size(), 1u);
+  EXPECT_EQ(extracted.fallingEdgeStateKeys.front(),
+            findKeyByDisplayName(extracted, "ff_f.Q[0]"));
+
+  // Where every step is an edge of all clocks, that register is left out
+  // with the outputs that read it, and the rest of the model stays.
+  ASSERT_NE(extracted.withoutClockEdges, nullptr);
+  EXPECT_EQ(extracted.withoutClockEdges->coveredObservedOutputCount(), 3u);
+  const auto rising = extracted.withoutClockEdges->withoutFallingEdgeState();
+  EXPECT_EQ(rising.coveredObservedOutputCount(), 1u);
+  EXPECT_EQ(rising.skippedObservedOutputs.size(), 2u);
+  EXPECT_EQ(rising.stateBits.size(), 1u);
+  for (const char* output : {"out[0]", "out2[0]"}) {
+    const auto skipIt = rising.connectivitySkipInfoByKey.find(
+        findKeyByDisplayName(extracted, output));
+    ASSERT_NE(skipIt, rising.connectivitySkipInfoByKey.end()) << output;
+    EXPECT_EQ(skipIt->second.origin, ConnectivitySkipOrigin::ClockEdge);
+  }
+  EXPECT_FALSE(rising.hasUnsupportedFeatures());
+}
+
+TEST_F(SequentialEquivalenceStrategyTests,
+       RegistersOnBothEdgesOfOneClockAreProvedEdgeByEdge) {
+  NLUniverse::create();
+  auto* db = NLDB::create(NLUniverse::get());
+  auto* primitives =
+      NLLibrary::create(db, NLLibrary::Type::Primitives, NLName("prims"));
+  auto* library =
+      NLLibrary::create(db, NLLibrary::Type::Standard, NLName("designs"));
+  auto* invModel = createInvModel(primitives);
+  auto* andModel = createAnd2Model(primitives);
+  auto* top0 = createTwoEdgeTop(library, "top0", invModel, andModel,
+                                TwoEdgeVariant::Plain);
+  auto* top1 = createTwoEdgeTop(library, "top1", invModel, andModel,
+                                TwoEdgeVariant::DoubleInverted);
+
+  for (const auto engine :
+       {SecEngine::Pdr, SecEngine::KInduction, SecEngine::Imc}) {
+    SequentialEquivalenceStrategy strategy(
+        top0, top1, KEPLER_FORMAL::Config::SolverType::KISSAT, engine,
+        SecEncoding::DualRailSteady);
+    const auto result = strategy.run(8);
+    EXPECT_EQ(result.status, SequentialEquivalenceStatus::Equivalent)
+        << result.reason;
+    EXPECT_EQ(result.coveredOutputs, 3u);
+    EXPECT_EQ(result.totalOutputs, 3u);
+  }
+}
+
+TEST_F(SequentialEquivalenceStrategyTests,
+       DifferenceBetweenTheEdgesOfOneClockIsFound) {
+  NLUniverse::create();
+  auto* db = NLDB::create(NLUniverse::get());
+  auto* primitives =
+      NLLibrary::create(db, NLLibrary::Type::Primitives, NLName("prims"));
+  auto* library =
+      NLLibrary::create(db, NLLibrary::Type::Standard, NLName("designs"));
+  auto* invModel = createInvModel(primitives);
+  auto* andModel = createAnd2Model(primitives);
+  auto* top0 = createTwoEdgeTop(library, "top0", invModel, andModel,
+                                TwoEdgeVariant::Plain);
+  // `out` of the first design is 1 only from a rising edge to the falling
+  // edge after it, and the two `ff_f` differ only when `in` changes between
+  // those edges: a step that holds both edges shows neither.
+  size_t index = 1;
+  for (const auto variant :
+       {TwoEdgeVariant::WithoutPulse, TwoEdgeVariant::SamplesInput}) {
+    auto* top1 = createTwoEdgeTop(library, "top" + std::to_string(index++),
+                                  invModel, andModel, variant);
+    for (const auto engine :
+         {SecEngine::Pdr, SecEngine::KInduction, SecEngine::Imc}) {
+      SCOPED_TRACE(testing::Message() << "design " << index << " engine "
+                                      << static_cast<int>(engine));
+      SequentialEquivalenceStrategy strategy(
+          top0, top1, KEPLER_FORMAL::Config::SolverType::KISSAT, engine,
+          SecEncoding::DualRailSteady);
+      const auto result = strategy.run(8);
+      EXPECT_EQ(result.status, SequentialEquivalenceStatus::Different)
+          << result.reason;
+    }
+  }
+}
+
+TEST_F(SequentialEquivalenceStrategyTests,
+       RegisterOnAFallingEdgeIsNotComparedWithOneOnTheRisingEdge) {
+  NLUniverse::create();
+  auto* db = NLDB::create(NLUniverse::get());
+  auto* library =
+      NLLibrary::create(db, NLLibrary::Type::Standard, NLName("designs"));
+  // `out` is a register on a_clk, on the rising edge in one design and on
+  // the falling edge in the other; `out3` is the same register in both.
+  const auto build = [&](const std::string& name, bool falling) {
+    ClockDomainTop top(library, name);
+    top.output("out", top.flop("ff", top.input("in"), top.clockA(), falling));
+    top.output("out3", top.flop("ff_r", top.input("in2"), top.clockA()));
+    return top.top();
+  };
+  auto* top0 = build("top0", false);
+  auto* top1 = build("top1", true);
+
+  for (const auto engine :
+       {SecEngine::Pdr, SecEngine::KInduction, SecEngine::Imc}) {
+    for (const auto encoding :
+         {SecEncoding::DualRailSteady, SecEncoding::Binary}) {
+      SCOPED_TRACE(testing::Message()
+                   << "engine " << static_cast<int>(engine) << " encoding "
+                   << static_cast<int>(encoding));
+      SequentialEquivalenceStrategy strategy(
+          top0, top1, KEPLER_FORMAL::Config::SolverType::KISSAT, engine,
+          encoding);
+      const auto result = strategy.run(8);
+      // Only the first design has no step for a falling edge, so both are
+      // compared with every step an edge of all clocks, without `out`.
+      EXPECT_NE(result.status, SequentialEquivalenceStatus::Equivalent);
+      EXPECT_LE(result.coveredOutputs, 1u);
+      EXPECT_EQ(result.totalOutputs, 2u);
+      if (encoding == SecEncoding::Binary) {
+        // The binary encoding may leave `out3` out as well: its register has
+        // no reset value.
+        continue;
+      }
+      EXPECT_TRUE(std::any_of(
+          result.skippedObservedOutputs.begin(),
+          result.skippedObservedOutputs.end(), [](const std::string& skipped) {
+            return skipped.rfind("out[0]: design1 clock-edge connectivity",
+                                 0) == 0;
+          }));
+      if (engine == SecEngine::Imc) {
+        // This engine proves no output of a register with no reset value
+        // where every step is an edge of all clocks.
+        continue;
+      }
+      EXPECT_EQ(result.status, SequentialEquivalenceStatus::PartiallyProved)
+          << result.reason;
+      EXPECT_EQ(result.coveredOutputs, 1u);
+      EXPECT_EQ(result.skippedObservedOutputs.size(), 1u);
+    }
+  }
+}
+
+TEST_F(SequentialEquivalenceStrategyTests,
+       DeclaredResetLeavesFallingEdgeRegistersOut) {
+  NLUniverse::create();
+  auto* db = NLDB::create(NLUniverse::get());
+  auto* primitives =
+      NLLibrary::create(db, NLLibrary::Type::Primitives, NLName("prims"));
+  auto* library =
+      NLLibrary::create(db, NLLibrary::Type::Standard, NLName("designs"));
+  auto* invModel = createInvModel(primitives);
+  auto* andModel = createAnd2Model(primitives);
+  // A declared reset takes every step as an edge of all clocks, so the
+  // register on the falling edge and the two outputs that read it are left
+  // out in both designs.
+  SequentialEquivalenceStrategy strategy(
+      createTwoEdgeTop(library, "top0", invModel, andModel,
+                       TwoEdgeVariant::Plain),
+      createTwoEdgeTop(library, "top1", invModel, andModel,
+                       TwoEdgeVariant::DoubleInverted),
+      KEPLER_FORMAL::Config::SolverType::KISSAT, SecEngine::Pdr,
+      SecEncoding::DualRailSteady, SecResetSpec{2, {{"rst", true}}});
+  const auto result = strategy.run(8);
+  EXPECT_EQ(result.status, SequentialEquivalenceStatus::PartiallyProved)
+      << result.reason;
+  EXPECT_EQ(result.coveredOutputs, 1u);
+  EXPECT_EQ(result.skippedObservedOutputs.size(), 2u);
+}
+
 TEST_F(SequentialEquivalenceStrategyTests,
        ClockStartingHighIsACaseOfItsOwn) {
   NLUniverse::create();

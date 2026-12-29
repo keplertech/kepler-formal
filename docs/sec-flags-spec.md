@@ -385,8 +385,8 @@ write the following files in the current working directory:
 | `top_output` | Original top-level output term. |
 
 Skipped outputs are also summarized in the main run log, including no-driver,
-multi-driver, logical-loop, reset-unanchored, multi-clock-domain, and opaque
-internal skips.
+multi-driver, logical-loop, reset-unanchored, multi-clock-domain, clock-edge,
+and opaque internal skips.
 
 A sequential cell pin that has no net at all is recorded as a connectivity
 skip with the reason `its pin is not connected`. The state behind it and the

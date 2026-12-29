@@ -5567,10 +5567,10 @@ void markMultiClockDomainConesAsSkipped(
 // by one step, so low then high is the rising edge and high then low the
 // falling one. That register starts low here; the proof is run once for each
 // start level (the article takes one case of the initial phases at a time).
-// Used only when a cone reads two clock domains and every flip-flop and
-// memory cell samples an edge of a top clock input with no gate on it;
-// otherwise those cones stay skipped. `withoutEdges` receives the model as it
-// was before.
+// Used only when a cone reads two clock domains or a clock has state on its
+// falling edge, and every flip-flop and memory cell samples an edge of a top
+// clock input with no gate on it; otherwise those cones stay skipped.
+// `withoutEdges` receives the model as it was before.
 bool applyClockEdgesAsInputs(const RebuiltTransitionArtifacts& artifacts,
                              SequentialDesignModel& model,
                              std::optional<SequentialDesignModel>& withoutEdges) {
@@ -5630,7 +5630,7 @@ bool applyClockEdgesAsInputs(const RebuiltTransitionArtifacts& artifacts,
     eventByKey.emplace(key, event);
     holdByKey.emplace(key, hold);
   }
-  if (clockVarByDomain.size() < 2) {
+  if (clockVarByDomain.size() < 2 && fallingDomains.empty()) {
     return false;
   }
   // A value without an edge can read a signal that the next value does not,
@@ -5649,7 +5649,8 @@ bool applyClockEdgesAsInputs(const RebuiltTransitionArtifacts& artifacts,
     }
   }
   // A clock input also read as data would read as its edge: such a model
-  // stays as it is, and so does one in which no cone reads two domains.
+  // stays as it is, and so does one in which no cone reads two domains and
+  // every state loads on a rising edge.
   std::vector<uint8_t> isClockVar;
   for (const auto& [domain, var] : clockVarByDomain) {
     isClockVar.resize(std::max(isClockVar.size(), var + 1), 0);
@@ -5678,7 +5679,7 @@ bool applyClockEdgesAsInputs(const RebuiltTransitionArtifacts& artifacts,
     crossing = crossing ||
         collectClockDomainsFromExpr(expr, index, scratch).size() > 1;
   }
-  if (!crossing) {
+  if (!crossing && fallingDomains.empty()) {
     return false;
   }
   withoutEdges.emplace(model);
@@ -5715,6 +5716,21 @@ bool applyClockEdgesAsInputs(const RebuiltTransitionArtifacts& artifacts,
     model.clockEdgeInputs.push_back(domain);
   }
   return true;
+}
+
+void collectFallingEdgeState(const RebuiltTransitionArtifacts& artifacts,
+                             SequentialDesignModel& model) {
+  for (const auto& key : model.stateBits) {
+    const auto eventIt = model.clockEventByStateKey.find(key);
+    const auto cellIt = artifacts.memoryClockEventByKey.find(key);
+    const ClockEvent* event = eventIt != model.clockEventByStateKey.end()
+        ? &eventIt->second
+        : cellIt != artifacts.memoryClockEventByKey.end() ? &cellIt->second
+                                                          : nullptr;
+    if (event != nullptr && event->phase != ClockPhase::Pos) {
+      model.fallingEdgeStateKeys.push_back(key);
+    }
+  }
 }
 
 void applyRebuiltTransitionArtifacts(
@@ -6308,6 +6324,9 @@ SequentialDesignModel SequentialDesignModel::extract(
   // With clock edges as inputs each edge is a step of its own; otherwise a
   // step is a whole clock period, both edges of a domain composed.
   std::optional<SequentialDesignModel> withoutClockEdges;
+  if (clockEdgesAsInputs) {
+    collectFallingEdgeState(rebuiltArtifacts, model);
+  }
   if (!clockEdgesAsInputs ||
       !applyClockEdgesAsInputs(rebuiltArtifacts, model, withoutClockEdges)) {
     composeSameDomainPhaseTransitions(model);
@@ -6359,6 +6378,31 @@ SignalKey SequentialDesignModel::clockLevelStateKey(const SignalKey& clock) {
   SignalKey key{{uint64_t{1} << 57}, clock.second};
   key.first.insert(key.first.end(), clock.first.begin(), clock.first.end());
   return key;
+}
+
+// One step that holds both edges of a clock is the phase abstraction of
+// Hasteer, Mathur and Banerjee, "Efficient equivalence checking of
+// multi-phase designs using phase abstraction and retiming", ACM TODAES
+// 1998, section 3.1. There each phase has its own inputs and the outputs of
+// every phase are compared (definition 12). A step of this model has one
+// value for each input and one comparison of the outputs, so it tells a
+// register on the falling edge from one on the rising edge in neither way:
+// such a register and what reads it are left out.
+SequentialDesignModel SequentialDesignModel::withoutFallingEdgeState() const {
+  SequentialDesignModel model = *this;
+  for (const auto& key : fallingEdgeStateKeys) {
+    model.connectivitySkipInfoByKey.emplace(
+        key, ConnectivitySkipInfo{
+                 ConnectivitySkipOrigin::ClockEdge,
+                 "Loads on the falling edge of its clock, which has no step "
+                 "of its own in this comparison"});
+  }
+  propagateConnectivitySkipsThroughDependencies(model);
+  model.observedOutputs.clear();
+  model.skippedObservedOutputs.clear();
+  partitionCoveredSignals(model);
+  validateExtractedModel(model);
+  return model;
 }
 
 }  // namespace KEPLER_FORMAL::SEC
