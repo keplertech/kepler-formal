@@ -7,6 +7,7 @@
 
 #include <climits>
 
+#include "slang/ast/ASTVisitor.h"
 #include "slang/ast/Lookup.h"
 #include "slang/numeric/SVInt.h"
 
@@ -18,6 +19,7 @@ const logic_t logic_t::z{logic_t::Z_VALUE};
 namespace ast {
 
 const LookupLocation LookupLocation::max{nullptr, UINT_MAX};
+const InvalidSymbol InvalidSymbol::Instance;
 
 }  // namespace ast
 }  // namespace slang
