@@ -27,6 +27,9 @@ struct StateSignalInput {
   // The bits of every register of several bits, each a register of one design
   // by its name. They are looked at for codes they never hold.
   std::vector<std::vector<size_t>> namedRegisters;
+  // The two outputs of every flop that has both, each a register here by its
+  // symbol. Read as they are here, the two hold the same value.
+  std::vector<std::pair<size_t, size_t>> flopOutputs;
 };
 
 // Engineering limits, all counted work.

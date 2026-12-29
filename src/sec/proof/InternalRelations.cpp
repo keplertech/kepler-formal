@@ -1864,7 +1864,7 @@ std::vector<std::pair<size_t, size_t>> proveInternalRelations(
 // outputs: such a flop is one storage element and an inverter (Raffelsieper,
 // "Cell Libraries and Verification", PhD thesis, TU Eindhoven, 2011, section
 // 2.3). Both stay registers of their own; only the polarity they are read in
-// changes.
+// changes, and the two are named as the outputs of one flop.
 StateSignalInput stateSignalInput(const SequentialDesignModel& model0,
                                   const SequentialDesignModel& model1,
                                   const KInductionProblem& problem) {
@@ -1872,6 +1872,8 @@ StateSignalInput stateSignalInput(const SequentialDesignModel& model0,
   const std::array<const std::vector<size_t>*, 2> symbols{
       &problem.state0Symbols, &problem.state1Symbols};
   std::unordered_set<size_t> inverted;
+  // Per flop with two outputs its design and the state bit of each output.
+  std::vector<std::array<size_t, 3>> flops;
   for (size_t side = 0; side < models.size(); ++side) {
     const auto& model = *models[side];
     std::unordered_map<SignalKey, size_t, SignalKeyHash> indexOf;
@@ -1888,10 +1890,20 @@ StateSignalInput stateSignalInput(const SequentialDesignModel& model0,
           !model.complementStoringStates.contains(relation.primaryKey)) {
         inverted.insert(symbols[side]->at(2 * other->second));
       }
+      if (primary != indexOf.end() && other != indexOf.end()) {
+        flops.push_back({side, primary->second, other->second});
+      }
     }
   }
   BinaryFormulas binary(*problem.lazyTransitions, inverted);
   StateSignalInput input;
+  const auto readSymbol = [&](size_t side, size_t i) {
+    const size_t one = symbols[side]->at(2 * i);
+    return binary.reads(one) ? one : symbols[side]->at(2 * i + 1);
+  };
+  for (const auto& [side, output, other] : flops) {
+    input.flopOutputs.emplace_back(readSymbol(side, output), readSymbol(side, other));
+  }
   for (const auto& [symbol, source] : problem.lazyTransitions->sourceByStateSymbol) {
     if (binary.reads(symbol)) {
       input.transitions.emplace_back(symbol, binary.transition(symbol));

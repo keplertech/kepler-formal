@@ -144,6 +144,9 @@ struct Machine {
   std::vector<CodedRegister> coded;
   // Per register, whether it keeps a 1 and not a 0 (findHeldOnes).
   std::vector<uint8_t> heldOnes;
+  // Per register, the register that is the other output of its flop; itself
+  // where the flop has one output.
+  std::vector<uint32_t> otherOutput;
   // Per node, whether it reads registers only, and the designs of these: 1
   // for the first, 2 for the second, 3 for both.
   std::vector<uint8_t> stateOnly;
@@ -442,6 +445,15 @@ bool buildMachine(const KInductionProblem& problem, const StateSignalInput& inpu
     }
     if (group.registers.size() > 1) machine.coded.push_back(std::move(group));
   }
+  machine.otherOutput.resize(machine.registers.size());
+  std::iota(machine.otherOutput.begin(), machine.otherOutput.end(), 0u);
+  for (const auto& [output, other] : input.flopOutputs) {
+    const uint32_t a = registerOf(output), b = registerOf(other);
+    // A register is one of a pair; an output that nothing reads is no register here.
+    if (a == kNone || b == kNone || machine.otherOutput[a] != a || machine.otherOutput[b] != b) continue;
+    machine.otherOutput[a] = b;
+    machine.otherOutput[b] = a;
+  }
   const size_t nodes = machine.logic.size();
   machine.stateOnly.assign(nodes, 1);
   machine.designs.assign(nodes, 0);
@@ -656,6 +668,13 @@ size_t findHeldCodes(Machine& machine, Config::SolverType solverType, const Stat
 // an assignment that the solver finds joins the simulation vectors). A
 // register is asked again when one that it reads was found. The search ends
 // at its work limit.
+//
+// The two outputs of a flop that has both are two registers here and one
+// storage element with an inverter in the cell (Raffelsieper, "Cell Libraries
+// and Verification", PhD thesis, TU Eindhoven, 2011, section 2.3). They have
+// one value in every step of the search, the solver's and the random ones,
+// and are found together: a state with the two apart is none of the flop,
+// and logic that reads both outputs may give any value there.
 size_t findHeldOnes(Machine& machine, Config::SolverType solverType, const StateSignalLimits& limits) {
   constexpr size_t kPasses = 256;
   constexpr size_t kWords = 512;
@@ -741,7 +760,8 @@ size_t findHeldOnes(Machine& machine, Config::SolverType solverType, const State
         encodeGate(*solver, machine.logic.isDifference(node), literalOf[node], isInverted(left) ? -a : a,
                    isInverted(right) ? -b : b);
       } else {
-        literalOf[node] = newLiteral(*solver);
+        const uint32_t other = machine.isRegister(node) ? machine.otherOutput[node - 1] + 1 : node;
+        literalOf[node] = literalOf[other] != 0 ? literalOf[other] : newLiteral(*solver);
         if (machine.isRegister(node) && keepsZero[node - 1] != 0) solver->addClause({-literalOf[node]});
         if (machine.isRegister(node) && machine.heldOnes[node - 1] != 0) solver->addClause({literalOf[node]});
       }
@@ -773,6 +793,7 @@ size_t findHeldOnes(Machine& machine, Config::SolverType solverType, const State
   const auto step = [&]() {
     words[0] = 0;
     for (size_t i = 0; i < registers; ++i) {
+      if (machine.otherOutput[i] < i) words[i + 1] = words[machine.otherOutput[i] + 1];
       if (keepsZero[i] != 0) words[i + 1] = 0;
       if (machine.heldOnes[i] != 0) words[i + 1] = kAllPatterns;
     }
@@ -848,6 +869,10 @@ size_t findHeldOnes(Machine& machine, Config::SolverType solverType, const State
       machine.heldOnes[i] = 1;
       found.push_back(static_cast<uint32_t>(i));
       solver->addClause({literalOf[i + 1]});
+      if (const uint32_t other = machine.otherOutput[i]; asked(other)) {
+        machine.heldOnes[other] = 1;
+        found.push_back(other);
+      }
     }
   }
   return queries;

@@ -906,6 +906,64 @@ TEST_F(InternalRelationsTests, OutputReadingAnUnknownValueIsProvedOverKnownPairs
   }
 }
 
+TEST_F(InternalRelationsTests, TheTwoOutputsOfAFlopAreNamedForStateSignalCorrespondence) {
+  // Both designs hold a bit s that a write sets and nothing clears, and a
+  // register t that loads one of two inputs by s; no register has a boot
+  // value. design1 is a netlist: the 1 that the write stores is the OR of the
+  // two outputs of a flop, a 1 for any flop, and the inverted output is a
+  // state bit of its own. Named as one flop, the two have one value where
+  // registers that keep a 1 are looked for: s keeps a 1 in both designs and
+  // starts at 1 in both. Not named, s of design1 would fall from 1 in a state
+  // with the outputs apart, and start at 0.
+  const SignalKey s{{1}, {1}};
+  const SignalKey t{{2}, {2}};
+  const SignalKey y{{3}, {3}};
+  const SignalKey w{{4}, {4}};
+  const SignalKey a{{5}, {5}};
+  const SignalKey b{{6}, {6}};
+  const SignalKey f{{7}, {7}};
+  const SignalKey fn{{8}, {8}};
+  const SignalKey k{{9}, {9}};
+  const auto design = [&](bool netlist) {
+    SequentialDesignModel model;
+    model.stateBits = {s, t};
+    model.inputVarByKey = {{s, 2}, {t, 3}, {w, 4}, {a, 5}, {b, 6}};
+    model.environmentInputs = {w, a, b};
+    model.displayNameByKey = {{s, "s"}, {t, "t"}, {w, "w"}, {a, "a"}, {b, "b"}, {y, "y"}};
+    BoolExpr* stored = BoolExpr::createTrue();
+    if (netlist) {
+      model.stateBits = {s, t, f, fn};
+      model.inputVarByKey.insert({{f, 7}, {fn, 8}, {k, 9}});
+      model.environmentInputs.push_back(k);
+      model.displayNameByKey.insert({{f, "f.Q[0]"}, {fn, "f.QN[0]"}, {k, "k"}});
+      model.nextStateExprByStateKey[f] = BoolExpr::Var(9);
+      model.nextStateExprByStateKey[fn] = BoolExpr::Not(BoolExpr::Var(9));
+      model.complementedStateRelations = {{f, fn}};
+      stored = BoolExpr::Or(BoolExpr::Var(7), BoolExpr::Var(8));
+    }
+    model.nextStateExprByStateKey[s] =
+        BoolExpr::Or(BoolExpr::And(BoolExpr::Var(4), stored),
+                     BoolExpr::And(BoolExpr::Not(BoolExpr::Var(4)), BoolExpr::Var(2)));
+    model.nextStateExprByStateKey[t] =
+        BoolExpr::Or(BoolExpr::And(BoolExpr::Var(2), BoolExpr::Var(5)),
+                     BoolExpr::And(BoolExpr::Not(BoolExpr::Var(2)), BoolExpr::Var(6)));
+    model.allObservedOutputs = model.observedOutputs = {y};
+    model.observedOutputExprByKey[y] = BoolExpr::Var(3);
+    return model;
+  };
+  const auto model0 = design(false);
+  const auto model1 = design(true);
+  // Rails 10..13 for s and t of design0, 14..21 for s, t and the two outputs
+  // of the flop of design1.
+  auto problem = lazyDualRailProblem({&model0, &model1}, {4, 5, 6, 9});
+  setGuardedOutput(problem, BoolExpr::Var(12), BoolExpr::Var(13), BoolExpr::Var(16), BoolExpr::Var(17));
+  testing::internal::CaptureStdout();
+  learnInternalStateRelations(model0, model1, problem, {true, true, true}, Config::SolverType::KISSAT, true);
+  const std::string summary = testing::internal::GetCapturedStdout();
+  EXPECT_NE(summary.find("registers_keeping_one=2 discharged_outputs=1/1"), std::string::npos) << summary;
+  EXPECT_EQ(problem.property, BoolExpr::createTrue());
+}
+
 TEST_F(InternalRelationsTests, BinaryDischargeSkipsOutputsWithoutAFunctionOnBothSides) {
   // Same designs as BinaryRoundRelatesPairsThatDifferOnlyInShape, plus
   // two observed output names that have no function to compare: "w" is a

@@ -1132,6 +1132,68 @@ TEST_F(StateSignalCorrespondenceTests, ARegisterThatOnlyLoadsAOneStandsWithTheCo
   }
 }
 
+TEST_F(StateSignalCorrespondenceTests, TheTwoOutputsOfAFlopHaveOneValueWhereRegistersThatKeepAOneAreLookedFor) {
+  // The one-entry queue of the test above in both designs, the stored bit a
+  // register without a boot value in each. Design 1 stores a 1. Design 2 is a
+  // netlist with a flop that has two outputs: its inverted output is a
+  // register of its own, read through an inverter, so the two registers hold
+  // the same value.
+  //
+  // In the first shape the 1 that design 2 stores is the OR of the two
+  // outputs, a 1 for any flop. As two free registers the outputs are apart
+  // in some state, the stored bit falls from 1 there, and it starts at 0
+  // where the one of design 1, which keeps a 1, starts at 1: the data
+  // registers come apart. That is the last shape, where the two are not named
+  // as one flop. In the second shape the stored bit is the flop, and the
+  // data register reads its inverted output: both outputs keep a 1, and
+  // both start at 1. A pair that names a register of another pair, or one
+  // that the outputs do not read, is passed over: the register named as a
+  // third output stays one of its own, and keeps a 1 as it loads one.
+  //   10: valid   12: the stored bit   14: data   16: gate, design 1
+  //   20: valid   22: the stored bit   24: data   26: gate, design 2
+  //   40, 42: the outputs of the flop   44: the inverted output of the stored bit
+  //   46: a register named as a third output of the stored bit
+  //   30, 32, 34: data inputs   36: read   50: write   56: what the flop loads
+  //   60..98: the rare inputs that set the gate
+  enum class Shape { StoresTheOrOfTheOutputs, IsTheFlop, TwoRegisters };
+  for (const Shape shape : {Shape::StoresTheOrOfTheOutputs, Shape::IsTheFlop, Shape::TwoRegisters}) {
+    Pair pair;
+    pair.problem.usesDualRailStateEncoding = true;
+    BoolExpr* read = var(36);
+    BoolExpr* write = BoolExpr::And(var(16), var(50));
+    pair.addRegister(16, false, BoolExpr::Or(var(16), rareInputs(60, false)));
+    pair.bootsAt(16, false);
+    pair.addRegister(10, false, BoolExpr::And(inv(read), BoolExpr::Or(write, var(10))));
+    pair.bootsAt(10, false);
+    pair.addRegister(12, false, BoolExpr::Or(write, var(12)));
+    pair.addRegister(14, false, mux(var(10), mux(var(12), var(30), var(32)), var(34)));
+    BoolExpr* write2 = BoolExpr::And(var(50), var(26));
+    pair.addRegister(26, true, BoolExpr::Or(rareInputs(60, true), var(26)));
+    pair.bootsAt(26, false);
+    pair.addRegister(20, true, BoolExpr::And(inv(read), BoolExpr::Or(write2, var(20))));
+    pair.bootsAt(20, false);
+    if (shape == Shape::IsTheFlop) {
+      pair.addRegister(22, true, BoolExpr::Or(write2, var(22)));
+      pair.addRegister(44, true, BoolExpr::Or(write2, var(22)));
+      pair.addRegister(46, true, BoolExpr::Or(write2, var(22)));
+      pair.input.flopOutputs = {{22, 44}, {22, 46}, {40, 42}};
+    } else {
+      pair.addRegister(40, true, var(56));
+      pair.addRegister(42, true, var(56));
+      pair.addRegister(22, true, mux(write2, BoolExpr::Or(var(40), inv(var(42))), var(22)));
+      if (shape == Shape::StoresTheOrOfTheOutputs) pair.input.flopOutputs = {{40, 42}};
+    }
+    BoolExpr* stored2 = shape == Shape::IsTheFlop ? BoolExpr::And(var(44), var(46)) : var(22);
+    pair.addRegister(24, true, mux(var(20), mux(stored2, var(30), var(32)), var(34)));
+    pair.addOutput(var(14), var(24));
+    const auto result = pair.prove();
+    EXPECT_THAT(result.provedOutputs, ElementsAre(shape != Shape::TwoRegisters)) << "shape " << static_cast<int>(shape);
+    const size_t found = shape == Shape::IsTheFlop ? 4 : shape == Shape::TwoRegisters ? 1 : 2;
+    EXPECT_EQ(result.heldOneBits, found) << "shape " << static_cast<int>(shape);
+    BoolExprCache::destroy();
+  }
+}
+
 TEST_F(StateSignalCorrespondenceTests, ARegisterThatKeepsEitherValueStartsAtZeroInAnyShape) {
   // A register per design that keeps its value, with no boot value. Design 1
   // writes it as a product of two sums: with the register at 0 and the input

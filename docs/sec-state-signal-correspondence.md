@@ -169,6 +169,13 @@ one register is tried on the others ([K04], section 5.2), together with steps
 that differ from it in one place ([MCBE06], section 3.1). The search ends at
 a counted work limit.
 
+A flop with two outputs is one stored value and an inverter in the cell
+([R11], section 2.3), and two registers in this model. In this search the two
+have one value in every step: a state with the two apart is none of the flop,
+and logic that reads both outputs may give any value there, so a register
+behind such logic would seem to leave its 1 in one design and not in the
+other.
+
 What it finds is used at one place: the state below gives such a register 1
 where it is unknown. Nothing is proved from it. The classes are proved as
 before, and a register found here that can be 0 after all leaves its class
@@ -402,6 +409,8 @@ warning, since section 1 says nothing about them.
   sequences for synchronous sequential circuits", DATE 2000.
 - [PSAB94] C. Pixley, V. Singhal, A. Aziz, R. K. Brayton, "Multi-level
   synthesis for safe replaceability", ICCAD 1994.
+- [R11] M. Raffelsieper, "Cell libraries and verification", PhD thesis,
+  Eindhoven University of Technology, 2011.
 - [RPGN94] E. M. Rudnick, J. H. Patel, G. S. Greenstein, T. M. Niermann,
   "Sequential circuit test generation in a genetic algorithm framework", DAC
   1994.
