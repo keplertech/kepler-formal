@@ -1519,8 +1519,8 @@ TEST_F(KeplerFormalCliTests, SvDynamicPartSelectsMatchShiftModels) {
 
 // A select whose offset can leave its vector reads X there, as in naja's
 // model. Dual rail keeps that X as permanently-X state, so a model that fills
-// the bits past the vector with ones is no binary-defined difference, while
-// the binary encoding skips the output as reset-unanchored state.
+// the bits past the vector with ones is no binary-defined difference. The
+// binary encoding compares that output on three-valued values as well.
 TEST_F(KeplerFormalCliTests, SvDynamicPartSelectPastVectorReadsUnknown) {
   const auto tmpDir = std::filesystem::temp_directory_path() /
                       "kepler_formal_cli_vector_select_unknown_test";
@@ -1567,16 +1567,15 @@ TEST_F(KeplerFormalCliTests, SvDynamicPartSelectPastVectorReadsUnknown) {
     std::filesystem::remove(cfgPath);
   }
   {
+    // The binary encoding has no X: rd[1] is compared on three-valued values,
+    // where the X of one design against the 1 of the other is no difference.
     SCOPED_TRACE("binary");
     const auto cfgPath = configFor("binary");
     const auto run = runStructuredWithConfigFile(cfgPath);
-    EXPECT_EQ(run.exitCode, kSecPartiallyProvedExitCode);
+    EXPECT_EQ(run.exitCode, kSecProvedExitCode);
     EXPECT_EQ(run.result.totalOutputs, 10u);
-    EXPECT_EQ(run.result.provenOutputs, 9u);
-    ASSERT_EQ(run.result.skippedObservedOutputs.size(), 1u);
-    const auto& detail = run.result.skippedObservedOutputs.front();
-    EXPECT_NE(detail.find("rd[1]"), std::string::npos) << detail;
-    EXPECT_NE(detail.find("x-read#"), std::string::npos) << detail;
+    EXPECT_EQ(run.result.provenOutputs, 10u);
+    EXPECT_TRUE(run.result.skippedObservedOutputs.empty());
     KEPLER_FORMAL::cleanupKeplerFormalState();
     std::filesystem::remove(cfgPath);
   }
@@ -2906,12 +2905,14 @@ TEST_F(KeplerFormalCliTests, CliVhdlBinaryResetBootstrapPdrFindsDifference) {
 
 // A register the reset window leaves free (q, written only under an enable,
 // or the cells of a memory) may start differently in the two copies of a
-// design, so binary SEC with a reset bootstrap skips the outputs that can read
-// it, as it does without the bootstrap, instead of reporting a difference
-// between a design and itself. A register the reset sets, or one an input
-// overwrites every cycle, is the same in both copies and stays in the proof,
-// also through XOR logic and the constant register c.
-TEST_F(KeplerFormalCliTests, CliSvBinaryResetBootstrapSkipsRegistersResetLeavesFree) {
+// design, so binary SEC with a reset bootstrap does not compare the outputs
+// that can read it in 0/1, as without the bootstrap: that would report a
+// difference between a design and itself. They are compared on three-valued
+// values instead and proved there. A register the reset sets, or one an input
+// overwrites every cycle, is the same in both copies and stays in the 0/1
+// proof, also through XOR logic and the constant register c.
+TEST_F(KeplerFormalCliTests,
+       CliSvBinaryResetBootstrapProvesRegistersResetLeavesFreeOnThreeValuedValues) {
   const EnvVarGuard secDiag("KEPLER_SEC_DIAG");
   secDiag.set("1");
   const auto tmpDir = std::filesystem::temp_directory_path() /
@@ -2965,16 +2966,10 @@ TEST_F(KeplerFormalCliTests, CliSvBinaryResetBootstrapSkipsRegistersResetLeavesF
   for (const auto& [name, qUpdate] : freeDesigns) {
     SCOPED_TRACE(name);
     const auto freeRun = run(write(name, qUpdate));
-    EXPECT_EQ(freeRun.result.status, KEPLER_FORMAL::RunStatus::Unsupported);
+    EXPECT_EQ(freeRun.result.status, KEPLER_FORMAL::RunStatus::Equivalent);
     EXPECT_EQ(freeRun.result.totalOutputs, 4u);
-    EXPECT_EQ(freeRun.result.coveredOutputs, 0u);
-    ASSERT_EQ(freeRun.result.skippedObservedOutputs.size(), 4u);
-    for (const auto& skipped : freeRun.result.skippedObservedOutputs) {
-      EXPECT_NE(skipped.find("q_o["), std::string::npos) << skipped;
-      EXPECT_NE(skipped.find("reset-unanchored internal state"),
-                std::string::npos)
-          << skipped;
-    }
+    EXPECT_EQ(freeRun.result.coveredOutputs, 4u);
+    EXPECT_TRUE(freeRun.result.skippedObservedOutputs.empty());
   }
   for (const auto& [name, qUpdate] : sharedDesigns) {
     SCOPED_TRACE(name);
@@ -6783,7 +6778,11 @@ TEST_F(KeplerFormalCliTests, ConfigSecVerificationWritesDefaultLog) {
   std::filesystem::remove_all(fixture.tmpDir);
 }
 
-TEST_F(KeplerFormalCliTests, ConfigSecReportsPartialObservedOutputCoverage) {
+// A register that reads a net without a driver never has a known value. The
+// binary encoding has no unknown value, so the output that reads it is
+// compared on three-valued values: it is proved there, in a line of its own,
+// and named as never seen known, since such a proof says nothing about it.
+TEST_F(KeplerFormalCliTests, ConfigSecBinaryProvesOutputOnUnknownStateAndNamesIt) {
   const auto fixture = createEquivalentDesignFixture(
       "sv",
       "module top(\n"
@@ -6804,7 +6803,7 @@ TEST_F(KeplerFormalCliTests, ConfigSecReportsPartialObservedOutputCoverage) {
       "  end\n"
       "  assign bad = q;\n"
       "endmodule\n");
-  const auto logPath = fixture.tmpDir / "sec_partial_coverage.log";
+  const auto logPath = fixture.tmpDir / "sec_unknown_state.log";
   const auto cfgPath = writeTempConfig(
       "format: systemverilog\n"
       "verification: sec\n"
@@ -6815,16 +6814,396 @@ TEST_F(KeplerFormalCliTests, ConfigSecReportsPartialObservedOutputCoverage) {
       "  - " + fixture.design1Path.string() + "\n"
       "log_file: " + logPath.string() + "\n");
 
+  EXPECT_EQ(runWithConfigFile(cfgPath), kSecProvedExitCode);
+
+  ASSERT_TRUE(std::filesystem::exists(logPath));
+  const auto contents = readFileContents(logPath);
+  EXPECT_NE(contents.find("SEC checked-output coverage: 100.00% (2/2"),
+            std::string::npos);
+  const auto provedLine = logLineContaining(
+      contents, "SEC proved 1 of the outputs on three-valued values");
+  ASSERT_FALSE(provedLine.empty());
+  EXPECT_NE(provedLine.find("[info]"), std::string::npos);
+  const auto neverKnownLine = logLineContaining(
+      contents,
+      "SEC: a random simulation never saw 1 of them with a known value in "
+      "both designs: bad[0].");
+  ASSERT_FALSE(neverKnownLine.empty());
+  EXPECT_NE(neverKnownLine.find("[warning]"), std::string::npos);
+
+  std::filesystem::remove(cfgPath);
+  std::filesystem::remove_all(fixture.tmpDir);
+}
+
+// A design with a bidirectional port behind a pad cell. The cell drives the
+// port while `en` is 1, in one of two ways of writing it, and a register
+// stores what the port has. With `enabledLow` the cell drives while `en` is 0.
+std::string bidirectionalPadDesign(bool secondForm, bool enabledLow) {
+  const std::string enable = enabledLow ? "!c2p_en" : "c2p_en";
+  return std::string(
+             "module pad_io(inout pad, input c2p, input c2p_en, output p2c);\n") +
+         (secondForm ? "  assign pad = !(" + enable + ") ? 1'bz : c2p;\n"
+                     : "  assign pad = (" + enable + ") ? c2p : 1'bz;\n") +
+         "  assign p2c = pad;\n"
+         "endmodule\n"
+         "module top(input clk, input d, input en, inout io, output q);\n"
+         "  wire p2c;\n"
+         "  reg r;\n"
+         "  always @(posedge clk) r <= p2c ^ d;\n"
+         "  pad_io u(.pad(io), .c2p(r), .c2p_en(en), .p2c(p2c));\n"
+         "  assign q = r;\n"
+         "endmodule\n";
+}
+
+TEST_F(KeplerFormalCliTests, ConfigSecComparesBidirectionalPortBehindPadCell) {
+  // The port has the data of the cell while the cell drives it and the value
+  // from outside while it does not. Both designs do the same, written in two
+  // ways; the port and the register that reads it are compared.
+  const auto fixture = createDesignFixture(
+      "sv", bidirectionalPadDesign(false, false), bidirectionalPadDesign(true, false));
+  for (const std::string encoding : {"dual_rail_steady", "binary"}) {
+    SCOPED_TRACE(encoding);
+    const auto cfgPath = writeTempConfig(
+        "format: systemverilog\n"
+        "verification: sec\n"
+        "sec_encoding: " + encoding + "\n"
+        "max_k: 4\n"
+        "input_paths:\n"
+        "  - " + fixture.design0Path.string() + "\n"
+        "  - " + fixture.design1Path.string() + "\n");
+    const auto run = runStructuredWithConfigFile(cfgPath);
+    EXPECT_EQ(run.exitCode, kSecProvedExitCode);
+    EXPECT_EQ(run.result.totalOutputs, 2u);
+    EXPECT_EQ(run.result.provenOutputs, 2u);
+    EXPECT_TRUE(run.result.skippedObservedOutputs.empty());
+    KEPLER_FORMAL::cleanupKeplerFormalState();
+    std::filesystem::remove(cfgPath);
+  }
+  std::filesystem::remove_all(fixture.tmpDir);
+}
+
+TEST_F(KeplerFormalCliTests, ConfigSecFindsPadCellThatDrivesAtTheWrongTime) {
+  // The second design drives the port while `en` is 0: the port differs
+  // whenever the data of the cell is not what the outside drives.
+  const auto fixture = createDesignFixture(
+      "sv", bidirectionalPadDesign(false, false), bidirectionalPadDesign(false, true));
+  const auto cfgPath = writeTempConfig(
+      "format: systemverilog\n"
+      "verification: sec\n"
+      "sec_encoding: dual_rail_steady\n"
+      "max_k: 4\n"
+      "input_paths:\n"
+      "  - " + fixture.design0Path.string() + "\n"
+      "  - " + fixture.design1Path.string() + "\n");
+  EXPECT_EQ(runWithConfigFile(cfgPath), kSecCounterexampleExitCode);
+  std::filesystem::remove(cfgPath);
+  std::filesystem::remove_all(fixture.tmpDir);
+}
+
+// A design whose bidirectional port `io` gets `value`, a register `r` behind.
+// `t` is a net that is released while `en2` is 0.
+std::string bidirectionalPortDesign(const std::string& value) {
+  return "module top(input clk, input d, input en, input en2, inout io, output q);\n"
+         "  reg r;\n"
+         "  wire t;\n"
+         "  always @(posedge clk) r <= d;\n"
+         "  assign t = en2 ? r : 1'bz;\n"
+         "  assign io = " + value + ";\n"
+         "  assign q = r;\n"
+         "endmodule\n";
+}
+
+TEST_F(KeplerFormalCliTests, ConfigSecComparesBidirectionalPortThatIsAlwaysDriven) {
+  // An output pad on a bidirectional port: the port has the data in every
+  // cycle. The second design inverts the data, which is found.
+  const auto same = createDesignFixture(
+      "sv", bidirectionalPortDesign("r & d"), bidirectionalPortDesign("d & r"));
+  const auto other = createDesignFixture(
+      "sv", bidirectionalPortDesign("r & d"), bidirectionalPortDesign("!(r & d)"));
+  const auto config = [](const SimpleCliFixture& fixture) {
+    return writeTempConfig(
+        "format: systemverilog\n"
+        "verification: sec\n"
+        "sec_encoding: dual_rail_steady\n"
+        "max_k: 4\n"
+        "input_paths:\n"
+        "  - " + fixture.design0Path.string() + "\n"
+        "  - " + fixture.design1Path.string() + "\n");
+  };
+  {
+    const auto cfgPath = config(same);
+    const auto run = runStructuredWithConfigFile(cfgPath);
+    EXPECT_EQ(run.exitCode, kSecProvedExitCode);
+    EXPECT_EQ(run.result.totalOutputs, 2u);
+    EXPECT_EQ(run.result.provenOutputs, 2u);
+    EXPECT_TRUE(run.result.skippedObservedOutputs.empty());
+    KEPLER_FORMAL::cleanupKeplerFormalState();
+    std::filesystem::remove(cfgPath);
+  }
+  {
+    const auto cfgPath = config(other);
+    EXPECT_EQ(runWithConfigFile(cfgPath), kSecCounterexampleExitCode);
+    std::filesystem::remove(cfgPath);
+  }
+  std::filesystem::remove_all(same.tmpDir);
+  std::filesystem::remove_all(other.tmpDir);
+}
+
+TEST_F(KeplerFormalCliTests, ConfigSecComparesBidirectionalPortReleasedByTwoConditions) {
+  // A three-state driver whose data is a three-state net itself drives while
+  // both enables are 1. A driver with one of the enables only is different.
+  const std::string nested = bidirectionalPortDesign("en ? t : 1'bz");
+  const auto same =
+      createDesignFixture("sv", nested, bidirectionalPortDesign("(en & en2) ? r : 1'bz"));
+  const auto other = createDesignFixture("sv", nested, bidirectionalPortDesign("en ? r : 1'bz"));
+  const auto config = [](const SimpleCliFixture& fixture) {
+    return writeTempConfig(
+        "format: systemverilog\n"
+        "verification: sec\n"
+        "sec_encoding: dual_rail_steady\n"
+        "max_k: 4\n"
+        "input_paths:\n"
+        "  - " + fixture.design0Path.string() + "\n"
+        "  - " + fixture.design1Path.string() + "\n");
+  };
+  {
+    const auto cfgPath = config(same);
+    const auto run = runStructuredWithConfigFile(cfgPath);
+    EXPECT_EQ(run.exitCode, kSecProvedExitCode);
+    EXPECT_EQ(run.result.provenOutputs, 2u);
+    EXPECT_TRUE(run.result.skippedObservedOutputs.empty());
+    KEPLER_FORMAL::cleanupKeplerFormalState();
+    std::filesystem::remove(cfgPath);
+  }
+  {
+    const auto cfgPath = config(other);
+    EXPECT_EQ(runWithConfigFile(cfgPath), kSecCounterexampleExitCode);
+    std::filesystem::remove(cfgPath);
+  }
+  std::filesystem::remove_all(same.tmpDir);
+  std::filesystem::remove_all(other.tmpDir);
+}
+
+TEST_F(KeplerFormalCliTests, ConfigSecLeavesOutBidirectionalPortWithReleasedData) {
+  // One side of the driver is a net that is released itself and the other is
+  // driven: the driver is not read as a pad, and the port is left out of the
+  // comparison as before.
+  const auto fixture = createEquivalentDesignFixture("sv", bidirectionalPortDesign("en ? t : d"));
+  const auto cfgPath = writeTempConfig(
+      "format: systemverilog\n"
+      "verification: sec\n"
+      "sec_encoding: dual_rail_steady\n"
+      "max_k: 4\n"
+      "input_paths:\n"
+      "  - " + fixture.design0Path.string() + "\n"
+      "  - " + fixture.design1Path.string() + "\n");
+  const auto run = runStructuredWithConfigFile(cfgPath);
+  EXPECT_EQ(run.exitCode, kSecPartiallyProvedExitCode);
+  EXPECT_EQ(run.result.provenOutputs, 1u);
+  ASSERT_EQ(run.result.skippedObservedOutputs.size(), 1u);
+  KEPLER_FORMAL::cleanupKeplerFormalState();
+  std::filesystem::remove(cfgPath);
+  std::filesystem::remove_all(fixture.tmpDir);
+}
+
+TEST_F(KeplerFormalCliTests, ConfigSecLeavesOutBidirectionalPortBehindTooLongAChain) {
+  // The three-state driver of a port is looked for behind at most 64 cells,
+  // and so is a released net behind its data. Within that the port is
+  // compared; past it the port is left out of the comparison, the safe side.
+  // `toPort` plain assignments stand between the driver and the port and
+  // `toData` between the register and the data of the driver.
+  const auto design = [](size_t toPort, size_t toData) {
+    std::string text =
+        "module top(input clk, input d, input en, inout io, output q);\n"
+        "  reg r;\n"
+        "  always @(posedge clk) r <= d;\n"
+        "  assign q = r;\n";
+    std::string data = "r";
+    for (size_t i = 1; i <= toData; ++i) {
+      const std::string net = "b" + std::to_string(i);
+      text += "  wire " + net + ";\n  assign " + net + " = " + data + ";\n";
+      data = net;
+    }
+    std::string driven = "en ? " + data + " : 1'bz";
+    for (size_t i = 1; i <= toPort; ++i) {
+      const std::string net = "a" + std::to_string(i);
+      text += "  wire " + net + ";\n  assign " + net + " = " + driven + ";\n";
+      driven = net;
+    }
+    return text + "  assign io = " + driven + ";\nendmodule\n";
+  };
+  // Whether the port was compared: 2 proved outputs, or 1 with the port left out.
+  const auto compared = [&](size_t toPort, size_t toData) {
+    const auto fixture = createEquivalentDesignFixture("sv", design(toPort, toData));
+    const auto cfgPath = writeTempConfig(
+        "format: systemverilog\n"
+        "verification: sec\n"
+        "sec_encoding: dual_rail_steady\n"
+        "max_k: 4\n"
+        "input_paths:\n"
+        "  - " + fixture.design0Path.string() + "\n"
+        "  - " + fixture.design1Path.string() + "\n");
+    const auto run = runStructuredWithConfigFile(cfgPath);
+    KEPLER_FORMAL::cleanupKeplerFormalState();
+    std::filesystem::remove(cfgPath);
+    std::filesystem::remove_all(fixture.tmpDir);
+    EXPECT_EQ(run.result.provenOutputs + run.result.skippedObservedOutputs.size(), 2u);
+    return run.exitCode == kSecProvedExitCode && run.result.provenOutputs == 2u;
+  };
+  EXPECT_TRUE(compared(63, 0));
+  EXPECT_FALSE(compared(64, 0));
+  EXPECT_TRUE(compared(0, 64));
+  EXPECT_FALSE(compared(0, 65));
+}
+
+TEST_F(KeplerFormalCliTests, ConfigSecReadsNoPadWhereTheDataMayBeReleasedOrTheCellIsUnknown) {
+  // A bidirectional port is compared where the cell on its net is a
+  // three-state driver of the design text whose data is always driven. It is
+  // left out, the safe side, where that data comes from another bidirectional
+  // port, which the outside may release, and where the cell on the net is a
+  // module without contents, of which nothing says when it drives its pin.
+  struct Run {
+    int exitCode;
+    size_t proved;
+    size_t total;
+    std::vector<std::string> leftOut;
+  };
+  const auto run = [&](const std::string& text) {
+    const auto fixture = createEquivalentDesignFixture("sv", text);
+    const auto cfgPath = writeTempConfig(
+        "format: systemverilog\n"
+        "verification: sec\n"
+        "sec_encoding: dual_rail_steady\n"
+        "max_k: 4\n"
+        "input_paths:\n"
+        "  - " + fixture.design0Path.string() + "\n"
+        "  - " + fixture.design1Path.string() + "\n");
+    const auto structured = runStructuredWithConfigFile(cfgPath);
+    KEPLER_FORMAL::cleanupKeplerFormalState();
+    std::filesystem::remove(cfgPath);
+    std::filesystem::remove_all(fixture.tmpDir);
+    return Run{structured.exitCode, static_cast<size_t>(structured.result.provenOutputs),
+               static_cast<size_t>(structured.result.totalOutputs),
+               structured.result.skippedObservedOutputs};
+  };
+  const auto leavesOutOnlyThePort = [](const Run& result) {
+    return result.leftOut.size() == 1 && result.leftOut.front().rfind("io[0]:", 0) == 0;
+  };
+
+  const auto fromRegister = run(
+      "module top(input clk, input d, input en, inout other, inout io, output q);\n"
+      "  reg r;\n"
+      "  always @(posedge clk) r <= d;\n"
+      "  assign q = r;\n"
+      "  assign io = en ? r : 1'bz;\n"
+      "endmodule\n");
+  EXPECT_EQ(fromRegister.exitCode, kSecProvedExitCode);
+  EXPECT_EQ(fromRegister.proved, 3u);
+  EXPECT_EQ(fromRegister.total, 3u);
+  EXPECT_TRUE(fromRegister.leftOut.empty());
+
+  const auto fromBidirectionalPort = run(
+      "module top(input clk, input d, input en, inout other, inout io, output q);\n"
+      "  reg r;\n"
+      "  always @(posedge clk) r <= d;\n"
+      "  assign q = r;\n"
+      "  assign io = en ? other : 1'bz;\n"
+      "endmodule\n");
+  EXPECT_EQ(fromBidirectionalPort.exitCode, kSecPartiallyProvedExitCode);
+  EXPECT_EQ(fromBidirectionalPort.proved, 2u);
+  EXPECT_EQ(fromBidirectionalPort.total, 3u);
+  EXPECT_TRUE(leavesOutOnlyThePort(fromBidirectionalPort));
+
+  const auto unknownCell = run(
+      "module pad(inout p, input d, input en);\n"
+      "endmodule\n"
+      "module top(input clk, input d, input en, inout io, output q);\n"
+      "  reg r;\n"
+      "  always @(posedge clk) r <= d;\n"
+      "  assign q = r;\n"
+      "  pad u(.p(io), .d(r), .en(en));\n"
+      "endmodule\n");
+  EXPECT_EQ(unknownCell.exitCode, kSecPartiallyProvedExitCode);
+  EXPECT_EQ(unknownCell.proved, 1u);
+  EXPECT_EQ(unknownCell.total, 2u);
+  EXPECT_TRUE(leavesOutOnlyThePort(unknownCell));
+}
+
+// More such outputs than the warning shows by name: it names the first eight
+// and counts the rest.
+TEST_F(KeplerFormalCliTests, ConfigSecBinaryCountsOutputsNeverSeenKnownPastEight) {
+  const auto fixture = createEquivalentDesignFixture(
+      "sv",
+      "module top(\n"
+      "    input logic clk,\n"
+      "    input logic in,\n"
+      "    output logic good,\n"
+      "    output logic [8:0] bad\n"
+      ");\n"
+      "  logic [8:0] d;\n"
+      "  logic [8:0] q;\n"
+      "  assign good = in;\n"
+      "  always_ff @(posedge clk) begin\n"
+      "    if (1'b0) begin\n"
+      "      q <= 9'b0;\n"
+      "    end else begin\n"
+      "      q <= d;\n"
+      "    end\n"
+      "  end\n"
+      "  assign bad = q;\n"
+      "endmodule\n");
+  const auto logPath = fixture.tmpDir / "sec_unknown_state_many.log";
+  const auto cfgPath = writeTempConfig(
+      "format: systemverilog\n"
+      "verification: sec\n"
+      "sec_encoding: binary\n"
+      "max_k: 2\n"
+      "input_paths:\n"
+      "  - " + fixture.design0Path.string() + "\n"
+      "  - " + fixture.design1Path.string() + "\n"
+      "log_file: " + logPath.string() + "\n");
+
+  EXPECT_EQ(runWithConfigFile(cfgPath), kSecProvedExitCode);
+
+  ASSERT_TRUE(std::filesystem::exists(logPath));
+  const auto contents = readFileContents(logPath);
+  const auto line = logLineContaining(
+      contents, "SEC: a random simulation never saw 9 of them with a known value");
+  ASSERT_FALSE(line.empty()) << contents;
+  size_t named = 0;
+  for (size_t at = line.find("bad["); at != std::string::npos; at = line.find("bad[", at + 1)) {
+    ++named;
+  }
+  EXPECT_EQ(named, 8u) << line;
+  EXPECT_NE(line.find(", and 1 more."), std::string::npos) << line;
+
+  std::filesystem::remove(cfgPath);
+  std::filesystem::remove_all(fixture.tmpDir);
+}
+
+TEST_F(KeplerFormalCliTests, ConfigSecReportsPartialObservedOutputCoverage) {
+  // One of the two outputs reads a cell without a function and is left out.
+  const auto fixture = createUncomputableSequentialNajaIfFixture();
+  const auto logPath = fixture.tmpDir / "sec_partial_coverage.log";
+  const auto cfgPath = writeTempConfig(
+      "format: naja_if\n"
+      "verification: sec\n"
+      "sec_encoding: binary\n"
+      "max_k: 2\n"
+      "input_paths:\n"
+      "  - " + fixture.design0IfPath.string() + "\n"
+      "  - " + fixture.design1IfPath.string() + "\n"
+      "log_file: " + logPath.string() + "\n");
+
   EXPECT_EQ(runWithConfigFile(cfgPath), kSecPartiallyProvedExitCode);
 
   ASSERT_TRUE(std::filesystem::exists(logPath));
   const auto contents = readFileContents(logPath);
   EXPECT_NE(contents.find("Verification: sec"), std::string::npos);
-  EXPECT_NE(contents.find("Parsing systemverilog file(s) for design 1"),
-            std::string::npos);
+  EXPECT_NE(contents.find("Loading Naja IF: "), std::string::npos);
   const auto resultLine = logLineContaining(
       contents,
-      "SEC partially proved equivalence at k = 1: 1/2 outputs proved; "
+      "SEC partially proved equivalence at k = 0: 1/2 outputs proved; "
       "remaining outputs are inconclusive.");
   ASSERT_FALSE(resultLine.empty());
   EXPECT_NE(resultLine.find("[info]"), std::string::npos);
@@ -7033,8 +7412,14 @@ TEST_F(KeplerFormalCliTests, SecIncompleteResetWarningsNameTheUnknownState) {
   EXPECT_EQ(warnings[0].find("Design 2:"), std::string::npos) << warnings[0];
   EXPECT_NE(warnings[1].find("--binary-relation-round false"), std::string::npos);
 
+  report.stateSignalPass = true;
+  warnings = secIncompleteResetWarnings(report);
+  ASSERT_EQ(warnings.size(), 3u);
+  EXPECT_NE(warnings[2].find("--signal-correspondence false"), std::string::npos);
+
   report.resetCycles = 0;
   report.binaryPasses = false;
+  report.stateSignalPass = false;
   report.unknownState[0] = {1, 1, {"q[0]"}};
   warnings = secIncompleteResetWarnings(report);
   ASSERT_EQ(warnings.size(), 1u);
@@ -7082,6 +7467,13 @@ TEST_F(KeplerFormalCliTests, CliSecWarnsWhenTheResetLeavesUnknownState) {
             std::string::npos)
       << withPasses;
   EXPECT_NE(withPasses.find("SEC binary passes are on"), std::string::npos) << withPasses;
+  EXPECT_NE(withPasses.find("SEC state signal correspondence is on"), std::string::npos)
+      << withPasses;
+
+  const auto withoutSignals = run("signals_off.log", "signal_correspondence: false\n");
+  EXPECT_NE(withoutSignals.find("SEC reset is incomplete"), std::string::npos) << withoutSignals;
+  EXPECT_EQ(withoutSignals.find("SEC state signal correspondence is on"), std::string::npos)
+      << withoutSignals;
 
   const auto withoutPasses = run("passes_off.log", "binary_relation_round: false\n");
   EXPECT_NE(withoutPasses.find("SEC reset is incomplete"), std::string::npos) << withoutPasses;

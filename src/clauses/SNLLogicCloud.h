@@ -34,6 +34,17 @@ class SNLLogicCloud {
   // Whether logic reads its net at this terminal. An assignment only passes
   // the value on, and a port of the top design reads nothing.
   static bool isLogicRead(naja::DNL::DNLID termID);
+  // A pad net: the net of a bidirectional top port that one cell drives.
+  // `driver` is the cell output on the net and `port` the top port; both are
+  // DNLID_MAX for any other net. `released` is the pin of a three-state
+  // driver that reads the high-impedance constant, DNLID_MAX for a cell that
+  // drives in every cycle.
+  struct PadNet {
+    naja::DNL::DNLID driver = naja::DNL::DNLID_MAX;
+    naja::DNL::DNLID port = naja::DNL::DNLID_MAX;
+    naja::DNL::DNLID released = naja::DNL::DNLID_MAX;
+  };
+  static PadNet padNet(const naja::DNL::DNLFull& dnl, const naja::DNL::DNLIso& iso);
   static void flushSkippedPOReports();
   bool isInput(naja::DNL::DNLID inputTerm);
   bool isOutput(naja::DNL::DNLID inputTerm);
@@ -112,6 +123,13 @@ class SNLLogicCloud {
   bool isLeafNet(const naja::DNL::DNLIso& iso, naja::DNL::DNLID reader) const {
     return iso.isConstant() ||
            (undrivenNetsAreLeaves_ && iso.getDrivers().empty() && isLogicRead(reader));
+  }
+  // The terminal a net has its value from: its driver, or the cell of a pad
+  // net where the caller has a value for what the outside drives. DNLID_MAX
+  // for a net with no driver or with several.
+  naja::DNL::DNLID valueDriver(const naja::DNL::DNLIso& iso) const {
+    if (iso.getDrivers().size() == 1) return iso.getDrivers().front();
+    return undrivenNetsAreLeaves_ ? padNet(dnl_, iso).driver : naja::DNL::DNLID_MAX;
   }
 
   naja::DNL::DNLID seedOutputTerm_;

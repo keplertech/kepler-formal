@@ -28,6 +28,12 @@ struct InternalRelationOptions {
   // and outputs at every cycle, for designs that order the work of one
   // multi-cycle operation differently; see SignalCorrespondence.h.
   size_t signalCorrespondenceStep = 1;
+  // Register pairs that simulation never saw on opposite known values become
+  // part of the goal PDR proves for the outputs still open.
+  bool compatibleRegisterGuesses = true;
+  // State signal correspondence runs before the other passes, when signal
+  // correspondence is on.
+  bool stateSignalCorrespondence = true;
 };
 
 struct SequentialDesignModel;

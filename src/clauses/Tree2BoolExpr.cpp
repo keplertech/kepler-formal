@@ -565,18 +565,150 @@ BoolExprBits addBits(const BoolExprBits& lhs, const BoolExprBits& rhs) {
   return sum;
 }
 
-// The low WIDTH product bits: each partial product is added in place.
+// An operand of a multiplication without the bits that only extend it:
+// copies of its top bit, or zeros (Mathur and Saluja, "Improved merging of
+// datapath operators using information content and required precision
+// analysis", DAC 2001, section 2: an extension pads copies of one bit to the
+// left of a signal).
+struct Factor {
+  BoolExprBits bits;
+  bool isSigned = false;
+
+  // Bit `index` of the operand at any width.
+  BoolExpr* at(size_t index) const {
+    return index < bits.size() ? bits[index] : isSigned ? bits.back() : BoolExpr::createFalse();
+  }
+};
+
+Factor withoutExtension(const BoolExprBits& bits) {
+  BoolExpr* top = bits.back();
+  size_t width = bits.size();
+  while (width > 1 && bits[width - 2] == top) {
+    --width;
+  }
+  Factor factor;
+  factor.isSigned = width != bits.size() && top != BoolExpr::createFalse();
+  if (top == BoolExpr::createFalse() && width > 1) {
+    --width;
+  }
+  factor.bits.assign(bits.begin(), bits.begin() + width);
+  return factor;
+}
+
+// The rows of lhs * rhs: one per bit of rhs, then `addend` if there is one.
+// The row of the sign bit of rhs has a negative weight and is added as its
+// complement and a one (Kiran and Prashar, "FPGA implementation of high speed
+// Baugh-Wooley multiplier using decomposition logic", 2015, section 2: the
+// negative terms are added as their opposites; Bewick, "Fast multiplication:
+// algorithms and implementation", PhD thesis, Stanford, 1994, section 2.2.3:
+// complement the bits and add one). The order of the rows, from the last bit
+// of rhs to the first with the addend and the one at the end, is our own
+// choice: it does not change the sum.
+std::vector<BoolExprBits> productRows(const Factor& lhs, const Factor& rhs, size_t width,
+                                      const BoolExprBits* addend) {
+  std::vector<BoolExprBits> rows;
+  const size_t count = std::min(rhs.bits.size(), width);
+  for (size_t shift = count; shift-- > 0;) {
+    const bool negative = rhs.isSigned && shift + 1 == rhs.bits.size();
+    BoolExprBits row(width, BoolExpr::createFalse());
+    for (size_t bit = shift; bit < width; ++bit) {
+      BoolExpr* factor = lhs.at(bit - shift);
+      row[bit] = BoolExpr::And(negative ? BoolExpr::Not(factor) : factor, rhs.bits[shift]);
+    }
+    rows.push_back(std::move(row));
+  }
+  if (addend != nullptr) {
+    rows.push_back(*addend);
+  }
+  if (rhs.isSigned && count == rhs.bits.size()) {
+    BoolExprBits one(width, BoolExpr::createFalse());
+    one[count - 1] = rhs.bits.back();
+    rows.push_back(std::move(one));
+  }
+  return rows;
+}
+
+// Carry-save addition: full adders turn three rows into two until two rows
+// are left, which one adder sums (the Wallace tree as described in
+// Oklobdzija, "High-speed VLSI arithmetic units: adders and multipliers",
+// 1999, section "Wallace/Dadda multiplier"). Rows left over wait for the next
+// stage.
+BoolExprBits addRows(std::vector<BoolExprBits> rows) {
+  const size_t width = rows.front().size();
+  while (rows.size() > 2) {
+    std::vector<BoolExprBits> next;
+    size_t row = 0;
+    for (; row + 2 < rows.size(); row += 3) {
+      const auto& x = rows[row];
+      const auto& y = rows[row + 1];
+      const auto& z = rows[row + 2];
+      BoolExprBits sum(width), carry(width, BoolExpr::createFalse());
+      for (size_t bit = 0; bit < width; ++bit) {
+        BoolExpr* half = BoolExpr::Xor(x[bit], y[bit]);
+        sum[bit] = BoolExpr::Xor(half, z[bit]);
+        if (bit + 1 < width) {
+          carry[bit + 1] = BoolExpr::Or(BoolExpr::And(x[bit], y[bit]), BoolExpr::And(half, z[bit]));
+        }
+      }
+      next.push_back(std::move(sum));
+      next.push_back(std::move(carry));
+    }
+    for (; row < rows.size(); ++row) {
+      next.push_back(std::move(rows[row]));
+    }
+    rows = std::move(next);
+  }
+  return rows.size() == 1 ? rows.front() : addBits(rows[0], rows[1]);
+}
+
+// The products built so far, by their top bit, for a sum that reads one. They
+// are forgotten when expressions are deleted.
+struct Product {
+  BoolExprBits bits;
+  Factor lhs;
+  Factor rhs;
+};
+std::unordered_map<BoolExpr*, std::vector<Product>> products;
+size_t productsGeneration = 0;
+
+std::unordered_map<BoolExpr*, std::vector<Product>>& liveProducts() {
+  if (productsGeneration != BoolExprCache::generation()) {
+    products.clear();
+    productsGeneration = BoolExprCache::generation();
+  }
+  return products;
+}
+
+// The low WIDTH bits of lhs * rhs, as the sum of its rows. The shorter
+// operand gives the rows.
 BoolExprBits multiplyBits(const BoolExprBits& lhs, const BoolExprBits& rhs) {
   const size_t width = lhs.size();
-  BoolExprBits product(width, BoolExpr::createFalse());
-  for (size_t shift = 0; shift < width; ++shift) {
-    BoolExprBits partial(width, BoolExpr::createFalse());
-    for (size_t bit = shift; bit < width; ++bit) {
-      partial[bit] = BoolExpr::And(lhs[bit - shift], rhs[shift]);
-    }
-    product = addBits(product, partial);
+  Product product{{}, withoutExtension(lhs), withoutExtension(rhs)};
+  if (product.rhs.bits.size() > product.lhs.bits.size()) {
+    std::swap(product.lhs, product.rhs);
   }
-  return product;
+  product.bits = addRows(productRows(product.lhs, product.rhs, width, nullptr));
+  const BoolExprBits result = product.bits;
+  liveProducts()[result.back()].push_back(std::move(product));
+  return result;
+}
+
+// lhs + rhs. Where one of them is a product, the other one is one more of its
+// rows, as in a multiplier that adds a value to its product.
+BoolExprBits addWithProduct(const BoolExprBits& lhs, const BoolExprBits& rhs) {
+  auto& known = liveProducts();
+  for (const auto& [sum, addend] : {std::pair(&lhs, &rhs), std::pair(&rhs, &lhs)}) {
+    const auto found = known.find(sum->back());
+    if (found == known.end()) {
+      continue;
+    }
+    for (const auto& product : found->second) {
+      if (product.bits == *sum) {
+        return addRows(productRows(product.lhs, product.rhs, sum->size(), addend));
+      }
+    }
+  }
+  return addBits(lhs, rhs);
 }
 
 // Barrel shifter: stage s moves the data by 2^s when count bit s is set.
@@ -642,7 +774,7 @@ BoolExpr* buildWordTruthTableExpr(
   switch (type) {
     case SNLTruthTable::GenericType::ADD_SUB:
       outputs = word.subtract ? subtractBits(first, second).difference
-                              : addBits(first, second);
+                              : addWithProduct(first, second);
       break;
     case SNLTruthTable::GenericType::MULTIPLY:
       outputs = multiplyBits(first, second);

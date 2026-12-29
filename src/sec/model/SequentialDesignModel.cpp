@@ -821,6 +821,12 @@ MaterializedBuilderOutputs materializeBuilderOutputs(
         return currentTermID;
       }
       if (iso.isConstant() || iso.getDrivers().size() != 1) {
+        // A cell pin on a net without a driver reads the unknown value of
+        // that net, as a gate in front of the pin would.
+        if (modelXConstants && modelHighImpedance && iso.getDrivers().empty() &&
+            SNLLogicCloud::isLogicRead(currentTermID)) {
+          return currentTermID;
+        }
         return std::nullopt;
       }
       currentTermID = iso.getDrivers().front();
@@ -3136,7 +3142,13 @@ bool isDisabledMemoryWriteEnable(naja::DNL::DNLID termID) {
   // would pull unrelated address/data cones into the SEC memory transition.
   // A constant-0 or undriven enable cannot assert in the concrete netlist, so
   // the whole write port is semantically inactive and should be ignored.
-  return isConstantZeroTerm(termID) || isNoDriverTerm(termID);
+  if (isConstantZeroTerm(termID) || isNoDriverTerm(termID)) {
+    return true;
+  }
+  // The same for an enable tied to the unknown or the high-impedance value.
+  const auto& iso = naja::DNL::get()->getDNLIsoDB().getIsoFromIsoIDconst(
+      naja::DNL::get()->getDNLTerminalFromID(termID).getIsoID());
+  return iso.isConstantX() || iso.isConstantZ();
 }
 
 void appendPendingMemoryInstance(
@@ -6250,6 +6262,16 @@ SequentialDesignModel SequentialDesignModel::extract(
   const auto structuredMemoryDependencyTerms =
       collectStructuredMemoryDependencyTerms(ctx);
   if (!structuredMemoryDependencyTerms.empty()) {
+    // A memory pin reads an unknown value as other logic does: the cells are
+    // state bits behind comparators and multiplexers, whose three-valued
+    // functions carry the unknown value on (Bryant, "Formal verification of
+    // memory circuits by switch-level simulation", IEEE TCAD 10(1), 1991,
+    // sections 3.2 and 3.3). A read or a write with an unknown address or
+    // enable bit then merges the cells it may touch, which keeps the model on
+    // the safe side (Velev and Bryant, "Efficient modeling of memory arrays in
+    // symbolic ternary simulation", TACAS 1998, sections 1, 4 and 5.2). A
+    // write enable that is itself an unknown constant or has no driver stays
+    // a disabled write, as before.
     const auto dependencyOutputs = materializeBuilderOutputs(
         structuredMemoryDependencyTerms,
         builderInputs,
@@ -6257,10 +6279,9 @@ SequentialDesignModel SequentialDesignModel::extract(
         ctx.collectedSkippedOutputs,
         ctx.secDiagEnabled,
         ctx.topName.c_str(),
-        // Memory control pins keep their existing rules: an X write enable
-        // stays a disabled write rather than a modeled X.
         "structured memory dependency build", ctx.boundary,
-        /*modelXConstants=*/false, /*modelHighImpedance=*/false);
+        /*modelXConstants=*/highImpedanceAsUnknown,
+        /*modelHighImpedance=*/highImpedanceAsUnknown);
     appendUniqueTermIDs(builderInputs, dependencyOutputs.inputs);
     appendUniqueTermIDs(builderOutputs, dependencyOutputs.outputs);
     mergeBuilderTermVarIDs(termDNLID2varID, dependencyOutputs.termDNLID2varID);

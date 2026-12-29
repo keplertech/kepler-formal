@@ -801,9 +801,12 @@ std::vector<DNLID> BuildPrimaryOutputClauses::collectOutputs() {
     }
     const auto& iso =
         dnl->getDNLIsoDB().getIsoFromIsoIDconst(term.getIsoID());
+    // A cell pin on a net without a driver is kept where unknown values are
+    // modeled: it reads the unknown value of that net (see below).
     if (!iso.isConstant0() && !iso.isConstant1() &&
         !(modelXConstants_ && iso.isConstantX()) &&
-        iso.getDrivers().empty()) {
+        iso.getDrivers().empty() &&
+        !(modelXConstants_ && modelHighImpedance_ && SNLLogicCloud::isLogicRead(out))) {
       const auto skip = describeUnmappedTerm(out, "its iso has no drivers");
       skippedOutputs_[out] = skip;
       reportSkippedPO(
@@ -817,7 +820,9 @@ std::vector<DNLID> BuildPrimaryOutputClauses::collectOutputs() {
                     .c_str());
       continue;
     }
-    if (iso.getDrivers().size() > 1) {
+    if (iso.getDrivers().size() > 1 &&
+        !(modelXConstants_ && modelHighImpedance_ &&
+          SNLLogicCloud::padNet(*dnl, iso).driver != DNLID_MAX)) {
       skippedOutputs_[out] = makeSkippedOutputInfo(
           SkippedOutputReason::MultiDriver, "its iso has multiple drivers");
       reportSkippedPO(
@@ -972,6 +977,19 @@ void BuildPrimaryOutputClauses::initVarNames() {
       }
       xConstantVars_.emplace_back(isoID, nextVar++);
     }
+    // The cell of a pad net reads, where it does not drive, what the outside
+    // drives: the input of the bidirectional port (see SNLLogicCloud::padNet).
+    if (modelHighImpedance_) {
+      for (const DNLID input : inputs_) {
+        const DNLTerminalFull& port = naja::DNL::get()->getDNLTerminalFromID(input);
+        if (!port.isTopPort() || port.getIsoID() == DNLID_MAX) continue;
+        const auto pad = SNLLogicCloud::padNet(
+            *naja::DNL::get(), isoDB.getIsoFromIsoIDconst(port.getIsoID()));
+        if (pad.port == input && pad.released != DNLID_MAX) {
+          termDNLID2varID_[pad.released] = termDNLID2varID_[input];
+        }
+      }
+    }
     // Unknown reads take `nextVar + iso`: above every terminal and X
     // constant, and again the same in every builder of this DNL.
     unknownReadVarBase_ = nextVar;
@@ -1122,6 +1140,13 @@ void BuildPrimaryOutputClauses::build() {
         return;
       }
       if (modelXConstants_ && iso.isConstantX()) {
+        POs_[i] = BoolExpr::Var(termDNLID2varID_[out]);
+        return;
+      }
+      // A cell pin on a net without a driver reads the unknown value of that
+      // net, as a gate in front of the pin would.
+      if (modelXConstants_ && modelHighImpedance_ && !iso.isConstant() &&
+          iso.getDrivers().empty() && SNLLogicCloud::isLogicRead(out)) {
         POs_[i] = BoolExpr::Var(termDNLID2varID_[out]);
         return;
       }

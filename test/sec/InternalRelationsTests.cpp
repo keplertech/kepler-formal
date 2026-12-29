@@ -22,6 +22,14 @@
 namespace KEPLER_FORMAL::SEC {
 namespace {
 
+// The options of a test of the passes that follow state signal
+// correspondence, which would close its outputs first.
+InternalRelationOptions laterPasses(bool binaryRound) {
+  InternalRelationOptions options{true, true, binaryRound};
+  options.stateSignalCorrespondence = false;
+  return options;
+}
+
 class InternalRelationsTests : public ::testing::Test {
  protected:
   void TearDown() override { BoolExprCache::destroy(); }
@@ -438,6 +446,7 @@ TEST_F(InternalRelationsTests, PdrProvesGuessedRegisterPairsTogetherWithTheOutpu
     // The 0/1 passes pair these registers by their functions and close the
     // output before PDR runs; this test is about the pairs left to PDR.
     options.binaryRelationRound = false;
+    options.stateSignalCorrespondence = false;
     strategy.setInternalRelationOptions(options);
     setenv("KEPLER_SEC_DIAG", "1", 1);
     testing::internal::CaptureStdout();
@@ -550,6 +559,9 @@ TEST_F(InternalRelationsTests, RegisterRulesCloseOutputsOverDifferentStateEncodi
   for (bool correspondence : {true, false}) {
     InternalRelationOptions options;
     options.signalCorrespondence = correspondence;
+    // State signal correspondence closes these outputs first; this test is
+    // about the register rules.
+    options.stateSignalCorrespondence = false;
     EXPECT_EQ(run(Fault::None, options, log), SequentialEquivalenceStatus::Equivalent);
     // Ten rails give 45 clauses of two and 120 of three.
     EXPECT_NE(log.find("state_facts=165"), std::string::npos) << log;
@@ -635,7 +647,7 @@ TEST_F(InternalRelationsTests, BinaryRoundRelatesPairsThatDifferOnlyInShape) {
   };
   for (bool binaryRound : {false, true}) {
     auto problem = problemFor();
-    learnInternalStateRelations(model0, model1, problem, {true, true, binaryRound},
+    learnInternalStateRelations(model0, model1, problem, laterPasses(binaryRound),
                                 Config::SolverType::KISSAT, false);
     // sel is X in both designs and holds; the rail check proves it either way.
     const auto& pairs = problem.sameFrameStateEqualityPairs0;
@@ -724,7 +736,7 @@ TEST_F(InternalRelationsTests, BinaryRoundKeepsPairsWhoseRegistersHaveRailPartne
   }
   problem.lazyTransitions = store;
 
-  learnInternalStateRelations(model0, model1, problem, {true, true, true},
+  learnInternalStateRelations(model0, model1, problem, laterPasses(true),
                               Config::SolverType::KISSAT, false);
 
   const auto& pairs = problem.sameFrameStateEqualityPairs0;
@@ -830,7 +842,7 @@ TEST_F(InternalRelationsTests, InverseStoringFlopPairsByNameAndItsNeighbourByFun
     auto problem = lazyDualRailProblem({&model0, &model1}, {4});
     setGuardedOutput(problem, BoolExpr::Var(12), BoolExpr::Var(13), BoolExpr::Var(17),
                      BoolExpr::Var(16));
-    learnInternalStateRelations(model0, model1, problem, {true, true, binaryRound},
+    learnInternalStateRelations(model0, model1, problem, laterPasses(binaryRound),
                                 Config::SolverType::KISSAT, false);
     EXPECT_EQ(problem.complementStoringRegisters,
               binaryRound ? std::unordered_set<size_t>({14, 16}) : std::unordered_set<size_t>())

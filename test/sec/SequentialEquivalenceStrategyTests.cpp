@@ -5624,7 +5624,7 @@ TEST_F(SequentialEquivalenceStrategyTests,
 }
 
 TEST_F(SequentialEquivalenceStrategyTests,
-       BinarySecSkipsUninitializedDffOutput) {
+       BinarySecProvesUninitializedDffOutputOnThreeValuedValues) {
   NLUniverse::create();
   auto* db = NLDB::create(NLUniverse::get());
   auto* library = NLLibrary::create(db, NLName("LIB"));
@@ -5639,11 +5639,14 @@ TEST_F(SequentialEquivalenceStrategyTests,
   auto strategy = makeBinarySecStrategy(top0, top1, SecEngine::Pdr);
   const auto result = strategy.run(2);
 
-  // Binary SEC cannot compare independently initialized internal state. The
-  // state-dependent output is skipped instead of reporting a false mismatch.
-  EXPECT_EQ(result.status, SequentialEquivalenceStatus::Unsupported);
-  EXPECT_EQ(result.bound, 0u);
-  EXPECT_EQ(result.coveredOutputs, 0u);
+  // Binary SEC cannot compare independently initialized internal state in
+  // 0/1. The state-dependent output is compared on three-valued values
+  // instead: no false mismatch on the first cycle, and a proof that no known
+  // 0 ever meets a known 1.
+  EXPECT_EQ(result.status, SequentialEquivalenceStatus::Equivalent);
+  EXPECT_EQ(result.coveredOutputs, 1u);
+  EXPECT_EQ(result.outputsProvedOnUnknownState, 1u);
+  EXPECT_TRUE(result.resetUnanchoredSkippedOutputs.empty());
 }
 
 
@@ -15013,7 +15016,7 @@ TEST_F(SequentialEquivalenceStrategyTests,
 }
 
 TEST_F(SequentialEquivalenceStrategyTests,
-       RunExtractedModelsSkipsResetUnanchoredStateDependentOutputs) {
+       RunExtractedModelsComparesResetUnanchoredOutputsOnThreeValuedValues) {
   const SignalKey rst = makeSignalKey("skipResetUnanchoredRst");
   const SignalKey data = makeSignalKey("skipResetUnanchoredData");
   const SignalKey good = makeSignalKey("skipResetUnanchoredGood");
@@ -15058,25 +15061,207 @@ TEST_F(SequentialEquivalenceStrategyTests,
   auto strategy = makeBinaryExtractedSecStrategy(SecEngine::KInduction);
   const auto result = strategy.runExtractedModels(model0, model1, 1);
 
-  // The bad output is top-visible and both state bits have concrete reset
-  // values, but its temporal equality would still require assuming an internal
-  // flop correspondence.  SEC should report it as uncovered instead.
-  EXPECT_EQ(result.status, SequentialEquivalenceStatus::PartiallyProved);
-  EXPECT_EQ(result.coveredOutputs, 1u);
+  // The bad output is top-visible, but its equality in 0/1 would require
+  // assuming an internal flop correspondence. It is compared on three-valued
+  // values instead: unknown against unknown on the first cycle, and a known 1
+  // against a known 0 one cycle after `rst` is low.
+  EXPECT_EQ(result.status, SequentialEquivalenceStatus::Different);
+  EXPECT_EQ(result.bound, 1u);
+  EXPECT_EQ(result.coveredOutputs, 2u);
   EXPECT_EQ(result.totalOutputs, 2u);
-  ASSERT_EQ(result.skippedObservedOutputs.size(), 1u);
-  EXPECT_NE(result.skippedObservedOutputs.front().find("bad[0]"), std::string::npos);
-  EXPECT_NE(
-      result.skippedObservedOutputs.front().find("reset-unanchored"),
-      std::string::npos);
-  ASSERT_EQ(result.resetUnanchoredSkippedOutputs.size(), 1u);
-  EXPECT_EQ(
-      result.resetUnanchoredSkippedOutputs.front(),
-      result.skippedObservedOutputs.front());
+  EXPECT_NE(result.reason.find("bad[0]"), std::string::npos);
 }
 
 TEST_F(SequentialEquivalenceStrategyTests,
-       RunExtractedModelsBinaryReportsWideResetUnanchoredSurfaceAsSkippedWithoutRecovery) {
+       RunExtractedModelsBinaryNamesProvedOutputsNeverSeenKnown) {
+  const SignalKey data = makeSignalKey("neverKnownData");
+  const SignalKey heldOut = makeSignalKey("neverKnownHeldOut");
+  const SignalKey loadedOut = makeSignalKey("neverKnownLoadedOut");
+  // Per design a register that keeps its value for ever and one that loads
+  // the input, each behind an output. No register has a start value.
+  const auto design = [&](const std::string& name, size_t firstVar) {
+    const SignalKey held = makeSignalKey("neverKnownHeld" + name);
+    const SignalKey loaded = makeSignalKey("neverKnownLoaded" + name);
+    SequentialDesignModel model;
+    model.environmentInputs = {data};
+    model.stateBits = {held, loaded};
+    model.allObservedOutputs = {heldOut, loadedOut};
+    model.observedOutputs = {heldOut, loadedOut};
+    model.inputVarByKey.emplace(data, firstVar);
+    model.inputVarByKey.emplace(held, firstVar + 2);
+    model.inputVarByKey.emplace(loaded, firstVar + 4);
+    model.displayNameByKey.emplace(data, "data[0]");
+    model.displayNameByKey.emplace(heldOut, "held_out[0]");
+    model.displayNameByKey.emplace(loadedOut, "loaded_out[0]");
+    model.displayNameByKey.emplace(held, name + ".held[0]");
+    model.displayNameByKey.emplace(loaded, name + ".loaded[0]");
+    model.nextStateExprByStateKey.emplace(held, BoolExpr::Var(firstVar + 2));
+    model.nextStateExprByStateKey.emplace(loaded, BoolExpr::Var(firstVar));
+    model.observedOutputExprByKey.emplace(heldOut, BoolExpr::Var(firstVar + 2));
+    model.observedOutputExprByKey.emplace(loadedOut, BoolExpr::Var(firstVar + 4));
+    return model;
+  };
+  const auto model0 = design("u_left", 2);
+  const auto model1 = design("u_right", 3);
+
+  for (const SecEngine engine : {SecEngine::Pdr, SecEngine::KInduction}) {
+    auto strategy = makeBinaryExtractedSecStrategy(engine);
+    const auto result = strategy.runExtractedModels(model0, model1, 2);
+
+    // Both outputs read state without a start value and are proved on
+    // three-valued values. The held registers stay unknown for ever, so their
+    // outputs never show a known value: the proof says nothing about them,
+    // and the result names them.
+    EXPECT_EQ(result.status, SequentialEquivalenceStatus::Equivalent);
+    EXPECT_EQ(result.coveredOutputs, 2u);
+    EXPECT_EQ(result.outputsProvedOnUnknownState, 2u);
+    EXPECT_EQ(result.outputsNeverSeenKnown, std::vector<std::string>{"held_out[0]"});
+  }
+}
+
+TEST_F(SequentialEquivalenceStrategyTests,
+       RunExtractedModelsBinaryAddsUpPartsThatLeaveOutputsOpen) {
+  const SignalKey data = makeSignalKey("openPartsData");
+  const SignalKey plainOut = makeSignalKey("openPartsPlainOut");
+  const SignalKey loadedOut = makeSignalKey("openPartsLoadedOut");
+  const SignalKey lastOut = makeSignalKey("openPartsLastOut");
+  // Per design an output that is the input, a register that loads the input
+  // behind an output, and behind the last output either the second of two
+  // registers in a row that load the input, or a register that keeps its
+  // value. No register has a start value.
+  const auto design = [&](const std::string& name, size_t firstVar, bool held) {
+    const SignalKey loaded = makeSignalKey("openPartsLoaded" + name);
+    const SignalKey first = makeSignalKey("openPartsFirst" + name);
+    const SignalKey last = makeSignalKey("openPartsLast" + name);
+    SequentialDesignModel model;
+    model.environmentInputs = {data};
+    model.allObservedOutputs = {plainOut, loadedOut, lastOut};
+    model.observedOutputs = {plainOut, loadedOut, lastOut};
+    model.inputVarByKey.emplace(data, firstVar);
+    model.displayNameByKey.emplace(data, "data[0]");
+    model.displayNameByKey.emplace(plainOut, "plain_out[0]");
+    model.displayNameByKey.emplace(loadedOut, "loaded_out[0]");
+    model.displayNameByKey.emplace(lastOut, "last_out[0]");
+    addStateBitForTest(model, loaded, firstVar + 2, name + ".loaded[0]",
+                       BoolExpr::Var(firstVar));
+    if (held) {
+      addStateBitForTest(model, last, firstVar + 6, name + ".last[0]",
+                         BoolExpr::Var(firstVar + 6));
+    } else {
+      addStateBitForTest(model, first, firstVar + 4, name + ".first[0]",
+                         BoolExpr::Var(firstVar));
+      addStateBitForTest(model, last, firstVar + 6, name + ".last[0]",
+                         BoolExpr::Var(firstVar + 4));
+    }
+    model.observedOutputExprByKey.emplace(plainOut, BoolExpr::Var(firstVar));
+    model.observedOutputExprByKey.emplace(loadedOut, BoolExpr::Var(firstVar + 2));
+    model.observedOutputExprByKey.emplace(lastOut, BoolExpr::Var(firstVar + 6));
+    return model;
+  };
+  // On so small a design the interpolation engine proves no output in 0/1
+  // without a start state, and on three-valued values none beside a register
+  // that stays unknown: each part of the run leaves outputs open.
+  {
+    auto strategy = makeBinaryExtractedSecStrategy(SecEngine::Imc);
+    const auto result = strategy.runExtractedModels(
+        design("u_left", 2, false), design("u_right", 3, false), 2);
+    // The two outputs behind registers are proved on three-valued values and
+    // the first output is open: two of three, all three compared.
+    EXPECT_EQ(result.status, SequentialEquivalenceStatus::PartiallyProved);
+    EXPECT_EQ(result.coveredOutputs, 3u);
+    EXPECT_EQ(result.totalOutputs, 3u);
+    EXPECT_EQ(result.outputsProvedOnUnknownState, 2u);
+    EXPECT_TRUE(result.outputsNeverSeenKnown.empty());
+    EXPECT_TRUE(result.skippedObservedOutputs.empty());
+    ASSERT_TRUE(result.proofProgress.has_value());
+    EXPECT_EQ(result.proofProgress->provenOutputs, 2u);
+    EXPECT_EQ(result.proofProgress->totalOutputs, 3u);
+  }
+  {
+    auto strategy = makeBinaryExtractedSecStrategy(SecEngine::Imc);
+    const auto result = strategy.runExtractedModels(
+        design("u_left", 2, true), design("u_right", 3, true), 2);
+    // Nothing is proved in either part. The outputs the three-valued part
+    // left open are named, and none of them counts as proved there or as
+    // never seen known.
+    EXPECT_EQ(result.status, SequentialEquivalenceStatus::Inconclusive);
+    EXPECT_EQ(result.totalOutputs, 3u);
+    EXPECT_EQ(result.outputsProvedOnUnknownState, 0u);
+    EXPECT_TRUE(result.outputsNeverSeenKnown.empty());
+    ASSERT_TRUE(result.proofProgress.has_value());
+    EXPECT_EQ(result.proofProgress->provenOutputs, 0u);
+    std::vector<std::string> open;
+    for (const auto& output : result.proofProgress->unprovenOutputs) {
+      open.push_back(output.name);
+    }
+    std::sort(open.begin(), open.end());
+    EXPECT_EQ(open, (std::vector<std::string>{"last_out[0]", "loaded_out[0]"}));
+    // Only the first output counts as compared; the other two are listed as
+    // left out.
+    EXPECT_EQ(result.coveredOutputs, 1u);
+    EXPECT_EQ(result.proofProgress->totalOutputs, 1u);
+    EXPECT_EQ(result.skippedObservedOutputs.size(), 2u);
+  }
+}
+
+TEST_F(SequentialEquivalenceStrategyTests,
+       RunExtractedModelsDualRailStartsNoEngineForOutputsThePassesProved) {
+  const SignalKey data = makeSignalKey("provedByPassesData");
+  const SignalKey out = makeSignalKey("provedByPassesOut");
+  // Per design one register without a start value that loads the input,
+  // behind the output.
+  const auto design = [&](const std::string& name, size_t firstVar) {
+    const SignalKey loaded = makeSignalKey("provedByPassesLoaded" + name);
+    SequentialDesignModel model;
+    model.environmentInputs = {data};
+    model.allObservedOutputs = {out};
+    model.observedOutputs = {out};
+    model.inputVarByKey.emplace(data, firstVar);
+    model.displayNameByKey.emplace(data, "data[0]");
+    model.displayNameByKey.emplace(out, "out[0]");
+    addStateBitForTest(model, loaded, firstVar + 2, name + ".loaded[0]",
+                       BoolExpr::Var(firstVar));
+    model.observedOutputExprByKey.emplace(out, BoolExpr::Var(firstVar + 2));
+    return model;
+  };
+  const auto model0 = design("u_left", 2);
+  const auto model1 = design("u_right", 3);
+
+  const ScopedEnvVar pdrStats("KEPLER_SEC_PDR_STATS", "1");
+  const ScopedEnvVar kInductionDiag("KEPLER_SEC_KI_DIAG", "1");
+  const ScopedEnvVar summaryStats("KEPLER_SEC_SUMMARY_STATS", "1");
+  for (const SecEngine engine : {SecEngine::Pdr, SecEngine::KInduction}) {
+    SCOPED_TRACE(engine == SecEngine::Pdr ? "PDR" : "k-induction");
+    testing::internal::CaptureStdout();
+    testing::internal::CaptureStderr();
+    SequentialEquivalenceStrategy strategy(
+        nullptr,
+        nullptr,
+        KEPLER_FORMAL::Config::SolverType::KISSAT,
+        engine,
+        SecEncoding::DualRailSteady);
+    const auto result = strategy.runExtractedModels(model0, model1, 2);
+    const std::string stderrOutput = testing::internal::GetCapturedStderr();
+    const std::string stdoutOutput = testing::internal::GetCapturedStdout();
+
+    EXPECT_EQ(result.status, SequentialEquivalenceStatus::Equivalent);
+    EXPECT_EQ(result.coveredOutputs, 1u);
+    EXPECT_EQ(result.totalOutputs, 1u);
+    // The passes proved the output, so its obligation is true and the engine
+    // has nothing to prove: PDR does not build its start formula and
+    // k-induction is not started.
+    EXPECT_NE(stdoutOutput.find("discharged_outputs=1/1"), std::string::npos)
+        << stdoutOutput;
+    EXPECT_EQ(stderrOutput.find("shared exact F[0] cache"), std::string::npos)
+        << stderrOutput;
+    EXPECT_EQ(stderrOutput.find("k-induction problem outputs="),
+              std::string::npos)
+        << stderrOutput;
+  }
+}
+
+TEST_F(SequentialEquivalenceStrategyTests,
+       RunExtractedModelsBinaryComparesWideResetUnanchoredSurfaceOnThreeValuedValues) {
   const SignalKey rst = makeSignalKey("binaryImcWideResetUnanchoredRst");
   const SignalKey data = makeSignalKey("binaryImcWideResetUnanchoredData");
   const SignalKey state0 = makeSignalKey("binaryImcWideResetUnanchoredState0");
@@ -15127,17 +15312,14 @@ TEST_F(SequentialEquivalenceStrategyTests,
     auto strategy = makeBinaryExtractedSecStrategy(engine);
     const auto result = strategy.runExtractedModels(model0, model1, 1);
 
-    // Binary SEC must not silently switch a fully reset-unanchored surface into
-    // another engine or encoding, and zero covered outputs must not be reported
-    // as a successful equivalence proof.
-    EXPECT_EQ(result.status, SequentialEquivalenceStatus::Unsupported);
-    EXPECT_EQ(result.coveredOutputs, 0u);
+    // A fully reset-unanchored surface is compared on three-valued values,
+    // with the engine of the run. Zero outputs compared in 0/1 are not
+    // reported as a proof: the flops differ one cycle after `rst` is low.
+    EXPECT_EQ(result.status, SequentialEquivalenceStatus::Different);
+    EXPECT_EQ(result.bound, 1u);
+    EXPECT_EQ(result.coveredOutputs, kOutputCount);
     EXPECT_EQ(result.totalOutputs, kOutputCount);
-    ASSERT_EQ(result.skippedObservedOutputs.size(), kOutputCount);
-    EXPECT_EQ(result.resetUnanchoredSkippedOutputs.size(), kOutputCount);
-    EXPECT_NE(
-        result.skippedObservedOutputs.front().find("reset-unanchored"),
-        std::string::npos);
+    EXPECT_EQ(result.outputsProvedOnUnknownState, 0u);
   }
 }
 
@@ -15746,7 +15928,7 @@ TEST_F(SequentialEquivalenceStrategyTests,
 }
 
 TEST_F(SequentialEquivalenceStrategyTests,
-       RunExtractedModelsSkipsOnlyResetUnanchoredOutputInsteadOfComparingState) {
+       RunExtractedModelsComparesOnlyResetUnanchoredOutputWithoutComparingState) {
   const SignalKey rst = makeSignalKey("keepOnlyResetUnanchoredRst");
   const SignalKey out = makeSignalKey("keepOnlyResetUnanchoredOut");
   const SignalKey state0 = makeSignalKey("keepOnlyResetUnanchoredState0");
@@ -15783,20 +15965,15 @@ TEST_F(SequentialEquivalenceStrategyTests,
 
   // Binary SEC may only compare top outputs.  If a top output's first
   // post-reset value is still an arbitrary internal flop value in each design,
-  // do not restore the output just to avoid zero coverage: that would compare an
-  // internal design0 state bit with an internal design1 state bit by implication.
-  EXPECT_EQ(result.status, SequentialEquivalenceStatus::Unsupported);
-  EXPECT_EQ(result.coveredOutputs, 0u);
+  // comparing it in 0/1 would compare an internal design0 state bit with an
+  // internal design1 state bit by implication.  On three-valued values the
+  // first cycle is unknown against unknown, which is no difference; the
+  // difference is the known 1 against the known 0 of the cycle after.
+  EXPECT_EQ(result.status, SequentialEquivalenceStatus::Different);
+  EXPECT_EQ(result.bound, 1u);
+  EXPECT_EQ(result.coveredOutputs, 1u);
   EXPECT_EQ(result.totalOutputs, 1u);
-  ASSERT_EQ(result.skippedObservedOutputs.size(), 1u);
-  EXPECT_NE(result.skippedObservedOutputs.front().find("only_out[0]"), std::string::npos);
-  EXPECT_NE(
-      result.skippedObservedOutputs.front().find("reset-unanchored"),
-      std::string::npos);
-  ASSERT_EQ(result.resetUnanchoredSkippedOutputs.size(), 1u);
-  EXPECT_EQ(
-      result.resetUnanchoredSkippedOutputs.front(),
-      result.skippedObservedOutputs.front());
+  EXPECT_NE(result.reason.find("only_out[0]"), std::string::npos);
 }
 
 TEST_F(SequentialEquivalenceStrategyTests,
@@ -15855,22 +16032,16 @@ TEST_F(SequentialEquivalenceStrategyTests,
 
   // Without learned state relations, wide reset/bootstrap state-dependent
   // outputs cannot be proved by a cross-design startup relation.  Binary SEC
-  // reports the conservative skip surface instead of proving outputs from
-  // internal element names.  (With learning on, see the end of this test:
-  // propagation certifies b_q0 == b_q1 and then a_q0 == a_q1 by induction,
-  // and the outputs are proved from those relations, not from names.)
+  // compares them on three-valued values and proves none of them from
+  // internal element names: the run is inconclusive.  (With learning on, see
+  // the end of this test.)
   auto strategy = makeBinaryExtractedSecStrategy(SecEngine::Pdr);
   strategy.setInternalRelationOptions({false, true});
   const auto result = strategy.runExtractedModels(model0, model1, 1);
 
-  EXPECT_EQ(result.status, SequentialEquivalenceStatus::Unsupported);
-  EXPECT_EQ(result.bound, 0u);
-  EXPECT_EQ(result.coveredOutputs, 0u);
+  EXPECT_EQ(result.status, SequentialEquivalenceStatus::Inconclusive);
   EXPECT_EQ(result.totalOutputs, kWideStartupRelationOutputs);
-  EXPECT_EQ(result.skippedObservedOutputs.size(), kWideStartupRelationOutputs);
-  EXPECT_NE(
-      result.skippedObservedOutputs.front().find("reset-unanchored internal state"),
-      std::string::npos);
+  EXPECT_EQ(result.outputsProvedOnUnknownState, 0u);
 
   SequentialEquivalenceStrategy dualRailKiStrategy(
       nullptr,
@@ -15890,14 +16061,15 @@ TEST_F(SequentialEquivalenceStrategyTests,
   // With learning (the default), the registers are paired structurally: b_q
   // of both designs hold the same constant transition, and once merged the
   // a_q transitions coincide (van Eijk, 2000).  Both relations are certified
-  // by induction from the boot state.  Binary SEC still skips the
-  // reset-unanchored outputs, relations or not; the dual-rail engines prove
-  // them from the certified relations.
+  // by induction from the boot state.  Binary SEC compares the
+  // reset-unanchored outputs on three-valued values, as the dual-rail engines
+  // do, and proves them there.
   auto learning = makeBinaryExtractedSecStrategy(SecEngine::Pdr);
   const auto learned = learning.runExtractedModels(model0, model1, 1);
-  EXPECT_EQ(learned.status, SequentialEquivalenceStatus::Unsupported);
-  EXPECT_EQ(learned.coveredOutputs, 0u);
-  EXPECT_EQ(learned.skippedObservedOutputs.size(), kWideStartupRelationOutputs);
+  EXPECT_EQ(learned.status, SequentialEquivalenceStatus::Equivalent);
+  EXPECT_EQ(learned.coveredOutputs, kWideStartupRelationOutputs);
+  EXPECT_EQ(learned.outputsProvedOnUnknownState, kWideStartupRelationOutputs);
+  EXPECT_TRUE(learned.skippedObservedOutputs.empty());
   SequentialEquivalenceStrategy learningDualRailKi(
       nullptr,
       nullptr,
@@ -20512,6 +20684,258 @@ endmodule
 }
 
 TEST_F(SequentialEquivalenceStrategyTests,
+       SequentialDesignModelExtractMultipliesAsTheArithmeticDoesAtSmallWidths) {
+  // The product of two operands, against the arithmetic, for every value of
+  // the inputs. The shapes: operands with a sign extension, a zero extension
+  // or none, either one the shorter, one bit wide, a truncated product, and
+  // a value added to the product from either side.
+  struct Shape {
+    size_t aBits;
+    bool aSigned;
+    size_t bBits;
+    bool bSigned;
+    size_t productBits;
+    // 0: a * b, 1: a * b + c, 2: c + a * b.
+    int addend;
+  };
+  const std::vector<Shape> shapes = {
+      {3, false, 3, false, 6, 0}, {3, true, 3, true, 6, 0},
+      {2, true, 4, true, 6, 0},   {4, true, 2, true, 6, 0},
+      {3, true, 4, false, 7, 0},  {4, true, 3, false, 7, 0},
+      {4, false, 4, false, 4, 0}, {3, true, 3, true, 4, 0},
+      {3, true, 3, true, 3, 0},   {1, false, 3, false, 4, 0},
+      {1, true, 3, true, 4, 0},   {1, true, 1, true, 2, 0},
+      {3, false, 3, false, 6, 1}, {3, true, 3, true, 6, 1},
+      {3, true, 3, true, 6, 2},   {2, true, 4, false, 6, 1},
+      {4, false, 2, true, 5, 2},
+  };
+  NLUniverse::create();
+  auto* db = NLDB::create(NLUniverse::get());
+  auto* library =
+      NLLibrary::create(db, NLLibrary::Type::Standard, NLName("designs"));
+
+  for (size_t index = 0; index < shapes.size(); ++index) {
+    const Shape& shape = shapes[index];
+    const size_t width = shape.productBits;
+    const std::string name = "multiply_shape_" + std::to_string(index);
+    SCOPED_TRACE(name);
+    const auto range = [](size_t bits) {
+      return "[" + std::to_string(bits - 1) + ":0]";
+    };
+    const auto extended = [&](const std::string& port, size_t bits, bool isSigned) {
+      if (bits == width) {
+        return port;
+      }
+      const std::string fill =
+          isSigned ? port + "[" + std::to_string(bits - 1) + "]" : "1'b0";
+      return "{{" + std::to_string(width - bits) + "{" + fill + "}}, " + port + "}";
+    };
+    const std::string product = "a_x * b_x";
+    auto* top = loadSystemVerilogTopFromSource(
+        library, name,
+        "module " + name + "(\n  input  logic " + range(shape.aBits) +
+            " a_i,\n  input  logic " + range(shape.bBits) + " b_i,\n  input  logic " +
+            range(width) + " c_i,\n  output logic " + range(width) +
+            " p_o\n);\n  logic " + range(width) + " a_x;\n  logic " + range(width) +
+            " b_x;\n  assign a_x = " + extended("a_i", shape.aBits, shape.aSigned) +
+            ";\n  assign b_x = " + extended("b_i", shape.bBits, shape.bSigned) +
+            ";\n  assign p_o = " +
+            (shape.addend == 0 ? product
+                               : shape.addend == 1 ? product + " + c_i"
+                                                   : "c_i + " + product) +
+            ";\nendmodule\n");
+    const auto extracted = SequentialDesignModel::extract(top);
+    ASSERT_FALSE(extracted.hasUnsupportedFeatures());
+    ASSERT_TRUE(extracted.skippedObservedOutputs.empty());
+
+    // A bit of a port, from its name: `p_o[3]`, or `p_o` for a port of one bit.
+    const auto bitOf = [](const std::string& displayName, const std::string& port,
+                          size_t& bit) {
+      if (displayName.rfind(port, 0) != 0) {
+        return false;
+      }
+      const std::string rest = displayName.substr(port.size());
+      if (rest.empty()) {
+        bit = 0;
+        return true;
+      }
+      if (rest.front() != '[') {
+        return false;
+      }
+      bit = std::stoul(rest.substr(1));
+      return true;
+    };
+    std::vector<size_t> aVars(shape.aBits, 0), bVars(shape.bBits, 0), cVars(width, 0);
+    for (const auto& key : extracted.environmentInputs) {
+      const auto& displayName = extracted.displayNameByKey.at(key);
+      size_t bit = 0;
+      if (bitOf(displayName, "a_i", bit)) {
+        aVars.at(bit) = extracted.inputVarByKey.at(key);
+      } else if (bitOf(displayName, "b_i", bit)) {
+        bVars.at(bit) = extracted.inputVarByKey.at(key);
+      } else if (bitOf(displayName, "c_i", bit)) {
+        cVars.at(bit) = extracted.inputVarByKey.at(key);
+      }
+    }
+    std::vector<BoolExpr*> outputs(width, nullptr);
+    for (const auto& [key, expr] : extracted.observedOutputExprByKey) {
+      size_t bit = 0;
+      if (bitOf(extracted.displayNameByKey.at(key), "p_o", bit)) {
+        outputs.at(bit) = expr;
+      }
+    }
+    ASSERT_EQ(std::count(outputs.begin(), outputs.end(), nullptr), 0);
+
+    const auto valueOf = [](uint64_t raw, size_t bits, bool isSigned) {
+      const int64_t value = static_cast<int64_t>(raw);
+      return isSigned && ((raw >> (bits - 1)) & 1) != 0
+                 ? value - (int64_t{1} << bits)
+                 : value;
+    };
+    const uint64_t cValues = shape.addend == 0 ? 1 : uint64_t{1} << width;
+    size_t wrong = 0;
+    for (uint64_t a = 0; a < (uint64_t{1} << shape.aBits); ++a) {
+      for (uint64_t b = 0; b < (uint64_t{1} << shape.bBits); ++b) {
+        for (uint64_t c = 0; c < cValues; ++c) {
+          std::unordered_map<size_t, bool> values;
+          for (size_t bit = 0; bit < shape.aBits; ++bit) {
+            values[aVars[bit]] = ((a >> bit) & 1) != 0;
+          }
+          for (size_t bit = 0; bit < shape.bBits; ++bit) {
+            values[bVars[bit]] = ((b >> bit) & 1) != 0;
+          }
+          for (size_t bit = 0; shape.addend != 0 && bit < width; ++bit) {
+            values[cVars[bit]] = ((c >> bit) & 1) != 0;
+          }
+          const uint64_t expected = static_cast<uint64_t>(
+              valueOf(a, shape.aBits, shape.aSigned) *
+                  valueOf(b, shape.bBits, shape.bSigned) +
+              static_cast<int64_t>(c));
+          for (size_t bit = 0; bit < width; ++bit) {
+            wrong += outputs[bit]->evaluate(values) != (((expected >> bit) & 1) != 0);
+          }
+        }
+      }
+    }
+    EXPECT_EQ(wrong, 0u);
+  }
+}
+
+TEST_F(SequentialEquivalenceStrategyTests,
+       SequentialDesignModelExtractReadsAnUndrivenNetBehindAMemoryAddressAsUnknown) {
+  // A read address bit computed from a net without a driver. With high
+  // impedance modeled, as SEC does, the gate reads the unknown value of the
+  // net (IEEE Std 1800-2017, 6.7.1 and 11.4) and the memory stays in the
+  // model. Without it the read data is skipped, as before.
+  NLUniverse::create();
+  auto* db = NLDB::create(NLUniverse::get());
+  auto* library =
+      NLLibrary::create(db, NLLibrary::Type::Standard, NLName("designs"));
+  auto* top = loadSystemVerilogTopFromSource(
+      library,
+      "structured_memory_unknown_address",
+      R"(module structured_memory_unknown_address(
+  input  logic       clk_i,
+  input  logic       we_i,
+  input  logic       sel_i,
+  input  logic       addr_i,
+  input  logic [7:0] data_i,
+  output logic [7:0] data_o
+);
+  logic [7:0] mem_q [0:3];
+  logic       floating;
+
+  always_ff @(posedge clk_i) begin
+    if (we_i) begin
+      mem_q[{1'b0, addr_i}] <= data_i;
+    end
+  end
+
+  assign data_o = mem_q[{floating & sel_i, addr_i}];
+endmodule
+)");
+
+  EXPECT_FALSE(SequentialDesignModel::extract(top).skippedObservedOutputs.empty());
+
+  const auto modeled = SequentialDesignModel::extract(top, {}, 0, false, true);
+  EXPECT_FALSE(modeled.hasUnsupportedFeatures());
+  EXPECT_EQ(modeled.coveredObservedOutputCount(), 8u);
+  EXPECT_TRUE(modeled.skippedObservedOutputs.empty());
+  EXPECT_TRUE(modeled.connectivitySkipInfoByKey.empty());
+  EXPECT_EQ(
+      std::count_if(
+          modeled.displayNameByKey.begin(),
+          modeled.displayNameByKey.end(),
+          [](const auto& entry) { return entry.second.starts_with("undriven#"); }),
+      1);
+}
+
+TEST_F(SequentialEquivalenceStrategyTests,
+       SequentialDesignModelExtractReadsUnknownValuesOnMemoryPins) {
+  // One pin of a memory behind a buffer of its top input ("driven"), behind
+  // an AND of that input and a net without a driver ("undriven"), or on such
+  // a net itself ("direct"). With high impedance modeled, as SEC does, a pin
+  // behind the gate or on the net itself reads the unknown value of the net
+  // (IEEE Std 1800-2017, 6.7.1 and 11.4) and the memory stays in the model.
+  // Two rules stay as without high impedance: the clock is not read as a
+  // value, and an enable that sits on such a net itself is a write that
+  // never happens.
+  NLUniverse::create();
+  auto* db = NLDB::create(NLUniverse::get());
+  auto* primitives =
+      NLLibrary::create(db, NLLibrary::Type::Primitives, NLName("prims"));
+  auto* library =
+      NLLibrary::create(db, NLLibrary::Type::Standard, NLName("designs"));
+  auto* memoryModel = createSinglePortMemoryModel(primitives, "MEM_PINS", true);
+  auto* bufferModel = createBufModel(primitives);
+  auto* andModel = createAnd2Model(primitives);
+
+  for (const std::string pin : {"CLK", "RST", "CE", "WE", "ADDR", "WDATA", "WMASK"}) {
+    for (const std::string source : {"driven", "undriven", "direct"}) {
+      SCOPED_TRACE(pin + " " + source);
+      auto* top = createSinglePortMemoryTop(library, pin + "_" + source, memoryModel);
+      auto* memory = top->getInstance(NLName("mem0"));
+      auto* bus = memoryModel->getBusTerm(NLName(pin));
+      auto* pinTerm = memory->getInstTerm(
+          bus != nullptr ? static_cast<SNLBitTerm*>(bus->getBit(0))
+                         : memoryModel->getScalarTerm(NLName(pin)));
+      auto* floating = SNLScalarNet::create(top, NLName("floating"));
+      if (source == "direct") {
+        pinTerm->setNet(floating);
+      } else {
+        auto* gateModel = source == "driven" ? bufferModel : andModel;
+        auto* gate = SNLInstance::create(top, gateModel, NLName("pin_gate"));
+        auto* behind = SNLScalarNet::create(top, NLName("behind"));
+        gate->getInstTerm(gateModel->getScalarTerm(NLName("A")))->setNet(pinTerm->getNet());
+        if (source == "undriven") {
+          gate->getInstTerm(gateModel->getScalarTerm(NLName("B")))->setNet(floating);
+        }
+        gate->getInstTerm(gateModel->getScalarTerm(NLName("Y")))->setNet(behind);
+        pinTerm->setNet(behind);
+      }
+      for (const bool unknowns : {false, true}) {
+        SCOPED_TRACE(unknowns ? "high impedance modeled" : "high impedance not modeled");
+        const auto extracted = SequentialDesignModel::extract(top, {}, 0, true, unknowns);
+        const bool enable = pin == "CE" || pin == "WE";
+        const bool readsUnknown = unknowns && source != "driven" && pin != "CLK" &&
+                                  !(enable && source == "direct");
+        const bool modeled =
+            source == "driven" || readsUnknown || (bus == nullptr && pin != "RST");
+        EXPECT_FALSE(extracted.hasUnsupportedFeatures());
+        EXPECT_EQ(extracted.coveredObservedOutputCount(), modeled ? 4u : 0u);
+        EXPECT_EQ(extracted.stateBits.size(), !modeled ? 0u : readsUnknown ? 21u : 20u);
+        EXPECT_EQ(
+            std::count_if(
+                extracted.displayNameByKey.begin(),
+                extracted.displayNameByKey.end(),
+                [](const auto& entry) { return entry.second.starts_with("undriven#"); }),
+            readsUnknown ? 1 : 0);
+      }
+    }
+  }
+}
+
+TEST_F(SequentialEquivalenceStrategyTests,
        SequentialDesignModelExtractSkipsUndrivenMemoryWriteEnablePort) {
   NLUniverse::create();
   auto* db = NLDB::create(NLUniverse::get());
@@ -20666,6 +21090,39 @@ TEST_F(SequentialEquivalenceStrategyTests,
       ++heldCells;
     }
     EXPECT_EQ(heldCells, 16u);
+
+    // The cells of a model with unknown values, as SEC builds it, and how
+    // many of them keep their value for ever.
+    const auto cellsOf = [](SNLDesign* design) {
+      const auto modeled = SequentialDesignModel::extract(design, {}, 0, false, true);
+      EXPECT_TRUE(modeled.skippedObservedOutputs.empty());
+      std::pair<size_t, size_t> cells{0, 0};
+      for (const auto& stateKey : modeled.stateBits) {
+        if (modeled.displayNameByKey.at(stateKey).find(".__MEM_CELL[") ==
+            std::string::npos) {
+          continue;
+        }
+        ++cells.first;
+        if (modeled.nextStateExprByStateKey.at(stateKey)->getOp() ==
+            KEPLER_FORMAL::Op::VAR) {
+          ++cells.second;
+        }
+      }
+      return cells;
+    };
+    // The enable behind the buffer reads the unknown value: a write may
+    // happen, so no cell is held.
+    EXPECT_EQ(cellsOf(top), (std::pair<size_t, size_t>{16, 0}));
+
+    // An enable that is the unknown value itself, without a gate, stays a
+    // write that never happens.
+    auto* direct = createSinglePortMemoryTop(
+        library, name + "_direct", memoryModel, std::nullopt, false, nullptr, true);
+    direct->getInstance(NLName("mem0"))
+        ->getInstTerm(memoryModel->getScalarTerm(NLName("WE")))
+        ->getNet()
+        ->setType(type);
+    EXPECT_EQ(cellsOf(direct), (std::pair<size_t, size_t>{16, 16}));
   }
 }
 
@@ -22064,7 +22521,11 @@ TEST_F(SequentialEquivalenceStrategyTests,
 }
 
 TEST_F(SequentialEquivalenceStrategyTests,
-       EquivalentDesignsCanProveSecOnCoveredOutputsOnlyAfterNoDriverSkipping) {
+       EquivalentDesignsProveSecOnAnOutputBehindARegisterOnANetWithoutADriver) {
+  // The register behind `bad` loads a net without a driver. SEC reads the
+  // unknown value of that net at the pin, as it does behind a gate: the
+  // output is compared, proved on three-valued values, and named as never
+  // seen with a known value.
   NLUniverse::create();
   auto* db = NLDB::create(NLUniverse::get());
   auto* library =
@@ -22075,17 +22536,19 @@ TEST_F(SequentialEquivalenceStrategyTests,
   auto strategy = makeBinarySecStrategy(top0, top1);
   const auto result = strategy.run(2);
 
-  EXPECT_EQ(result.status, SequentialEquivalenceStatus::PartiallyProved);
-  EXPECT_EQ(result.coveredOutputs, 1u);
+  EXPECT_EQ(result.status, SequentialEquivalenceStatus::Equivalent);
+  EXPECT_EQ(result.coveredOutputs, 2u);
   EXPECT_EQ(result.totalOutputs, 2u);
-  ASSERT_EQ(result.skippedObservedOutputs.size(), 1u);
-  EXPECT_NE(result.skippedObservedOutputs.front().find("bad[0]"), std::string::npos);
-  EXPECT_NE(result.skippedObservedOutputs.front().find("no-driver"), std::string::npos);
+  EXPECT_TRUE(result.skippedObservedOutputs.empty());
   EXPECT_TRUE(result.resetUnanchoredSkippedOutputs.empty());
+  EXPECT_EQ(result.outputsProvedOnUnknownState, 1u);
+  EXPECT_EQ(result.outputsNeverSeenKnown, std::vector<std::string>{"bad[0]"});
 }
 
 TEST_F(SequentialEquivalenceStrategyTests,
-       EquivalentDesignsCanProveSecWhenOutputSkipOnlyAppearsOnOneSide) {
+       EquivalentDesignsProveSecWhenOnlyOneDesignHasTheNetWithoutADriver) {
+  // As above with a driven register in design 1: a value that is unknown in
+  // one design is no difference against a known value in the other.
   NLUniverse::create();
   auto* db = NLDB::create(NLUniverse::get());
   auto* library =
@@ -22096,13 +22559,12 @@ TEST_F(SequentialEquivalenceStrategyTests,
   auto strategy = makeBinarySecStrategy(top0, top1);
   const auto result = strategy.run(2);
 
-  EXPECT_EQ(result.status, SequentialEquivalenceStatus::PartiallyProved);
-  EXPECT_EQ(result.coveredOutputs, 1u);
+  EXPECT_EQ(result.status, SequentialEquivalenceStatus::Equivalent);
+  EXPECT_EQ(result.coveredOutputs, 2u);
   EXPECT_EQ(result.totalOutputs, 2u);
-  ASSERT_EQ(result.skippedObservedOutputs.size(), 1u);
-  EXPECT_NE(result.skippedObservedOutputs.front().find("bad[0]"), std::string::npos);
-  EXPECT_NE(result.skippedObservedOutputs.front().find("design0"), std::string::npos);
-  EXPECT_EQ(result.skippedObservedOutputs.front().find("design1"), std::string::npos);
+  EXPECT_TRUE(result.skippedObservedOutputs.empty());
+  EXPECT_EQ(result.outputsProvedOnUnknownState, 1u);
+  EXPECT_EQ(result.outputsNeverSeenKnown, std::vector<std::string>{"bad[0]"});
 }
 
 TEST_F(SequentialEquivalenceStrategyTests,
@@ -22176,7 +22638,9 @@ TEST_F(SequentialEquivalenceStrategyTests,
         });
   };
 
-  EXPECT_EQ(result.status, SequentialEquivalenceStatus::Unsupported);
+  // The output reads a flop without a start value: it is proved on
+  // three-valued values.
+  EXPECT_EQ(result.status, SequentialEquivalenceStatus::Equivalent);
   EXPECT_TRUE(hasRole("design0", "clk[0]", "top_input"));
   EXPECT_TRUE(hasRole("design0", "in[0]", "top_input"));
   EXPECT_TRUE(hasRole("design0", "out[0]", "top_output"));
@@ -22502,6 +22966,8 @@ TEST_F(SequentialEquivalenceStrategyTests,
       KEPLER_FORMAL::Config::SolverType::KISSAT,
       SecEngine::Pdr,
       SecEncoding::DualRailSteady);
+  // Without the passes, so that the output is left for the engine.
+  strategy.setInternalRelationOptions({false, false});
   const auto result = strategy.run(3);
   const std::string stdoutOutput = testing::internal::GetCapturedStdout();
   const std::string stderrOutput = testing::internal::GetCapturedStderr();
@@ -23271,6 +23737,7 @@ TEST_F(SequentialEquivalenceStrategyTests,
   EXPECT_TRUE(kept.leavesUnknownState());
   EXPECT_EQ(kept.resetCycles, 2u);
   EXPECT_TRUE(kept.binaryPasses);
+  EXPECT_TRUE(kept.stateSignalPass);
   for (const auto& unknown : kept.unknownState) {
     EXPECT_EQ(unknown.unknownBits, 1u);
     EXPECT_EQ(unknown.stateBits, 2u);
@@ -23299,10 +23766,13 @@ TEST_F(SequentialEquivalenceStrategyTests,
   EXPECT_EQ(noReset.unknownState[0].unknownBits, 2u);
   EXPECT_EQ(noReset.unknownState[1].unknownBits, 2u);
 
-  // The binary encoding has no X: it skips the outputs reading such state.
+  // The binary encoding has no X: the outputs reading such state are
+  // compared on three-valued values, and the report is the one of that part.
+  // The binary passes are off there.
   const auto binary = run(kept0, kept1, SecEncoding::Binary, twoCycles);
-  EXPECT_FALSE(binary.leavesUnknownState());
+  EXPECT_TRUE(binary.leavesUnknownState());
   EXPECT_FALSE(binary.binaryPasses);
+  EXPECT_TRUE(binary.stateSignalPass);
 }
 
 namespace {

@@ -24,6 +24,7 @@
 #include "model/SequentialDesignModel.h"
 #include "kinduction/SatEncoding.h"
 #include "proof/SignalCorrespondence.h"
+#include "proof/StateSignalCorrespondence.h"
 #include "proof/TransitionExprResolver.h"
 
 namespace KEPLER_FORMAL::SEC {
@@ -1857,6 +1858,76 @@ std::vector<std::pair<size_t, size_t>> proveInternalRelations(
   return {};
 }
 
+// What state signal correspondence reads: the 0/1 function of every register
+// and output. A flop that holds the complement of the data it loads is read
+// through an inverter, and so is the inverted output of a flop with two
+// outputs: such a flop is one storage element and an inverter (Raffelsieper,
+// "Cell Libraries and Verification", PhD thesis, TU Eindhoven, 2011, section
+// 2.3). Both stay registers of their own; only the polarity they are read in
+// changes.
+StateSignalInput stateSignalInput(const SequentialDesignModel& model0,
+                                  const SequentialDesignModel& model1,
+                                  const KInductionProblem& problem) {
+  const std::array<const SequentialDesignModel*, 2> models{&model0, &model1};
+  const std::array<const std::vector<size_t>*, 2> symbols{
+      &problem.state0Symbols, &problem.state1Symbols};
+  std::unordered_set<size_t> inverted;
+  for (size_t side = 0; side < models.size(); ++side) {
+    const auto& model = *models[side];
+    std::unordered_map<SignalKey, size_t, SignalKeyHash> indexOf;
+    for (size_t i = 0; i < model.stateBits.size(); ++i) {
+      indexOf.emplace(model.stateBits[i], i);
+      if (model.complementStoringStates.contains(model.stateBits[i])) {
+        inverted.insert(symbols[side]->at(2 * i));
+      }
+    }
+    for (const auto& relation : model.complementedStateRelations) {
+      const auto primary = indexOf.find(relation.primaryKey);
+      const auto other = indexOf.find(relation.complementedKey);
+      if (primary != indexOf.end() && other != indexOf.end() &&
+          !model.complementStoringStates.contains(relation.primaryKey)) {
+        inverted.insert(symbols[side]->at(2 * other->second));
+      }
+    }
+  }
+  BinaryFormulas binary(*problem.lazyTransitions, inverted);
+  StateSignalInput input;
+  for (const auto& [symbol, source] : problem.lazyTransitions->sourceByStateSymbol) {
+    if (binary.reads(symbol)) {
+      input.transitions.emplace_back(symbol, binary.transition(symbol));
+    }
+  }
+  // The store is a hash map; the machine is built in symbol order.
+  std::sort(input.transitions.begin(), input.transitions.end(),
+            [](const auto& lhs, const auto& rhs) { return lhs.first < rhs.first; });
+  input.outputs = binaryOutputFunctions(model0, model1, binary, problem);
+  // The bits of one register by its name, `core/state[1]` and `core/state[0]`.
+  for (size_t side = 0; side < models.size(); ++side) {
+    const auto& model = *models[side];
+    std::map<std::string, std::vector<size_t>> bitsByName;
+    for (size_t i = 0; i < model.stateBits.size(); ++i) {
+      const auto net = model.outputNetNameByKey.find(model.stateBits[i]);
+      const auto instance = model.displayNameByKey.find(model.stateBits[i]);
+      const std::string name = registerName(
+          net != model.outputNetNameByKey.end() && !net->second.empty() ? net->second
+          : instance != model.displayNameByKey.end() ? instance->second : std::string());
+      const size_t bracket = name.rfind('[');
+      if (bracket == std::string::npos || bracket == 0) {
+        continue;
+      }
+      const size_t one = symbols[side]->at(2 * i);
+      bitsByName[name.substr(0, bracket)].push_back(binary.reads(one) ? one
+                                                                      : symbols[side]->at(2 * i + 1));
+    }
+    for (auto& [name, bits] : bitsByName) {
+      if (bits.size() > 1) {
+        input.namedRegisters.push_back(std::move(bits));
+      }
+    }
+  }
+  return input;
+}
+
 void learnInternalStateRelations(
     const SequentialDesignModel& model0,
     const SequentialDesignModel& model1,
@@ -1866,6 +1937,34 @@ void learnInternalStateRelations(
     bool diagnostics) {
   if (!options.learnInternalRelations) {
     return;
+  }
+  // State signal correspondence comes first. It needs no guess of which
+  // registers belong together, and what it proves is proved for good: the
+  // relations below are then looked for only when an output is still open.
+  // Like the signal correspondence pass further down, it may relate signals
+  // that are unknown on both sides, so it is left out when X equality is
+  // disallowed.
+  if (options.signalCorrespondence && options.stateSignalCorrespondence &&
+      options.allowXEqualityInInternalRelations && problem.usesDualRailStateEncoding &&
+      problem.lazyTransitions != nullptr) {
+    const auto result = proveStateSignalCorrespondence(
+        problem, stateSignalInput(model0, model1, problem), solverType);
+    const std::vector<char> provedOutputs(result.provedOutputs.begin(),
+                                          result.provedOutputs.end());
+    const size_t discharged = dischargeProvedOutputs(provedOutputs, problem);
+    if (diagnostics) {
+      printf("SEC summary: state_signal_correspondence registers=%zu rounds=%zu "
+             "relation_found=%d chosen_start_values=%zu registers_keeping_one=%zu "
+             "discharged_outputs=%zu/%zu\n",
+             result.registers, result.rounds, result.completed ? 1 : 0,
+             result.chosenStartBits, result.heldOneBits, discharged,
+             problem.observedOutputExprs0.size());
+      fflush(stdout);
+    }
+    if (!hasOpenOutput(problem)) {
+      dischargeStructurallyEquivalentOutputs(problem, diagnostics);
+      return;
+    }
   }
   const size_t width = problem.usesDualRailStateEncoding ? 2 : 1;
   const std::array<const SequentialDesignModel*, 2> models{&model0, &model1};
@@ -2248,7 +2347,7 @@ void learnInternalStateRelations(
         learned.stateEqualities.end());
     proved.insert(proved.end(), learned.stateEqualities.begin(),
                   learned.stateEqualities.end());
-    if (hasOpenOutput(problem)) {
+    if (options.compatibleRegisterGuesses && hasOpenOutput(problem)) {
       // What induction cannot close is left to PDR, with the register pairs
       // simulation suggests as part of its goal.
       problem.guessedCompatibleRegisters = guessCompatibleRegisters(problem);

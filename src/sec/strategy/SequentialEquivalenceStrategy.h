@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <optional>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 #include "../../config/Config.h"
@@ -93,6 +94,10 @@ struct SequentialEquivalenceResetReport {  // LCOV_EXCL_LINE
   // The binary passes (binary_relation_round) were allowed to run. They start
   // matched unknown registers of the two designs from one common value.
   bool binaryPasses = false;
+  // State signal correspondence was allowed to run. It proves outputs from
+  // one start state, which it chooses among those the unknown registers
+  // allow.
+  bool stateSignalPass = false;
   std::array<SequentialEquivalenceUnknownState, 2> unknownState;
 
   bool leavesUnknownState() const {
@@ -119,6 +124,13 @@ struct SequentialEquivalenceResult {  // LCOV_EXCL_LINE
   std::vector<std::string> opaqueCellSkippedOutputs;
   std::vector<ExtractedBoundaryReportEntry> extractedBoundaryReports;
   SequentialEquivalenceResetReport resetReport;
+  // Of the proved outputs of a binary run, those that read state without a
+  // known start value. They are proved on three-valued values: no input
+  // sequence gives a known 0 in one design against a known 1 in the other.
+  size_t outputsProvedOnUnknownState = 0;
+  // The outputs compared on three-valued values that a random simulation
+  // never saw with a known value in both designs.
+  std::vector<std::string> outputsNeverSeenKnown;
   std::optional<KInductionResult::CounterexampleWitness> witness;
   // With a difference, when a waveform was asked for: the counterexample
   // replayed on the two designs as a value change dump, and a SystemVerilog
@@ -178,6 +190,14 @@ class SequentialEquivalenceStrategy {
       const SequentialDesignModel& model1,
       size_t maxK) const;
 
+  // The outputs a binary run left out because they read state without a known
+  // start value, proved in the dual-rail encoding and added to `result`.
+  void proveUnanchoredOutputs(
+      const SequentialDesignModel& model0,
+      const SequentialDesignModel& model1,
+      size_t maxK,
+      SequentialEquivalenceResult& result) const;
+
   naja::NL::SNLDesign* top0_;
   naja::NL::SNLDesign* top1_;
   KEPLER_FORMAL::Config::SolverType solverType_;
@@ -189,6 +209,8 @@ class SequentialEquivalenceStrategy {
   bool completeCounterexample_ = false;
   bool waveform_ = false;
   InternalRelationOptions internalRelationOptions_;
+  // The names of the only outputs to compare; empty for all of them.
+  std::unordered_set<std::string> comparedOutputs_;
 };
 
 namespace detail {

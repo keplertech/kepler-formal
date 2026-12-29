@@ -9,6 +9,12 @@ lives in `src/sec/proof/InternalRelations.cpp`.
 A learned relation is never trusted because of how it was guessed. It is used
 only after a proof over the original transitions and the boot state.
 
+With signal correspondence switched on, one step comes before everything
+below: state signal correspondence, which closes outputs by a relation it
+proves on the 0/1 functions of the designs. It hands on proved outputs only;
+the passes of this document work on what it leaves open. See
+[sec-state-signal-correspondence.md](sec-state-signal-correspondence.md).
+
 ## 1. Guessing candidate pairs
 
 `learnInternalStateRelations` pairs two state bits when either holds:

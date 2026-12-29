@@ -17,6 +17,10 @@ by IMC output by output; when the passes prove every output of such a design,
 nothing is left for IMC and the transitions are not built: equal signals then
 prove the designs equal without a search of the state space [vE00].
 
+The passes work on the outputs that state signal correspondence, the first
+step of a run, leaves open; see
+[sec-state-signal-correspondence.md](sec-state-signal-correspondence.md).
+
 References are listed in full at the end and cited by a short name.
 
 ## 1. The model the passes serve

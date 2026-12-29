@@ -45,12 +45,16 @@ class BoolExprCache {
   // Lookup-or-create API
   static BoolExpr* getExpression(Key const& k);
   static void destroy();
+  // Changes whenever expressions are deleted: a pointer kept from before is
+  // then no longer valid.
+  static size_t generation();
 
  private:
   struct Impl;
   static Impl& impl();
   // destructor that will delete all stored std::shared_ptr<BoolExpr>
   static std::atomic<size_t> lastID_;
+  static std::atomic<size_t> generation_;
   static size_t numQuaries_;
   static size_t numMiss_;
   static size_t numHit_;

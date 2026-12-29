@@ -220,6 +220,15 @@ SignalCorrespondenceLearning learnSignalCorrespondence(
 std::vector<CompatibleRegisterPair> guessCompatibleRegisters(
     const KInductionProblem& problem, const SignalCorrespondenceLimits& limits = {});
 
+// Per observed output, whether a random three-valued simulation from the
+// start state saw a known value in both designs in one cycle. After a proof
+// that no known 0 ever meets a known 1, it is still open whether both outputs
+// ever become known (Khasidashvili and Hanna, "SAT-based methods for
+// sequential hardware equivalence verification without synchronization",
+// ENTCS 89(4), 2003, section 6.2). All false when the model is over a limit.
+std::vector<bool> outputsSeenKnownInBothDesigns(
+    const KInductionProblem& problem, const SignalCorrespondenceLimits& limits = {});
+
 // The pairs that hold in the first `frames` frames from the start state, as
 // far as the solver can tell; the others are dropped. Empty at a limit.
 std::vector<CompatibleRegisterPair> withoutRefutedRegisterPairs(

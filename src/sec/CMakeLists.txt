@@ -17,6 +17,7 @@ add_library(kepler_sec STATIC
     proof/DualRailEncoding.cpp
     proof/InternalRelations.cpp
     proof/SignalCorrespondence.cpp
+    proof/StateSignalCorrespondence.cpp
     proof/ProofEngineShared.cpp
     proof/TransitionExprResolver.cpp
     kinduction/BaseCaseSolver.cpp
