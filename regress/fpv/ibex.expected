@@ -28,7 +28,7 @@ ibex_core	IbexInstrRetWbKnown	assert	proved
 ibex_core	IbexWbExceptionKnown	assert	proved
 ibex_core	NoExecWhenFetchEnableNotOn	assert	failed
 ibex_core	NoInstrRetOnWbException	assert	proved vacuously
-ibex_core	NoMemResponseWithoutPendingAccess	assert	unsupported
+ibex_core	NoMemResponseWithoutPendingAccess	assert	failed
 ibex_core	SingleStepDummyWhileArmed	cover	unreachable
 ibex_core	SingleStepDummyWhileDisarmed	cover	unreachable
 ibex_core	SingleStepStableAcrossDummy	assert	proved vacuously
@@ -60,7 +60,7 @@ ibex_core	ex_block_i/ibex_core_ex_block_i_gen_multdiv_fast_multdiv_i/IbexMultDiv
 ibex_core	ex_block_i/ibex_core_ex_block_i_gen_multdiv_fast_multdiv_i/MultDivEnKnown	assert	proved
 ibex_core	ex_block_i/ibex_core_ex_block_i_gen_multdiv_fast_multdiv_i/MultEnKnown	assert	proved
 ibex_core	ex_block_i/ibex_core_ex_block_i_gen_multdiv_fast_multdiv_i/ibex_core_ex_block_i_gen_multdiv_fast_multdiv_i_gen_mult_fast_IbexMultStateKnown	assert	proved
-ibex_core	ibex_core_gen_no_wb_stage_NoMemRFWriteWithoutPendingLoad	assert	unsupported
+ibex_core	ibex_core_gen_no_wb_stage_NoMemRFWriteWithoutPendingLoad	assert	failed
 ibex_core	id_stage_i/IbexAluAOpMuxSelValid	assert	proved
 ibex_core	id_stage_i/IbexAluOpMuxSelKnown	assert	proved
 ibex_core	id_stage_i/IbexAluOpMuxSelKnownKnownEnable	assert	proved
@@ -108,8 +108,8 @@ ibex_core	if_stage_i/IbexBootAddrUnaligned	assert	failed
 ibex_core	if_stage_i/IbexExcPcMuxKnown	assert	proved
 ibex_core	if_stage_i/IbexInstrAddrUnaligned	assert	proved
 ibex_core	if_stage_i/IbexInstrAddrUnknown	assert	proved
-ibex_core	if_stage_i/NoDebugEntryInZcmpSequence	assert	unsupported
-ibex_core	if_stage_i/NoIrqInZcmpCommit	assert	unsupported
+ibex_core	if_stage_i/NoDebugEntryInZcmpSequence	assert	proved
+ibex_core	if_stage_i/NoIrqInZcmpCommit	assert	proved
 ibex_core	if_stage_i/NoMispredBranch	assert	proved vacuously
 ibex_core	if_stage_i/compressed_decoder_i/IbexC0Known1	assert	proved
 ibex_core	if_stage_i/compressed_decoder_i/IbexC1Known1	assert	proved
@@ -215,8 +215,8 @@ ibex_if_stage	IbexBootAddrUnaligned	assert	failed
 ibex_if_stage	IbexExcPcMuxKnown	assert	proved
 ibex_if_stage	IbexInstrAddrUnaligned	assert	proved
 ibex_if_stage	IbexInstrAddrUnknown	assert	proved
-ibex_if_stage	NoDebugEntryInZcmpSequence	assert	unsupported
-ibex_if_stage	NoIrqInZcmpCommit	assert	unsupported
+ibex_if_stage	NoDebugEntryInZcmpSequence	assert	failed
+ibex_if_stage	NoIrqInZcmpCommit	assert	failed
 ibex_if_stage	NoMispredBranch	assert	failed
 ibex_if_stage	compressed_decoder_i/IbexC0Known1	assert	proved
 ibex_if_stage	compressed_decoder_i/IbexC1Known1	assert	proved

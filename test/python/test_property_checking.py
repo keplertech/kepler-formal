@@ -44,6 +44,8 @@ class PropertyCheckOptionsTest(unittest.TestCase):
         cases = (
             (TypeError, "max_k", {"max_k": True}),
             (ValueError, "max_k", {"max_k": -1}),
+            (TypeError, "vacuity_query_limit", {"vacuity_query_limit": True}),
+            (ValueError, "vacuity_query_limit", {"vacuity_query_limit": -1}),
             (ValueError, "solver", {"solver": "other"}),
             (ValueError, "sec_engine", {"sec_engine": "other"}),
             (ValueError, "given together", {"sec_reset_cycles": 1}),
@@ -106,7 +108,7 @@ class PropertyCheckingTest(unittest.TestCase):
             "  c_two:     cover property (n == 2'd2);\n"
             "  c_three:   cover property (n == 2'd3);\n"
             "  a_product: assert property ((n * n) <= 4'd4);\n"
-            "  a_ratio:   assert property ((n / n) <= 2'd1);\n"
+            "  a_far:     assert property ($past(n, 5000) == n);\n"
         ))
         result = check_properties(design, options=PropertyCheckOptions(**RESET))
 
@@ -130,7 +132,7 @@ class PropertyCheckingTest(unittest.TestCase):
                 "c_two": (PropertyKind.COVER, PropertyStatus.COVERED),
                 "c_three": (PropertyKind.COVER, PropertyStatus.UNREACHABLE),
                 "a_product": (PropertyKind.ASSERT, PropertyStatus.PROVED),
-                "a_ratio": (PropertyKind.ASSERT, PropertyStatus.UNSUPPORTED),
+                "a_far": (PropertyKind.ASSERT, PropertyStatus.UNSUPPORTED),
             },
             {name: (item.kind, item.status) for name, item in verdicts.items()},
         )
@@ -152,7 +154,7 @@ class PropertyCheckingTest(unittest.TestCase):
             )
             self.assertIn("module", traced.testbench, name)
             self.assertTrue(traced.detail, name)
-        self.assertTrue(verdicts["a_ratio"].detail)
+        self.assertTrue(verdicts["a_far"].detail)
         for name in ("a_max", "c_three", "m_pause"):
             self.assertIsNone(verdicts[name].waveform, name)
             self.assertIsNone(verdicts[name].testbench, name)
@@ -202,6 +204,24 @@ class PropertyCheckingTest(unittest.TestCase):
         self.assertTrue(result.passed, result.reason)
         verdicts = {item.name: item.vacuous for item in result.properties}
         self.assertEqual({"a_never": True, "a_real": False}, verdicts)
+
+    def test_the_vacuity_check_stops_at_its_query_limit(self):
+        design = from_najaeda(self._load(counter(
+            "  a_never: assert property (n == 2'd3 |-> up);\n"
+        )))
+        for limit, vacuous in ((None, True), (0, True), (1, None)):
+            with self.subTest(limit=limit):
+                result = check_properties(
+                    design,
+                    options=PropertyCheckOptions(
+                        vacuity_query_limit=limit, **RESET
+                    ),
+                )
+                self.assertTrue(result.passed, result.reason)
+                (item,) = result.properties
+                self.assertEqual(vacuous, item.vacuous)
+                if vacuous is None:
+                    self.assertIn("vacuity not decided", item.detail)
 
     def test_the_run_folder_matches_the_returned_verdicts(self):
         design = self._load(counter(

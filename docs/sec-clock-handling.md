@@ -44,7 +44,9 @@ so are the properties that name the clock. The port name does not matter; the
 names `CLK`, `CLOCK`, `CK` and `*_CLK` remain a fallback for inputs whose
 fanout cannot be classified. Routed clock-tree names (`clkbuf*`, `clknet*`)
 only extend a clock domain that was found this way; they never create one on
-their own.
+their own. An input that only opens latches is no carrier, whatever its name,
+unless the other design or a property reads an edge of it (see
+[SEC Latch Support](sec-latch-support.md#3-classification)).
 
 The classifier handles:
 
@@ -52,6 +54,11 @@ The classifier handles:
 - Phase inversion, such as `!clk` or an inverter in the clock tree.
 - Simple routed clock-tree buffers.
 - Gated clock expressions, such as `clk & en` or equivalent Boolean forms.
+
+A clock that the source writes as an expression, as in `always_ff @(posedge
+v[2])` or `always_ff @(posedge (clk & en))`, is classified like a wire that is
+assigned the expression (IEEE 1800-2017, 9.4.2 and 10.3.2). The run stops when
+the frontend cannot build the expression.
 
 For each recognized clock-pin expression, SEC extracts a `ClockEvent`:
 
@@ -123,6 +130,21 @@ SEC does not compose state updates across different clock domains. Different
 domains are treated as separate abstract events, and crossings are not assumed
 to be synchronous.
 
+## Registers That Read A Clock
+
+A register can read a clock as data, as in `always_ff @(posedge clk) q <= d ^
+clk;`. It loads the value that its input has just after the edge has
+happened: its own clock is then 1 for a rising edge and 0 for a falling one,
+and a latch reads the level that opens it (IEEE 1800-2017, 9.4.2). An
+inverted or gated form of the clock takes the matching value.
+
+Another clock has no such value. With `always_ff @(posedge a_clk) s <=
+b_clk;`, `b_clk` can be 0 or 1 at an edge of `a_clk`, and the register is
+compared for both.
+
+An asynchronous clear or preset that reads the clock acts at either level of
+it, so it is applied for both.
+
 ## Gated Clocks
 
 SEC tries to avoid modeling a gated clock as an unrelated clock domain.
@@ -193,6 +215,10 @@ clock event is known. It then checks whether:
 - a state next-state cone depends on state from another clock domain
 - an observed output cone depends on state from more than one clock domain
 
+A latch open while its clock is low counts as state of that clock, also where
+SEC reads through it. A register or memory word on a clock without a domain
+that reads such a latch is skipped.
+
 When a cone reads more than one domain, or a clock has a register on its
 falling edge, SEC models the clocks as independent
 (Clarke, Kroening and Yorav, "Specifying and Verifying Systems with Multiple
@@ -258,8 +284,10 @@ step needs no clock. A gate can open between two edges of its clock, for
 example when its enable rises while the clock is high, and no step of the
 model shows that edge. The previous rule stays for a design with latches, a
 gated clock, a clock that is not an input, a clock input
-that is also read as data, or a memory with a reset, several write clocks or
-a read through a register. Under that rule an output whose cone spans more
+that an output or state on another clock reads as data, or a memory with a
+reset, several write clocks or a read through a register. A register that
+reads its own clock reads the value its edge leaves, 1 after a rising edge and
+0 after a falling one, so the model applies to it. Under that rule an output whose cone spans more
 than one domain is skipped with the `multi-clock-domain` origin, and in a
 pair without latches a register on a falling edge is left out with the
 `clock-edge` origin. A memory with

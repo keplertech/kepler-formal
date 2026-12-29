@@ -42,6 +42,7 @@ cc_library(
         "property/PropertyCheckStrategy.cpp",
         "property/PropertyExpression.cpp",
         "property/PropertyWaveform.cpp",
+        "property/RegisterEvents.cpp",
         "strategy/SequentialEquivalenceStrategy.cpp",
     ],
     hdrs = [
@@ -75,6 +76,7 @@ cc_library(
         "property/PropertyCheckStrategy.h",
         "property/PropertyExpression.h",
         "property/PropertyWaveform.h",
+        "property/RegisterEvents.h",
         "strategy/SequentialEquivalenceStrategy.h",
     ],
     includes = [
