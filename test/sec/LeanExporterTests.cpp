@@ -179,6 +179,72 @@ class LeanExporterTests : public ::testing::Test {
     return problem;
   }
 
+  static BoolExpr* loadedOrKept(BoolExpr* loaded, size_t symbol) {
+    return BoolExpr::Or(BoolExpr::And(var(11), loaded),
+                        BoolExpr::And(BoolExpr::Not(var(11)), var(symbol)));
+  }
+
+  // When input 11 is 1, register a (2) loads input 10, and register b (3) loads
+  // input 13 where input 10 is 0. Otherwise they keep their values. Register y
+  // (4) stores whether both are 1 in a step where input 12 is 1. The output is
+  // wrong when y is 1. No number of steps with a right output tells that a and b
+  // are never both 1.
+  static KInductionProblem keptPair() {
+    KInductionProblem problem;
+    problem.inputSymbols = {10, 11, 12, 13};
+    problem.environmentInputNames = {"d", "load", "look", "e"};
+    problem.state0Symbols = {2, 3, 4};
+    problem.allSymbols = {2, 3, 4, 10, 11, 12, 13};
+    problem.transitions0 = {{2, loadedOrKept(var(10), 2)},
+                            {3, loadedOrKept(BoolExpr::And(BoolExpr::Not(var(10)), var(13)), 3)},
+                            {4, BoolExpr::And(var(12), BoolExpr::And(var(2), var(3)))}};
+    problem.initialStateAssignments = {{2, false}, {3, false}, {4, false}};
+    problem.initialCondition = BoolExpr::createTrue();
+    problem.initializedStateCount = problem.totalStateCount = 3;
+    problem.observedOutputNames = {"y"};
+    problem.observedOutputExprs0 = {BoolExpr::Not(var(4))};
+    problem.observedOutputExprs1 = {BoolExpr::createTrue()};
+    problem.property = BoolExpr::Not(var(4));
+    problem.bad = var(4);
+    return problem;
+  }
+
+  // The same with two signals per register, a in 2 and 3, b in 4 and 5, y in 6
+  // and 7, all of them true at the start. With `lossy`, one more register, 8 and
+  // 9, is never known after the start.
+  static KInductionProblem keptUnknownPair(bool lossy) {
+    KInductionProblem problem = keptPair();
+    problem.usesDualRailStateEncoding = true;
+    problem.state0Symbols = {2, 3, 4, 5, 6, 7};
+    problem.transitions0 = {
+        {2, loadedOrKept(var(10), 2)},
+        {3, loadedOrKept(BoolExpr::Not(var(10)), 3)},
+        {4, loadedOrKept(BoolExpr::And(BoolExpr::Not(var(10)), var(13)), 4)},
+        {5, loadedOrKept(BoolExpr::Or(var(10), BoolExpr::Not(var(13))), 5)},
+        {6, BoolExpr::And(var(12), BoolExpr::And(var(2), var(4)))},
+        {7, BoolExpr::Or(BoolExpr::Not(var(12)), BoolExpr::Or(var(3), var(5)))}};
+    if (lossy) {
+      for (const size_t symbol : {8, 9}) {
+        problem.state0Symbols.push_back(symbol);
+        problem.transitions0.emplace_back(symbol, BoolExpr::createTrue());
+      }
+    }
+    problem.allSymbols = problem.state0Symbols;
+    problem.allSymbols.insert(problem.allSymbols.end(), {10, 11, 12, 13});
+    problem.initialStateAssignments.clear();
+    for (const size_t symbol : problem.state0Symbols) {
+      problem.initialStateAssignments.emplace_back(symbol, true);
+      if (symbol % 2 == 0) {
+        problem.dualRailStatePairs.push_back({symbol, symbol + 1});
+      }
+    }
+    problem.initializedStateCount = problem.totalStateCount = problem.state0Symbols.size();
+    problem.bad = BoolExpr::And(var(6), BoolExpr::Not(var(7)));
+    problem.property = BoolExpr::Not(problem.bad);
+    problem.observedOutputExprs0 = {problem.property};
+    return problem;
+  }
+
   // Checks what a certificate says by trying every state and input, without a
   // solver and without the search that made it.
   static void expectValid(const SafetyModel& model, const InvariantCertificate& certificate) {
@@ -448,8 +514,71 @@ TEST_F(LeanExporterTests, FactsMayRelyOnSeveralStepsBefore) {
               std::string::npos);
     EXPECT_EQ(read("Proof.lean").find("covers_step"), std::string::npos);
   }
-  // Four steps are the most that is tried.
-  EXPECT_TRUE(certify(buildSafetyModel(oppositePair(4)), {}).outputs.empty());
+  // Four steps are the most that is tried. The facts of reachability need one.
+  const auto certificate = certify(buildSafetyModel(oppositePair(4)), {});
+  EXPECT_EQ(certificate.outputs, std::vector<size_t>({0}));
+  EXPECT_EQ(certificate.lookBack, 1u);
+}
+
+TEST_F(LeanExporterTests, ReachabilityFindsTheMissingFacts) {
+  auto problem = keptPair();
+  const auto certificate = certify(buildSafetyModel(problem), {});
+  EXPECT_EQ(certificate.outputs, std::vector<size_t>({0}));
+  EXPECT_EQ(certificate.lookBack, 1u);
+  // Never both: the fact that nothing else offers.
+  EXPECT_NE(std::find(certificate.invariant.begin(), certificate.invariant.end(),
+                      StateFact{{0, false}, {1, false}}),
+            certificate.invariant.end());
+  const LeanExport lean(directory_, problem, {}, Config::SolverType::CADICAL);
+  EXPECT_EQ(lean.writeProof({}).find("proof of 1 of 1 outputs"), 0u);
+  // Register b now loads input 13 in every case.
+  problem.transitions0[1].second = loadedOrKept(var(13), 3);
+  EXPECT_TRUE(certify(buildSafetyModel(problem), {}).outputs.empty());
+}
+
+TEST_F(LeanExporterTests, ReachabilityGoesThroughTheResetWindow) {
+  for (const size_t cycles : {1, 3}) {
+    for (const bool completeReset : {false, true}) {
+      auto problem = keptPair();
+      // Input 14 clears a and b, whose start values are open. Register y follows
+      // one step later, so the first checked step can be wrong after one cycle.
+      problem.inputSymbols.push_back(14);
+      problem.environmentInputNames.push_back("rst");
+      problem.allSymbols.push_back(14);
+      for (const size_t i : {0, 1}) {
+        problem.transitions0[i].second =
+            BoolExpr::And(BoolExpr::Not(var(14)), problem.transitions0[i].second);
+      }
+      problem.initialStateAssignments.clear();
+      problem.initialCondition = nullptr;
+      problem.initializedStateCount = 0;
+      problem.resetBootstrapInputs = {{14, true}};
+      problem.resetBootstrapCycles = cycles;
+      if (completeReset) {
+        problem.bootstrapStateAssignments = {{2, false}, {3, false}, {4, false}};
+      }
+      const auto model = buildSafetyModel(problem);
+      ASSERT_EQ(model.resetCycles, cycles);
+      ASSERT_EQ(model.assumesFirstStep, !completeReset);
+      const auto certificate = certify(model, {});
+      const bool right = cycles > 1 || !completeReset;
+      EXPECT_EQ(certificate.outputs.size(), right ? 1u : 0u) << cycles << completeReset;
+    }
+  }
+}
+
+TEST_F(LeanExporterTests, ReachabilityServesTheSecondRun) {
+  for (const bool lossy : {false, true}) {
+    auto problem = keptUnknownPair(lossy);
+    const auto certificate = certify(buildSafetyModel(problem), {});
+    EXPECT_EQ(certificate.outputs, std::vector<size_t>({0})) << lossy;
+    EXPECT_EQ(certificate.lookBack, 1u);
+    EXPECT_FALSE(certificate.knownStart.empty());
+    // Register b now loads input 13 in every case.
+    problem.transitions0[2].second = loadedOrKept(var(13), 4);
+    problem.transitions0[3].second = loadedOrKept(BoolExpr::Not(var(13)), 5);
+    EXPECT_TRUE(certify(buildSafetyModel(problem), {}).outputs.empty()) << lossy;
+  }
 }
 
 TEST_F(LeanExporterTests, FilesFollowTheResult) {

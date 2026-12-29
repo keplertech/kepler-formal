@@ -52,7 +52,7 @@ struct InvariantCertificate {
 // certificate of E. Yu, A. Biere and K. Heljanko, "Progress in Certifying
 // Hardware Model Checking Results" (CAV 2021).
 //
-// Two more ways are tried for outputs that this leaves open:
+// Three more ways are tried, in this order, for outputs that this leaves open:
 // - The facts are about a second run whose registers all start known. The real
 //   run allows every value of the second one, since a known value is certain, so
 //   a wrong known output of the real run would be wrong in the second one too.
@@ -61,6 +61,8 @@ struct InvariantCertificate {
 // - The facts may rely on 2 or 4 steps before instead of one, the induction of
 //   M. Sheeran, S. Singh and G. Stalmarck, "Checking Safety Properties Using
 //   Induction and a SAT-Solver" (FMCAD 2000).
+// - One run of property directed reachability over all outputs together looks
+//   for the missing facts. They are checked like the others.
 // Registers that move alike in simulation are offered as equal, as in van Eijk's
 // article, and a class of them splits when a step tells its members apart.
 InvariantCertificate certifyInvariant(

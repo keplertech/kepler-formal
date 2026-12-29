@@ -103,6 +103,25 @@ Properties Using Induction and a SAT-Solver", FMCAD 2000). Lean then checks the
 first 2 or 4 steps as well. Each further step repeats the logic of the design once,
 so this is only tried up to about 130,000 gates in all steps together.
 
+### Facts that KF looks for
+
+Outputs can still be open because nothing above offers the fact they need. Say
+two registers hold values that are never both 1, and an output shows when they
+are. If they can keep their values for any number of cycles, no fixed number of
+steps shows the reason. KF then searches for the missing facts with one run of
+property directed reachability (N. Eén, A. Mishchenko and R. Brayton, "Efficient
+Implementation of Property Directed Reachability", FMCAD 2011):
+
+1. The goal is that no output is ever wrong, with all outputs in this one goal.
+   When registers start unknown, the search is about the second run.
+2. The search ends with a list of facts that one step keeps and that rule out a
+   wrong output.
+3. These facts join the others and go through the same check. An error in the
+   search can cost a proof, and it cannot give a wrong one.
+
+The search has its own counted work limit and stops after 200 steps from the
+start.
+
 ## What Lean checks, and what it does not
 
 Lean checks that the claim in `Model.lean` is true, or that the counterexample
@@ -124,13 +143,14 @@ Lean's kernel and the compiled checker for SAT proofs remain to be trusted.
 
 ## No certificate
 
-`no certificate` is not a failed proof. It says that the engine's result has no
-list of facts about the registers that the export could confirm. This happens for
-
-- outputs that signal correspondence proves with relations between internal
-  signals, or over more than 4 clock cycles,
-- proofs by k-induction over more than 4 steps, and by interpolation, when facts
-  of the kinds above do not already carry the proof.
+`no certificate` is not a failed proof. It says that the export found no list of
+facts about the registers that it could confirm. Some proofs of the engines give
+no such list: signal correspondence with relations between internal signals or
+over more than 4 clock cycles, k-induction over more than 4 steps, and
+interpolation. The [search for facts](#facts-that-kf-looks-for) then has to find
+one, and it can reach its limit. Its goal holds all outputs, so one output that is
+too hard, or that can be wrong, also leaves open every other output that the
+facts from before do not cover.
 
 The liveness part of an assertion is not exported, and the log says so. The
 Python API has no option for the export yet.
@@ -144,9 +164,10 @@ Measured on one Linux machine with Lean 4.37.1:
 | GCD | 2,396 | 18 of 18 | 0.8 s | 1.8 s | 0.6 GB |
 | I2C | 3,396 | 15 of 15 | 1.4 s | 2.5 s | 0.7 GB |
 | Stack of 32 entries of 4 bits, against one with a copy of its top | 7,615 | 4 of 4 | 3.4 s | 69 s | 2.8 GB |
-| c4004 CPU, RTL 01 against RTL 02 | 14,987 | 8 of 12 | 7.5 s | 235 s | 7.3 GB |
+| c4004 CPU, RTL 01 against RTL 02 | 14,987 | 12 of 12 | 7.5 s | 136 s | 5.6 GB |
 
-The stack and the CPU use a second run, and the CPU's facts rely on 4 steps
-before. KF proves the other 4 outputs of the CPU over 16 clock cycles, see
-[No certificate](#no-certificate). The counterexample of its broken variant, 19
-steps long, takes 2 s. For the CPU the export adds about 35 s to a run of 71 s.
+The stack and the CPU use a second run, and KF looks for the facts of the CPU
+itself. The counterexample of its broken variant, 19 steps long, takes 2 s. For
+the CPU the export adds about 190 s to a run of 71 s, most of it for this search.
+At its work limit the search takes about three times as long as here. In property
+checking that is for each assertion or cover whose facts are missing.

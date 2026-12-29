@@ -7,6 +7,7 @@
 #include <functional>
 #include <limits>
 #include <map>
+#include <memory>
 #include <optional>
 #include <random>
 #include <set>
@@ -14,6 +15,9 @@
 #include <unordered_map>
 
 #include "../../sat/SATSolverWrapper.h"
+#include "BoolExpr.h"
+#include "kinduction/KInductionProblem.h"
+#include "pdr/PDREngine.h"
 
 namespace KEPLER_FORMAL::SEC {
 namespace {
@@ -35,6 +39,13 @@ constexpr size_t kSimulatedSteps = 256;
 // above this many gates in all: Lean needs about a minute and 2 GB of memory for
 // 50000 of them in one lemma.
 constexpr size_t kUnrolledGates = size_t{1} << 17;
+
+// The same for the one run of reachability, about three times what the c4004 CPU
+// pair of docs/lean-export.md needs, and its number of frames.
+constexpr uint64_t kReachabilityConflictBudget = 2400000;
+constexpr uint64_t kReachabilityDecisionBudget = 400000000;
+constexpr uint64_t kReachabilityTickBudget = 40000000000ULL;
+constexpr size_t kReachabilityFrames = 200;
 
 struct BudgetExhausted : std::runtime_error {
   using std::runtime_error::runtime_error;
@@ -303,6 +314,152 @@ std::optional<SafetyModel> startedKnown(const SafetyModel& model) {
     }
   }
   return changed ? std::optional<SafetyModel>(std::move(known)) : std::nullopt;
+}
+
+// Whether a step keeps every register known when all of them are: its two
+// signals stay opposite.
+bool staysKnown(const SafetyModel& model, Config::SolverType solverType) {
+  Gates gates(solverType);
+  std::vector<int> states(model.states.size());
+  for (const auto& [one, zero] : model.rails) {
+    states[one] = gates.variable();
+    states[zero] = -states[one];
+  }
+  Step step(model, gates, states, freeLiterals(gates, model.inputs.size()));
+  const int lost = gates.variable();
+  std::vector<int> oneOf{-lost};
+  for (const auto& [one, zero] : model.rails) {
+    oneOf.push_back(-gates.exclusive(step.at(model.next[one]), step.at(model.next[zero])));
+  }
+  gates.clause(std::move(oneOf));
+  return !gates.satisfiable({lost});
+}
+
+// Facts from one run of property directed reachability, with all outputs in one
+// goal: N. Een, A. Mishchenko and R. Brayton, "Efficient Implementation of
+// Property Directed Reachability" (FMCAD 2011). The clauses it ends with are an
+// inductive invariant (section III-C). They are offered like all other facts.
+// Empty when the run ends without a proof. `knownStart` is for a model from
+// startedKnown.
+std::set<StateFact> reachabilityFacts(const SafetyModel& model,
+                                      Config::SolverType solverType, bool knownStart) {
+  KInductionProblem problem;
+  problem.provedFacts = std::make_shared<ProvedFacts>();
+  // Only this mode counts all solver work.
+  problem.usesDualRailStateEncoding = true;
+  problem.initialCondition = BoolExpr::createTrue();
+  size_t symbols = 2;
+  std::vector<BoolExpr*> values(model.nodes.size(), BoolExpr::createFalse());
+  for (const auto& state : model.states) {
+    values[state.node] = BoolExpr::Var(symbols++);
+  }
+  std::vector<bool> copied(model.states.size(), false);
+  if (knownStart && staysKnown(model, solverType)) {
+    // One signal per register tells the other one.
+    for (const auto& [one, zero] : model.rails) {
+      values[model.states[zero].node] = BoolExpr::Not(values[model.states[one].node]);
+      copied[zero] = true;
+    }
+  }
+  for (const auto& input : model.inputs) {
+    problem.inputSymbols.push_back(symbols);
+    values[input.node] = BoolExpr::Var(symbols++);
+  }
+  const auto addState = [&problem](size_t symbol, BoolExpr* next) {
+    problem.state0Symbols.push_back(symbol);
+    problem.transitions0.emplace_back(symbol, next);
+  };
+  // One register per step before the first one that is checked. Each is 1 once
+  // that many steps are over, and together they stand for the reset window.
+  const size_t firstPhase = symbols;
+  const size_t phases = model.resetCycles + (model.assumesFirstStep ? 1 : 0);
+  const auto over = [firstPhase](size_t steps) {
+    return steps == 0 ? BoolExpr::createTrue() : BoolExpr::Var(firstPhase + steps - 1);
+  };
+  for (size_t steps = 1; steps <= phases; ++steps) {
+    problem.initialStateAssignments.emplace_back(symbols, false);
+    addState(symbols++, over(steps - 1));
+  }
+  BoolExpr* resetOver = over(model.resetCycles);
+  for (const auto& [input, active] : model.resetInputs) {
+    values[model.inputs[input].node] = active ? BoolExpr::Not(resetOver) : resetOver;
+  }
+
+  for (size_t id = 0; id < model.nodes.size(); ++id) {
+    const auto& node = model.nodes[id];
+    BoolExpr* left = values[node.left];
+    BoolExpr* right = values[node.right];
+    switch (node.kind) {
+      case Kind::True: values[id] = BoolExpr::createTrue(); break;
+      case Kind::Not: values[id] = BoolExpr::Not(left); break;
+      case Kind::And: values[id] = BoolExpr::And(left, right); break;
+      case Kind::Or: values[id] = BoolExpr::Or(left, right); break;
+      case Kind::Xor: values[id] = BoolExpr::Xor(left, right); break;
+      default: break;
+    }
+  }
+  for (size_t i = 0; i < model.states.size(); ++i) {
+    if (!copied[i]) {
+      addState(i + 2, values[model.next[i]]);
+      if (const auto value = model.startValues.find(i); value != model.startValues.end()) {
+        problem.initialStateAssignments.emplace_back(i + 2, value->second);
+      }
+    }
+  }
+  for (const NodeId condition : model.startConditions) {
+    problem.initialCondition = BoolExpr::And(problem.initialCondition, values[condition]);
+  }
+  BoolExpr* wrong = BoolExpr::createFalse();
+  for (const NodeId mismatch : model.mismatch) {
+    wrong = BoolExpr::Or(wrong, values[mismatch]);
+  }
+  problem.bad = BoolExpr::And(over(phases), wrong);
+  if (model.assumesFirstStep) {
+    // A run with a wrong output in its first checked step does not count.
+    BoolExpr* ignored = BoolExpr::Var(symbols);
+    problem.bad = BoolExpr::And(problem.bad, BoolExpr::Not(ignored));
+    problem.initialStateAssignments.emplace_back(symbols, false);
+    addState(symbols++,
+             BoolExpr::Or(ignored, BoolExpr::And(BoolExpr::And(resetOver, wrong),
+                                                 BoolExpr::Not(over(phases)))));
+  }
+  problem.property = BoolExpr::Not(problem.bad);
+  problem.observedOutputExprs0 = {problem.property};
+  problem.observedOutputExprs1 = {BoolExpr::createTrue()};
+  problem.initializedStateCount = problem.initialStateAssignments.size();
+  problem.totalStateCount = problem.state0Symbols.size();
+  for (size_t symbol = 2; symbol < symbols; ++symbol) {
+    problem.allSymbols.push_back(symbol);
+  }
+
+  SATSolverWrapper::CadicalWorkBudget budget(
+      kReachabilityConflictBudget, kReachabilityDecisionBudget, kReachabilityTickBudget);
+  SATSolverWrapper::ScopedCadicalWorkBudget budgetScope(budget);
+  // Not the selected solver: the budget needs this one, and nothing it finds is
+  // trusted.
+  if (PDREngine(problem, Config::SolverType::CADICAL).run(kReachabilityFrames).status !=
+      PDRStatus::Equivalent) {
+    return {};
+  }
+  // What the clauses say of the model's own registers in each phase.
+  std::set<StateFact> facts;
+  for (size_t steps = 0; steps <= phases; ++steps) {
+    for (const auto& clause : *problem.provedFacts) {
+      StateFact fact;
+      bool holds = false;
+      for (const auto& [symbol, value] : clause) {
+        if (symbol < firstPhase) {
+          fact.emplace_back(symbol - 2, value);
+        } else {
+          holds |= value == (symbol < firstPhase + steps);
+        }
+      }
+      if (!holds) {
+        facts.insert(std::move(fact));
+      }
+    }
+  }
+  return facts;
 }
 
 // Looks for one certificate: over `lookBack` steps, and with `knownStart` for a
@@ -829,17 +986,26 @@ InvariantCertificate certifyInvariant(
       }
     }
     const auto known = startedKnown(model);
+    const SafetyModel& searched = known.has_value() ? *known : model;
     for (const size_t lookBack : {1, 2, 4}) {
       if (lookBack == 1 ? !known.has_value()
                         : (lookBack + 1) * model.nodes.size() > kUnrolledGates) {
         continue;
       }
-      Search search(known.has_value() ? *known : model, solverType, lookBack,
-                    known.has_value());
+      Search search(searched, solverType, lookBack, known.has_value());
       offer(search);
       if (attempt(search, true)) {
         return best;
       }
+    }
+    const auto found = reachabilityFacts(searched, solverType, known.has_value());
+    if (!found.empty()) {
+      Search search(searched, solverType, 1, known.has_value());
+      offer(search);
+      for (const auto& fact : found) {
+        search.offer(fact);
+      }
+      attempt(search, true);
     }
   } catch (const BudgetExhausted& limit) {
     best.stopped = limit.what();
