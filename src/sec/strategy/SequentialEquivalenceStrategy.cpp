@@ -35,6 +35,7 @@
 #include "common/BoolExprUtils.h"
 #include "common/AlignedSignals.h"
 #include "common/SecDiag.h"
+#include "export/LeanExporter.h"
 #include "export/SecBtor2Exporter.h"
 #include "imc/ExactInterpolantSynthesizer.h"
 #include "imc/IMCEngine.h"
@@ -4159,6 +4160,57 @@ std::vector<std::string> buildSecEngineProofProgressDiagLines(
 
 }  // namespace detail
 
+namespace {
+
+// Names of the registers behind the state symbols, for a reader.
+std::map<size_t, std::string> stateDisplayNames(const SequentialDesignModel& model0,
+                                                const SequentialDesignModel& model1,
+                                                const KInductionProblem& problem) {
+  std::map<size_t, std::string> names;
+  const size_t width = problem.usesDualRailStateEncoding ? 2 : 1;
+  const std::array<const SequentialDesignModel*, 2> models{&model0, &model1};
+  const std::array<const std::vector<size_t>*, 2> symbols{&problem.state0Symbols,
+                                                          &problem.state1Symbols};
+  for (size_t side = 0; side < models.size(); ++side) {
+    const auto& bits = models[side]->stateBits;
+    for (size_t i = 0; i < symbols[side]->size() && i / width < bits.size(); ++i) {
+      const auto name = models[side]->displayNameByKey.find(bits[i / width]);
+      names.emplace(symbols[side]->at(i),
+                    "design " + std::to_string(side) + ": " +
+                        (name == models[side]->displayNameByKey.end() ? std::string("register")
+                                                                      : name->second) +
+                        (width == 1 ? "" : i % 2 == 0 ? ", can be 1" : ", can be 0"));
+    }
+  }
+  return names;
+}
+
+std::string finishLeanExport(const LeanExport& leanExport, const KInductionProblem& problem,
+                             const SequentialEquivalenceResult& result) {
+  if (result.status == SequentialEquivalenceStatus::Different) {
+    // The trace lists the input values in the order of the input symbols.
+    ProvedFacts inputs;
+    if (result.witness.has_value()) {
+      for (const auto* trace : {&result.witness->resetInputTrace, &result.witness->inputTrace}) {
+        for (const auto& step : *trace) {
+          auto& values = inputs.emplace_back();
+          for (size_t i = 0; i < step.assignments.size() && i < problem.inputSymbols.size(); ++i) {
+            values.emplace_back(problem.inputSymbols[i], step.assignments[i].value);
+          }
+        }
+      }
+    }
+    return leanExport.writeCounterexample(inputs);
+  }
+  if (result.status != SequentialEquivalenceStatus::Equivalent &&
+      result.status != SequentialEquivalenceStatus::PartiallyProved) {
+    return "claim only, the run has no result";
+  }
+  return leanExport.writeProof(*problem.provedFacts);
+}
+
+}  // namespace
+
 SequentialEquivalenceStrategy::SequentialEquivalenceStrategy(
     naja::NL::SNLDesign* top0,
     naja::NL::SNLDesign* top1,
@@ -4431,6 +4483,12 @@ SequentialEquivalenceResult SequentialEquivalenceStrategy::runExtractedModels(
   copyResetBootstrapSpec(symbolSpace.problem, proofProblem);
   // Export before the passes below: they replace the obligation of an output
   // they prove by true, and a file written after them would claim nothing.
+  std::optional<LeanExport> leanExport;
+  if (!leanDirectory_.empty()) {
+    leanExport.emplace(leanDirectory_, proofProblem,
+                       stateDisplayNames(model0, model1, proofProblem), solverType_);
+    proofProblem.provedFacts = std::make_shared<ProvedFacts>();
+  }
   if (exportOptions_.enabled()) {
     exportSecBtor2File(proofProblem, exportOptions_.path,
         {aligned.outputCoverage.totalOutputs, aligned.outputCoverage.skippedOutputs});
@@ -4493,6 +4551,9 @@ SequentialEquivalenceResult SequentialEquivalenceStrategy::runExtractedModels(
       }
       result.waveform =
           buildComparisonVcd(request, *result.witness, &result.testbench);
+    }
+    if (leanExport.has_value()) {
+      result.leanExport = finishLeanExport(*leanExport, proofProblem, result);
     }
     return result;
   };

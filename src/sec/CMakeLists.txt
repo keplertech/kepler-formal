@@ -2,6 +2,9 @@
 # SPDX-License-Identifier: Apache-2.0
 
 add_library(kepler_sec STATIC
+    export/InvariantCertificate.cpp
+    export/LeanExporter.cpp
+    export/SafetyModel.cpp
     export/SecBtor2Exporter.cpp
     common/BoolExprUtils.cpp
     common/ProofProblemDebug.cpp

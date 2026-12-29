@@ -16,7 +16,8 @@ SEC clock extraction and multi-clock-domain coverage handling are documented in
 User-driven reset sequences are documented in
 [sec-reset-bootstrap.md](sec-reset-bootstrap.md).
 Prepared equivalence-model export is documented in
-[btor2-export.md](btor2-export.md).
+[btor2-export.md](btor2-export.md), and proofs that Lean checks in
+[lean-export.md](lean-export.md).
 
 Sequential primitive support and latch opacity are documented in
 [sec-sequential-models.md](sec-sequential-models.md), latch handling in
@@ -121,6 +122,7 @@ liberty_files:
 | `--sec-reset-port <name=0\|1>` | `sec_reset.ports` | omitted | Repeatable reset port assignment | Adds a top-level reset input and asserted value. Repeat for multiple reset ports. |
 | `--dump-btor2 <file>` | `btor2_export: true`, `btor2_export_path: <file>` | disabled; YAML path `miter.btor2` when enabled | Non-empty file path | Writes the prepared bit-level equivalence obligation before solving. Includes both designs, startup/reset semantics, and the mismatch property for covered outputs. |
 | `--dump-only` | `dump_only: true` | `false` | boolean | Stops after BTOR2 export. Requires export to be enabled. Success is an export result, not a proof verdict. |
+| `--export-lean <dir>` | `export_lean: <dir>` | off | Non-empty directory path | Writes the obligation, and its proof or counterexample, as a project that Lean checks. See [Lean export](lean-export.md). |
 | `--output-dir <dir>` | `output_dir: <dir>` | `kepler_formal_results` | Non-empty directory path | Folder that receives the files of the run. See [Files Of A Run](#files-of-a-run). |
 | `--export-schematic-trace <bool>` | `export_schematic_trace: <bool>` | `false` | `true`, `false`, `1`, `0` | Writes the [schematic trace](cex-report.md#schematic-trace) of a difference into the folder of the counterexample. |
 | `--compact` | `compact_mode: true` | `false` | boolean | Enables compact SEC extraction: design 1 is extracted and released before design 2 is loaded; identical SEC inputs can reuse the extracted design 1 model. |

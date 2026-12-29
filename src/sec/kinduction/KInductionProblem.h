@@ -184,7 +184,14 @@ struct LazyTransitionStore {
 // encoding: two clauses, each "first rail symbol or second".
 using CompatibleRegisterPair = std::array<std::pair<size_t, size_t>, 2>;
 
+// Clauses over state symbols, each a list of symbols with the value one of them
+// has.
+using ProvedFacts = std::vector<std::vector<std::pair<size_t, bool>>>;
+
 struct KInductionProblem {
+  // Where the passes and PDR note the clauses they proved, for the Lean
+  // export. Null unless it is on; copies of the problem share it.
+  std::shared_ptr<ProvedFacts> provedFacts;
   std::vector<SignalKey> environmentInputs;
   std::vector<SignalKey> observedOutputs;
   std::vector<std::string> environmentInputNames;

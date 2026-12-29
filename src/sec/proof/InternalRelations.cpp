@@ -837,6 +837,14 @@ void proveRailRules(
   // The compatibility rule follows from a covering rule of the same pair.
   std::unordered_set<size_t> covered;
   for (const RailRule& rule : active) {
+    if (certified && problem.provedFacts != nullptr) {
+      for (const auto& clause : rule.clauses) {
+        auto& fact = problem.provedFacts->emplace_back();
+        for (size_t symbol : clause) {
+          fact.emplace_back(symbol, !rule.implication || !fact.empty());
+        }
+      }
+    }
     if (!certified || (!rule.implication && covered.contains(rule.pair))) {
       continue;
     }
@@ -1637,6 +1645,12 @@ void learnInternalStateRelations(
     }
   } else {
     proveOpenOutputsByRules();
+  }
+  if (problem.provedFacts != nullptr) {
+    for (const auto& [lhs, rhs] : proved) {
+      problem.provedFacts->push_back({{lhs, true}, {rhs, false}});
+      problem.provedFacts->push_back({{lhs, false}, {rhs, true}});
+    }
   }
   // The conjunction costs nodes that are never freed for every relation, and
   // only the exact IMC engine reads it.

@@ -49,6 +49,10 @@ add_executable(SecBtor2ExporterTests
 target_link_libraries(SecBtor2ExporterTests kepler_sec GTest::gtest_main)
 GTEST_DISCOVER_TESTS(SecBtor2ExporterTests)
 
+add_executable(LeanExporterTests LeanExporterTests.cpp)
+target_link_libraries(LeanExporterTests kepler_sec GTest::gtest_main)
+GTEST_DISCOVER_TESTS(LeanExporterTests)
+
 add_test(
     NAME SecRegressHelperTests.PartialProofExpectationModes
     COMMAND bash

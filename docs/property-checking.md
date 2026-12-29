@@ -31,6 +31,7 @@ kepler-formal -sv -v fpv \
 | `--sec-reset-port <name=0\|1>` | none | A reset input and the value that puts the design in reset: `rst_n=0` for an active-low reset, `rst=1` for an active-high one. The port has this value in the reset cycles and the other value afterwards. Repeatable. |
 | `--output-dir <dir>` | `kepler_formal_results` | Folder that receives the files of the run. See [Files of a run](#files-of-a-run). |
 | `--cex-vcd-dir <dir>` | none | Also writes the waveform of every failed assertion and covered cover into `<dir>`, as one flat set of files. See [Counterexample waveforms](#counterexample-waveforms). |
+| `--export-lean <dir>` | none | Writes one folder per assertion and cover with the claim, and its proof or counterexample, for the Lean theorem prover. See [Lean export](lean-export.md). |
 
 The reset flags are the ones of SEC, with the same syntax. Other flags are not
 accepted with `-v fpv`. The same run from a YAML configuration, with
@@ -48,7 +49,7 @@ sec_reset:
       active_value: 0
 ```
 
-There `max_k`, `sec_engine` and `output_dir` stand for their flags; `--top`,
+There `max_k`, `sec_engine`, `output_dir` and `export_lean` stand for their flags; `--top`,
 `-f` and `--cex-vcd-dir` have no key yet, and other keys are refused. From
 Python the same check is `check_properties()` on a design loaded by NajaEDA;
 see [Python API](python-api.md#check-properties).

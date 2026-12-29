@@ -97,12 +97,12 @@ static void print_usage(const char* prog) {
       "[--allow-boundary-mismatch] [--ignore-unconnected-ports <true|false>] [--compact] "
       "[--set-as-boundary <design1-path> <design2-path>]... "
       "[--report-skipped-pos] [--latch-abstraction <true|false>] [--data-latch-model <true|false>] "
-      "[--cex-report <file>] [--export-schematic-trace <true|false>] [--output-dir <dir>] [--dump-btor2 <file>] [--dump-only] (BTOR2 export and --output-dir require SEC) | "
+      "[--cex-report <file>] [--export-schematic-trace <true|false>] [--output-dir <dir>] [--dump-btor2 <file>] [--dump-only] [--export-lean <dir>] (BTOR2 export, Lean export and --output-dir require SEC) | "
       "-systemverilog/-sv -v fpv [--top <name>] [-f <flist>] [-k <max-k>] "
       "[--sec-engine <k_induction|imc|pdr>] [--induction-steps <n>] "
       "[--sec-reset-cycles <n>] "
       "[--sec-reset-port <name=0|1>...] [--output-dir <dir>] "
-      "[--cex-vcd-dir <dir>] <file...>",
+      "[--cex-vcd-dir <dir>] [--export-lean <dir>] <file...>",
       prog);
 // LCOV_EXCL_START
 }
@@ -498,6 +498,7 @@ static bool validateConfigKeys(const YAML::Node& cfg) {
       "output_dir",
       "btor2_export",
       "btor2_export_path",
+      "export_lean",
       "dump_only",
       "allow-boundary-mismatch",
       "ignore_unconnected_ports",
@@ -1374,6 +1375,7 @@ static int KeplerFormalMainImpl(
       KEPLER_FORMAL::SEC::SecEncoding::DualRailSteady;
   KEPLER_FORMAL::SEC::SecResetSpec secResetSpec;
   KEPLER_FORMAL::Btor2ExportConfig btor2ExportConfig;
+  std::string leanDirectory;
   bool secEngineExplicit = false;
   bool secEncodingExplicit = false;
   KEPLER_FORMAL::SEC::InternalRelationOptions internalRelationOptions;
@@ -1619,6 +1621,15 @@ static int KeplerFormalMainImpl(
             return EXIT_FAILURE;
           }
           secResetExplicit = true;
+        }
+
+        if (cfg["export_lean"]) {
+          if (!cfg["export_lean"].IsScalar() ||
+              cfg["export_lean"].as<std::string>().empty()) {
+            SPDLOG_CRITICAL("export_lean requires a directory");
+            return EXIT_FAILURE;
+          }
+          leanDirectory = cfg["export_lean"].as<std::string>();
         }
 
         std::string btor2ExportError;
@@ -1888,6 +1899,16 @@ static int KeplerFormalMainImpl(
         }
         outputDirectory = argv[parseStart + 1];
         outputDirectoryExplicit = true;
+        parseStart += 2;
+        continue;
+      }
+      if (arg == "--export-lean") {
+        if (parseStart + 1 >= argc ||
+            std::string(argv[parseStart + 1]).empty()) {
+          SPDLOG_CRITICAL("--export-lean requires a directory");
+          return EXIT_FAILURE;
+        }
+        leanDirectory = argv[parseStart + 1];
         parseStart += 2;
         continue;
       }
@@ -2171,6 +2192,14 @@ static int KeplerFormalMainImpl(
         }
         outputDirectory = argv[++i];
         outputDirectoryExplicit = true;
+        continue;
+      }
+      if (arg == "--export-lean") {
+        if (i + 1 >= argc || std::string(argv[i + 1]).empty()) {
+          SPDLOG_CRITICAL("--export-lean requires a directory");
+          return EXIT_FAILURE;
+        }
+        leanDirectory = argv[++i];
         continue;
       }
       std::string btor2ExportError;
@@ -2694,6 +2723,10 @@ static int KeplerFormalMainImpl(
         "SystemVerilog and VHDL designs require SEC verification (-v sec or verification: sec)");
     return EXIT_FAILURE;
   }
+  if (!leanDirectory.empty() && verificationMode != VerificationMode::SEC) {
+    SPDLOG_CRITICAL("--export-lean/export_lean is not available with LEC");
+    return EXIT_FAILURE;
+  }
   std::string btor2ExportError;
   if (!btor2ExportConfig.validate(
           verificationMode == VerificationMode::SEC, btor2ExportError)) {
@@ -3031,6 +3064,9 @@ static int KeplerFormalMainImpl(
               result.outputCoveragePercent(),
               result.coveredOutputs,
               result.totalOutputs);
+        }
+        if (!result.leanExport.empty()) {
+          SPDLOG_INFO("SEC Lean export in {}: {}", leanDirectory, result.leanExport);
         }
         for (const auto& warning : secIncompleteResetWarnings(result.resetReport)) {
           SPDLOG_WARN("{}", warning);
@@ -3656,6 +3692,7 @@ static int KeplerFormalMainImpl(
               btor2ExportConfig.options());
           strategy.setInternalRelationOptions(internalRelationOptions);
           strategy.setWaveform(true);
+          strategy.setLeanExport(leanDirectory);
           return emitSecResult(
               strategy.runExtractedModels(model0, model0, secMaxK));
               // LCOV_EXCL_STOP
@@ -3686,6 +3723,7 @@ static int KeplerFormalMainImpl(
             btor2ExportConfig.options());
         strategy.setInternalRelationOptions(internalRelationOptions);
         strategy.setWaveform(true);
+        strategy.setLeanExport(leanDirectory);
         return emitSecResult(
             strategy.runExtractedModels(model0, model1, secMaxK));
       // LCOV_EXCL_START
@@ -4012,6 +4050,7 @@ static int KeplerFormalMainImpl(
           btor2ExportConfig.options());
       strategy.setInternalRelationOptions(internalRelationOptions);
       strategy.setWaveform(true);
+      strategy.setLeanExport(leanDirectory);
       strategy.setBoundaryPairs(boundaryPairs);
       strategy.setCompleteCounterexample(counterexampleFiles);
       const auto result = strategy.run(secMaxK);
@@ -4225,6 +4264,7 @@ static int runPropertyVerification(int argc, char** argv,
   std::vector<std::filesystem::path> sources;
   std::filesystem::path outputDirectory = "kepler_formal_results";
   std::filesystem::path waveformDirectory;
+  std::filesystem::path leanDirectory;
   for (int i = 1; i < argc; ++i) {
     const std::string arg(argv[i]);
     const auto value = [&](std::string& out) {
@@ -4296,6 +4336,13 @@ static int runPropertyVerification(int argc, char** argv,
         return fail("--output-dir requires a directory");
       }
       outputDirectory = token;
+      continue;
+    }
+    if (arg == "--export-lean") {
+      if (!value(token) || token.empty()) {
+        return fail("--export-lean requires a directory");
+      }
+      leanDirectory = token;
       continue;
     }
     if (arg == "--cex-vcd-dir") {
@@ -4416,11 +4463,18 @@ static int runPropertyVerification(int argc, char** argv,
         KEPLER_FORMAL::Config::getSolverType(), engine, resetSpec);
     strategy.setWaveforms(true);
     strategy.setInductionSteps(inductionSteps);
+    strategy.setLeanExport(leanDirectory);
     result = strategy.run(maxK);
   } catch (const std::exception& e) {
     return fail(std::string("Property verification failed: ") + e.what());
   }
   spdlog::set_default_logger(mainLogger);
+  for (const auto& property : result.properties) {
+    if (!property.leanExport.empty()) {
+      SPDLOG_INFO("FPV Lean export in {}: {}",
+                  (leanDirectory / property.fileName).string(), property.leanExport);
+    }
+  }
   std::string reportError;
   if (!KEPLER_FORMAL::reportPropertyRun(
           result,
@@ -4434,7 +4488,8 @@ static int runPropertyVerification(int argc, char** argv,
 
 // A config with `verification: fpv` stands for the property verification
 // command line of its keys: the files of `design`, with max_k, sec_engine,
-// sec_reset and output_dir. Returns false for a config of another mode.
+// sec_reset, output_dir and export_lean. Returns false for a config of another
+// mode.
 static bool propertyVerificationConfigArgs(int argc, char** argv,
                                            std::vector<std::string>& args,
                                            std::string& error) {
@@ -4475,11 +4530,13 @@ static bool propertyVerificationConfigArgs(int argc, char** argv,
       }
       continue;
     }
-    if ((key == "max_k" || key == "sec_engine" || key == "output_dir") &&
+    if ((key == "max_k" || key == "sec_engine" || key == "output_dir" ||
+         key == "export_lean") &&
         value.IsScalar()) {
-      args.push_back(key == "max_k"        ? "--max-k"
-                     : key == "sec_engine" ? "--sec-engine"
-                                           : "--output-dir");
+      args.push_back(key == "max_k"         ? "--max-k"
+                     : key == "sec_engine"  ? "--sec-engine"
+                     : key == "export_lean" ? "--export-lean"
+                                            : "--output-dir");
       args.push_back(value.as<std::string>());
       continue;
     }

@@ -5,8 +5,10 @@
 
 #include <array>
 #include <cstddef>
+#include <filesystem>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "../../config/Config.h"
@@ -126,6 +128,8 @@ struct SequentialEquivalenceResult {  // LCOV_EXCL_LINE
   // it could not be written.
   std::string waveform;
   std::string testbench;
+  // What the Lean export wrote besides the claim. Empty when it is off.
+  std::string leanExport;
 
   double outputCoveragePercent() const {
     if (totalOutputs == 0) {
@@ -161,6 +165,11 @@ class SequentialEquivalenceStrategy {
   // Asks for the counterexample of a difference as a waveform of the two
   // designs.
   void setWaveform(bool enabled) { waveform_ = enabled; }
+  // Asks for the obligation, and its proof or counterexample, as a Lean project
+  // in this folder.
+  void setLeanExport(std::filesystem::path directory) {
+    leanDirectory_ = std::move(directory);
+  }
   void setBoundaryPairs(const BoundaryPairs& pairs) { boundaryPairs_ = pairs; }
   void setInternalRelationOptions(InternalRelationOptions options) {
     internalRelationOptions_ = options;
@@ -178,6 +187,7 @@ class SequentialEquivalenceStrategy {
   SecEncoding encoding_;
   SecResetSpec resetSpec_;
   Btor2ExportOptions exportOptions_;
+  std::filesystem::path leanDirectory_;
   BoundaryPairs boundaryPairs_;
   bool completeCounterexample_ = false;
   bool waveform_ = false;

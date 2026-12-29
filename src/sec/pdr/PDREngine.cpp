@@ -8130,6 +8130,14 @@ PDRResult PDREngine::runWithQueryLimits(
       if (framesConverged(frames[convergenceLevel], frames[convergenceLevel + 1])) {
         emitPdrTraceFrames(
             ("frames_converged@F" + std::to_string(convergenceLevel)).c_str(), frames);
+        if (problem_.provedFacts != nullptr) {
+          for (const auto& clause : frames[convergenceLevel].clauses) {
+            auto& fact = problem_.provedFacts->emplace_back();
+            for (const auto& literal : clause) {
+              fact.emplace_back(literal.symbol, literal.positive);
+            }
+          }
+        }
         return {PDRStatus::Equivalent, convergenceLevel};
       }
     }

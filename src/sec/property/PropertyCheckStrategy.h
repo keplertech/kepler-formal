@@ -4,9 +4,11 @@
 #pragma once
 
 #include <cstddef>
+#include <filesystem>
 #include <functional>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "../../config/Config.h"
@@ -65,6 +67,8 @@ struct PropertyResult {
   // other character but letters, digits, `_`, `-` and `.` made `_`. Unique in
   // the result, also without regard to case.
   std::string fileName;
+  // What the Lean export wrote besides the claim. Empty when it is off.
+  std::string leanExport;
 };
 
 struct PropertyCheckResult {
@@ -150,6 +154,13 @@ class PropertyCheckStrategy {
   // check. 0 leaves PDR alone.
   void setInductionSteps(size_t steps) { inductionSteps_ = steps; }
 
+  // Asks for the checked claim of every assertion and cover, and its proof or
+  // counterexample, as a Lean project in a folder named like the property.
+  // The liveness part of an assertion is not exported.
+  void setLeanExport(std::filesystem::path directory) {
+    leanDirectory_ = std::move(directory);
+  }
+
   PropertyCheckResult run(size_t maxK) const;
 
  private:
@@ -162,6 +173,7 @@ class PropertyCheckStrategy {
   SecResetSpec resetSpec_;
   bool waveforms_ = false;
   size_t inductionSteps_ = 0;
+  std::filesystem::path leanDirectory_;
 };
 
 }  // namespace KEPLER_FORMAL::SEC

@@ -39,6 +39,12 @@ cc_test(
 )
 
 cc_test(
+    name = "LeanExporterTests",
+    srcs = ["LeanExporterTests.cpp"],
+    deps = ["//src/config:kepler_config", "//src/sec:kepler_sec", "//src/formal:formal_structures", "@googletest//:gtest_main"],
+)
+
+cc_test(
     name = "SequentialEquivalenceStrategyTests",
     srcs = [
         "SequentialEquivalenceStrategyTests.cpp",

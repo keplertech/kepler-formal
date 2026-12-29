@@ -26,6 +26,7 @@ add_executable(keplerFormalCliTests
     KeplerFormalCliTests.cpp
     Btor2ExportCliTests.cpp
     Btor2ExportDriverTests.cpp
+    LeanExportCliTests.cpp
     DriverSeparationTests.cpp
 )
 

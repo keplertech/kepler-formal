@@ -660,6 +660,32 @@ class ConeFinder {
   std::unordered_map<size_t, size_t> inputByVar_;
 };
 
+// Names that differ only by a replaced character or by case still get a file
+// name each, and none takes the name of a file of the run folder.
+void nameFiles(std::vector<PropertyResult>& properties) {
+  std::unordered_set<std::string> taken = {"run.log", "results.json"};
+  for (auto& property : properties) {
+    std::string& fileName = property.fileName;
+    fileName.clear();
+    for (const char character : property.name) {
+      const bool plain =
+          std::isalnum(static_cast<unsigned char>(character)) != 0 ||
+          character == '_' || character == '-' || character == '.';
+      fileName += plain ? character : character == '/' ? '.' : '_';
+    }
+    const auto folded = [](std::string text) {
+      std::transform(text.begin(), text.end(), text.begin(),
+                     [](unsigned char character) {
+                       return static_cast<char>(std::tolower(character));
+                     });
+      return text;
+    };
+    while (!taken.insert(folded(fileName)).second) {
+      fileName += "_";
+    }
+  }
+}
+
 }  // namespace
 
 const char* propertyKindName(PropertyKind kind) {
@@ -716,28 +742,7 @@ PropertyCheckStrategy::PropertyCheckStrategy(
 
 PropertyCheckResult PropertyCheckStrategy::run(size_t maxK) const {
   PropertyCheckResult result = check(maxK);
-  // Names that differ only by a replaced character or by case still get a
-  // file name each, and none takes the name of a file of the run folder.
-  std::unordered_set<std::string> taken = {"run.log", "results.json"};
-  for (auto& property : result.properties) {
-    std::string& fileName = property.fileName;
-    for (const char character : property.name) {
-      const bool plain =
-          std::isalnum(static_cast<unsigned char>(character)) != 0 ||
-          character == '_' || character == '-' || character == '.';
-      fileName += plain ? character : character == '/' ? '.' : '_';
-    }
-    const auto folded = [](std::string text) {
-      std::transform(text.begin(), text.end(), text.begin(),
-                     [](unsigned char character) {
-                       return static_cast<char>(std::tolower(character));
-                     });
-      return text;
-    };
-    while (!taken.insert(folded(fileName)).second) {
-      fileName += "_";
-    }
-  }
+  nameFiles(result.properties);
   return result;
 }
 
@@ -1399,7 +1404,8 @@ PropertyCheckResult PropertyCheckStrategy::check(size_t maxK) const {
   // engine gives up.
   const auto proveNever = [&](const ConeFinder& cones,
                               BoolExpr* bad, size_t index,
-                              SequentialEquivalenceResult& sec)
+                              SequentialEquivalenceResult& sec,
+                              const std::filesystem::path& leanDirectory = {})
       -> std::optional<std::string> {
     SequentialDesignModel candidate = cones.reduce(bad);
     const SignalKey outputKey = propertyOutputKey(index);
@@ -1441,6 +1447,7 @@ PropertyCheckResult PropertyCheckStrategy::check(size_t maxK) const {
         relationOptions.learnInternalRelations = false;
         relationOptions.binaryRelationRound = false;
         strategy.setInternalRelationOptions(relationOptions);
+        strategy.setLeanExport(leanDirectory);
         sec = strategy.runExtractedModels(candidate, reference, steps);
         return sec.status != SequentialEquivalenceStatus::Inconclusive;
       };
@@ -1701,11 +1708,21 @@ PropertyCheckResult PropertyCheckStrategy::check(size_t maxK) const {
     }
     return detail;
   };
+  // The names `run` gives in the end, for the folders written on the way.
+  std::vector<PropertyResult> named = result.properties;
+  for (const auto& property : prepared) {
+    named.emplace_back().name = property.result.name;
+  }
+  nameFiles(named);
   for (size_t index = 0; index < prepared.size(); ++index) {
     auto& property = prepared[index];
     if (!property.usable || property.result.kind == PropertyKind::Assume) {
       continue;
     }
+    const std::filesystem::path leanDirectory =
+        leanDirectory_.empty()
+            ? leanDirectory_
+            : leanDirectory_ / named[result.properties.size() + index].fileName;
     // The checked signal is 1 in a legal step: no violation (or no cover hit)
     // on a trace that kept every assumption so far.
     BoolExpr* bad = andExpr(property.signal, notExpr(constraintBroken));
@@ -1713,12 +1730,17 @@ PropertyCheckResult PropertyCheckStrategy::check(size_t maxK) const {
     if (bad == constFalse() && !property.obligations.empty()) {
       // Liveness only: no step can violate the property.
       sec.status = SequentialEquivalenceStatus::Equivalent;
-    } else if (const auto error = proveNever(cones, bad, index, sec)) {
+    } else if (const auto error = proveNever(cones, bad, index, sec, leanDirectory)) {
       property.result.status = PropertyStatus::Inconclusive;
       property.result.detail = *error;
       continue;
     }
 
+    property.result.leanExport = sec.leanExport;
+    if (!leanDirectory_.empty() && !property.obligations.empty()) {
+      property.result.leanExport +=
+          (sec.leanExport.empty() ? "" : "; ") + std::string("liveness part not exported");
+    }
     const bool isCover = property.result.kind == PropertyKind::Cover;
     property.result.bound = sec.bound;
     switch (sec.status) {
