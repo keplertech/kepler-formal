@@ -7017,8 +7017,27 @@ bool applyClockEdgesAsInputs(const RebuiltTransitionArtifacts& artifacts,
   return true;
 }
 
-void collectFallingEdgeState(SequentialDesignModel& model) {
+void collectFallingEdgeState(const ExtractContext& ctx,
+                             SequentialDesignModel& model) {
+  // A memory read through a register keeps the step it has without this
+  // rule: on a falling edge, its words and its read register are one step
+  // with the rising edge before it (docs/sec-sequential-models.md).
+  std::unordered_set<SignalKey, SignalKeyHash> readThroughRegister;
+  for (const auto& memory : ctx.pendingMemoryInstances) {
+    if (memory.readRegisters.empty()) {
+      continue;
+    }
+    for (const auto& cell : memory.cellStates) {
+      readThroughRegister.insert(cell.key);
+    }
+    for (const auto& reg : memory.readRegisters) {
+      readThroughRegister.insert(reg.key);
+    }
+  }
   for (const auto& key : model.stateBits) {
+    if (readThroughRegister.contains(key)) {
+      continue;
+    }
     const auto eventIt = model.clockEventByStateKey.find(key);
     const auto cellIt = model.memoryClockEventByKey.find(key);
     const auto pinEdge = clockPinEdge(model, key);
@@ -7643,7 +7662,7 @@ SequentialDesignModel SequentialDesignModel::extract(
   std::optional<SequentialDesignModel> withoutClockEdges;
   if (!clockEdgesApart) {
     if (clockEdgesAsInputs) {
-      collectFallingEdgeState(model);
+      collectFallingEdgeState(ctx, model);
     }
     if (!clockEdgesAsInputs ||
         !applyClockEdgesAsInputs(rebuiltArtifacts, model, withoutClockEdges)) {

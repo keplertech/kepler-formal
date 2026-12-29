@@ -24227,6 +24227,40 @@ TEST_F(SequentialEquivalenceStrategyTests, RegistersThatReadAClockAsData) {
   }
 }
 
+// A memory read through a register is not in the list of falling-edge state:
+// on a falling edge its words and its read register stay one step with the
+// rising edge before it, so its outputs stay compared where the two designs do
+// not share the step of each edge. A flip-flop on that edge is in the list.
+TEST_F(SequentialEquivalenceStrategyTests,
+       SequentialDesignModelExtractKeepsAMemoryReadThroughARegisterOnAFallingEdge) {
+  NLUniverse::create();
+  auto* library = NLLibrary::create(NLDB::create(NLUniverse::get()),
+                                    NLLibrary::Type::Standard, NLName("designs"));
+  auto* top = loadSystemVerilogTopFromSource(
+      library, "falling_memory",
+      "module falling_memory(input logic clk, input logic we, input logic [1:0] a,\n"
+      "                      input logic [3:0] d, output logic [3:0] q, output logic f);\n"
+      "  logic [3:0] mem [0:3];\n"
+      "  wire ce = ~clk;\n"
+      "  always @(posedge ce) begin\n"
+      "    if (we) mem[a] <= d;\n"
+      "    else q <= mem[a];\n"
+      "  end\n"
+      "  always_ff @(negedge clk) f <= we;\n"
+      "endmodule\n");
+  const auto modeled = SequentialDesignModel::extract(top, {}, 0, true);
+  std::string listed;
+  for (const auto& key : modeled.fallingEdgeStateKeys) {
+    listed += modeled.displayNameByKey.at(key) + " ";
+  }
+  EXPECT_EQ(modeled.fallingEdgeStateKeys.size(), 1u) << listed;
+  const auto& stepped = modeled.withoutClockEdges ? *modeled.withoutClockEdges : modeled;
+  const auto rising = stepped.withoutFallingEdgeState();
+  EXPECT_EQ(rising.coveredObservedOutputCount(), 4u);
+  EXPECT_EQ(rising.skippedObservedOutputs.size(), 1u);
+  NLUniverse::get()->destroy();
+}
+
 // A register on the falling edge of a clock that its design also reads as
 // data is told from one on the rising edge, as every falling-edge register is:
 // where the two designs do not share the step of each edge, it is left out.

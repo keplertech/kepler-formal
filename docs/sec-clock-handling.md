@@ -290,7 +290,9 @@ reads its own clock reads the value its edge leaves, 1 after a rising edge and
 0 after a falling one, so the model applies to it. Under that rule an output whose cone spans more
 than one domain is skipped with the `multi-clock-domain` origin, and in a
 pair without latches a register on a falling edge is left out with the
-`clock-edge` origin. A memory with
+`clock-edge` origin. A memory read through a register is not left out: on a
+falling edge its words and its read register are one step with the rising
+edge before it. A memory with
 one write clock, no reset and a direct read belongs to the domain of its write
 clock. Another memory, and a register whose clock is not recognized, belong to
 no domain, so a cone that crosses clocks through them is compared as if every
