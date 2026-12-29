@@ -9,7 +9,7 @@ modes:
 | --- | --- | --- |
 | [LEC](#lec) (default) | Two netlists with the same registers compute the same logic | Verilog netlists with Liberty libraries, Naja IF |
 | [SEC](#sec) | Two designs give the same outputs over time | RTL or netlists: Verilog, SystemVerilog, VHDL, Naja IF, Python |
-| [FPV](#fpv-under-development), under development | The `assert`, `assume` and `cover` statements of one design | SystemVerilog |
+| [FPV](#fpv) | The `assert`, `assume` and `cover` statements of one design | SystemVerilog |
 
 The [Naja interchange format](https://github.com/najaeda/naja-if) is meant for
 designs edited with [najaeda](https://pypi.org/project/najaeda/): its stable
@@ -165,7 +165,7 @@ Engines, encodings, reset options and result files are in
 [latches](docs/sec-latch-support.md) and
 [word-level primitives](docs/sec-primitive-expansion.md).
 
-## FPV (under development)
+## FPV
 
 Proves the `assert`, `assume` and `cover` statements of one SystemVerilog
 design.
