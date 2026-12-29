@@ -7,7 +7,7 @@ mismatch.
 
 ```text
 Read both designs → extract and align SEC models → write equivalence.btor2
-                                              ↘ run the selected KF engine
+                                              ↘ learn relations → run the selected KF engine
 ```
 
 ## CLI
@@ -66,9 +66,11 @@ SEC loading, including the identical-input model reuse path.
   counterexample checker, a complete binary initial-state assignment can
   bypass a configured reset prefix.
 - The file describes the prepared transition-system obligation, rather than
-  an engine's SAT clauses. Independently certified internal relations are
-  included as constraints when learning is enabled. The selected `max_k` is a KF
-  search bound; it does not bound the exported transition system.
+  an engine's SAT clauses. The selected `max_k` is a KF search bound; it does
+  not bound the exported transition system.
+- The file is written before internal relation learning. The mismatch property
+  keeps every covered output, including those KF then proves without an engine,
+  and no learned relation is assumed in it.
 - Skipped outputs remain excluded. Export coverage is reported, so a dump
   with partial coverage must not be treated as a full-design equivalence
   obligation.

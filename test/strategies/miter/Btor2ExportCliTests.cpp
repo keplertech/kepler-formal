@@ -8,6 +8,8 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <map>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -119,6 +121,37 @@ TEST_F(Btor2ExportCliTests, CompactIdenticalInputReuseExports) {
                  "design0.v", "design0.v", "--dump-btor2", "reused.btor2",
                  "--dump-only"}), kExportedExitCode);
   expectExport("reused.btor2");
+}
+
+TEST_F(Btor2ExportCliTests, ExportKeepsTheOutputsThatKeplerProvesWithoutAnEngine) {
+  // The register of design 1 holds the complement, so the relation passes prove
+  // the output. The exported mismatch must still depend on the two designs.
+  write("inverted0.sv", "module top(input clk, input d, output y);\n"
+                        "reg q;\nalways @(posedge clk) q <= d;\n"
+                        "assign y = q;\nendmodule\n");
+  write("inverted1.sv", "module top(input clk, input d, output y);\n"
+                        "reg n;\nalways @(posedge clk) n <= ~d;\n"
+                        "assign y = ~n;\nendmodule\n");
+  write("config.yaml",
+        "format: systemverilog\nverification: sec\n"
+        "input_paths: [inverted0.sv, inverted1.sv]\nlog_file: run.log\n"
+        "btor2_export: true\nbtor2_export_path: proved.btor2\n");
+  EXPECT_EQ(run({"--config", "config.yaml"}), 0);
+  expectExport("proved.btor2");
+  std::istringstream lines(read("proved.btor2"));
+  std::map<std::string, std::string> kindById;
+  std::string line, badNode;
+  while (std::getline(lines, line)) {
+    std::istringstream fields(line);
+    std::string id, kind, operand;
+    fields >> id >> kind >> operand;
+    kindById[id] = kind;
+    if (kind == "bad") {
+      badNode = operand;
+    }
+  }
+  ASSERT_EQ(kindById.count(badNode), 1u);
+  EXPECT_NE(kindById[badNode], "const");
 }
 
 TEST_F(Btor2ExportCliTests, YamlDisabledDoesNotExport) {

@@ -4429,6 +4429,17 @@ SequentialEquivalenceResult SequentialEquivalenceStrategy::runExtractedModels(
     proofProblem = symbolSpace.problem;
   }
   copyResetBootstrapSpec(symbolSpace.problem, proofProblem);
+  // Export before the passes below: they replace the obligation of an output
+  // they prove by true, and a file written after them would claim nothing.
+  if (exportOptions_.enabled()) {
+    exportSecBtor2File(proofProblem, exportOptions_.path,
+        {aligned.outputCoverage.totalOutputs, aligned.outputCoverage.skippedOutputs});
+    if (exportOptions_.dumpOnly) {
+      return makeSecResult(SequentialEquivalenceStatus::Exported, 0,
+          "BTOR2 exported to " + exportOptions_.path + "; proof not run",
+          aligned.outputCoverage, extractedBoundaryReports);
+    }
+  }
   learnInternalStateRelations(model0, model1, proofProblem,
       internalRelationOptions_, solverType_, secDiagEnabled || secSummaryStatsEnabled());
   // An output the passes proved carries a true obligation. On a large design
@@ -4448,16 +4459,6 @@ SequentialEquivalenceResult SequentialEquivalenceStrategy::runExtractedModels(
   }
   if (internalRelationOptions_.learnInternalRelations) {
     mergeProvedStateRelations(proofProblem, secDiagEnabled);
-  }
-
-  if (exportOptions_.enabled()) {
-    exportSecBtor2File(proofProblem, exportOptions_.path,
-        {aligned.outputCoverage.totalOutputs, aligned.outputCoverage.skippedOutputs});
-    if (exportOptions_.dumpOnly) {
-      return makeSecResult(SequentialEquivalenceStatus::Exported, 0,
-          "BTOR2 exported to " + exportOptions_.path + "; proof not run",
-          aligned.outputCoverage, extractedBoundaryReports);
-    }
   }
 
   // Phase 4: hand the fully normalized SEC transition system to the requested
