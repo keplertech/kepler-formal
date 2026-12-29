@@ -25,6 +25,9 @@ enum class SecEngine {
   KInduction,
   Imc,
   Pdr,
+  // Searches for a difference up to the bound and proves nothing. Offered for
+  // property checking only.
+  Bmc,
 };
 
 enum class SecEncoding {

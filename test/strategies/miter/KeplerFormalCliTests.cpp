@@ -9077,6 +9077,54 @@ TEST_F(KeplerFormalCliTests, PropertyCheckFromConfig) {
   }
 }
 
+// A search of three cycles after the reset reaches the failure at cycle 2,
+// whatever the length of the reset; a search of two cycles does not.
+TEST_F(KeplerFormalCliTests, PropertyCheckSearchesCyclesAfterTheReset) {
+  const std::string design =
+      propertyCounter("  a_low_bad: assert property (n <= 2'd1);\n");
+  for (const std::string resetCycles : {"1", "4"}) {
+    SCOPED_TRACE(resetCycles);
+    const auto run = [&](const std::string& maxCycles) {
+      return runPropertyCheck(
+          design, {"--sec-engine", "bmc", "--max-cycles", maxCycles,
+                   "--sec-reset-cycles", resetCycles, "--sec-reset-port",
+                   "rst=1"});
+    };
+    EXPECT_EQ(run("3").exitCode, kSecCounterexampleExitCode);
+    EXPECT_EQ(run("2").exitCode, kSecInconclusiveExitCode);
+  }
+
+  const auto folder = makeUniqueTempDir("kepler_formal_cli_fpv_cycles");
+  testing::internal::CaptureStdout();
+  const auto run = runPropertyConfig(
+      design,
+      "verification: fpv\ndesign:\n  format: systemverilog\n  files:\n"
+      "    - top.sv\nsec_reset:\n  cycles: 1\n  ports:\n    - name: rst\n"
+      "      active_value: 1\nmax_cycles: 2\nsec_engine: bmc\noutput_dir: " +
+          folder.string() + "\n");
+  const std::string output = testing::internal::GetCapturedStdout();
+  EXPECT_EQ(run.exitCode, kSecInconclusiveExitCode);
+  EXPECT_NE(output.find("FPV max_cycles: 2"), std::string::npos) << output;
+  std::ifstream file(folder / "results.json");
+  const std::string results((std::istreambuf_iterator<char>(file)),
+                            std::istreambuf_iterator<char>());
+  file.close();
+  std::filesystem::remove_all(folder);
+  EXPECT_NE(results.find("\"engine\": \"bmc\",\n  \"max_cycles\": 2,\n"),
+            std::string::npos)
+      << results;
+}
+
+TEST_F(KeplerFormalCliTests, EquivalenceCheckingRefusesTheBoundedSearch) {
+  testing::internal::CaptureStdout();
+  const auto run = runStructuredWithArgs({"kepler-formal", "-verilog", "-v",
+                                          "sec", "--sec-engine", "bmc", "a.v",
+                                          "b.v"});
+  const std::string output = testing::internal::GetCapturedStdout();
+  EXPECT_EQ(run.exitCode, kErrorExitCode);
+  EXPECT_NE(output.find("bmc proves nothing"), std::string::npos) << output;
+}
+
 // The limit on the vacuity check, from the command line and from a config.
 TEST_F(KeplerFormalCliTests, PropertyCheckTakesTheVacuityQueryLimit) {
   // The counter stops at 2: a_never is proved, and its left side never
@@ -9842,7 +9890,12 @@ TEST_F(KeplerFormalCliTests, PropertyCheckRejectsUnusableCommandLines) {
   const std::vector<std::pair<std::vector<std::string>, std::string>> cases = {
       {{"top.sv", "--top"}, "--top requires a module name"},
       {{"top.sv", "-k", "many"}, "Invalid -k"},
-      {{"top.sv", "--sec-engine", "guess"}, "Invalid --sec-engine"},
+      {{"top.sv", "--sec-engine", "guess"},
+       "Invalid --sec-engine: expected k_induction, imc, pdr, or bmc"},
+      {{"top.sv", "--max-cycles", "few"}, "Invalid --max-cycles"},
+      {{"top.sv", "--max-cycles", "0"},
+       "Invalid --max-cycles: expected at least 1"},
+      {{"top.sv", "--max-cycles", "4", "-k", "4"}, "give one of them"},
       {{"top.sv", "--induction-steps", "few"}, "Invalid --induction-steps"},
       {{"top.sv", "--sec-engine", "imc", "--induction-steps", "2"},
        "--induction-steps goes with --sec-engine pdr"},

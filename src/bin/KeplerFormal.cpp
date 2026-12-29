@@ -98,8 +98,9 @@ static void print_usage(const char* prog) {
       "[--set-as-boundary <design1-path> <design2-path>]... "
       "[--report-skipped-pos] [--latch-abstraction <true|false>] [--data-latch-model <true|false>] "
       "[--cex-report <file>] [--export-schematic-trace <true|false>] [--output-dir <dir>] [--dump-btor2 <file>] [--dump-only] (BTOR2 export and --output-dir require SEC) | "
-      "-systemverilog/-sv -v fpv [--top <name>] [-f <flist>] [-k <max-k>] "
-      "[--sec-engine <k_induction|imc|pdr>] [--induction-steps <n>] "
+      "-systemverilog/-sv -v fpv [--top <name>] [-f <flist>] "
+      "[-k <max-k> | --max-cycles <n>] "
+      "[--sec-engine <k_induction|imc|pdr|bmc>] [--induction-steps <n>] "
       "[--vacuity-query-limit <n>] "
       "[--sec-reset-cycles <n>] "
       "[--sec-reset-port <name=0|1>...] [--output-dir <dir>] "
@@ -173,7 +174,8 @@ static const char* verificationModeName(VerificationMode mode) {
 
 static bool parseSecEngineToken(const std::string& token,
                                 KEPLER_FORMAL::SEC::SecEngine& engine,
-                                std::string& error) {
+                                std::string& error,
+                                bool ofProperties = false) {
   // Keep the binary-level selector intentionally small for now so the
   // user-facing SEC modes stay explicit and predictable.
   if (token == "k_induction") {
@@ -192,8 +194,17 @@ static bool parseSecEngineToken(const std::string& token,
     engine = KEPLER_FORMAL::SEC::SecEngine::Pdr;
     return true;
   }
+  if (token == "bmc" && ofProperties) {
+    engine = KEPLER_FORMAL::SEC::SecEngine::Bmc;
+    return true;
+  }
+  if (token == "bmc") {
+    error = "bmc proves nothing: it is for property checking (-v fpv) only";
+    return false;
+  }
   // LCOV_EXCL_START
-  error = "expected k_induction, imc, or pdr, got `" + token + "`";
+  error = std::string("expected k_induction, imc, ") +
+          (ofProperties ? "pdr, or bmc" : "or pdr") + ", got `" + token + "`";
   return false;
   // LCOV_EXCL_STOP
 }
@@ -4236,6 +4247,8 @@ static int runPropertyVerification(int argc, char** argv,
   };
 
   size_t maxK = 32;
+  bool maxKGiven = false;
+  size_t maxCycles = 0;
   auto engine = KEPLER_FORMAL::SEC::SecEngine::Pdr;
   size_t inductionSteps = 0;
   size_t vacuityQueryLimit =
@@ -4276,10 +4289,21 @@ static int runPropertyVerification(int argc, char** argv,
         return fail("Invalid " + arg + ": " +
                     (error.empty() ? "missing value" : error));
       }
+      maxKGiven = true;
+      continue;
+    }
+    if (arg == "--max-cycles") {
+      if (!value(token) ||
+          !parseNonNegativeSizeToken(token, "--max-cycles", maxCycles, error) ||
+          maxCycles == 0) {
+        return fail("Invalid --max-cycles: " +
+                    (error.empty() ? "expected at least 1" : error));
+      }
       continue;
     }
     if (arg == "--sec-engine") {
-      if (!value(token) || !parseSecEngineToken(token, engine, error)) {
+      if (!value(token) ||
+          !parseSecEngineToken(token, engine, error, /*ofProperties=*/true)) {
         return fail("Invalid --sec-engine: " +
                     (error.empty() ? "missing value" : error));
       }
@@ -4351,6 +4375,9 @@ static int runPropertyVerification(int argc, char** argv,
   if (sources.empty()) {
     return fail("Property verification needs SystemVerilog source files");
   }
+  if (maxKGiven && maxCycles != 0) {
+    return fail("max_k and max_cycles both limit the search: give one of them");
+  }
   if (inductionSteps > 0 &&
       engine != KEPLER_FORMAL::SEC::SecEngine::Pdr) {
     return fail("--induction-steps goes with --sec-engine pdr");
@@ -4388,7 +4415,11 @@ static int runPropertyVerification(int argc, char** argv,
   SPDLOG_INFO("KEPLER FORMAL: Run.");
   SPDLOG_INFO("Input format: SYSTEMVERILOG");
   SPDLOG_INFO("Verification: fpv");
-  SPDLOG_INFO("FPV max_k: {}", maxK);
+  if (maxCycles != 0) {
+    SPDLOG_INFO("FPV max_cycles: {}", maxCycles);
+  } else {
+    SPDLOG_INFO("FPV max_k: {}", maxK);
+  }
   SPDLOG_INFO("FPV engine: {}", secEngineName(engine));
   if (inductionSteps > 0) {
     SPDLOG_INFO("FPV induction steps: {}", inductionSteps);
@@ -4446,6 +4477,7 @@ static int runPropertyVerification(int argc, char** argv,
         KEPLER_FORMAL::Config::getSolverType(), engine, resetSpec);
     strategy.setWaveforms(true);
     strategy.setInductionSteps(inductionSteps);
+    strategy.setMaxCycles(maxCycles);
     strategy.setVacuityQueryLimit(vacuityQueryLimit);
     result = strategy.run(maxK);
   } catch (const std::exception& e) {
@@ -4455,8 +4487,8 @@ static int runPropertyVerification(int argc, char** argv,
   std::string reportError;
   if (!KEPLER_FORMAL::reportPropertyRun(
           result,
-          {checkedTop, engine, maxK, outputDirectory, waveformDirectory,
-           sources},
+          {checkedTop, engine, maxK, maxCycles, outputDirectory,
+           waveformDirectory, sources},
           runResult, reportError)) {
     return fail(reportError);
   }
@@ -4464,8 +4496,9 @@ static int runPropertyVerification(int argc, char** argv,
 }
 
 // A config with `verification: fpv` stands for the property verification
-// command line of its keys: the files of `design`, with max_k, sec_engine,
-// vacuity_query_limit, sec_reset and output_dir. Returns false for a config of another mode.
+// command line of its keys: the files of `design`, with max_k, max_cycles,
+// sec_engine, vacuity_query_limit, sec_reset and output_dir. Returns false for
+// a config of another mode.
 static bool propertyVerificationConfigArgs(int argc, char** argv,
                                            std::vector<std::string>& args,
                                            std::string& error) {
@@ -4506,10 +4539,11 @@ static bool propertyVerificationConfigArgs(int argc, char** argv,
       }
       continue;
     }
-    if ((key == "max_k" || key == "sec_engine" || key == "output_dir" ||
-         key == "vacuity_query_limit") &&
+    if ((key == "max_k" || key == "max_cycles" || key == "sec_engine" ||
+         key == "output_dir" || key == "vacuity_query_limit") &&
         value.IsScalar()) {
       args.push_back(key == "max_k"        ? "--max-k"
+                     : key == "max_cycles" ? "--max-cycles"
                      : key == "sec_engine" ? "--sec-engine"
                      : key == "output_dir" ? "--output-dir"
                                            : "--vacuity-query-limit");

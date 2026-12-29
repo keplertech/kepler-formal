@@ -67,6 +67,8 @@ const char* secEngineName(SEC::SecEngine engine) {
       // LCOV_EXCL_START
       return "imc";
       // LCOV_EXCL_STOP
+    case SEC::SecEngine::Bmc:
+      return "bmc";
     case SEC::SecEngine::Pdr:
       return "pdr";
     default:
@@ -423,8 +425,10 @@ bool reportPropertyRun(const SEC::PropertyCheckResult& result,
       json(std::string(KEPLER_GIT_HASH)) +
       "},\n  \"verification\": \"fpv\",\n  \"top\": " + json(options.top) +
       ",\n  \"engine\": " + json(std::string(secEngineName(options.engine))) +
-      ",\n  \"max_k\": " + number(options.maxK) + ",\n  \"exit_code\": " +
-      number(static_cast<size_t>(run.exitCode)) +
+      (options.maxCycles != 0
+           ? ",\n  \"max_cycles\": " + number(options.maxCycles)
+           : ",\n  \"max_k\": " + number(options.maxK)) +
+      ",\n  \"exit_code\": " + number(static_cast<size_t>(run.exitCode)) +
       ",\n  \"summary\": {\"proved\": " + number(proved) +
       ", \"vacuous\": " + number(vacuous) +
       ", \"failed\": " + number(failed) + ", \"covered\": " +

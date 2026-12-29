@@ -508,17 +508,22 @@ bool parseSolver(const std::string &solver,
 }
 
 bool parseSecEngine(const std::string &engine,
-                    KEPLER_FORMAL::SEC::SecEngine &value) {
+                    KEPLER_FORMAL::SEC::SecEngine &value,
+                    bool ofProperties = false) {
   if (engine == "pdr") {
     value = KEPLER_FORMAL::SEC::SecEngine::Pdr;
   } else if (engine == "k_induction") {
     value = KEPLER_FORMAL::SEC::SecEngine::KInduction;
   } else if (engine == "imc") {
     value = KEPLER_FORMAL::SEC::SecEngine::Imc;
+  } else if (engine == "bmc" && ofProperties) {
+    value = KEPLER_FORMAL::SEC::SecEngine::Bmc;
   } else {
     PyErr_SetString(
         PyExc_ValueError,
-        "sec_engine must be 'pdr', 'k_induction', or 'imc'");
+        ofProperties
+            ? "sec_engine must be 'pdr', 'k_induction', 'imc', or 'bmc'"
+            : "sec_engine must be 'pdr', 'k_induction', or 'imc'");
     return false;
   }
   return true;
@@ -693,7 +698,8 @@ bool parsePropertyOptions(PyObject *object,
   static const std::unordered_set<std::string_view> allowedKeys = {
       "solver",           "max_k",       "sec_engine", "sec_reset_cycles",
       "sec_reset_ports",  "output_dir",  "cex_vcd_dir", "sources",
-      "log_file",         "log_level",   "vacuity_query_limit"};
+      "log_file",         "log_level",   "vacuity_query_limit",
+      "max_cycles"};
   if (!optionNamesAllowed(object, "check_properties", allowedKeys)) {
     return false;
   }
@@ -702,6 +708,7 @@ bool parsePropertyOptions(PyObject *object,
   if (!dictionaryString(object, "solver", solver) ||
       !dictionaryString(object, "sec_engine", secEngine) ||
       !dictionarySize(object, "max_k", options.maxK) ||
+      !dictionarySize(object, "max_cycles", options.maxCycles) ||
       !dictionarySize(object, "vacuity_query_limit",
                       options.vacuityQueryLimit) ||
       !dictionarySize(object, "sec_reset_cycles", options.reset.cycles) ||
@@ -721,7 +728,7 @@ bool parsePropertyOptions(PyObject *object,
     return false;
   }
   return parseSolver(solver, options.solver) &&
-         parseSecEngine(secEngine, options.engine) &&
+         parseSecEngine(secEngine, options.engine, /*ofProperties=*/true) &&
          logLevelAllowed(options.logLevel);
 }
 

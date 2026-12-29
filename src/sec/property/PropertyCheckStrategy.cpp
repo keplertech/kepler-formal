@@ -1443,6 +1443,9 @@ PropertyCheckResult PropertyCheckStrategy::check(
   // Steps of the reset window: with several clocks a cycle is two steps, one
   // that ends with the rising edges and one that ends with the falling ones.
   const size_t resetSteps = severalClocks ? 2 * resetCycles : resetCycles;
+  // Cycle n after the window is step resetSteps + n, both counted from 0.
+  const size_t lastStep =
+      maxCycles_ != 0 ? resetSteps + maxCycles_ - 1 : maxK;
   if (resetSteps != 0) {
     // `reached` is 1 from step `cycle` on.
     BoolExpr* reached = started;
@@ -3000,10 +3003,10 @@ PropertyCheckResult PropertyCheckStrategy::check(
   // Proves with the selected engine, after induction when asked for PDR,
   // that `bad` is 0 in every step of the model of `cones`. Returns the reason when the
   // engine gives up. With `pdrQueries`, a PDR search ends inconclusive after
-  // that many solver queries.
+  // that many solver queries. The search ends at step `last`.
   const auto proveNever = [&](const ConeFinder& cones,
                               BoolExpr* bad, size_t index,
-                              SequentialEquivalenceResult& sec,
+                              SequentialEquivalenceResult& sec, size_t last,
                               size_t pdrQueries = 0)
       -> std::optional<std::string> {
     SequentialDesignModel candidate = cones.reduce(bad);
@@ -3054,8 +3057,8 @@ PropertyCheckResult PropertyCheckStrategy::check(
       // finish: Sheeran, Singh and Stalmarck, "Checking Safety Properties
       // Using Induction and a SAT-Solver" (2000). PDR takes the others.
       if (engine_ != SecEngine::Pdr || inductionSteps_ == 0 ||
-          !prove(SecEngine::KInduction, std::min(maxK, inductionSteps_))) {
-        prove(engine_, maxK);
+          !prove(SecEngine::KInduction, std::min(last, inductionSteps_))) {
+        prove(engine_, last);
       }
     } catch (const std::exception& error) {
       return std::string(error.what());
@@ -3450,24 +3453,31 @@ PropertyCheckResult PropertyCheckStrategy::check(
   // Disable conditions that a legal trace leaves: asked once for all the
   // assertions that share one.
   std::unordered_set<BoolExpr*> enabledOnce;
+  // Steps between the one where a check of the property ends and the cycle
+  // that is reported for it.
+  const auto stepsLate = [&](const PreparedProperty& property) -> size_t {
+    return property.delayed && !property.held && settlingTicks == nullptr ? 1
+                                                                          : 0;
+  };
   // Reason of an inconclusive verdict: how far the search went, in cycles
   // after the reset, when the engine tells.
   const auto searchedDetail = [&](const SequentialEquivalenceResult& sec,
-                                  bool isCover) {
+                                  bool isCover, size_t late = 0) {
     if (!sec.searchedSteps.has_value()) {
       return sec.reason;
     }
     std::string detail =
-        *sec.searchedSteps < resetSteps
+        *sec.searchedSteps < resetSteps + late
             ? "No cycle after the reset was checked."
             : (isCover ? "Not covered" : "No failure found") +
                   std::string(" up to cycle ") +
-                  std::to_string(*sec.searchedSteps - resetSteps) + ".";
-    if (sec.reachedMaxK) {
-      detail += " Raise max_k to finish the " +
+                  std::to_string(*sec.searchedSteps - resetSteps - late) + ".";
+    const std::string limit = maxCycles_ != 0 ? "max_cycles" : "max_k";
+    if (!sec.reachedMaxK) {
+      detail += " The search stopped at its work limit, before " + limit + ".";
+    } else if (engine_ != SecEngine::Bmc) {
+      detail += " Raise " + limit + " to finish the " +
                 std::string(isCover ? "search." : "proof.");
-    } else {
-      detail += " The search stopped at its work limit, before max_k.";
     }
     return detail;
   };
@@ -3491,7 +3501,10 @@ PropertyCheckResult PropertyCheckStrategy::check(
     if (bad == constFalse() && !property.obligations.empty()) {
       // Liveness only: no step can violate the property.
       sec.status = SequentialEquivalenceStatus::Equivalent;
-    } else if (const auto error = proveNever(cones, bad, index, sec)) {
+    } else if (const auto error = proveNever(
+                   cones, bad, index, sec,
+                   maxCycles_ != 0 ? lastStep + stepsLate(property)
+                                   : lastStep)) {
       property.result.status = PropertyStatus::Inconclusive;
       property.result.detail = *error;
       continue;
@@ -3559,7 +3572,8 @@ PropertyCheckResult PropertyCheckStrategy::check(
         break;
       default:
         property.result.status = PropertyStatus::Inconclusive;
-        property.result.detail = searchedDetail(sec, isCover);
+        property.result.detail =
+            searchedDetail(sec, isCover, stepsLate(property));
         break;
     }
     // Vacuity of a proved implication: the vacuous pass of Beer, Ben-David,
@@ -3587,7 +3601,7 @@ PropertyCheckResult PropertyCheckStrategy::check(
         }
         SequentialEquivalenceResult never;
         const auto open =
-            proveNever(cones, legal, index, never, vacuityQueryLimit_);
+            proveNever(cones, legal, index, never, lastStep, vacuityQueryLimit_);
         if (!open && never.status == SequentialEquivalenceStatus::Equivalent) {
           return false;
         }
@@ -3630,10 +3644,14 @@ PropertyCheckResult PropertyCheckStrategy::check(
       }
     };
     // A cover that no step reaches may still be reached by a trace without
-    // an end: the same check, on what the negation of the property owes.
+    // an end: the same check, on what the negation of the property owes. A
+    // bounded search proves no part of a property, so it looks at both.
+    const bool searching = engine_ == SecEngine::Bmc &&
+                           property.result.status == PropertyStatus::Inconclusive;
     if (property.obligations.empty() ||
-        property.result.status !=
-            (isCover ? PropertyStatus::Unreachable : PropertyStatus::Proved)) {
+        (!searching &&
+         property.result.status !=
+             (isCover ? PropertyStatus::Unreachable : PropertyStatus::Proved))) {
       checkVacuity();
       continue;
     }
@@ -3649,14 +3667,16 @@ PropertyCheckResult PropertyCheckStrategy::check(
                  : addLivenessCheck(candidate, property.obligations);
     SequentialEquivalenceResult live;
     if (const auto error =
-            proveNever(ConeFinder(candidate), check.bad, index, live)) {
+            proveNever(ConeFinder(candidate), check.bad, index, live, lastStep)) {
       property.result.status = PropertyStatus::Inconclusive;
       property.result.detail = *error;
       continue;
     }
     switch (live.status) {
       case SequentialEquivalenceStatus::Equivalent:
-        property.result.bound = live.bound;
+        if (!searching) {
+          property.result.bound = live.bound;
+        }
         break;
       case SequentialEquivalenceStatus::Different: {
         property.result.status =

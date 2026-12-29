@@ -58,6 +58,12 @@ class KInductionEngine {
 
   KInductionResult run(size_t maxK) const;
 
+  // Bounded model checking: the base search alone, one depth after the other
+  // up to `maxK`, without a proof attempt (Biere, Cimatti, Clarke, Strichman
+  // and Zhu, "Bounded Model Checking", Advances in Computers 58, 2003).
+  // Each depth has a solver of its own, and no clause is kept for the next one.
+  KInductionResult search(size_t maxK) const;
+
  private:
   const KInductionProblem& problem_;
   KEPLER_FORMAL::Config::SolverType solverType_;

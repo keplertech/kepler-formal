@@ -3461,6 +3461,8 @@ const char* describeSecEngine(SecEngine secEngine) {
       return "imc engine";
     case SecEngine::KInduction:
       return "classic k-induction engine";
+    case SecEngine::Bmc:
+      return "bmc engine";
     default:
       return "pdr engine";  // LCOV_EXCL_LINE
   }
@@ -3812,7 +3814,8 @@ SequentialEquivalenceResult runKInductionSecEngine(
     naja::NL::SNLDesign* top0,
     naja::NL::SNLDesign* top1,
     const OutputCoverageSelection& outputCoverage,
-    const std::vector<ExtractedBoundaryReportEntry>& extractedBoundaryReports) {
+    const std::vector<ExtractedBoundaryReportEntry>& extractedBoundaryReports,
+    bool searchOnly = false) {
   if (auto dualRailResult = proveDualRailResidualsWithSelectedEngine(
           problem,
           maxK,
@@ -3829,7 +3832,7 @@ SequentialEquivalenceResult runKInductionSecEngine(
   }
 
   KInductionEngine engine(problem, solverType);
-  const auto result = engine.run(maxK);
+  const auto result = searchOnly ? engine.search(maxK) : engine.run(maxK);
   switch (result.status) {
     case KInductionStatus::Equivalent:
       return makeSecResult(
@@ -4048,6 +4051,18 @@ SequentialEquivalenceResult runSelectedSecEngine(
           top1,
           outputCoverage,
           extractedBoundaryReports);
+    case SecEngine::Bmc:
+      return runKInductionSecEngine(
+          proofProblem,
+          maxK,
+          solverType,
+          model0,
+          model1,
+          top0,
+          top1,
+          outputCoverage,
+          extractedBoundaryReports,
+          /*searchOnly=*/true);
     case SecEngine::Imc:
       return runImcSecEngine(
           proofProblem,
@@ -4409,6 +4424,7 @@ SequentialEquivalenceResult SequentialEquivalenceStrategy::runExtractedModels(
   // transitions are materialized once those passes are done.
   const bool useLazyTransitionRemapping =
       secEngine_ == SecEngine::KInduction || secEngine_ == SecEngine::Pdr ||
+      secEngine_ == SecEngine::Bmc ||
       (secEngine_ == SecEngine::Imc && encoding_ == SecEncoding::DualRailSteady);
   KInductionProblem proofProblem;
   if (encoding_ == SecEncoding::DualRailSteady) {
