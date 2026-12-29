@@ -26,6 +26,7 @@ add_library(kepler_sec STATIC
     property/PropertyCheckStrategy.cpp
     property/PropertyExpression.cpp
     property/PropertyWaveform.cpp
+    property/RegisterEvents.cpp
 )
 
 target_include_directories(kepler_sec PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})

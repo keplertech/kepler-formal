@@ -115,6 +115,9 @@ class PropertyCheckOptions:
     """Settings of a property check, as in the standalone program.
 
     ``sec_engine`` and ``max_k`` select the proof engine and its bound.
+    ``vacuity_query_limit`` is the count of solver queries that ``pdr`` gives
+    each search of the vacuity check of a proved assertion: 100000 when
+    ``None``, and no limit when 0.
     ``sec_reset_ports`` pairs top-level reset input names with their asserted
     value and ``sec_reset_cycles`` holds them for that many cycles before the
     properties are checked; both are given together.
@@ -141,6 +144,7 @@ class PropertyCheckOptions:
     sources: list[PathLike] | tuple[PathLike, ...] = ()
     log_file: PathLike | None = None
     log_level: str | None = None
+    vacuity_query_limit: int | None = None
 
 
 NativeDesign = _native.NativeDesign
@@ -467,6 +471,12 @@ def _build_native_property_options(
             raise TypeError("max_k must be an integer")
         if settings.max_k < 0:
             raise ValueError("max_k must be non-negative")
+    limit = settings.vacuity_query_limit
+    if limit is not None:
+        if isinstance(limit, bool) or not isinstance(limit, int):
+            raise TypeError("vacuity_query_limit must be an integer")
+        if limit < 0:
+            raise ValueError("vacuity_query_limit must be non-negative")
     sec_reset_cycles = _optional_positive_int(
         settings.sec_reset_cycles, "sec_reset_cycles"
     )
@@ -494,6 +504,7 @@ def _build_native_property_options(
         "sources": _source_paths(settings.sources, "sources"),
         "log_file": _optional_path(settings.log_file, "log_file"),
         "log_level": log_level,
+        "vacuity_query_limit": limit,
     }
 
 

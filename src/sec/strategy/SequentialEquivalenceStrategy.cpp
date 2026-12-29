@@ -2559,10 +2559,12 @@ SequentialDesignModel extractSecDesign(naja::NL::SNLDesign* top,
                                        const char* extractedMessage,
                                        bool secDiagEnabled,
                                        const BoundaryPairs& pairs,
-                                       size_t side) {
+                                       size_t side,
+                                       const std::vector<std::string>&
+                                           clockInputs = {}) {
   // LCOV_DISABLED_START
-  SequentialDesignModel model =
-      SequentialDesignModel::extract(top, pairs, side, true);
+  SequentialDesignModel model = SequentialDesignModel::extract(
+      top, pairs, side, true, false, clockInputs);
   // LCOV_DISABLED_STOP
   logSecDiagLine(secDiagEnabled, extractedMessage);
   return model;
@@ -3523,7 +3525,8 @@ SequentialEquivalenceResult runPdrSecEngine(
     // LCOV_DISABLED_STOP
     const OutputCoverageSelection& outputCoverage,
     // LCOV_DISABLED_START
-    const std::vector<ExtractedBoundaryReportEntry>& extractedBoundaryReports) {
+    const std::vector<ExtractedBoundaryReportEntry>& extractedBoundaryReports,
+    size_t queryLimit) {
 // LCOV_DISABLED_STOP
   const std::vector<size_t> dualRailEngineOutputIndices =
       // LCOV_DISABLED_START
@@ -3655,7 +3658,7 @@ SequentialEquivalenceResult runPdrSecEngine(
       const size_t predecessorQueryLimit =
           problem.usesDualRailStateEncoding && outputCount > 1
               ? kDualRailPdrBatchPredecessorQueryLimit
-              : 0;
+              : queryLimit;
       PDREngine pdrEngine(
           exactBatchProblem,
           solverType,
@@ -4019,7 +4022,8 @@ SequentialEquivalenceResult runSelectedSecEngine(
     naja::NL::SNLDesign* top0,
     naja::NL::SNLDesign* top1,
     const OutputCoverageSelection& outputCoverage,
-    const std::vector<ExtractedBoundaryReportEntry>& extractedBoundaryReports) {
+    const std::vector<ExtractedBoundaryReportEntry>& extractedBoundaryReports,
+    size_t pdrQueryLimit) {
   switch (secEngine) {
     case SecEngine::Pdr:
       return runPdrSecEngine(
@@ -4031,7 +4035,8 @@ SequentialEquivalenceResult runSelectedSecEngine(
           top0,
           top1,
           outputCoverage,
-          extractedBoundaryReports);
+          extractedBoundaryReports,
+          pdrQueryLimit);
     case SecEngine::KInduction:
       return runKInductionSecEngine(
           proofProblem,
@@ -4067,7 +4072,8 @@ SequentialEquivalenceResult runSelectedSecEngine(
           top0,
           top1,
           outputCoverage,
-          extractedBoundaryReports);
+          extractedBoundaryReports,
+          pdrQueryLimit);
       // LCOV_EXCL_STOP
   }
 }
@@ -4179,6 +4185,17 @@ SequentialEquivalenceStrategy::SequentialEquivalenceStrategy(
   }
 }
 
+bool SequentialEquivalenceStrategy::opensLatchesWithClockOf(
+    const SequentialDesignModel& model, const SequentialDesignModel& other) {
+  return std::any_of(
+      model.latchEnableInputs.begin(), model.latchEnableInputs.end(),
+      [&](const std::string& name) {
+        return std::find(other.edgeClockInputs.begin(),
+                         other.edgeClockInputs.end(),
+                         name) != other.edgeClockInputs.end();
+      });
+}
+
 SequentialEquivalenceResult SequentialEquivalenceStrategy::run(size_t maxK) const {
   const bool secDiagEnabled = std::getenv("KEPLER_SEC_DIAG") != nullptr;
   logSecDiagLine(secDiagEnabled, "SEC diag: start run");
@@ -4191,7 +4208,7 @@ SequentialEquivalenceResult SequentialEquivalenceStrategy::run(size_t maxK) cons
   // Phase 1: extract both designs into the normalized SEC model used by every
   // downstream engine. If either side cannot be modeled soundly, stop before we
   // spend time aligning interfaces or building proof problems.
-  const auto model0 =
+  auto model0 =
       extractSecDesign(top0_, "SEC diag: extracted design0", secDiagEnabled,
                        boundaryPairs_, 0);
   if (model0.hasUnsupportedFeatures()) {
@@ -4207,7 +4224,12 @@ SequentialEquivalenceResult SequentialEquivalenceStrategy::run(size_t maxK) cons
 
   const auto model1 =
       extractSecDesign(top1_, "SEC diag: extracted design1", secDiagEnabled,
-                       boundaryPairs_, 1);
+                       boundaryPairs_, 1, model0.edgeClockInputs);
+  if (opensLatchesWithClockOf(model0, model1)) {
+    model0 = extractSecDesign(top0_, "SEC diag: extracted design0 again",
+                              secDiagEnabled, boundaryPairs_, 0,
+                              model1.edgeClockInputs);
+  }
   return runExtractedModels(model0, model1, maxK);
 }
 
@@ -4523,7 +4545,8 @@ SequentialEquivalenceResult SequentialEquivalenceStrategy::runExtractedModels(
       top0_,
       top1_,
       aligned.outputCoverage,
-      extractedBoundaryReports));
+      extractedBoundaryReports,
+      pdrQueryLimit_));
 }
 
 }  // namespace KEPLER_FORMAL::SEC

@@ -165,10 +165,20 @@ class SequentialEquivalenceStrategy {
   void setInternalRelationOptions(InternalRelationOptions options) {
     internalRelationOptions_ = options;
   }
+  // Gives a PDR run at most `queries` predecessor queries: a run that uses
+  // them up ends inconclusive. 0 sets no limit.
+  void setPdrQueryLimit(size_t queries) { pdrQueryLimit_ = queries; }
   SequentialEquivalenceResult runExtractedModels(
       const SequentialDesignModel& model0,
       const SequentialDesignModel& model1,
       size_t maxK) const;
+  // Whether an input that only opens latches of `model` is a clock of `other`:
+  // `model` is then extracted again with that input as a clock. The two
+  // designs are compared as one product machine that reads each input once
+  // (van Eijk, "Sequential Equivalence Checking Based on Structural
+  // Similarities", IEEE TCAD 2000, section III), so both see its edges.
+  static bool opensLatchesWithClockOf(const SequentialDesignModel& model,
+                                      const SequentialDesignModel& other);
 
  private:
   naja::NL::SNLDesign* top0_;
@@ -182,6 +192,7 @@ class SequentialEquivalenceStrategy {
   bool completeCounterexample_ = false;
   bool waveform_ = false;
   InternalRelationOptions internalRelationOptions_;
+  size_t pdrQueryLimit_ = 0;
 };
 
 namespace detail {

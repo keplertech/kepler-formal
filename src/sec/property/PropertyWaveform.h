@@ -39,6 +39,11 @@ struct WaveformSignal {
   // Range the source declares for the vector of the bit: {7, 0} for
   // "[7:0]".
   std::optional<std::pair<int, int>> range;
+  // A clock of a design with several clocks: its formula gives its level in
+  // each step, and the waveform also shows its level after the last step,
+  // the edge that samples that step. A replay drives it before the other
+  // inputs, so that an edge samples the inputs of the step it ends.
+  bool clockLevel = false;
   // A clock whose edges the trace chooses: it rises only in the steps where
   // its formula is 1.
   bool edge = false;

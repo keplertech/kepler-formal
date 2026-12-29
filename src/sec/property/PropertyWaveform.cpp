@@ -439,6 +439,8 @@ std::string writeTestbench(const std::vector<std::string>& comment,
   // The input ports, as the top design declares them. The designs of a pair
   // share the ports of the same name.
   std::vector<Piece> ports;
+  // The ports of clocks given by their level in each step.
+  std::vector<Piece> clockPorts;
   // The clocks whose edges the trace chooses.
   std::vector<Piece> edgeClocks;
   std::unordered_map<std::string, std::string> declared;
@@ -496,7 +498,13 @@ std::string writeTestbench(const std::vector<std::string>& comment,
       }
       out << declaration.str();
       if (!port.rows.empty()) {
-        (edges.find(group.name) != edges.end() ? edgeClocks : ports)
+        const bool level = std::all_of(
+            port.rows.begin(), port.rows.end(),
+            [&](const std::optional<size_t>& row) {
+              return row.has_value() && signals[*row].clockLevel;
+            });
+        (level ? clockPorts
+               : edges.find(group.name) != edges.end() ? edgeClocks : ports)
             .push_back(std::move(port));
       }
     }
@@ -547,11 +555,26 @@ std::string writeTestbench(const std::vector<std::string>& comment,
   };
   for (size_t step = 0; step < steps; ++step) {
     out << "    // Step " << step << ".\n";
-    // A step begins where the clock falls. What is sampled on that edge
-    // belongs to the step before, so the inputs change after it.
-    waitUntil(2 * kHalfPeriod * step + (fallingEdge && step != 0 ? 1 : 0));
-    if (step != 0) {
-      setEdgeClocks(step - 1, "0");
+    if (clockPorts.empty()) {
+      // A step begins where the clock falls. What is sampled on that edge
+      // belongs to the step before, so the inputs change after it.
+      waitUntil(2 * kHalfPeriod * step + (fallingEdge && step != 0 ? 1 : 0));
+      if (step != 0) {
+        setEdgeClocks(step - 1, "0");
+      }
+    } else {
+      // With several clocks a step begins where they change, as in the
+      // waveform of the trace. Their edges sample the inputs of the step
+      // before, so the inputs change after them.
+      const size_t begin = step == 0 ? 0 : waveformSampleTime(step - 1);
+      waitUntil(begin);
+      for (const auto& port : clockPorts) {
+        if (const auto value = port.value(samples, step);
+            step == 0 || value != port.value(samples, step - 1)) {
+          out << "    " << port.target << " = " << value << ";\n";
+        }
+      }
+      waitUntil(begin + 1);
     }
     for (const auto& port : ports) {
       if (const auto value = port.value(samples, step);
@@ -618,10 +641,23 @@ std::string writeTestbench(const std::vector<std::string>& comment,
          "simulation follows the trace.\");\n"
          "    else $display(\"kepler-formal replay: the simulation does not "
          "follow the trace.\");\n";
-  setEdgeClocks(steps - 1, "1");
-  // What is sampled on the falling edge that ends the last step is evaluated
-  // at that edge: the simulation runs past it.
-  waitUntil(2 * kHalfPeriod * steps + (fallingEdge ? 1 : 0));
+  if (clockPorts.empty()) {
+    setEdgeClocks(steps - 1, "1");
+    // What is sampled on the falling edge that ends the last step is
+    // evaluated at that edge: the simulation runs past it.
+    waitUntil(2 * kHalfPeriod * steps + (fallingEdge ? 1 : 0));
+  } else {
+    // The clock edges that sample the last step, and a moment after them.
+    waitUntil(waveformSampleTime(steps - 1));
+    out << "    // The clock edges that sample the last step.\n";
+    for (const auto& port : clockPorts) {
+      if (const auto value = port.value(samples, steps);
+          value != port.value(samples, steps - 1)) {
+        out << "    " << port.target << " = " << value << ";\n";
+      }
+    }
+    waitUntil(waveformSampleTime(steps - 1) + 1);
+  }
   out << "    $finish;\n  end\nendmodule\n";
   if (pair) {
     out << "\n// Each design is compiled into a library of its own, so the "
@@ -645,16 +681,30 @@ std::string writeVcd(const std::vector<std::string>& comment,
                      bool anyClock,
                      const Samples& samples,
                      size_t steps) {
+  // A row with a value after the last step: the level of one of several
+  // clocks.
+  bool levels = false;
+  for (const auto& row : samples) {
+    levels = levels || row.size() > steps;
+  }
   std::ostringstream out;
   out << "$version kepler-formal $end\n$comment\n";
   for (const auto& line : comment) {
     out << "  " << line << "\n";
   }
-  out << "  One clock period is one step. A rising clock edge samples the "
-         "values shown before it.\n"
-      << "  The rising edge at " << waveformSampleTime(steps - 1)
-      << " ns samples the last step.\n"
-      << "$end\n$timescale 1ns $end\n";
+  if (levels) {
+    out << "  One step lasts " << 2 * kHalfPeriod
+        << " ns and ends where any clock changes. A clock edge samples the "
+           "values shown before it.\n"
+        << "  The edges at " << waveformSampleTime(steps - 1)
+        << " ns sample the last step.\n";
+  } else {
+    out << "  One clock period is one step. A rising clock edge samples the "
+           "values shown before it.\n"
+        << "  The rising edge at " << waveformSampleTime(steps - 1)
+        << " ns samples the last step.\n";
+  }
+  out << "$end\n$timescale 1ns $end\n";
   if (!top.empty()) {
     out << "$scope module " << top << " $end\n";
   }
@@ -706,7 +756,9 @@ std::string writeVcd(const std::vector<std::string>& comment,
     out << "#" << waveformSampleTime(step) << "\n";
     writeClocks('1', step);
     for (const auto& variable : variables) {
-      if (step + 1 == steps || variable.rows.empty() || variable.edge) {
+      if (variable.rows.empty() || variable.edge ||
+          (step + 1 == steps &&
+           samples[variable.rows.front()].size() <= steps)) {
         continue;
       }
       if (const auto bits = bitsOf(variable, step + 1);
@@ -847,6 +899,16 @@ std::string buildVcd(const SequentialDesignModel& model,
   }
   if (!bad) {
     return {};
+  }
+  // The level of each clock after the last step: its value in the next one.
+  for (const auto& [name, variable] : inputByName) {
+    values[variable] = '0';
+  }
+  StepValues after(values);
+  for (size_t i = 0; i < request.signals.size(); ++i) {
+    if (request.signals[i].clockLevel) {
+      samples[i].push_back(after.of(request.signals[i].value));
+    }
   }
   if (testbench != nullptr) {
     *testbench = writeTestbench(
