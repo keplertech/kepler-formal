@@ -101,7 +101,8 @@ falling edge. The output `p & !n` is 1 from a rising edge that sets `p` to the
 falling edge after it, and 0 at every other time. With a step for each edge
 SEC tells it from a constant 0. In the same way a register that loads `d` on
 the rising edge differs from one that loads `d` on the falling edge as soon as
-`d` changes between the two edges.
+`d` changes between the two edges. With a declared reset the outputs are
+compared at the rising edge only, as that section describes.
 
 Where a step for each edge is not available (the cases are listed in that
 section), every step is an edge of all clocks. A register on a falling edge
@@ -279,20 +280,26 @@ clear and one cleared at its next edge are told apart, which the previous
 rule does not do.
 
 The model applies when every flip-flop and every memory samples an edge of a
-clock input with no gate on the clock; a state that keeps its value in every
-step needs no clock. A gate can open between two edges of its clock, for
-example when its enable rises while the clock is high, and no step of the
-model shows that edge. The previous rule stays for a design with latches, a
-gated clock, a clock that is not an input, a clock input
+clock input; a state that keeps its value in every step needs no clock. A
+gate on the clock of a register is modeled as the clock is, which the clock
+model of the same article also does for a gated clock: one added register
+holds the level of the gated clock pin in the step before, and the register
+behind the gate loads in a step where that pin goes from low to high. A gate
+can also open between two edges of its clock, for example when its enable
+rises while the clock is high, and no step of the model shows that edge. So
+the gate has to keep the pin low at one level of the clock and, at the other
+level, read only registers without a gate that load on the edge leaving that
+level. Example: a memory clocked by `!clk & en`, where `en` comes from
+registers on the rising edge, loads at each falling edge of `clk` where `en`
+is 1. The previous rule stays for a design with latches, a gate that does not
+keep to this, a clock that is not an input, a clock input
 that an output or state on another clock reads as data, or a memory with a
 reset, several write clocks or a read through a register. A register that
 reads its own clock reads the value its edge leaves, 1 after a rising edge and
 0 after a falling one, so the model applies to it. Under that rule an output whose cone spans more
 than one domain is skipped with the `multi-clock-domain` origin, and in a
 pair without latches a register on a falling edge is left out with the
-`clock-edge` origin. A memory read through a register is not left out: on a
-falling edge its words and its read register are one step with the rising
-edge before it. A memory with
+`clock-edge` origin. A memory with
 one write clock, no reset and a direct read belongs to the domain of its write
 clock. Another memory, and a register whose clock is not recognized, belong to
 no domain, so a cone that crosses clocks through them is compared as if every
@@ -300,9 +307,36 @@ step were an edge of all clocks.
 
 Both designs are compared with the previous rule when they do not have the
 same clocks with edges of their own or the same clocks with falling-edge
-registers, and when a reset is declared: the reset
-cycles load a register only at an edge of its clock, and with free clocks a
-register set only by a synchronous reset could stay unknown after them.
+registers.
+
+When a reset is declared, the clocks are not free: the reset cycles load a
+register only at an edge of its clock, and with free clocks a register set
+only by a synchronous reset could stay unknown after them. A pair with one
+clock that has falling-edge registers then gets that clock on a schedule
+(the clock schedules of the same article): a rising edge and a falling edge
+in turn, each a step. A clock cycle is two steps, in the reset cycles and
+wherever else cycles are counted. With the schedule:
+
+- No step lies between two edges. An input that a register reads without an
+  edge of its clock, through an asynchronous control or the gate of its
+  clock, has to be a declared reset port, which keeps its value after the
+  reset cycles.
+- The outputs are compared at the rising edge, where the logic around the
+  design reads them: the comparison is a property clocked on that edge (the
+  clocked specifications of the same article). Two designs whose outputs
+  differ only between the two edges of a period are equivalent.
+- The proof runs once with the clock low before the first step and once with
+  it high, as above.
+
+Example: one design reads a value from a memory on the falling edge and
+drives it to an output; the other keeps a copy of that value in a register
+on the rising edge and drives the copy. The second design shows a new value
+half a period earlier, and at every rising edge the two outputs are the same:
+the designs are equivalent. A register that loads `d` on the falling edge is
+still told from one that loads `d` on the rising edge, because the two hold
+different values of `d` at a rising edge.
+
+Another pair with a declared reset is compared with the previous rule.
 
 In a counterexample, the value of a clock input in a step says whether that
 clock has an edge in it. The waveform and the replay testbench raise the

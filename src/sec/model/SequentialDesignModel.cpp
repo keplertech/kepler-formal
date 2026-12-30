@@ -6874,6 +6874,8 @@ bool applyClockEdgesAsInputs(const RebuiltTransitionArtifacts& artifacts,
   std::deque<ClockEvent> pinEdges;
   std::map<SignalKey, size_t, SignalKeyLess> clockVarByDomain;
   std::set<SignalKey, SignalKeyLess> fallingDomains;
+  std::set<SignalKey, SignalKeyLess> gatedDomains;
+  std::unordered_map<SignalKey, const GatedClock*, SignalKeyHash> gatedByKey;
   std::unordered_map<SignalKey, const ClockEvent*, SignalKeyHash> eventByKey;
   std::unordered_map<SignalKey, BoolExpr*, SignalKeyHash> holdByKey;
   for (const auto& key : model.stateBits) {
@@ -6908,10 +6910,18 @@ bool applyClockEdgesAsInputs(const RebuiltTransitionArtifacts& artifacts,
       event = &pinEdges.emplace_back(std::move(*edge));
       hold = holdIt->second;
     }
-    // A gate on a clock can open between the clock's own edges, which no
-    // step of this model shows.
-    if (event == nullptr || !clockEventIsUngated(*event)) {
+    if (event == nullptr) {
       return false;
+    }
+    // A gate on a clock can open between the clock's own edges: such a
+    // register loads when its clock pin rises, see below.
+    if (!clockEventIsUngated(*event)) {
+      const auto gatedIt = model.gatedClockByStateKey.find(key);
+      if (gatedIt == model.gatedClockByStateKey.end()) {
+        return false;
+      }
+      gatedByKey.emplace(key, &gatedIt->second);
+      gatedDomains.insert(event->domain);
     }
     if (event->phase != ClockPhase::Pos) {
       fallingDomains.insert(event->domain);
@@ -6932,6 +6942,14 @@ bool applyClockEdgesAsInputs(const RebuiltTransitionArtifacts& artifacts,
   if (clockVarByDomain.size() < 2 && fallingDomains.empty()) {
     return false;
   }
+  // A clock pin with a gate is read by its level, which a step shows only
+  // where the clock input carries its level: a clock with state on its
+  // falling edge.
+  for (const auto& domain : gatedDomains) {
+    if (!fallingDomains.contains(domain)) {
+      return false;
+    }
+  }
   // A value without an edge can read a signal that the next value does not,
   // such as a clear from a register the extraction dropped: such a model
   // stays as it is.
@@ -6940,12 +6958,69 @@ bool applyClockEdgesAsInputs(const RebuiltTransitionArtifacts& artifacts,
   for (const auto& [_, var] : model.inputVarByKey) {
     publishedVars.insert(var);
   }
+  std::unordered_map<size_t, const SignalKey*> inputByVar;
+  for (const auto& key : model.environmentInputs) {
+    if (const auto varIt = model.inputVarByKey.find(key);
+        varIt != model.inputVarByKey.end() && !clockVarByDomain.contains(key)) {
+      inputByVar.emplace(varIt->second, &key);
+    }
+  }
+  std::set<SignalKey, SignalKeyLess> inputsBetweenEdges;
+  const auto readsBetweenEdges = [&](BoolExpr* expr) {
+    for (const auto var : expr->getSupportVars()) {
+      if (const auto inputIt = inputByVar.find(var); inputIt != inputByVar.end()) {
+        inputsBetweenEdges.insert(*inputIt->second);
+      }
+    }
+  };
   for (const auto& [key, hold] : holdByKey) {
     for (const auto var : hold->getSupportVars()) {
       if (var >= 2 && !publishedVars.contains(var)) {
         return false;
       }
     }
+    readsBetweenEdges(hold);
+  }
+  // The steps of a clock are its edges only if nothing changes between two of
+  // them (Ganai and Gupta, ASP-DAC 2007, "clock schedules": the state is
+  // unchanged between two steps). A gate keeps to that when its clock pin is
+  // low at one level of the clock and, at the other level, reads only
+  // registers without a gate that load on the edge leaving that level.
+  std::unordered_map<size_t, const SignalKey*> stateByVar;
+  if (!gatedByKey.empty()) {
+    for (const auto& key : model.stateBits) {
+      if (const auto varIt = model.inputVarByKey.find(key);
+          varIt != model.inputVarByKey.end()) {
+        stateByVar.emplace(varIt->second, &key);
+      }
+    }
+  }
+  for (const auto& [key, gated] : gatedByKey) {
+    const ClockEvent* event = eventByKey.at(key);
+    const size_t clockVar = clockVarByDomain.at(event->domain);
+    BoolExpr* high = substituteBoolExprVariableExpressions(
+        gated->pin, std::unordered_map<size_t, BoolExpr*>{
+                        {clockVar, BoolExpr::createTrue()}});
+    BoolExpr* low = substituteBoolExprVariableExpressions(
+        gated->pin, std::unordered_map<size_t, BoolExpr*>{
+                        {clockVar, BoolExpr::createFalse()}});
+    const bool opensLow = high == BoolExpr::createFalse();
+    if (opensLow == (low == BoolExpr::createFalse())) {
+      return false;
+    }
+    for (const auto var : (opensLow ? low : high)->getSupportVars()) {
+      const auto stateIt = stateByVar.find(var);
+      if (stateIt == stateByVar.end()) {
+        continue;
+      }
+      const auto readIt = eventByKey.find(*stateIt->second);
+      if (readIt == eventByKey.end() || gatedByKey.contains(*stateIt->second) ||
+          readIt->second->domain != event->domain ||
+          (readIt->second->phase == ClockPhase::Pos) != opensLow) {
+        return false;
+      }
+    }
+    readsBetweenEdges(gated->pin);
   }
   // A clock input also read as data would read as its edge: such a model
   // stays as it is, and so does one in which no cone reads two domains and
@@ -6959,7 +7034,10 @@ bool applyClockEdgesAsInputs(const RebuiltTransitionArtifacts& artifacts,
   CandidateDependencyScratch scratch;
   bool crossing = false;
   for (const auto& [key, event] : eventByKey) {
-    BoolExpr* next = model.nextStateExprByStateKey.at(key);
+    const auto gatedIt = gatedByKey.find(key);
+    BoolExpr* next = gatedIt == gatedByKey.end()
+                         ? model.nextStateExprByStateKey.at(key)
+                         : gatedIt->second->data;
     if (!collectCandidateStateDependenciesFromExpr(next, isClockVar, scratch)
              .empty() ||
         !collectCandidateStateDependenciesFromExpr(holdByKey.at(key),
@@ -6999,45 +7077,58 @@ bool applyClockEdgesAsInputs(const RebuiltTransitionArtifacts& artifacts,
     model.clockLevelInputs.push_back(domain);
     delayedByDomain.emplace(domain, BoolExpr::Var(nextVar++));
   }
+  // A clock pin with a gate has a delayed copy of its own, as a clock has
+  // (the same section, Fig. 4: a gated clock is modeled as a clock is): the
+  // pin low and then high is the edge that loads its registers.
+  std::unordered_map<BoolExpr*, BoolExpr*> delayedByPin;
+  const size_t stateCount = model.stateBits.size();
+  for (size_t i = 0; i < stateCount; ++i) {
+    const SignalKey state = model.stateBits[i];
+    const auto gatedIt = gatedByKey.find(state);
+    if (gatedIt == gatedByKey.end() ||
+        delayedByPin.contains(gatedIt->second->pin)) {
+      continue;
+    }
+    SignalKey key{{uint64_t{1} << 57, uint64_t{1} << 57}, state.second};
+    key.first.insert(key.first.end(), state.first.begin(), state.first.end());
+    model.stateBits.push_back(key);
+    model.inputVarByKey.emplace(key, nextVar);
+    model.nextStateExprByStateKey.emplace(key, gatedIt->second->pin);
+    const auto nameIt = model.displayNameByKey.find(state);
+    model.displayNameByKey.emplace(
+        key, (nameIt == model.displayNameByKey.end() ? std::string("register")
+                                                     : nameIt->second) +
+                 "#clock#delayed");
+    delayedByPin.emplace(gatedIt->second->pin, BoolExpr::Var(nextVar++));
+  }
   for (const auto& [key, event] : eventByKey) {
     BoolExpr*& next = model.nextStateExprByStateKey.at(key);
     BoolExpr* edge = BoolExpr::Var(clockVarByDomain.at(event->domain));
-    if (const auto delayedIt = delayedByDomain.find(event->domain);
-        delayedIt != delayedByDomain.end()) {
+    BoolExpr* value = next;
+    if (const auto gatedIt = gatedByKey.find(key); gatedIt != gatedByKey.end()) {
+      edge = BoolExpr::And(
+          gatedIt->second->pin,
+          BoolExpr::Not(delayedByPin.at(gatedIt->second->pin)));
+      value = gatedIt->second->data;
+    } else if (const auto delayedIt = delayedByDomain.find(event->domain);
+               delayedIt != delayedByDomain.end()) {
       edge = event->phase == ClockPhase::Pos
                  ? BoolExpr::And(edge, BoolExpr::Not(delayedIt->second))
                  : BoolExpr::And(BoolExpr::Not(edge), delayedIt->second);
     }
-    next = BoolExpr::Or(BoolExpr::And(edge, next),
+    next = BoolExpr::Or(BoolExpr::And(edge, value),
                         BoolExpr::And(BoolExpr::Not(edge), holdByKey.at(key)));
   }
   for (const auto& [domain, _] : clockVarByDomain) {
     model.clockEdgeInputs.push_back(domain);
   }
+  model.inputsReadBetweenClockEdges.assign(inputsBetweenEdges.begin(),
+                                           inputsBetweenEdges.end());
   return true;
 }
 
-void collectFallingEdgeState(const ExtractContext& ctx,
-                             SequentialDesignModel& model) {
-  // A memory read through a register keeps the step it has without this
-  // rule: on a falling edge, its words and its read register are one step
-  // with the rising edge before it (docs/sec-sequential-models.md).
-  std::unordered_set<SignalKey, SignalKeyHash> readThroughRegister;
-  for (const auto& memory : ctx.pendingMemoryInstances) {
-    if (memory.readRegisters.empty()) {
-      continue;
-    }
-    for (const auto& cell : memory.cellStates) {
-      readThroughRegister.insert(cell.key);
-    }
-    for (const auto& reg : memory.readRegisters) {
-      readThroughRegister.insert(reg.key);
-    }
-  }
+void collectFallingEdgeState(SequentialDesignModel& model) {
   for (const auto& key : model.stateBits) {
-    if (readThroughRegister.contains(key)) {
-      continue;
-    }
     const auto eventIt = model.clockEventByStateKey.find(key);
     const auto cellIt = model.memoryClockEventByKey.find(key);
     const auto pinEdge = clockPinEdge(model, key);
@@ -7662,7 +7753,7 @@ SequentialDesignModel SequentialDesignModel::extract(
   std::optional<SequentialDesignModel> withoutClockEdges;
   if (!clockEdgesApart) {
     if (clockEdgesAsInputs) {
-      collectFallingEdgeState(ctx, model);
+      collectFallingEdgeState(model);
     }
     if (!clockEdgesAsInputs ||
         !applyClockEdgesAsInputs(rebuiltArtifacts, model, withoutClockEdges)) {
@@ -7718,6 +7809,33 @@ SignalKey SequentialDesignModel::clockLevelStateKey(const SignalKey& clock) {
   SignalKey key{{uint64_t{1} << 57}, clock.second};
   key.first.insert(key.first.end(), clock.first.begin(), clock.first.end());
   return key;
+}
+
+// The clock on a schedule (Ganai and Gupta, "Efficient BMC for Multi-Clock
+// Systems with Clocked Specifications", ASP-DAC 2007, "clock schedules"): in
+// each step the clock has the level its schedule gives, here high and low in
+// turn, so the level is the inverse of its delayed copy and no input. The
+// comparison of the outputs is a property clocked on the rising edge (the
+// same article, "clocked specifications": a clocked property is read where
+// its clock ticks): what reads an output reads it at that edge, so the
+// outputs are compared in the steps that start with the clock low.
+SequentialDesignModel SequentialDesignModel::withClockSchedule() const {
+  SequentialDesignModel model = *this;
+  const SignalKey& clock = clockLevelInputs.front();
+  BoolExpr* low =
+      BoolExpr::Not(BoolExpr::Var(inputVarByKey.at(clockLevelStateKey(clock))));
+  const std::unordered_map<size_t, BoolExpr*> schedule{
+      {inputVarByKey.at(clock), low}};
+  for (auto& [_, expr] : model.nextStateExprByStateKey) {
+    expr = substituteBoolExprVariableExpressions(expr, schedule);
+  }
+  for (auto& [key, expr] : model.observedOutputExprByKey) {
+    expr = substituteBoolExprVariableExpressions(expr, schedule);
+    model.drivenOutputExprByKey.emplace(key, expr);
+    expr = BoolExpr::And(low, expr);
+  }
+  model.stepsPerClockCycle = 2;
+  return model;
 }
 
 // One step that holds both edges of a clock is the phase abstraction of

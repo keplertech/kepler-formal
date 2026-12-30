@@ -226,8 +226,12 @@ std::vector<CompatibleRegisterPair> guessCompatibleRegisters(
 // ever become known (Khasidashvili and Hanna, "SAT-based methods for
 // sequential hardware equivalence verification without synchronization",
 // ENTCS 89(4), 2003, section 6.2). All false when the model is over a limit.
+// Where the outputs are compared in one step of every `stride` only, the
+// cycles looked at are those `first` steps after the start state and every
+// `stride` steps from there.
 std::vector<bool> outputsSeenKnownInBothDesigns(
-    const KInductionProblem& problem, const SignalCorrespondenceLimits& limits = {});
+    const KInductionProblem& problem, const SignalCorrespondenceLimits& limits = {},
+    size_t stride = 1, size_t first = 0);
 
 // The pairs that hold in the first `frames` frames from the start state, as
 // far as the solver can tell; the others are dropped. Empty at a limit.

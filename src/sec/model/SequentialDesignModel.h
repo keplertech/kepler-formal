@@ -181,6 +181,17 @@ struct SequentialDesignModel {  // LCOV_EXCL_LINE
   // holds the level of the step before, the clock's level before the first
   // step as its initial value.
   std::vector<SignalKey> clockLevelInputs;
+  // With clock edges as inputs, the other inputs that a state reads without
+  // an edge of its clock, through an asynchronous control or the gate of its
+  // clock. Sorted.
+  std::vector<SignalKey> inputsReadBetweenClockEdges;
+  // Steps of this model in one clock cycle: 2 with the clock on a schedule
+  // (withClockSchedule), otherwise 1.
+  size_t stepsPerClockCycle = 1;
+  // With the clock on a schedule, the outputs as the design drives them in
+  // every step. observedOutputExprByKey has them as they are compared: at
+  // the rising edge of the clock, and low in the other steps.
+  std::unordered_map<SignalKey, BoolExpr*, SignalKeyHash> drivenOutputExprByKey;
   // The flip-flops and memory cells that load on the falling edge of their
   // clock. Filled with clockEdgesAsInputs.
   std::vector<SignalKey> fallingEdgeStateKeys;
@@ -245,6 +256,11 @@ struct SequentialDesignModel {  // LCOV_EXCL_LINE
   // This model without the state of fallingEdgeStateKeys and what reads it,
   // for a comparison in which every step is an edge of all clocks.
   SequentialDesignModel withoutFallingEdgeState() const;
+  // This model with its one clock on a schedule: an edge in each step, rising
+  // and falling in turn, and the outputs compared at the rising edge. For a
+  // model whose clock input carries a level (clockLevelInputs); the level
+  // before the first step stays its start case.
+  SequentialDesignModel withClockSchedule() const;
 };
 
 }  // namespace KEPLER_FORMAL::SEC

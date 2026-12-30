@@ -1085,13 +1085,16 @@ std::string buildComparisonVcd(
     }
     for (const auto& key : model.allObservedOutputs) {
       const auto name = model.displayNameByKey.find(key);
-      const auto value = model.observedOutputExprByKey.find(key);
-      if (name == model.displayNameByKey.end() ||
-          value == model.observedOutputExprByKey.end() ||
-          value->second == nullptr) {
+      const auto driven = model.drivenOutputExprByKey.find(key);
+      const auto observed = model.observedOutputExprByKey.find(key);
+      BoolExpr* value =
+          driven != model.drivenOutputExprByKey.end() ? driven->second
+          : observed != model.observedOutputExprByKey.end() ? observed->second
+                                                            : nullptr;
+      if (name == model.displayNameByKey.end() || value == nullptr) {
         continue;
       }
-      WaveformSignal signal = portSignal(top, name->second, value->second);
+      WaveformSignal signal = portSignal(top, name->second, value);
       if (compared.find(name->second) != compared.end()) {
         signal.role = WaveformSignal::Role::Output;
         side.outputByName.emplace(name->second, signals.size());

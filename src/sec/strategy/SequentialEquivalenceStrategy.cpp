@@ -893,6 +893,30 @@ std::string formatConeTraceback(const KInductionResult::CounterexampleWitness& w
   return oss.str();
 }
 
+// With the clock on a schedule the clock is no input of the proof: a trace
+// shows it with the level its schedule gives it in each step.
+KInductionResult::CounterexampleWitness withScheduledClock(
+    KInductionResult::CounterexampleWitness witness,
+    const SequentialDesignModel& model) {
+  if (model.stepsPerClockCycle != 2) {
+    return witness;
+  }
+  const SignalKey& clock = model.clockLevelInputs.front();
+  const std::string& name = model.displayNameByKey.at(clock);
+  const bool startsHigh = model.initialStateValueByKey.at(
+      SequentialDesignModel::clockLevelStateKey(clock));
+  for (auto* trace : {&witness.resetInputTrace, &witness.inputTrace}) {
+    for (auto& frame : *trace) {
+      for (auto& assignment : frame.assignments) {
+        if (assignment.signal == name) {
+          assignment.value = (frame.frame % 2 == 0) != startsHigh;
+        }
+      }
+    }
+  }
+  return witness;
+}
+
 std::string formatCounterexampleWitness(const KInductionResult& result,
                                         const SequentialDesignModel& model0,
                                         const SequentialDesignModel& model1,
@@ -902,7 +926,7 @@ std::string formatCounterexampleWitness(const KInductionResult& result,
     return "";  // LCOV_EXCL_LINE
   }
 
-  const auto& witness = *result.witness;
+  const auto witness = withScheduledClock(*result.witness, model0);
   std::ostringstream oss;
   oss << "Counterexample reaches the first bad frame at cycle "
       << witness.badFrame << ".\n";
@@ -4452,14 +4476,44 @@ SequentialEquivalenceResult SequentialEquivalenceStrategy::runExtractedModels(
   // same clocks with edges of their own and no reset is declared, as the
   // reset cycles load a register only at an edge of its clock; otherwise both
   // take every step as an edge of all clocks.
-  const bool sameClockEdges =
+  const bool sameClocks =
       extracted0.clockEdgeInputs == extracted1.clockEdgeInputs &&
-      extracted0.clockLevelInputs == extracted1.clockLevelInputs &&
-      !resetSpec_.enabled();
-  const auto& stepped0 = sameClockEdges || !extracted0.withoutClockEdges
+      extracted0.clockLevelInputs == extracted1.clockLevelInputs;
+  const bool sameClockEdges = sameClocks && !resetSpec_.enabled();
+  // With a reset declared and one clock that has state on its falling edge,
+  // the clock follows a schedule: a rising and a falling edge in turn, each a
+  // step, so the reset cycles are whole clock cycles.
+  std::optional<SequentialDesignModel> scheduled0;
+  std::optional<SequentialDesignModel> scheduled1;
+  // A schedule has no step between two edges: an input read there, by an
+  // asynchronous control or the gate of a clock, has to be a reset port,
+  // which keeps its value after the reset cycles.
+  const auto readsOnlyResetPorts = [&](const SequentialDesignModel& model) {
+    return std::all_of(
+        model.inputsReadBetweenClockEdges.begin(),
+        model.inputsReadBetweenClockEdges.end(), [&](const SignalKey& key) {
+          const auto nameIt = model.displayNameByKey.find(key);
+          return nameIt != model.displayNameByKey.end() &&
+                 std::any_of(resetSpec_.ports.begin(), resetSpec_.ports.end(),
+                             [&](const SecResetPortSpec& port) {
+                               return nameIt->second == port.name ||
+                                      nameIt->second == port.name + "[0]";
+                             });
+        });
+  };
+  if (sameClocks && resetSpec_.enabled() &&
+      extracted0.clockEdgeInputs.size() == 1 &&
+      extracted0.clockLevelInputs.size() == 1 &&
+      readsOnlyResetPorts(extracted0) && readsOnlyResetPorts(extracted1)) {
+    scheduled0 = extracted0.withClockSchedule();
+    scheduled1 = extracted1.withClockSchedule();
+  }
+  const auto& stepped0 = scheduled0 ? *scheduled0
+                         : sameClockEdges || !extracted0.withoutClockEdges
                              ? extracted0
                              : *extracted0.withoutClockEdges;
-  const auto& stepped1 = sameClockEdges || !extracted1.withoutClockEdges
+  const auto& stepped1 = scheduled1 ? *scheduled1
+                         : sameClockEdges || !extracted1.withoutClockEdges
                              ? extracted1
                              : *extracted1.withoutClockEdges;
   // Where every step is an edge of all clocks, a register on a falling edge
@@ -4483,6 +4537,8 @@ SequentialEquivalenceResult SequentialEquivalenceStrategy::runExtractedModels(
   // (Ganai and Gupta, ASP-DAC 2007, section III.A: one case of the initial
   // phases at a time). The models start with those clocks low. A difference
   // in one case is a difference of the designs.
+  // The bound counts clock cycles.
+  maxK *= model0.stepsPerClockCycle;
   SequentialEquivalenceResult result = runStartCase(model0, model1, maxK);
   proveUnanchoredOutputs(model0, model1, maxK, result);
   const auto& clocks = model0.clockLevelInputs;
@@ -4586,6 +4642,7 @@ SequentialEquivalenceResult SequentialEquivalenceStrategy::runStartCase(
         aligned.outputCoverage,
         extractedBoundaryReports);
   }
+  symbolSpace.problem.resetBootstrapCycles *= model0.stepsPerClockCycle;
   if (encoding_ == SecEncoding::Binary) {
     if (symbolSpace.problem.hasResetBootstrap()) {
       // The proof starts every register free and only assumes the outputs
@@ -4719,15 +4776,28 @@ SequentialEquivalenceResult SequentialEquivalenceStrategy::runStartCase(
   }
   copyResetBootstrapSpec(symbolSpace.problem, proofProblem);
   if (!comparedOutputs_.empty()) {
-    const auto seen = outputsSeenKnownInBothDesigns(proofProblem);
+    // With the clock on a schedule, the steps where the outputs are compared:
+    // those that start with the clock low.
+    const size_t stride = model0.stepsPerClockCycle;
+    const size_t first =
+        stride == 2 &&
+                model0.initialStateValueByKey.at(
+                    SequentialDesignModel::clockLevelStateKey(
+                        model0.clockLevelInputs.front()))
+            ? 1
+            : 0;
+    const auto seen =
+        outputsSeenKnownInBothDesigns(proofProblem, {}, stride, first);
     for (size_t i = 0; i < aligned.outputs.names.size(); ++i) {
       if (i >= seen.size() || !seen[i]) {
         aligned.outputCoverage.outputsNeverSeenKnown.push_back(aligned.outputs.names[i]);
       }
     }
   }
+  InternalRelationOptions relationOptions = internalRelationOptions_;
+  relationOptions.signalCorrespondenceStep *= model0.stepsPerClockCycle;
   learnInternalStateRelations(model0, model1, proofProblem,
-      internalRelationOptions_, solverType_, secDiagEnabled || secSummaryStatsEnabled());
+      relationOptions, solverType_, secDiagEnabled || secSummaryStatsEnabled());
   // An output the passes proved carries a true obligation. On a large design
   // the interpolation engine proves each output by itself, so when none is
   // left it has nothing to prove: equivalent signals have proved the designs
@@ -4778,6 +4848,9 @@ SequentialEquivalenceResult SequentialEquivalenceStrategy::runStartCase(
       result.reason = formatCounterexampleWitness(
           {KInductionStatus::Different, result.bound, result.witness}, model0,
           model1, top0_, top1_);
+    }
+    if (result.witness.has_value()) {
+      result.witness = withScheduledClock(std::move(*result.witness), model0);
     }
     if (waveform_ && result.status == SequentialEquivalenceStatus::Different &&
         result.witness.has_value()) {

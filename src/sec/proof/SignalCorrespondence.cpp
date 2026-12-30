@@ -1411,7 +1411,8 @@ SignalCorrespondenceLearning learnSignalCorrespondence(
 }
 
 std::vector<bool> outputsSeenKnownInBothDesigns(const KInductionProblem& problem,
-                                                const SignalCorrespondenceLimits& limits) {
+                                                const SignalCorrespondenceLimits& limits,
+                                                size_t stride, size_t first) {
   constexpr size_t kFrames = 256;
   std::vector<bool> seen(problem.observedOutputExprs0.size(), false);
   Machine machine(limits.nodes);
@@ -1442,7 +1443,7 @@ std::vector<bool> outputsSeenKnownInBothDesigns(const KInductionProblem& problem
     for (size_t i = 0; i < machine.outputs.size(); ++i) {
       // The may-be-one rails of the two designs, then the may-be-zero ones:
       // a value is known where its two rails differ.
-      if (seen[i] || machine.outputs[i].size() != 2) {
+      if (seen[i] || machine.outputs[i].size() != 2 || frame % stride != first) {
         continue;
       }
       const auto [one0, one1] = machine.outputs[i][0];

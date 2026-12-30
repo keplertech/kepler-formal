@@ -19781,7 +19781,7 @@ TEST_F(SequentialEquivalenceStrategyTests,
 }
 
 TEST_F(SequentialEquivalenceStrategyTests,
-       DeclaredResetLeavesFallingEdgeRegistersOut) {
+       DeclaredResetStepsBothEdgesOfOneClock) {
   NLUniverse::create();
   auto* db = NLDB::create(NLUniverse::get());
   auto* primitives =
@@ -19790,9 +19790,9 @@ TEST_F(SequentialEquivalenceStrategyTests,
       NLLibrary::create(db, NLLibrary::Type::Standard, NLName("designs"));
   auto* invModel = createInvModel(primitives);
   auto* andModel = createAnd2Model(primitives);
-  // A declared reset takes every step as an edge of all clocks, so the
-  // register on the falling edge and the two outputs that read it are left
-  // out in both designs.
+  // With a declared reset the one clock is on a schedule, a rising and a
+  // falling edge in turn: the register on the falling edge and the two
+  // outputs that read it are compared.
   SequentialEquivalenceStrategy strategy(
       createTwoEdgeTop(library, "top0", invModel, andModel,
                        TwoEdgeVariant::Plain),
@@ -19801,10 +19801,10 @@ TEST_F(SequentialEquivalenceStrategyTests,
       KEPLER_FORMAL::Config::SolverType::KISSAT, SecEngine::Pdr,
       SecEncoding::DualRailSteady, SecResetSpec{2, {{"rst", true}}});
   const auto result = strategy.run(8);
-  EXPECT_EQ(result.status, SequentialEquivalenceStatus::PartiallyProved)
+  EXPECT_EQ(result.status, SequentialEquivalenceStatus::Equivalent)
       << result.reason;
-  EXPECT_EQ(result.coveredOutputs, 1u);
-  EXPECT_EQ(result.skippedObservedOutputs.size(), 2u);
+  EXPECT_EQ(result.coveredOutputs, 3u);
+  EXPECT_TRUE(result.skippedObservedOutputs.empty());
 }
 
 TEST_F(SequentialEquivalenceStrategyTests,
@@ -24227,12 +24227,11 @@ TEST_F(SequentialEquivalenceStrategyTests, RegistersThatReadAClockAsData) {
   }
 }
 
-// A memory read through a register is not in the list of falling-edge state:
-// on a falling edge its words and its read register stay one step with the
-// rising edge before it, so its outputs stay compared where the two designs do
-// not share the step of each edge. A flip-flop on that edge is in the list.
+// A memory on a falling edge is falling-edge state like a flip-flop: where the
+// two designs do not share the step of each edge, it is left out with what
+// reads it.
 TEST_F(SequentialEquivalenceStrategyTests,
-       SequentialDesignModelExtractKeepsAMemoryReadThroughARegisterOnAFallingEdge) {
+       SequentialDesignModelExtractListsAMemoryOnAFallingEdge) {
   NLUniverse::create();
   auto* library = NLLibrary::create(NLDB::create(NLUniverse::get()),
                                     NLLibrary::Type::Standard, NLName("designs"));
@@ -24249,15 +24248,136 @@ TEST_F(SequentialEquivalenceStrategyTests,
       "  always_ff @(negedge clk) f <= we;\n"
       "endmodule\n");
   const auto modeled = SequentialDesignModel::extract(top, {}, 0, true);
-  std::string listed;
-  for (const auto& key : modeled.fallingEdgeStateKeys) {
-    listed += modeled.displayNameByKey.at(key) + " ";
-  }
-  EXPECT_EQ(modeled.fallingEdgeStateKeys.size(), 1u) << listed;
+  // The 16 bits of the words, the 4 of the read register and `f`.
+  EXPECT_EQ(modeled.fallingEdgeStateKeys.size(), 21u);
   const auto& stepped = modeled.withoutClockEdges ? *modeled.withoutClockEdges : modeled;
   const auto rising = stepped.withoutFallingEdgeState();
-  EXPECT_EQ(rising.coveredObservedOutputCount(), 4u);
-  EXPECT_EQ(rising.skippedObservedOutputs.size(), 1u);
+  EXPECT_EQ(rising.coveredObservedOutputCount(), 0u);
+  EXPECT_EQ(rising.skippedObservedOutputs.size(), 5u);
+  NLUniverse::get()->destroy();
+}
+
+// With a declared reset and one clock, each edge of the clock is a step and
+// the outputs are compared at the rising edge.
+TEST_F(SequentialEquivalenceStrategyTests,
+       DeclaredResetComparesTheOutputsAtTheRisingEdge) {
+  NLUniverse::create();
+  auto* library = NLLibrary::create(NLDB::create(NLUniverse::get()),
+                                    NLLibrary::Type::Standard, NLName("designs"));
+  const auto load = [&](const std::string& module, const std::string& body) {
+    return loadSystemVerilogTopFromSource(
+        library, module,
+        "module " + module +
+            "(input logic clk, input logic rst, input logic d,\n"
+            "  output logic o, output logic g);\n"
+            "  logic a;\n"
+            "  always_ff @(posedge clk) if (rst) a <= 1'b0; else a <= d;\n"
+            "  always_ff @(negedge clk) if (rst) g <= 1'b0; else g <= d;\n  " +
+            body + "\nendmodule\n");
+  };
+  const auto compare = [&](naja::NL::SNLDesign* design0,
+                           naja::NL::SNLDesign* design1) {
+    SequentialEquivalenceStrategy strategy(
+        design0, design1, KEPLER_FORMAL::Config::SolverType::KISSAT,
+        SecEngine::Pdr, SecEncoding::DualRailSteady,
+        SecResetSpec{2, {{"rst", true}}});
+    return strategy.run(12);
+  };
+  // `o` follows `a` half a period later in one design and at once in the
+  // other: different between the two edges, the same at every rising edge.
+  auto* late = load("copy_on_falling_edge",
+                    "always_ff @(negedge clk) if (rst) o <= 1'b0; else o <= a;");
+  auto* early = load("copy_at_once", "assign o = a;");
+  const auto same = compare(late, early);
+  EXPECT_EQ(same.status, SequentialEquivalenceStatus::Equivalent) << same.reason;
+  EXPECT_EQ(same.coveredOutputs, 2u);
+  // A register that loads `d` on the falling edge holds another value of `d`
+  // at a rising edge than one that loads it on the rising edge.
+  auto* falling = load("load_on_falling_edge",
+                       "always_ff @(negedge clk) if (rst) o <= 1'b0; else o <= d;");
+  auto* rising = load("load_on_rising_edge",
+                      "always_ff @(posedge clk) if (rst) o <= 1'b0; else o <= d;");
+  const auto other = compare(falling, rising);
+  EXPECT_EQ(other.status, SequentialEquivalenceStatus::Different) << other.reason;
+  EXPECT_EQ(other.coveredOutputs, 2u);
+  NLUniverse::get()->destroy();
+}
+
+// A memory behind a gate on the inverted clock loads at the falling edge in
+// the steps where the gate is open. The gate reads the declared reset port
+// and a register on the rising edge, so it cannot open between two edges.
+TEST_F(SequentialEquivalenceStrategyTests,
+       DeclaredResetComparesAMemoryBehindAGateOnTheFallingEdge) {
+  NLUniverse::create();
+  auto* library = NLLibrary::create(NLDB::create(NLUniverse::get()),
+                                    NLLibrary::Type::Standard, NLName("designs"));
+  const auto load = [&](const std::string& module, const std::string& gate,
+                        const std::string& written) {
+    return loadSystemVerilogTopFromSource(
+        library, module,
+        "module " + module +
+            "(input logic clk, input logic rst, input logic we,\n"
+            "  input logic [1:0] a, input logic [3:0] d, output logic [3:0] q);\n"
+            "  logic [3:0] mem [0:3];\n"
+            "  logic en;\n"
+            "  always_ff @(posedge clk) if (rst) en <= 1'b0; else en <= ~en;\n"
+            "  wire ce = " + gate + ";\n"
+            "  always @(posedge ce) begin\n"
+            "    if (we) mem[a] <= " + written + ";\n"
+            "    else q <= mem[a];\n"
+            "  end\n"
+            "endmodule\n");
+  };
+  const auto compare = [&](naja::NL::SNLDesign* design0,
+                           naja::NL::SNLDesign* design1) {
+    SequentialEquivalenceStrategy strategy(
+        design0, design1, KEPLER_FORMAL::Config::SolverType::KISSAT,
+        SecEngine::Pdr, SecEncoding::DualRailSteady,
+        SecResetSpec{2, {{"rst", true}}});
+    return strategy.run(16);
+  };
+  auto* design0 = load("gated_memory_0", "~clk & ~rst & en", "d");
+  auto* design1 = load("gated_memory_1", "~(clk | rst) & en", "d");
+  const auto same = compare(design0, design1);
+  EXPECT_EQ(same.status, SequentialEquivalenceStatus::Equivalent) << same.reason;
+  EXPECT_EQ(same.coveredOutputs, 4u);
+  auto* inverted = load("gated_memory_2", "~clk & ~rst & en", "~d");
+  const auto other = compare(design0, inverted);
+  EXPECT_EQ(other.status, SequentialEquivalenceStatus::Different) << other.reason;
+  EXPECT_EQ(other.coveredOutputs, 4u);
+  NLUniverse::get()->destroy();
+}
+
+// A gate that can open between two edges of its clock, here when `en` rises
+// while the clock is high, has no step of its own: the pair keeps one step
+// for a clock period and the register on the falling edge is left out.
+TEST_F(SequentialEquivalenceStrategyTests,
+       DeclaredResetLeavesOutFallingEdgeStateBesideAGateThatOpensBetweenEdges) {
+  NLUniverse::create();
+  auto* library = NLLibrary::create(NLDB::create(NLUniverse::get()),
+                                    NLLibrary::Type::Standard, NLName("designs"));
+  const auto load = [&](const std::string& module) {
+    return loadSystemVerilogTopFromSource(
+        library, module,
+        "module " + module +
+            "(input logic clk, input logic rst, input logic d,\n"
+            "  output logic o, output logic g);\n"
+            "  logic en;\n"
+            "  always_ff @(posedge clk) if (rst) en <= 1'b0; else en <= d;\n"
+            "  wire gc = clk & en;\n"
+            "  always_ff @(posedge gc) o <= d;\n"
+            "  always_ff @(negedge clk) if (rst) g <= 1'b0; else g <= d;\n"
+            "endmodule\n");
+  };
+  SequentialEquivalenceStrategy strategy(
+      load("open_gate_0"), load("open_gate_1"),
+      KEPLER_FORMAL::Config::SolverType::KISSAT, SecEngine::Pdr,
+      SecEncoding::DualRailSteady, SecResetSpec{2, {{"rst", true}}});
+  const auto result = strategy.run(12);
+  EXPECT_EQ(result.status, SequentialEquivalenceStatus::PartiallyProved)
+      << result.reason;
+  EXPECT_EQ(result.coveredOutputs, 1u);
+  EXPECT_EQ(result.skippedObservedOutputs.size(), 1u);
   NLUniverse::get()->destroy();
 }
 
