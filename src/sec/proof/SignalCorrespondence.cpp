@@ -1410,6 +1410,53 @@ SignalCorrespondenceLearning learnSignalCorrespondence(
   return learned;
 }
 
+std::vector<bool> outputsSeenKnownInBothDesigns(const KInductionProblem& problem,
+                                                const SignalCorrespondenceLimits& limits,
+                                                size_t stride, size_t first) {
+  constexpr size_t kFrames = 256;
+  std::vector<bool> seen(problem.observedOutputExprs0.size(), false);
+  Machine machine(limits.nodes);
+  if (!problem.usesDualRailStateEncoding || !buildMachine(problem, limits, machine)) {
+    return seen;
+  }
+  // The three-valued run itself: a rail that is not known at the start is
+  // set, so a register without a start value has both rails set, which is the
+  // unknown value, in every pattern. The inputs are random 0/1 values.
+  const std::vector<uint8_t> start = propagateResetWindow(machine, problem).start;
+  std::vector<uint64_t> state(machine.registers.size());
+  for (size_t i = 0; i < state.size(); ++i) {
+    state[i] = start[i] == 0 ? 0 : kAllPatterns;
+  }
+  std::mt19937_64 random(1);
+  std::vector<uint64_t> leaves(machine.circuit.symbols().size());
+  std::vector<uint64_t> values;
+  uint64_t work = 0;
+  for (size_t frame = 0; frame < kFrames && work < kSimulationWorkLimit; ++frame) {
+    for (uint32_t slot = 0; slot < leaves.size(); ++slot) {
+      const uint32_t owner = machine.registerOfSlot[slot];
+      leaves[slot] = owner != kNone ? state[owner]
+                   : machine.idleReset[slot] == kUnknown ? random()
+                   : machine.idleReset[slot] != 0 ? kAllPatterns : 0;
+    }
+    evaluate(machine.circuit, leaves, values);
+    work += machine.circuit.size();
+    for (size_t i = 0; i < machine.outputs.size(); ++i) {
+      // The may-be-one rails of the two designs, then the may-be-zero ones:
+      // a value is known where its two rails differ.
+      if (seen[i] || machine.outputs[i].size() != 2 || frame % stride != first) {
+        continue;
+      }
+      const auto [one0, one1] = machine.outputs[i][0];
+      const auto [zero0, zero1] = machine.outputs[i][1];
+      seen[i] = ((values[one0] ^ values[zero0]) & (values[one1] ^ values[zero1])) != 0;
+    }
+    for (size_t i = 0; i < state.size(); ++i) {
+      state[i] = values[machine.registers[i].next];
+    }
+  }
+  return seen;
+}
+
 std::vector<CompatibleRegisterPair> guessCompatibleRegisters(
     const KInductionProblem& problem, const SignalCorrespondenceLimits& limits) {
   Machine machine(limits.nodes);

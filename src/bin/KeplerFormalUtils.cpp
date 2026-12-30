@@ -185,5 +185,12 @@ std::vector<std::string> secIncompleteResetWarnings(
         "two designs from the same value. Set binary_relation_round to false "
         "(--binary-relation-round false) to switch them off.");
   }
+  if (report.stateSignalPass) {
+    warnings.emplace_back(
+        "SEC state signal correspondence is on: it proves outputs from one "
+        "start state, which it chooses among those the unknown registers "
+        "allow. Set signal_correspondence to false (--signal-correspondence "
+        "false) to switch it off.");
+  }
   return warnings;
 }

@@ -3047,6 +3047,29 @@ static int KeplerFormalMainImpl(
         for (const auto& warning : secIncompleteResetWarnings(result.resetReport)) {
           SPDLOG_WARN("{}", warning);
         }
+        if (result.outputsProvedOnUnknownState != 0) {
+          SPDLOG_INFO(
+              "SEC proved {} of the outputs on three-valued values: they read "
+              "state without a known start value, and no input sequence gives "
+              "a known 0 in one design against a known 1 in the other.",
+              result.outputsProvedOnUnknownState);
+          if (!result.outputsNeverSeenKnown.empty()) {
+            std::ostringstream names;
+            constexpr size_t kShownOutputs = 8;
+            for (size_t i = 0;
+                 i < result.outputsNeverSeenKnown.size() && i < kShownOutputs; ++i) {
+              names << (i == 0 ? "" : ", ") << result.outputsNeverSeenKnown[i];
+            }
+            if (result.outputsNeverSeenKnown.size() > kShownOutputs) {
+              names << ", and " << result.outputsNeverSeenKnown.size() - kShownOutputs
+                    << " more";
+            }
+            SPDLOG_WARN(
+                "SEC: a random simulation never saw {} of them with a known "
+                "value in both designs: {}.",
+                result.outputsNeverSeenKnown.size(), names.str());
+          }
+        }
         if (result.proofProgress.has_value()) {
           const auto& progress = *result.proofProgress;
           SPDLOG_INFO(
@@ -3613,7 +3636,7 @@ static int KeplerFormalMainImpl(
               }
               auto model = KEPLER_FORMAL::SEC::SequentialDesignModel::extract(
                   top, boundaryPairs, static_cast<size_t>(designIndex), true,
-                  false, clockInputs);
+                  false, clockInputs, true);
               releaseCompactDb(db);
               return model;
             } catch (...) {

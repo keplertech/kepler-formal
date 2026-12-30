@@ -144,14 +144,76 @@ state bit with no initial value whose next state is itself: under the
 dual-rail encoding it is X forever, so a binary value on the other side is not
 a binary-defined difference. This is the usual don't-care reading of such
 literals. Under the binary encoding the bit behaves like any uninitialized
-register, and dependent outputs are skipped. Z literals remain unsupported and
-skip the cones that read them.
+register, and dependent outputs are skipped.
+
+A high-impedance value is unknown to the logic that reads it (IEEE Std
+1800-2017, 11.4.2, 11.4.4 and 11.4.5), and a net that nothing drives holds
+high impedance (6.7.1). So in SEC a `z` literal and an undriven net get the
+same state when a gate or a register reads them, displayed as `1'bz#<iso>` and
+`undriven#<iso>`. A register whose data pin sits on such a net loads that
+state, like a register behind a gate that reads it. An assignment passes the
+value on unchanged, so an output that is such a net, directly or through
+assignments only, is still skipped: it has no value to compare.
+
+A memory reads such a value on its pins, on the net itself or behind a gate.
+Its cells are state bits behind address comparators and multiplexers, so the
+unknown value travels through them as through any gate (Bryant, "Formal
+verification of memory circuits by switch-level simulation", IEEE TCAD 10(1),
+1991, sections 3.2 and 3.3): a read with an unknown address bit is unknown
+where the cells it may select differ, and a write with an unknown address bit,
+unknown data or an unknown enable leaves the cells it may touch unknown where
+old and new value differ (Velev and Bryant, "Efficient modeling of memory
+arrays in symbolic ternary simulation", TACAS 1998, sections 1, 4 and 5.2). An
+unknown reset does the same between the reset value and the next value. Two
+rules stay as they were: the clock is not read as a value, and a write enable
+that is itself an undriven net or an `x` or `z` literal, with no gate in
+between, is a write that never happens.
 
 A primitive output that reads X somewhere gets the same state: a
 `VECTOR_SELECT` whose offset can leave its vector
 (`docs/sec-primitive-expansion.md`, section "Dynamic part selects") reads an
 unknown-read state, displayed as `x-read#<iso>`, for the window bits outside
 the vector.
+
+## Bidirectional Ports
+
+A bidirectional port of the top design that one three-state driver drives is
+read as a pad. SEC splits the port in two: the value the outside drives, a
+free input that the two designs share, and the value on the net, which is
+compared as an output and which the logic inside reads (Jolly, Parashkevov
+and McDougall, "Automated Equivalence Checking of Switch Level Circuits", DAC
+2002, sections 2 and 3.1). The net has the data of the driver while the driver
+is enabled, and the outside value while it is not: a three-state driver gives
+its data when enabled and high impedance otherwise, and a driven value wins
+over high impedance (IEEE Std 1800-2017, 11.4.11, 28.6 and Table 6-2), so the
+driver is read as a multiplexer between its data and the pad (Actel
+application note AC119, "Implementing Three-State and Bidirectional Buses with
+Multiplexers in Actel FPGAs", 1997, p. 5-87).
+
+```verilog
+assign pad = enable ? data : 1'bz;  // the driver
+assign from_pad = pad;              // logic inside reads the pad
+```
+
+Here `pad` has `data` in a cycle where `enable` is 1 and the outside value in
+the other cycles, and `from_pad` reads the same value. The port is compared
+between the designs like any output, for every outside value.
+
+The driver is recognized as a conditional with the high-impedance constant on
+one side, in either order, reached from the port's net directly or through
+assignments. A driver that is never released, such as an output pad on a
+bidirectional port, is the same with the enable at 1: the port has its data in
+every cycle. A port is left out as before, and listed among the skipped
+outputs, when its net has a second cell, when a library cell drives the net
+directly (only the function of a library pin is read, not its three-state
+condition), or when a driver without a high-impedance side reads a net that
+is released itself.
+
+Not covered: where the outside drives against an enabled driver the standard
+gives an unknown value, and this model keeps the data of the driver. Logic
+that reads its own pad back to detect such a conflict therefore looks
+constant, and two designs that differ only there are reported equal. A pad
+that neither side drives has the value of the free input.
 
 ## Opaque Outputs
 

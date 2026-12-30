@@ -9,6 +9,7 @@
 #include <set>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -226,6 +227,13 @@ struct KInductionProblem {
   // known values. Guesses, not facts: no engine may assume one. PDR takes
   // them into the goal it proves, see guessCompatibleRegisters.
   std::vector<CompatibleRegisterPair> guessedCompatibleRegisters;
+  // May-be-one rails of the registers that hold the complement of the data
+  // they load (SequentialDesignModel::complementStoringStates). The 0/1
+  // functions read such a register through an inverter, so that it compares
+  // with the register it is named after (the inverter pair of Mishchenko et
+  // al., "Scalable and Scalably-Verifiable Sequential Synthesis", ICCAD 2008,
+  // section 3.1).
+  std::unordered_set<size_t> complementStoringRegisters;
   // Only independently certified learned relations, for exact IMC queries.
   // Null when learning is disabled or no candidate was proved.
   // With learning enabled, allow_x_equality_in_internal_relations=false still

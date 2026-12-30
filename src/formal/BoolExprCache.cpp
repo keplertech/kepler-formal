@@ -15,6 +15,7 @@ namespace KEPLER_FORMAL {
 
 // atomic id counter
 std::atomic<size_t> BoolExprCache::lastID_{1};
+std::atomic<size_t> BoolExprCache::generation_{0};
 size_t BoolExprCache::numMiss_ = 0;
 size_t BoolExprCache::numQuaries_ = 0;
 size_t BoolExprCache::numHit_ = 0;
@@ -91,6 +92,7 @@ BoolExprCache::ScopedContext::ScopedContext() : state_(new State()) {
 BoolExprCache::ScopedContext::~ScopedContext() {
   auto& table = BoolExprCache::impl().table;
   table.clear();
+  generation_.fetch_add(1, std::memory_order_relaxed);
   table.swap(state_->table);
   lastID_.store(state_->lastID, std::memory_order_relaxed);
   numQuaries_ = state_->numQuaries;
@@ -176,6 +178,11 @@ void BoolExprCache::destroy() {
   //   delete kv.second;
   // }
   impl().table.clear();
+  generation_.fetch_add(1, std::memory_order_relaxed);
+}
+
+size_t BoolExprCache::generation() {
+  return generation_.load(std::memory_order_relaxed);
 }
 
 }  // namespace KEPLER_FORMAL

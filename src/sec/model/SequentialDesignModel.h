@@ -7,6 +7,7 @@
 #include <set>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "BoolExpr.h"
@@ -70,6 +71,7 @@ enum class ConnectivitySkipOrigin {
   MultiClockDomain,
   OpaqueInternal,
   UnknownConstant,
+  ClockEdge,
 };
 
 struct ConnectivitySkipInfo {  // LCOV_EXCL_LINE
@@ -103,6 +105,11 @@ struct SequentialDesignModel {  // LCOV_EXCL_LINE
   // and the least significant index.
   std::unordered_map<SignalKey, std::pair<int, int>, SignalKeyHash>
       outputNetRangeByKey;
+  // Flip-flops whose output is the complement of the data they load, such as
+  // a cell with `next_state : "!D"` read at its state pin. Like the names, a
+  // guess source only: such a flop is proposed as the complement of the
+  // register it is named after.
+  std::unordered_set<SignalKey, SignalKeyHash> complementStoringStates;
   std::unordered_map<SignalKey, BoolExpr*, SignalKeyHash> observedOutputExprByKey;
   std::unordered_map<SignalKey, BoolExpr*, SignalKeyHash> nextStateExprByStateKey;
   // Read data of asynchronously read memories: the cell addressed in the current
@@ -169,6 +176,25 @@ struct SequentialDesignModel {  // LCOV_EXCL_LINE
   // Clock inputs read as the edge of their domain in each step, sorted. Empty
   // when every step is an edge of all clocks. See docs/sec-clock-handling.md.
   std::vector<SignalKey> clockEdgeInputs;
+  // Those of them with state on the falling edge, sorted: the input is the
+  // level of the clock in the step, and the state bit clockLevelStateKey()
+  // holds the level of the step before, the clock's level before the first
+  // step as its initial value.
+  std::vector<SignalKey> clockLevelInputs;
+  // With clock edges as inputs, the other inputs that a state reads without
+  // an edge of its clock, through an asynchronous control or the gate of its
+  // clock. Sorted.
+  std::vector<SignalKey> inputsReadBetweenClockEdges;
+  // Steps of this model in one clock cycle: 2 with the clock on a schedule
+  // (withClockSchedule), otherwise 1.
+  size_t stepsPerClockCycle = 1;
+  // With the clock on a schedule, the outputs as the design drives them in
+  // every step. observedOutputExprByKey has them as they are compared: at
+  // the rising edge of the clock, and low in the other steps.
+  std::unordered_map<SignalKey, BoolExpr*, SignalKeyHash> drivenOutputExprByKey;
+  // The flip-flops and memory cells that load on the falling edge of their
+  // clock. Filled with clockEdgesAsInputs.
+  std::vector<SignalKey> fallingEdgeStateKeys;
   // With clock edges as inputs, the model where every step is an edge of all
   // clocks, for a comparison with a design whose clocks differ.
   std::shared_ptr<const SequentialDesignModel> withoutClockEdges;
@@ -187,7 +213,8 @@ struct SequentialDesignModel {  // LCOV_EXCL_LINE
   // Extract the model from the given top design. Opaque per-output cones are
   // skipped; globally unsupported structures are recorded in unsupportedReasons.
   // clockEdgesAsInputs lets a cone that reads two clock domains be modeled
-  // with the edges of each clock as inputs instead of skipped.
+  // with the edges of each clock as inputs instead of skipped, and gives a
+  // clock with state on its falling edge a step for each of its edges.
   // With `clockEdgesApart`, the next value of every register reads the
   // values of the current step, whatever its clock edge, and a register that
   // reads another clock domain is kept: the caller then decides in which
@@ -195,13 +222,16 @@ struct SequentialDesignModel {  // LCOV_EXCL_LINE
   // `clockInputs` names top inputs whose edges are read outside this design,
   // by the other design or by a property: such an input is a clock also where
   // the design only opens latches with it.
+  // highImpedanceAsUnknown models a `1'bz` literal or a net without a driver
+  // that logic reads as an unknown value instead of skipping the cone.
   static SequentialDesignModel extract(naja::NL::SNLDesign* top,
                                        const BoundaryPairs& pairs = {},
                                        size_t side = 0,
                                        bool clockEdgesAsInputs = false,
                                        bool clockEdgesApart = false,
                                        const std::vector<std::string>&
-                                           clockInputs = {});
+                                           clockInputs = {},
+                                       bool highImpedanceAsUnknown = false);
 
   // Whether some state changes in both phases of its one clock, which a step
   // of one clock cycle does not show whole.
@@ -222,6 +252,15 @@ struct SequentialDesignModel {  // LCOV_EXCL_LINE
 
   // First variable ID that no formula of this model uses.
   size_t nextSyntheticVarID() const;
+  static SignalKey clockLevelStateKey(const SignalKey& clock);
+  // This model without the state of fallingEdgeStateKeys and what reads it,
+  // for a comparison in which every step is an edge of all clocks.
+  SequentialDesignModel withoutFallingEdgeState() const;
+  // This model with its one clock on a schedule: an edge in each step, rising
+  // and falling in turn, and the outputs compared at the rising edge. For a
+  // model whose clock input carries a level (clockLevelInputs); the level
+  // before the first step stays its start case.
+  SequentialDesignModel withClockSchedule() const;
 };
 
 }  // namespace KEPLER_FORMAL::SEC

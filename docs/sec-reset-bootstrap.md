@@ -101,6 +101,20 @@ so the common start value of unknown registers plays no part in what is
 compared, and there is no warning. A longer window, or reset logic that
 reaches the listed state, removes the warning.
 
+A third line follows when state signal correspondence may run:
+
+```text
+SEC state signal correspondence is on: it proves outputs from one start state, which it chooses among those the unknown registers allow. Set signal_correspondence to false (--signal-correspondence false) to switch it off.
+```
+
+That step is described in
+[sec-state-signal-correspondence.md](sec-state-signal-correspondence.md). It
+gives every register that is still unknown one value of its choice and proves
+the outputs equal from that one state. What is known in the three-valued run
+has the same value for every such choice, so the proof rules out a known 0 in
+one design against a known 1 in the other. It does not say that the two
+designs power up alike.
+
 With `KEPLER_SEC_DIAG=1` or `KEPLER_SEC_SUMMARY_STATS=1` the counts are also
 printed before the proof starts, as
 `SEC summary: reset_unknown_state reset_cycles=... design0=.../... design1=.../...`.

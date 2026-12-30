@@ -1335,6 +1335,130 @@ bool SNLLogicCloud::rejectOpaqueInternalOutput(naja::DNL::DNLID termID) {
   return true;
 }
 
+bool SNLLogicCloud::isLogicRead(naja::DNL::DNLID termID) {
+  const auto* instTerm = naja::DNL::get()->getDNLTerminalFromID(termID).getSnlTerm();
+  return instTerm != nullptr && !instTerm->getInstance()->getModel()->isAssign();
+}
+
+namespace {
+
+bool mayBeReleased(const DNLFull& dnl, DNLID isoID, size_t depth);
+
+// Whether the cell output `driver` may release its net: an assignment and a
+// multiplexer pass the high-impedance value of their data on (IEEE Std
+// 1800-2017, 10.3 and 11.4.11). Every other cell drives its output.
+bool mayRelease(const DNLFull& dnl, DNLID driver, size_t depth = 0) {
+  const auto& term = dnl.getDNLTerminalFromID(driver);
+  if (term.getSnlBitTerm()->getDirection() !=
+      (term.isTopPort() ? SNLBitTerm::Direction::Input : SNLBitTerm::Direction::Output)) {
+    return true;
+  }
+  if (term.isTopPort()) return false;
+  const auto& inst = term.getDNLInstance();
+  const auto& layout = getModelInputLayout(dnl, inst.getSNLModel());
+  const DNLID firstTerm = inst.getTermIndexes().first;
+  const auto input = [&](size_t flatTermID) {
+    return mayBeReleased(dnl, dnl.getDNLTerminalFromID(firstTerm + flatTermID).getIsoID(), depth + 1);
+  };
+  if (layout.isAssign) {
+    return layout.nonOutputTermFlatIDs.size() != 1 || input(layout.nonOutputTermFlatIDs.front());
+  }
+  if (!layout.isMux2) return false;
+  const auto bit = static_cast<NLID::Bit>(term.getSnlBitTerm()->getBit());
+  const auto a = layout.muxInputAFlatIDs.find(bit);
+  const auto b = layout.muxInputBFlatIDs.find(bit);
+  return a == layout.muxInputAFlatIDs.end() || b == layout.muxInputBFlatIDs.end() ||
+         input(a->second) || input(b->second);
+}
+
+// Whether the net may be released: it is the high-impedance constant, it has
+// no single driver, or its driver may release it.
+bool mayBeReleased(const DNLFull& dnl, DNLID isoID, size_t depth) {
+  if (isoID == DNLID_MAX || depth > 64) return true;
+  const auto& iso = dnl.getDNLIsoDB().getIsoFromIsoIDconst(isoID);
+  if (iso.isConstant()) return iso.isConstantZ();
+  return iso.getDrivers().size() != 1 || mayRelease(dnl, iso.getDrivers().front(), depth);
+}
+
+}  // namespace
+
+// The value of a bidirectional port. The port is split into what the outside
+// drives, a free input, and the value on its net (Jolly, Parashkevov and
+// McDougall, "Automated equivalence checking of switch level circuits", DAC
+// 2002, sections 2 and 3.1: the values at inout ports are functions of the
+// values applied at input and inout ports). The net has the data of its cell
+// while the cell drives and the outside value while it does not: a
+// three-state driver gives its data when enabled and z otherwise, and a
+// driven value wins over z (IEEE Std 1800-2017, 11.4.11, 28.6 and Table 6-2),
+// so the three-state driver is a multiplexer between the data and the pad
+// (Actel application note AC119, "Implementing three-state and bidirectional
+// buses with multiplexers in Actel FPGAs", 1997, p. 5-87). Recognized here:
+// a net with the top port and one output of a primitive of the design text
+// on it, where that output is, through assignments, a two-way multiplexer
+// with the high-impedance constant on exactly one side and a driven net on
+// the other. A cell that is never released is the same with the enable at 1:
+// the net has its data in every cycle. Where the outside drives against a
+// driving cell the standard gives x; this model keeps the data of the cell.
+SNLLogicCloud::PadNet SNLLogicCloud::padNet(const naja::DNL::DNLFull& dnl,
+                                           const naja::DNL::DNLIso& iso) {
+  PadNet pad;
+  if (iso.getDrivers().size() != 2) return {};
+  for (const DNLID driver : iso.getDrivers()) {
+    const auto& term = dnl.getDNLTerminalFromID(driver);
+    if (!term.isTopPort()) {
+      pad.driver = driver;
+    } else if (term.getSnlBitTerm()->getDirection() == SNLBitTerm::Direction::InOut) {
+      pad.port = driver;
+    }
+  }
+  if (pad.driver == DNLID_MAX || pad.port == DNLID_MAX) return {};
+  // A library cell on the net is not read as a pad: only its function is
+  // known here, not when it releases its pin.
+  const auto& cell = dnl.getDNLTerminalFromID(pad.driver);
+  if (cell.getSnlBitTerm()->getDirection() != SNLBitTerm::Direction::Output ||
+      !NLDB0::isDB0Primitive(cell.getDNLInstance().getSNLModel())) {
+    return {};
+  }
+  const auto& isos = dnl.getDNLIsoDB();
+  DNLID at = pad.driver;
+  for (size_t assignments = 0; assignments < 64; ++assignments) {
+    const auto& term = dnl.getDNLTerminalFromID(at);
+    if (term.isTopPort()) break;
+    const auto& inst = term.getDNLInstance();
+    const auto& layout = getModelInputLayout(dnl, inst.getSNLModel());
+    const DNLID firstTerm = inst.getTermIndexes().first;
+    const auto isoOf = [&](size_t flatTermID) {
+      return dnl.getDNLTerminalFromID(firstTerm + flatTermID).getIsoID();
+    };
+    if (layout.isAssign) {
+      const DNLID isoID =
+          layout.nonOutputTermFlatIDs.size() == 1 ? isoOf(layout.nonOutputTermFlatIDs.front()) : DNLID_MAX;
+      if (isoID == DNLID_MAX) break;
+      const auto& source = isos.getIsoFromIsoIDconst(isoID);
+      if (source.isConstant() || source.getDrivers().size() != 1) break;
+      at = source.getDrivers().front();
+      continue;
+    }
+    if (!layout.isMux2) break;
+    const auto bit = static_cast<NLID::Bit>(term.getSnlBitTerm()->getBit());
+    const auto a = layout.muxInputAFlatIDs.find(bit);
+    const auto b = layout.muxInputBFlatIDs.find(bit);
+    if (a == layout.muxInputAFlatIDs.end() || b == layout.muxInputBFlatIDs.end()) break;
+    const auto releases = [&](size_t flatTermID) {
+      const DNLID isoID = isoOf(flatTermID);
+      return isoID != DNLID_MAX && isos.getIsoFromIsoIDconst(isoID).isConstantZ();
+    };
+    if (releases(a->second) == releases(b->second)) break;
+    const bool first = releases(a->second);
+    if (mayBeReleased(dnl, isoOf(first ? b->second : a->second), 0)) return {};
+    pad.released = firstTerm + (first ? a->second : b->second);
+    return pad;
+  }
+  // No three-state driver: the cell has to drive in every cycle.
+  if (mayRelease(dnl, pad.driver)) return {};
+  return pad;
+}
+
 void SNLLogicCloud::compute() {
   refreshPerDnlCaches(dnl_);
   clearNewIterationInputsTL();
@@ -1352,7 +1476,7 @@ void SNLLogicCloud::compute() {
     const auto& iso = dnl_.getDNLIsoDB().getIsoFromIsoIDconst(
         getIsoIDCached(seedOutputTerm_, termIsoIDs));
     // LCOV_EXCL_START
-    if (iso.getDrivers().size() > 1) {
+    if (iso.getDrivers().size() > 1 && valueDriver(iso) == DNLID_MAX) {
       #ifdef DEBUG_PRINTS
       for (const auto& driver : iso.getDrivers()) {
         DEBUG_LOG("Driver: %s\n", dnl_.getDNLTerminalFromID(driver)
@@ -1379,7 +1503,7 @@ void SNLLogicCloud::compute() {
     }
     // LCOV_DISABLED_STOP
     // LCOV_EXCL_STOP
-    const auto& driver = iso.getDrivers().front();
+    const DNLID driver = valueDriver(iso);
     auto& inst = dnl_.getDNLTerminalFromID(driver).getDNLInstance();
     if (rejectOpaqueInternalOutput(driver)) {
       return;
@@ -1484,7 +1608,7 @@ void SNLLogicCloud::compute() {
       const auto& iso = dnl_.getDNLIsoDB().getIsoFromIsoIDconst(
           getIsoIDCached(input, termIsoIDs));
       const bool cachedAsInput = canUseCachedIsoShortcut(iso, input);
-      if (!isInput(input) && !cachedAsInput && !iso.isConstant()) {
+      if (!isInput(input) && !cachedAsInput && !isLeafNet(iso, input)) {
         reachedPIs = false;
         break;
       }
@@ -1510,7 +1634,7 @@ void SNLLogicCloud::compute() {
       const auto& iso = dnl_.getDNLIsoDB().getIsoFromIsoIDconst(
           getIsoIDCached(input, termIsoIDs));
       if (isInput(input) || canUseCachedIsoShortcut(iso, input) ||
-          iso.isConstant()) {
+          isLeafNet(iso, input)) {
         newIterationInputs.emplace_back(input);
         DEBUG_LOG("Adding input id: %zu %s\n", input,
                   dnl_.getDNLTerminalFromID(input)
@@ -1537,7 +1661,7 @@ void SNLLogicCloud::compute() {
       if (iso.getDrivers().size() >= 1) {
         // proper error with names of all the drivers
         // throw an error and separate names by comma
-        if (iso.getDrivers().size() > 1) {
+        if (iso.getDrivers().size() > 1 && valueDriver(iso) == DNLID_MAX) {
           skipReason_ = SkipReason::MultiDriver;
           skipReasonText_ = "its iso has multiple drivers during cloud expansion";
           reportCloudSkippedRoot(&dnl_, seedOutputTerm_, input, DNLID_MAX,
@@ -1565,7 +1689,7 @@ void SNLLogicCloud::compute() {
         // LCOV_DISABLED_STOP
         // LCOV_EXCL_STOP
       }
-      const auto& driver = iso.getDrivers().front();
+      const DNLID driver = valueDriver(iso);
       if (rejectOpaqueInternalOutput(driver)) {
         return;
       }
@@ -1722,7 +1846,7 @@ void SNLLogicCloud::compute() {
     const auto& iso = dnl_.getDNLIsoDB().getIsoFromIsoIDconst(
         dnl_.getDNLTerminalFromID(input).getIsoID());
     const bool cachedAsInput = canUseCachedIsoShortcut(iso, input);
-    assert(isInput(input) || cachedAsInput || iso.isConstant());
+    assert(isInput(input) || cachedAsInput || isLeafNet(iso, input));
   }
   #endif
 }

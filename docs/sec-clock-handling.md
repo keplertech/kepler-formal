@@ -89,15 +89,43 @@ its clock pin:
 - inverted clock-tree carriers flip the phase
 - inverted clock pins such as `CKN` or `CLKN` flip the phase
 
-Within a single clock domain, SEC samples the macro-cycle just before the
-positive edge:
+A clock with a register on its falling edge gets a step for each of its
+edges: SEC reads the level of that clock in every step, as described under
+[Multiple Clock Domains](#multiple-clock-domains), also when the design has
+one clock. One step for a whole clock period would compare the outputs once
+per period and give each input one value per period, so a difference that
+shows only between the two edges would stay unseen.
+
+Example: `p` loads `d` on the rising edge of `clk` and `n` loads `p` on the
+falling edge. The output `p & !n` is 1 from a rising edge that sets `p` to the
+falling edge after it, and 0 at every other time. With a step for each edge
+SEC tells it from a constant 0. In the same way a register that loads `d` on
+the rising edge differs from one that loads `d` on the falling edge as soon as
+`d` changes between the two edges. With a declared reset the outputs are
+compared at the rising edge only, as that section describes.
+
+Where a step for each edge is not available (the cases are listed in that
+section), every step is an edge of all clocks. A register on a falling edge
+and the outputs that read it are then left out of the comparison, with the
+`clock-edge` origin. This also holds when only one of the two designs has
+such a register: a register on the rising edge is not compared with one on
+the falling edge.
+
+A pair in which a design has latches is the exception. The latch abstraction
+of [sec-latch-support.md](sec-latch-support.md) needs both edges of a clock
+in one step, so SEC keeps that form there and samples the step just before
+the positive edge:
 
 1. Positive-edge state updates first.
 2. Negative-edge state in the same domain then sees the positive-edge next-state
    value.
 
-This supports common same-domain communication patterns where a positive-edge
-flop feeds a negative-edge flop through combinational logic.
+This is the phase abstraction of Hasteer, Mathur and Banerjee ("Efficient
+equivalence checking of multi-phase designs using phase abstraction and
+retiming", ACM TODAES 1998, section 3.1) without two of its conditions: the
+article gives each phase its own inputs and compares the outputs of every
+phase. For such a pair, a difference that shows only between the two edges of
+a clock is therefore not found.
 
 SEC does not compose state updates across different clock domains. Different
 domains are treated as separate abstract events, and crossings are not assumed
@@ -179,9 +207,8 @@ design, not to relate internal names across the two compared designs.
 SEC can extract state from multiple clock domains in one design. However, this
 is not full clock-domain-crossing verification.
 
-For same-domain, mixed-phase state, SEC composes positive-edge and negative-edge
-updates as described above. For different domains, SEC does not invent an
-ordering or timing relation.
+State on both edges of one clock is handled as described above. For different
+domains, SEC does not invent an ordering or timing relation.
 
 During extraction, SEC records a domain for each modeled state bit when the
 clock event is known. It then checks whether:
@@ -193,7 +220,8 @@ A latch open while its clock is low counts as state of that clock, also where
 SEC reads through it. A register or memory word on a clock without a domain
 that reads such a latch is skipped.
 
-When a cone reads more than one domain, SEC models the clocks as independent
+When a cone reads more than one domain, or a clock has a register on its
+falling edge, SEC models the clocks as independent
 (Clarke, Kroening and Yorav, "Specifying and Verifying Systems with Multiple
 Clocks", ICCD 2003):
 
@@ -219,6 +247,25 @@ Example: a register `a` on clock `clk_a` feeds a register `b` on clock
 and `a` keeps its value; in a step where both have an edge, `b` takes the old
 value of `a`.
 
+A clock with a register on its falling edge is modeled with its level
+(section III.A and figure 4 of the same article by Ganai and Gupta):
+
+- The clock input gives the level of the clock in the step, and one added
+  register holds the level of the step before: the clock delayed by one step.
+- A step where the level goes from low to high is the rising edge, and a step
+  where it goes from high to low is the falling edge. Each register takes its
+  next value at its own edge and otherwise keeps its value.
+- The level before the first step is fixed in a proof. As the article takes
+  one case of the initial phases at a time, SEC runs the proof once with the
+  clock low before the first step and once with it high; several such clocks
+  give every combination. The designs are equivalent where every case proves
+  it, and a difference in one case is a difference.
+
+Example: `tck` has register `a` on its rising edge and register `b`, which
+samples `a`, on its falling edge. With `tck` low before the first step and
+then high, high and low in three steps, `a` loads in the first step, nothing
+loads in the second and `b` takes the value of `a` in the third.
+
 Each register keeps its own unknown power-up value, so no power-up relation
 between the designs is assumed. Like the single-clock model, this model has no
 setup and hold times and no metastability: it proves the designs equal under
@@ -226,35 +273,78 @@ any interleaving of edges, not that a crossing is safe. Clocks that the
 system drives together, or at a fixed ratio, are still independent here:
 designs that agree only for such clocks are reported different.
 
-Once a crossing makes the model apply, it covers every register of the two
-designs, also those behind outputs on one clock. An asynchronous clear then
+Once the model applies, it covers every register of the two designs, also
+those behind outputs on one clock. An asynchronous clear then
 acts between the edges of its own clock, so a register with an asynchronous
 clear and one cleared at its next edge are told apart, which the previous
 rule does not do.
 
-The model applies when every flip-flop and every memory samples the rising
-edge of a clock input with no gate on the clock; a state that keeps its value
-in every step needs no clock. A gate can open between two edges of its clock,
-for example when its enable rises while the clock is high, and no step of the
-model shows that edge. The previous rule stays for a design with falling-edge
-state, latches, a gated clock, a clock that is not an input, a clock input
-that is also read as data, or a memory with a reset, several write clocks or
-a read through a register. Under that rule an output whose cone spans more
-than one domain is skipped with the `multi-clock-domain` origin. A memory with
+The model applies when every flip-flop and every memory samples an edge of a
+clock input; a state that keeps its value in every step needs no clock. A
+gate on the clock of a register is modeled as the clock is, which the clock
+model of the same article also does for a gated clock: one added register
+holds the level of the gated clock pin in the step before, and the register
+behind the gate loads in a step where that pin goes from low to high. A gate
+can also open between two edges of its clock, for example when its enable
+rises while the clock is high, and no step of the model shows that edge. So
+the gate has to keep the pin low at one level of the clock and, at the other
+level, read only registers without a gate that load on the edge leaving that
+level. Example: a memory clocked by `!clk & en`, where `en` comes from
+registers on the rising edge, loads at each falling edge of `clk` where `en`
+is 1. The previous rule stays for a design with latches, a gate that does not
+keep to this, a clock that is not an input, a clock input
+that an output or state on another clock reads as data, or a memory with a
+reset, several write clocks or a read through a register. A register that
+reads its own clock reads the value its edge leaves, 1 after a rising edge and
+0 after a falling one, so the model applies to it. Under that rule an output whose cone spans more
+than one domain is skipped with the `multi-clock-domain` origin, and in a
+pair without latches a register on a falling edge is left out with the
+`clock-edge` origin. A memory with
 one write clock, no reset and a direct read belongs to the domain of its write
 clock. Another memory, and a register whose clock is not recognized, belong to
 no domain, so a cone that crosses clocks through them is compared as if every
 step were an edge of all clocks.
 
 Both designs are compared with the previous rule when they do not have the
-same clocks with edges of their own, and when a reset is declared: the reset
-cycles load a register only at an edge of its clock, and with free clocks a
-register set only by a synchronous reset could stay unknown after them.
+same clocks with edges of their own or the same clocks with falling-edge
+registers.
+
+When a reset is declared, the clocks are not free: the reset cycles load a
+register only at an edge of its clock, and with free clocks a register set
+only by a synchronous reset could stay unknown after them. A pair with one
+clock that has falling-edge registers then gets that clock on a schedule
+(the clock schedules of the same article): a rising edge and a falling edge
+in turn, each a step. A clock cycle is two steps, in the reset cycles and
+wherever else cycles are counted. With the schedule:
+
+- No step lies between two edges. An input that a register reads without an
+  edge of its clock, through an asynchronous control or the gate of its
+  clock, has to be a declared reset port, which keeps its value after the
+  reset cycles.
+- The outputs are compared at the rising edge, where the logic around the
+  design reads them: the comparison is a property clocked on that edge (the
+  clocked specifications of the same article). Two designs whose outputs
+  differ only between the two edges of a period are equivalent.
+- The proof runs once with the clock low before the first step and once with
+  it high, as above.
+
+Example: one design reads a value from a memory on the falling edge and
+drives it to an output; the other keeps a copy of that value in a register
+on the rising edge and drives the copy. The second design shows a new value
+half a period earlier, and at every rising edge the two outputs are the same:
+the designs are equivalent. A register that loads `d` on the falling edge is
+still told from one that loads `d` on the rising edge, because the two hold
+different values of `d` at a rising edge.
+
+Another pair with a declared reset is compared with the previous rule.
 
 In a counterexample, the value of a clock input in a step says whether that
 clock has an edge in it. The waveform and the replay testbench raise the
 clock in the middle of those steps only, and lower it where the next step
-begins.
+begins. For a clock with falling-edge registers the value is the level of the
+clock in the step: the waveform and the replay move that clock in the middle
+of the steps where its level changes, from the start level of the case that
+found the difference.
 
 ## CDC Boundary
 
@@ -277,7 +367,9 @@ partial coverage:
 SEC checked-output coverage: <percent> (<covered>/<existing> covered/existing outputs)
 ```
 
-The skipped reason is summarized as `multi-clock-domain`.
+The skipped reason is summarized as `multi-clock-domain`, or as `clock-edge`
+for an output that reads a register on a falling edge where that edge has no
+step of its own.
 
 When `--report-skipped-pos` or `report_skipped_pos: true` is enabled, SEC may
 also write:
@@ -302,4 +394,5 @@ Use this interpretation when reviewing SEC output:
 | Full coverage on a single-clock design | SEC modeled the clocked state under one abstract event. |
 | Full coverage on a multi-clock design | Covered observed outputs did not require an unsupported cross-domain timing assumption under the extracted model. |
 | Partial coverage with `multi-clock-domain` skips | Some observed outputs crossed extracted clock domains and were intentionally skipped. |
+| Partial coverage with `clock-edge` skips | Some observed outputs read a register on a falling clock edge in a comparison that has no step for that edge. |
 | Partial coverage with reset/unconnected/loop skips | Those issues blocked coverage first; the run does not prove whether skipped outputs are also CDC-sensitive. |

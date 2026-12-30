@@ -23,12 +23,28 @@ class SNLLogicCloud {
   SNLLogicCloud(naja::DNL::DNLID seedOutputTerm,
                 const std::vector<bool>& PIs,
                 const std::vector<bool>& POs,
-                bool stopAtOpaqueInternalOutputs = false)
+                bool stopAtOpaqueInternalOutputs = false,
+                bool undrivenNetsAreLeaves = false)
       : seedOutputTerm_(seedOutputTerm), dnl_(*naja::DNL::get()),
         PIs_(PIs), POs_(POs),
-        stopAtOpaqueInternalOutputs_(stopAtOpaqueInternalOutputs) {
+        stopAtOpaqueInternalOutputs_(stopAtOpaqueInternalOutputs),
+        undrivenNetsAreLeaves_(undrivenNetsAreLeaves) {
   }
   void compute();
+  // Whether logic reads its net at this terminal. An assignment only passes
+  // the value on, and a port of the top design reads nothing.
+  static bool isLogicRead(naja::DNL::DNLID termID);
+  // A pad net: the net of a bidirectional top port that one cell drives.
+  // `driver` is the cell output on the net and `port` the top port; both are
+  // DNLID_MAX for any other net. `released` is the pin of a three-state
+  // driver that reads the high-impedance constant, DNLID_MAX for a cell that
+  // drives in every cycle.
+  struct PadNet {
+    naja::DNL::DNLID driver = naja::DNL::DNLID_MAX;
+    naja::DNL::DNLID port = naja::DNL::DNLID_MAX;
+    naja::DNL::DNLID released = naja::DNL::DNLID_MAX;
+  };
+  static PadNet padNet(const naja::DNL::DNLFull& dnl, const naja::DNL::DNLIso& iso);
   static void flushSkippedPOReports();
   bool isInput(naja::DNL::DNLID inputTerm);
   bool isOutput(naja::DNL::DNLID inputTerm);
@@ -102,6 +118,19 @@ class SNLLogicCloud {
       const std::shared_ptr<const std::vector<naja::DNL::DNLID>>&
           termIsoIDs) const;
   bool rejectOpaqueInternalOutput(naja::DNL::DNLID termID);
+  // A net that ends the cone as a leaf where `reader` reads it: a constant,
+  // or, when the caller has a value for it, a net without a driver.
+  bool isLeafNet(const naja::DNL::DNLIso& iso, naja::DNL::DNLID reader) const {
+    return iso.isConstant() ||
+           (undrivenNetsAreLeaves_ && iso.getDrivers().empty() && isLogicRead(reader));
+  }
+  // The terminal a net has its value from: its driver, or the cell of a pad
+  // net where the caller has a value for what the outside drives. DNLID_MAX
+  // for a net with no driver or with several.
+  naja::DNL::DNLID valueDriver(const naja::DNL::DNLIso& iso) const {
+    if (iso.getDrivers().size() == 1) return iso.getDrivers().front();
+    return undrivenNetsAreLeaves_ ? padNet(dnl_, iso).driver : naja::DNL::DNLID_MAX;
+  }
 
   naja::DNL::DNLID seedOutputTerm_;
   TermIDVector currentIterationInputs_;
@@ -110,6 +139,7 @@ class SNLLogicCloud {
   const std::vector<bool>& PIs_;
   const std::vector<bool>& POs_;
   bool stopAtOpaqueInternalOutputs_ = false;
+  bool undrivenNetsAreLeaves_ = false;
   SkipReason skipReason_ = SkipReason::None;
   std::string skipReasonText_;
   naja::DNL::DNLID opaqueInternalTerm_ = naja::DNL::DNLID_MAX;
