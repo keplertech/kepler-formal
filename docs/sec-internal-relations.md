@@ -12,7 +12,8 @@ only after a proof over the original transitions and the boot state.
 With signal correspondence switched on, one step comes before everything
 below: state signal correspondence, which closes outputs by a relation it
 proves on the 0/1 functions of the designs. It hands on proved outputs only;
-the passes of this document work on what it leaves open. See
+the passes of this document work on what it leaves open. Two designs whose
+registers all pair by name have those pairs tried even before that step. See
 [sec-state-signal-correspondence.md](sec-state-signal-correspondence.md).
 
 ## 1. Guessing candidate pairs

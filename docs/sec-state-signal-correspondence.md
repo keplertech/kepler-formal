@@ -9,6 +9,14 @@ relation by induction on the 0/1 functions of the designs, and closes every
 output the relation makes equal. What it leaves open goes to the other passes
 and to the engine of the run, unchanged.
 
+Where every register of each design has a partner of the same name in the
+other, as in two netlists of one flow, the pairs of those registers are tried
+before the step: they are proved equal on the three-valued values, from the
+boot state, and an output is closed when it becomes one formula over them
+([vE00]). The step then runs for the outputs still open, or not at all. Take
+two netlists that differ in the buffers a resizing tool added: every register
+has its partner, every output is one formula, and the step has nothing to do.
+
 This document says what a proof of this step means, how the step works on a
 small example, and which published article each part comes from. References
 are listed in full at the end and cited by a short name.

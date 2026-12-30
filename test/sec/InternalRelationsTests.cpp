@@ -964,6 +964,60 @@ TEST_F(InternalRelationsTests, TheTwoOutputsOfAFlopAreNamedForStateSignalCorresp
   EXPECT_EQ(problem.property, BoolExpr::createTrue());
 }
 
+TEST_F(InternalRelationsTests, RegistersPairedByNameComeBeforeStateSignalCorrespondence) {
+  // q loads the input and r loads q; the output is r. With every register
+  // named alike and written alike, the pairs close the output and state signal
+  // correspondence does not run. It runs where design1 stores the inverse in
+  // r, and first where a register of design1 has another name.
+  const SignalKey q{{1}, {1}};
+  const SignalKey r{{2}, {2}};
+  const SignalKey y{{3}, {3}};
+  const SignalKey in{{4}, {4}};
+  const auto design = [&](const std::string& nameOfR, bool inverse) {
+    SequentialDesignModel model;
+    model.stateBits = {q, r};
+    model.inputVarByKey = {{q, 2}, {r, 3}, {in, 4}};
+    model.environmentInputs = {in};
+    model.displayNameByKey = {{q, "q"}, {r, nameOfR}, {in, "in"}, {y, "y"}};
+    BoolExpr* held = BoolExpr::Var(3);
+    model.nextStateExprByStateKey = {
+        {q, BoolExpr::Var(4)}, {r, inverse ? BoolExpr::Not(BoolExpr::Var(2)) : BoolExpr::Var(2)}};
+    model.allObservedOutputs = model.observedOutputs = {y};
+    model.observedOutputExprByKey[y] = inverse ? BoolExpr::Not(held) : held;
+    return model;
+  };
+  struct Case {
+    std::string name;
+    bool inverse;
+    bool pairsTried;
+    bool stepRuns;
+  };
+  for (const Case& at : {Case{"r", false, true, false}, Case{"r", true, true, true},
+                         Case{"other", false, false, true}}) {
+    SCOPED_TRACE(at.name + (at.inverse ? " inverse" : ""));
+    const auto model0 = design("r", false);
+    const auto model1 = design(at.name, at.inverse);
+    // Rails 10..13 for q and r of design0, 14..17 for those of design1.
+    auto problem = lazyDualRailProblem({&model0, &model1}, {4});
+    const size_t one = at.inverse ? 17 : 16;
+    const size_t zero = at.inverse ? 16 : 17;
+    setGuardedOutput(problem, BoolExpr::Var(12), BoolExpr::Var(13), BoolExpr::Var(one),
+                     BoolExpr::Var(zero));
+    problem.dualRailObservedOutputs0 = {{BoolExpr::Var(12), BoolExpr::Var(13)}};
+    problem.dualRailObservedOutputs1 = {{BoolExpr::Var(one), BoolExpr::Var(zero)}};
+    testing::internal::CaptureStdout();
+    learnInternalStateRelations(model0, model1, problem, {}, Config::SolverType::KISSAT, true);
+    const std::string summary = testing::internal::GetCapturedStdout();
+    const size_t pairs = summary.find("structurally_proved_outputs=");
+    const size_t step = summary.find("state_signal_correspondence ");
+    EXPECT_EQ(step != std::string::npos, at.stepRuns) << summary;
+    EXPECT_EQ(pairs < step, at.pairsTried) << summary;
+    EXPECT_EQ(problem.property, BoolExpr::createTrue()) << summary;
+    // The pairs stay in the problem only where they close every output.
+    EXPECT_EQ(problem.sameFrameStateEqualityPairs0.size(), at.stepRuns ? 0u : 4u);
+  }
+}
+
 TEST_F(InternalRelationsTests, BinaryDischargeSkipsOutputsWithoutAFunctionOnBothSides) {
   // Same designs as BinaryRoundRelatesPairsThatDifferOnlyInShape, plus
   // two observed output names that have no function to compare: "w" is a

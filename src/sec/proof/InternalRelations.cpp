@@ -1940,6 +1940,43 @@ StateSignalInput stateSignalInput(const SequentialDesignModel& model0,
   return input;
 }
 
+// The registers of the two designs paired by their names, or none unless every
+// register of each design has one partner.
+static std::vector<InternalRelationCandidate> registersPairedByName(
+    const SequentialDesignModel& model0,
+    const SequentialDesignModel& model1,
+    const KInductionProblem& problem) {
+  std::vector<InternalRelationCandidate> pairs;
+  if (model0.stateBits.size() != model1.stateBits.size()) {
+    return pairs;
+  }
+  std::unordered_map<std::string_view, size_t> unpaired;
+  for (size_t i = 0; i < model0.stateBits.size(); ++i) {
+    const auto name = model0.displayNameByKey.find(model0.stateBits[i]);
+    if (name == model0.displayNameByKey.end() || !unpaired.emplace(name->second, i).second) {
+      return pairs;
+    }
+  }
+  const auto railsOf = [](const std::vector<size_t>& symbols, size_t i) {
+    return DualRailSymbolPair{symbols.at(2 * i), symbols.at(2 * i + 1)};
+  };
+  for (size_t i = 0; i < model1.stateBits.size(); ++i) {
+    const auto name = model1.displayNameByKey.find(model1.stateBits[i]);
+    const auto partner =
+        name == model1.displayNameByKey.end() ? unpaired.end() : unpaired.find(name->second);
+    if (partner == unpaired.end()) {
+      return {};
+    }
+    const auto rails0 = railsOf(problem.state0Symbols, partner->second);
+    const auto rails1 = railsOf(problem.state1Symbols, i);
+    unpaired.erase(partner);
+    pairs.push_back({{{rails0.mayBeOne, rails1.mayBeOne}, {rails0.mayBeZero, rails1.mayBeZero}},
+                     {rails0, rails1},
+                     isSecDiagEnabled() ? name->second : std::string()});
+  }
+  return pairs;
+}
+
 void learnInternalStateRelations(
     const SequentialDesignModel& model0,
     const SequentialDesignModel& model1,
@@ -1950,15 +1987,31 @@ void learnInternalStateRelations(
   if (!options.learnInternalRelations) {
     return;
   }
-  // State signal correspondence comes first. It needs no guess of which
-  // registers belong together, and what it proves is proved for good: the
-  // relations below are then looked for only when an output is still open.
+  // State signal correspondence comes before the learner. It needs no guess
+  // of which registers belong together, and what it proves is proved for good:
+  // the relations below are then looked for only when an output is still open.
   // Like the signal correspondence pass further down, it may relate signals
   // that are unknown on both sides, so it is left out when X equality is
   // disallowed.
   if (options.signalCorrespondence && options.stateSignalCorrespondence &&
       options.allowXEqualityInInternalRelations && problem.usesDualRailStateEncoding &&
       problem.lazyTransitions != nullptr) {
+    // Two netlists of one flow name their registers alike. Equal registers
+    // then often make every output one formula (van Eijk, "Sequential
+    // equivalence checking based on structural similarities", IEEE TCAD
+    // 19(7), 2000), for a small part of the work of the step.
+    if (const auto pairs = registersPairedByName(model0, model1, problem); !pairs.empty()) {
+      auto& equalities = problem.sameFrameStateEqualityPairs0;
+      const size_t before = equalities.size();
+      const auto proved = proveInternalRelations(problem, pairs, options, solverType);
+      equalities.insert(equalities.end(), proved.begin(), proved.end());
+      dischargeStructurallyEquivalentOutputs(problem, diagnostics);
+      if (!hasOpenOutput(problem)) {
+        return;
+      }
+      // The learner below looks for these pairs again, among others.
+      equalities.resize(before);
+    }
     const auto result = proveStateSignalCorrespondence(
         problem, stateSignalInput(model0, model1, problem), solverType);
     const std::vector<char> provedOutputs(result.provedOutputs.begin(),

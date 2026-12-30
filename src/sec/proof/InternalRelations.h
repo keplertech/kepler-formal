@@ -32,7 +32,8 @@ struct InternalRelationOptions {
   // part of the goal PDR proves for the outputs still open.
   bool compatibleRegisterGuesses = true;
   // State signal correspondence runs before the other passes, when signal
-  // correspondence is on.
+  // correspondence is on. Only the pairs of two designs whose registers all
+  // pair by name come before it.
   bool stateSignalCorrespondence = true;
 };
 
