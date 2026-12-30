@@ -512,8 +512,8 @@ bool writeSecRunFolder(const SEC::SequentialEquivalenceResult& result,
   } else if (proved) {
     report += ",\n  \"k\": " + number(result.bound);
   }
-  if (!different && !result.reason.empty()) {
-    report += ",\n  \"reason\": " + jsonString(result.reason);
+  if (const auto reason = result.fullReason(); !different && !reason.empty()) {
+    report += ",\n  \"reason\": " + jsonString(reason);
   }
   report +=
       ",\n  \"outputs\": {\"total\": " + number(result.totalOutputs) +

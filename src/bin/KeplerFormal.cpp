@@ -3012,7 +3012,7 @@ static int KeplerFormalMainImpl(
       [&](const KEPLER_FORMAL::SEC::SequentialEquivalenceResult& result) {
         if (runResult != nullptr) {
           runResult->bound = result.bound;
-          runResult->reason = result.reason;
+          runResult->reason = result.fullReason();
           runResult->coveredOutputs = result.coveredOutputs;
           runResult->totalOutputs = result.totalOutputs;
           runResult->skippedObservedOutputs = result.skippedObservedOutputs;
@@ -3030,6 +3030,10 @@ static int KeplerFormalMainImpl(
               result.status == KEPLER_FORMAL::SEC::SequentialEquivalenceStatus::PartiallyProved) {
             runResult->provenOutputs = result.coveredOutputs;
           }
+          runResult->unprovenOutputs.insert(runResult->unprovenOutputs.end(),
+                                            result.outputsNeverSeenKnown.begin(),
+                                            result.outputsNeverSeenKnown.end());
+          runResult->outputsThatCanBeUnknown = result.outputsThatCanBeUnknown;
         }
         // Naja creates its logger lazily and may replace spdlog's default
         // logger while loading SystemVerilog. Restore the run logger before
@@ -3053,22 +3057,9 @@ static int KeplerFormalMainImpl(
               "state without a known start value, and no input sequence gives "
               "a known 0 in one design against a known 1 in the other.",
               result.outputsProvedOnUnknownState);
-          if (!result.outputsNeverSeenKnown.empty()) {
-            std::ostringstream names;
-            constexpr size_t kShownOutputs = 8;
-            for (size_t i = 0;
-                 i < result.outputsNeverSeenKnown.size() && i < kShownOutputs; ++i) {
-              names << (i == 0 ? "" : ", ") << result.outputsNeverSeenKnown[i];
-            }
-            if (result.outputsNeverSeenKnown.size() > kShownOutputs) {
-              names << ", and " << result.outputsNeverSeenKnown.size() - kShownOutputs
-                    << " more";
-            }
-            SPDLOG_WARN(
-                "SEC: a random simulation never saw {} of them with a known "
-                "value in both designs: {}.",
-                result.outputsNeverSeenKnown.size(), names.str());
-          }
+        }
+        for (const auto& line : result.unknownOutputLines()) {
+          SPDLOG_WARN("SEC: {}", line);
         }
         if (result.proofProgress.has_value()) {
           const auto& progress = *result.proofProgress;
@@ -3187,7 +3178,10 @@ static int KeplerFormalMainImpl(
               runResult->status = KEPLER_FORMAL::RunStatus::Inconclusive;
             }
             // LCOV_EXCL_START
-            if (secInconclusiveStoppedBeforeMaxK(result.reason)) {
+            if (!result.outputsNeverSeenKnown.empty()) {
+              SPDLOG_INFO("SEC was inconclusive: 0/{} outputs proved.",
+                          result.totalOutputs);
+            } else if (secInconclusiveStoppedBeforeMaxK(result.reason)) {
               SPDLOG_INFO(
                   "SEC was inconclusive before completing max_k = {}: {}",
                   secMaxK,

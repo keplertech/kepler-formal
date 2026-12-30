@@ -131,9 +131,13 @@ struct SequentialEquivalenceResult {  // LCOV_EXCL_LINE
   // known start value. They are proved on three-valued values: no input
   // sequence gives a known 0 in one design against a known 1 in the other.
   size_t outputsProvedOnUnknownState = 0;
-  // The outputs compared on three-valued values that a random simulation
-  // never saw with a known value in both designs.
+  // The outputs without a known 0 against a known 1 that a random simulation
+  // never saw with a known value in both designs: there was nothing to
+  // compare, so they are not among the proved ones.
   std::vector<std::string> outputsNeverSeenKnown;
+  // The proved outputs that can be X in some cycles, which were not compared
+  // there.
+  std::vector<std::string> outputsThatCanBeUnknown;
   std::optional<KInductionResult::CounterexampleWitness> witness;
   // With a difference, when a waveform was asked for: the counterexample
   // replayed on the two designs as a value change dump, and a SystemVerilog
@@ -151,6 +155,12 @@ struct SequentialEquivalenceResult {  // LCOV_EXCL_LINE
     return (100.0 * static_cast<double>(coveredOutputs)) /
            static_cast<double>(totalOutputs);
   }
+
+  // What the log says about the outputs above, a line each; empty when there
+  // are none.
+  std::vector<std::string> unknownOutputLines() const;
+  // `reason` with those lines.
+  std::string fullReason() const;
 };
 
 struct SequentialDesignModel;

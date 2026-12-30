@@ -320,7 +320,7 @@ void writeCounterexampleFiles(
 void assignSecResult(const SEC::SequentialEquivalenceResult& proof,
                      RunResult& result) {
   result.bound = proof.bound;
-  result.reason = proof.reason;
+  result.reason = proof.fullReason();
   result.coveredOutputs = proof.coveredOutputs;
   result.totalOutputs = proof.totalOutputs;
   result.skippedObservedOutputs = proof.skippedObservedOutputs;
@@ -333,6 +333,10 @@ void assignSecResult(const SEC::SequentialEquivalenceResult& proof,
              proof.status == SEC::SequentialEquivalenceStatus::PartiallyProved) {
     result.provenOutputs = proof.coveredOutputs;
   }
+  result.unprovenOutputs.insert(result.unprovenOutputs.end(),
+                                proof.outputsNeverSeenKnown.begin(),
+                                proof.outputsNeverSeenKnown.end());
+  result.outputsThatCanBeUnknown = proof.outputsThatCanBeUnknown;
   switch (proof.status) {
     case SEC::SequentialEquivalenceStatus::Exported:
       result.status = RunStatus::Exported;
@@ -464,6 +468,9 @@ int verifyBorrowedDesigns(naja::NL::SNLDesign* design0,
       for (const auto& warning : secIncompleteResetWarnings(proof.resetReport)) {
         SPDLOG_WARN("{}", warning);
       }
+      for (const auto& line : proof.unknownOutputLines()) {
+        SPDLOG_WARN("SEC: {}", line);
+      }
       if (result.status == RunStatus::Exported) {
         SPDLOG_INFO("SEC BTOR2 exported to {}; proof not run", options.btor2Export.path);
       }
@@ -479,8 +486,8 @@ int verifyBorrowedDesigns(naja::NL::SNLDesign* design0,
       SPDLOG_INFO("Borrowed SEC result: {} at k = {} ({}/{} outputs covered)",
                   runStatusName(result.status), result.bound,
                   result.coveredOutputs, result.totalOutputs);
-      if (!result.reason.empty()) {
-        SPDLOG_INFO("{}", result.reason);
+      if (!proof.reason.empty()) {
+        SPDLOG_INFO("{}", proof.reason);
       }
     } else {
       MiterStrategy strategy(design0, design1, options.logFile);

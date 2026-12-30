@@ -15114,11 +15114,12 @@ TEST_F(SequentialEquivalenceStrategyTests,
   const std::string stderrOutput = testing::internal::GetCapturedStderr();
 
   // IMC must enter its own interpolation engine directly. The held X versus
-  // constant 0 is outside the steady-state mismatch predicate.
-  EXPECT_EQ(result.status, SequentialEquivalenceStatus::Equivalent);
-  EXPECT_EQ(result.coveredOutputs, 1u);
+  // constant 0 is outside the steady-state mismatch predicate, so nothing
+  // was compared and the output is not proved.
+  EXPECT_EQ(result.status, SequentialEquivalenceStatus::Inconclusive);
+  EXPECT_EQ(result.coveredOutputs, 0u);
   EXPECT_EQ(result.totalOutputs, 1u);
-  EXPECT_TRUE(result.skippedObservedOutputs.empty());
+  EXPECT_EQ(result.outputsNeverSeenKnown.size(), 1u);
   EXPECT_NE(
       stderrOutput.find("SEC diag: entering imc engine"),
       std::string::npos);
@@ -15306,14 +15307,15 @@ TEST_F(SequentialEquivalenceStrategyTests,
     auto strategy = makeBinaryExtractedSecStrategy(engine);
     const auto result = strategy.runExtractedModels(model0, model1, 2);
 
-    // Both outputs read state without a start value and are proved on
+    // Both outputs read state without a start value and are compared on
     // three-valued values. The held registers stay unknown for ever, so their
-    // outputs never show a known value: the proof says nothing about them,
-    // and the result names them.
-    EXPECT_EQ(result.status, SequentialEquivalenceStatus::Equivalent);
-    EXPECT_EQ(result.coveredOutputs, 2u);
-    EXPECT_EQ(result.outputsProvedOnUnknownState, 2u);
+    // outputs never show a known value: nothing was compared on them, and they
+    // are not proved. The others are, and are unknown on the first cycle only.
+    EXPECT_EQ(result.status, SequentialEquivalenceStatus::PartiallyProved);
+    EXPECT_EQ(result.coveredOutputs, 1u);
+    EXPECT_EQ(result.outputsProvedOnUnknownState, 1u);
     EXPECT_EQ(result.outputsNeverSeenKnown, std::vector<std::string>{"held_out[0]"});
+    EXPECT_EQ(result.outputsThatCanBeUnknown, std::vector<std::string>{"loaded_out[0]"});
   }
 }
 
@@ -15539,11 +15541,12 @@ TEST_F(SequentialEquivalenceStrategyTests,
         strategy.runExtractedModels(models.model0, models.model1, 2);
 
     // The steady-state property checks only cycles where both outputs are
-    // binary-defined. An X-versus-binary cycle is outside that property.
-    EXPECT_EQ(result.status, SequentialEquivalenceStatus::Equivalent);
-    EXPECT_EQ(result.coveredOutputs, 1u);
+    // binary-defined. An X-versus-binary cycle is outside that property, and
+    // here every cycle is one: no difference, and no proof either.
+    EXPECT_EQ(result.status, SequentialEquivalenceStatus::Inconclusive);
+    EXPECT_EQ(result.coveredOutputs, 0u);
     EXPECT_EQ(result.totalOutputs, 1u);
-    EXPECT_TRUE(result.skippedObservedOutputs.empty());
+    EXPECT_EQ(result.outputsNeverSeenKnown.size(), 1u);
   }
 }
 
@@ -15643,11 +15646,14 @@ TEST_F(SequentialEquivalenceStrategyTests,
     const auto pdrResult = pdrStrategy.runExtractedModels(model0, model1, 1);
 
     // PDR proves the steady-state property for all three outputs. Permanent X
-    // values are outside the guarded binary-mismatch predicate.
-    EXPECT_EQ(pdrResult.status, SequentialEquivalenceStatus::Equivalent);
-    EXPECT_EQ(pdrResult.coveredOutputs, 3u);
+    // values are outside the guarded binary-mismatch predicate, so the two
+    // outputs that never leave X do not count as proved.
+    const std::vector<std::string> alwaysUnknown{"residual_state[0]",
+                                                 "residual_state_n[0]"};
+    EXPECT_EQ(pdrResult.status, SequentialEquivalenceStatus::PartiallyProved);
+    EXPECT_EQ(pdrResult.coveredOutputs, 1u);
     EXPECT_EQ(pdrResult.totalOutputs, 3u);
-    EXPECT_TRUE(pdrResult.skippedObservedOutputs.empty());
+    EXPECT_EQ(pdrResult.outputsNeverSeenKnown, alwaysUnknown);
 
     SequentialEquivalenceStrategy imcStrategy(
         nullptr,
@@ -15657,10 +15663,12 @@ TEST_F(SequentialEquivalenceStrategyTests,
         SecEncoding::DualRailSteady);
     const auto imcResult = imcStrategy.runExtractedModels(model0, model1, 1);
 
-    EXPECT_EQ(imcResult.status, SequentialEquivalenceStatus::Equivalent);
-    EXPECT_EQ(imcResult.coveredOutputs, 3u);
+    EXPECT_EQ(imcResult.status, SequentialEquivalenceStatus::PartiallyProved);
+    EXPECT_EQ(imcResult.coveredOutputs, 1u);
     EXPECT_EQ(imcResult.totalOutputs, 3u);
-    EXPECT_TRUE(imcResult.skippedObservedOutputs.empty());
+    EXPECT_EQ(imcResult.outputsNeverSeenKnown, alwaysUnknown);
+    ASSERT_TRUE(imcResult.proofProgress.has_value());
+    EXPECT_EQ(imcResult.proofProgress->provenOutputs, 1u);
   }
 
   {
@@ -22789,11 +22797,11 @@ TEST_F(SequentialEquivalenceStrategyTests,
 }
 
 TEST_F(SequentialEquivalenceStrategyTests,
-       EquivalentDesignsProveSecOnAnOutputBehindARegisterOnANetWithoutADriver) {
+       EquivalentDesignsLeaveOutAnOutputBehindARegisterOnANetWithoutADriver) {
   // The register behind `bad` loads a net without a driver. SEC reads the
   // unknown value of that net at the pin, as it does behind a gate: the
-  // output is compared, proved on three-valued values, and named as never
-  // seen with a known value.
+  // output is compared on three-valued values, never seen with a known value,
+  // and so not proved.
   NLUniverse::create();
   auto* db = NLDB::create(NLUniverse::get());
   auto* library =
@@ -22804,19 +22812,19 @@ TEST_F(SequentialEquivalenceStrategyTests,
   auto strategy = makeBinarySecStrategy(top0, top1);
   const auto result = strategy.run(2);
 
-  EXPECT_EQ(result.status, SequentialEquivalenceStatus::Equivalent);
-  EXPECT_EQ(result.coveredOutputs, 2u);
+  EXPECT_EQ(result.status, SequentialEquivalenceStatus::PartiallyProved);
+  EXPECT_EQ(result.coveredOutputs, 1u);
   EXPECT_EQ(result.totalOutputs, 2u);
-  EXPECT_TRUE(result.skippedObservedOutputs.empty());
   EXPECT_TRUE(result.resetUnanchoredSkippedOutputs.empty());
-  EXPECT_EQ(result.outputsProvedOnUnknownState, 1u);
+  EXPECT_EQ(result.outputsProvedOnUnknownState, 0u);
   EXPECT_EQ(result.outputsNeverSeenKnown, std::vector<std::string>{"bad[0]"});
 }
 
 TEST_F(SequentialEquivalenceStrategyTests,
-       EquivalentDesignsProveSecWhenOnlyOneDesignHasTheNetWithoutADriver) {
+       EquivalentDesignsLeaveItOutWhenOnlyOneDesignHasTheNetWithoutADriver) {
   // As above with a driven register in design 1: a value that is unknown in
-  // one design is no difference against a known value in the other.
+  // one design is no difference against a known value in the other, and no
+  // proof.
   NLUniverse::create();
   auto* db = NLDB::create(NLUniverse::get());
   auto* library =
@@ -22827,11 +22835,10 @@ TEST_F(SequentialEquivalenceStrategyTests,
   auto strategy = makeBinarySecStrategy(top0, top1);
   const auto result = strategy.run(2);
 
-  EXPECT_EQ(result.status, SequentialEquivalenceStatus::Equivalent);
-  EXPECT_EQ(result.coveredOutputs, 2u);
+  EXPECT_EQ(result.status, SequentialEquivalenceStatus::PartiallyProved);
+  EXPECT_EQ(result.coveredOutputs, 1u);
   EXPECT_EQ(result.totalOutputs, 2u);
-  EXPECT_TRUE(result.skippedObservedOutputs.empty());
-  EXPECT_EQ(result.outputsProvedOnUnknownState, 1u);
+  EXPECT_EQ(result.outputsProvedOnUnknownState, 0u);
   EXPECT_EQ(result.outputsNeverSeenKnown, std::vector<std::string>{"bad[0]"});
 }
 

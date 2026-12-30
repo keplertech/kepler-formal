@@ -385,7 +385,6 @@ struct OutputCoverageSelection {
   std::vector<std::string> opaqueCellSkippedOutputs;
   size_t totalOutputs = 0;
   SequentialEquivalenceResetReport resetReport;
-  std::vector<std::string> outputsNeverSeenKnown;
 };
 
 struct AlignedSecInterface {
@@ -1137,7 +1136,6 @@ SequentialEquivalenceResult makeSecResult(
   result.opaqueCellSkippedOutputs = coverage.opaqueCellSkippedOutputs;
   result.extractedBoundaryReports = std::move(extractedBoundaryReports);
   result.resetReport = coverage.resetReport;
-  result.outputsNeverSeenKnown = coverage.outputsNeverSeenKnown;
   result.witness = std::move(witness);
   return result;
 }
@@ -1613,6 +1611,44 @@ class ResetWindowStepper {
     return state;
   }
 
+  // After the window the outputs are compared on every frame, so join each
+  // later frame into the state until nothing can still change.
+  std::vector<ResetAbstractValue> joinLaterFrames(
+      std::vector<ResetAbstractValue> state) {
+    holdResetPorts(false);
+    for (size_t round = 0; round <= 2 * keys_.size() + 1; ++round) {
+      const auto next = step(state);
+      bool changed = false;
+      for (size_t i = 0; i < state.size(); ++i) {
+        const auto joined = joinResetAbstractValues(state[i], next[i]);
+        if (joined != state[i]) {
+          state[i] = joined;
+          changed = true;
+        }
+      }
+      if (!changed) {
+        break;
+      }
+    }
+    return state;
+  }
+
+  // Marks the outputs that can be Free in `state`.
+  void markFreeOutputs(const SequentialDesignModel& model,
+                       const std::vector<SignalKey>& outputKeys,
+                       const std::vector<ResetAbstractValue>& state,
+                       std::vector<bool>& marked) {
+    for (size_t i = 0; i < stateVars_.size(); ++i) {
+      valueByVar_[stateVars_[i]] = state[i];
+    }
+    ResetAbstractEvaluator evaluator(valueByVar_);
+    for (size_t i = 0; i < outputKeys.size(); ++i) {
+      marked[i] = marked[i] ||
+                  evaluator.evaluate(model.observedOutputExprByKey.at(
+                      outputKeys[i])) == ResetAbstractValue::Free;
+    }
+  }
+
  private:
   const std::vector<std::pair<size_t, bool>>& resetVars_;
   std::vector<SignalKey> keys_;
@@ -1636,26 +1672,9 @@ std::unordered_set<SignalKey, SignalKeyHash> collectResetFreeStateKeys(
 
   // The proof starts every state bit free, then holds the reset for `cycles`
   // frames.
-  auto state = window.holdReset(
+  const auto state = window.joinLaterFrames(window.holdReset(
       std::vector<ResetAbstractValue>(keys.size(), ResetAbstractValue::Free),
-      cycles);
-  // After the window the outputs are compared on every frame, so join each
-  // later frame into the state until nothing can still change.
-  window.holdResetPorts(false);
-  for (size_t round = 0; round <= 2 * keys.size() + 1; ++round) {
-    const auto next = window.step(state);
-    bool changed = false;
-    for (size_t i = 0; i < state.size(); ++i) {
-      const auto joined = joinResetAbstractValues(state[i], next[i]);
-      if (joined != state[i]) {
-        state[i] = joined;
-        changed = true;
-      }
-    }
-    if (!changed) {
-      break;
-    }
-  }
+      cycles));
 
   std::unordered_set<SignalKey, SignalKeyHash> freeKeys;
   for (size_t i = 0; i < keys.size(); ++i) {
@@ -1671,10 +1690,13 @@ std::unordered_set<SignalKey, SignalKeyHash> collectResetFreeStateKeys(
 // value, X where the design gives none, and holds the reset ports active for
 // `cycles` frames. Every other input is a 0 or a 1 there, so a bit is X only
 // where X reaches it through the logic: the Free value of the evaluation.
+// Marks in `canBeUnknown` the outputs X can reach then or in a later frame.
 SequentialEquivalenceUnknownState collectUnknownStateAfterReset(
     const SequentialDesignModel& model,
     const std::vector<std::pair<size_t, bool>>& resetVars,
-    size_t cycles) {
+    size_t cycles,
+    const std::vector<SignalKey>& outputKeys,
+    std::vector<bool>& canBeUnknown) {
   constexpr size_t kExamples = 8;
   ResetWindowStepper window(model, resetVars);
   const auto& keys = window.keys();
@@ -1699,6 +1721,10 @@ SequentialEquivalenceUnknownState collectUnknownStateAfterReset(
     if (unknown.examples.size() < kExamples) {
       unknown.examples.push_back(describeSecSignalKey(model, keys[i]));
     }
+  }
+  if (unknown.unknownBits != 0) {
+    window.markFreeOutputs(model, outputKeys, window.joinLaterFrames(state),
+                           canBeUnknown);
   }
   return unknown;
 }
@@ -4313,6 +4339,64 @@ SequentialEquivalenceResult SequentialEquivalenceStrategy::run(size_t maxK) cons
 
 namespace {
 
+// The output a line of the skipped ones is about.
+std::string skippedOutputName(const std::string& skipped) {
+  return skipped.substr(0, skipped.find(": "));
+}
+
+std::unordered_set<std::string> skippedOutputNames(
+    const SequentialEquivalenceResult& result) {
+  std::unordered_set<std::string> names;
+  for (const auto& skipped : result.skippedObservedOutputs) {
+    names.insert(skippedOutputName(skipped));
+  }
+  return names;
+}
+
+// Sorts the proved outputs that can be X. A proof on three-valued values says
+// that no known 0 meets a known 1, which is true of any two designs where an
+// output is never known in both (Khasidashvili and Hanna, "SAT-based methods
+// for sequential hardware equivalence verification without synchronization",
+// ENTCS 89(4), 2003, section 6.2). Such an output is not a proved one. The
+// others are, and the result names them, as the cycles in which they are X
+// were not compared. `seenKnown` is empty when the design was too large to
+// simulate.
+void separateUnknownOutputs(const std::vector<std::string>& names,
+                            const std::vector<bool>& canBeUnknown,
+                            const std::vector<bool>& seenKnown,
+                            SequentialEquivalenceResult& result) {
+  if (result.status != SequentialEquivalenceStatus::Equivalent &&
+      result.status != SequentialEquivalenceStatus::PartiallyProved) {
+    return;
+  }
+  const auto left = skippedOutputNames(result);
+  for (size_t i = 0; i < names.size(); ++i) {
+    if (!canBeUnknown[i] || left.contains(names[i])) {
+      continue;
+    }
+    if (seenKnown.empty() || seenKnown[i]) {
+      result.outputsThatCanBeUnknown.push_back(names[i]);
+      continue;
+    }
+    result.outputsNeverSeenKnown.push_back(names[i]);
+    result.skippedObservedOutputs.push_back(
+        names[i] + ": no known value was ever seen in both designs");
+  }
+  const size_t neverKnown = result.outputsNeverSeenKnown.size();
+  if (neverKnown == 0) {
+    return;
+  }
+  result.coveredOutputs -= neverKnown;
+  if (result.proofProgress.has_value()) {
+    result.proofProgress->provenOutputs -= neverKnown;
+  }
+  result.status = result.coveredOutputs == 0
+                      ? SequentialEquivalenceStatus::Inconclusive
+                      : SequentialEquivalenceStatus::PartiallyProved;
+  // The engine's text counts the outputs it proved.
+  result.reason.clear();
+}
+
 // Outputs proved in two cases of the clocks' start levels are the outputs
 // proved in both: `merged` keeps the weaker verdict and every output either
 // case left out.
@@ -4327,19 +4411,22 @@ void mergeStartCase(SequentialEquivalenceResult& merged,
   if (rank(other) > rank(merged)) {
     std::swap(merged, other);
   }
+  const auto unite = [](std::vector<std::string>& to, const std::vector<std::string>& from) {
+    for (const auto& name : from) {
+      if (std::find(to.begin(), to.end(), name) == to.end()) {
+        to.push_back(name);
+      }
+    }
+  };
+  unite(merged.outputsNeverSeenKnown, other.outputsNeverSeenKnown);
+  unite(merged.outputsThatCanBeUnknown, other.outputsThatCanBeUnknown);
   if (merged.status != SequentialEquivalenceStatus::PartiallyProved ||
       other.status != SequentialEquivalenceStatus::PartiallyProved) {
     return;
   }
-  const auto name = [](const std::string& skipped) {
-    return skipped.substr(0, skipped.find(": "));
-  };
-  std::unordered_set<std::string> left;
-  for (const auto& skipped : merged.skippedObservedOutputs) {
-    left.insert(name(skipped));
-  }
+  auto left = skippedOutputNames(merged);
   for (const auto& skipped : other.skippedObservedOutputs) {
-    if (left.insert(name(skipped)).second) {
+    if (left.insert(skippedOutputName(skipped)).second) {
       merged.skippedObservedOutputs.push_back(skipped);
       merged.coveredOutputs -= merged.coveredOutputs == 0 ? 0 : 1;
     }
@@ -4379,6 +4466,48 @@ size_t provedOutputCount(const SequentialEquivalenceResult& part) {
 
 }  // namespace
 
+std::vector<std::string> SequentialEquivalenceResult::unknownOutputLines() const {
+  const auto listed = [](const std::vector<std::string>& names) {
+    constexpr size_t kShownOutputs = 8;
+    std::string text;
+    for (size_t i = 0; i < names.size() && i < kShownOutputs; ++i) {
+      text += (i == 0 ? "" : ", ") + names[i];
+    }
+    if (names.size() > kShownOutputs) {
+      text += ", and " + std::to_string(names.size() - kShownOutputs) + " more";
+    }
+    return text + ".";
+  };
+  std::vector<std::string> lines;
+  if (!outputsNeverSeenKnown.empty()) {
+    lines.push_back(std::to_string(outputsNeverSeenKnown.size()) + " of " +
+                    std::to_string(totalOutputs) +
+                    " outputs not proved: no known value was ever seen in both "
+                    "designs, only X, so there was nothing to compare: " +
+                    listed(outputsNeverSeenKnown));
+  }
+  if (!outputsThatCanBeUnknown.empty()) {
+    lines.push_back(std::to_string(outputsThatCanBeUnknown.size()) + " of the " +
+                    std::to_string(provedOutputCount(*this)) +
+                    " proved outputs can be X in some cycles. X values were not "
+                    "compared: " + listed(outputsThatCanBeUnknown));
+  }
+  if (!lines.empty()) {
+    lines.emplace_back(
+        "Declare a reset that reaches their registers, or give the registers a "
+        "start value, to compare them.");
+  }
+  return lines;
+}
+
+std::string SequentialEquivalenceResult::fullReason() const {
+  std::string text = reason;
+  for (const auto& line : unknownOutputLines()) {
+    text += (text.empty() ? "" : text.back() == '.' ? " " : ". ") + line;
+  }
+  return text;
+}
+
 // Which encoding an output is proved in is decided before any proof, from the
 // designs alone: an output whose logic reads state without a known start
 // value goes to the three-valued encoding, every other output stays in 0/1
@@ -4404,15 +4533,12 @@ void SequentialEquivalenceStrategy::proveUnanchoredOutputs(
       result.resetUnanchoredSkippedOutputs.empty()) {
     return;
   }
-  const auto nameOf = [](const std::string& skipped) {
-    return skipped.substr(0, skipped.find(": "));
-  };
   SequentialEquivalenceStrategy rails(*this);
   rails.encoding_ = SecEncoding::DualRailSteady;
   rails.internalRelationOptions_.binaryRelationRound = false;
   rails.internalRelationOptions_.compatibleRegisterGuesses = false;
   for (const auto& skipped : result.resetUnanchoredSkippedOutputs) {
-    rails.comparedOutputs_.insert(nameOf(skipped));
+    rails.comparedOutputs_.insert(skippedOutputName(skipped));
   }
   SequentialEquivalenceResult added = rails.runStartCase(model0, model1, maxK);
   if (added.status == SequentialEquivalenceStatus::Unsupported ||
@@ -4431,7 +4557,7 @@ void SequentialEquivalenceStrategy::proveUnanchoredOutputs(
   const size_t proved = provedOutputCount(result) + provedOnRails;
   const size_t covered = result.coveredOutputs + added.coveredOutputs;
   std::erase_if(result.skippedObservedOutputs, [&](const std::string& skipped) {
-    return rails.comparedOutputs_.contains(nameOf(skipped));
+    return rails.comparedOutputs_.contains(skippedOutputName(skipped));
   });
   const auto append = [](std::vector<std::string>& to, const std::vector<std::string>& from) {
     to.insert(to.end(), from.begin(), from.end());
@@ -4440,19 +4566,13 @@ void SequentialEquivalenceStrategy::proveUnanchoredOutputs(
   append(result.multiClockDomainSkippedOutputs, added.multiClockDomainSkippedOutputs);
   append(result.opaqueCellSkippedOutputs, added.opaqueCellSkippedOutputs);
   result.resetUnanchoredSkippedOutputs.clear();
-  // The outputs the three-valued part left open, by name where it tells.
-  std::unordered_set<std::string> open;
-  if (added.proofProgress.has_value()) {
-    for (const auto& output : added.proofProgress->unprovenOutputs) {
-      open.insert(output.name);
-    }
+  if (result.status == SequentialEquivalenceStatus::Unsupported) {
+    // It had no output of its own to compare, and now there are some.
+    result.reason.clear();
   }
   result.outputsProvedOnUnknownState = provedOnRails;
-  for (const auto& name : added.outputsNeverSeenKnown) {
-    if (provedOnRails != 0 && !open.contains(name)) {
-      result.outputsNeverSeenKnown.push_back(name);
-    }
-  }
+  result.outputsNeverSeenKnown = std::move(added.outputsNeverSeenKnown);
+  result.outputsThatCanBeUnknown = std::move(added.outputsThatCanBeUnknown);
   if (proved == covered) {
     result.proofProgress.reset();
   } else {
@@ -4574,6 +4694,14 @@ SequentialEquivalenceResult SequentialEquivalenceStrategy::runExtractedModels(
     proveUnanchoredOutputs(case0, case1, maxK, other);
     mergeStartCase(result, std::move(other));
   }
+  // An output is a proved one only where every start case proved it.
+  const auto left = skippedOutputNames(result);
+  std::erase_if(result.outputsThatCanBeUnknown, [&](const std::string& name) {
+    return left.contains(name) || provedOutputCount(result) == 0;
+  });
+  if (result.status == SequentialEquivalenceStatus::Different) {
+    result.outputsNeverSeenKnown.clear();
+  }
   return result;
 }
 
@@ -4658,6 +4786,8 @@ SequentialEquivalenceResult SequentialEquivalenceStrategy::runStartCase(
         extractedBoundaryReports);
   }
   symbolSpace.problem.resetBootstrapCycles *= model0.stepsPerClockCycle;
+  // The outputs that can be X when they are compared.
+  std::vector<bool> canBeUnknown(aligned.outputs.names.size(), false);
   if (encoding_ == SecEncoding::Binary) {
     if (symbolSpace.problem.hasResetBootstrap()) {
       // The proof starts every register free and only assumes the outputs
@@ -4715,10 +4845,10 @@ SequentialEquivalenceResult SequentialEquivalenceStrategy::runStartCase(
                              internalRelationOptions_.allowXEqualityInInternalRelations;
     report.unknownState[0] = collectUnknownStateAfterReset(
         model0, resolveResetBootstrapModelVars(model0, aligned.inputs.keys0, problem),
-        report.resetCycles);
+        report.resetCycles, aligned.outputs.keys0, canBeUnknown);
     report.unknownState[1] = collectUnknownStateAfterReset(
         model1, resolveResetBootstrapModelVars(model1, aligned.inputs.keys1, problem),
-        report.resetCycles);
+        report.resetCycles, aligned.outputs.keys1, canBeUnknown);
     if (secDiagEnabled || secSummaryStatsEnabled()) {
       printf("SEC summary: reset_unknown_state reset_cycles=%zu design0=%zu/%zu design1=%zu/%zu\n",
              report.resetCycles, report.unknownState[0].unknownBits,
@@ -4791,7 +4921,15 @@ SequentialEquivalenceResult SequentialEquivalenceStrategy::runStartCase(
     proofProblem = symbolSpace.problem;
   }
   copyResetBootstrapSpec(symbolSpace.problem, proofProblem);
-  if (!comparedOutputs_.empty()) {
+  // Read here, as the steps below rewrite the problem; it decides nothing
+  // before the proof is done.
+  // Empty for a design the simulation does not take: it would report every
+  // output as never seen.
+  std::vector<bool> seenKnown;
+  if (proofProblem.state0Symbols.size() + proofProblem.state1Symbols.size() +
+              proofProblem.auxiliaryStateSymbols.size() <=
+          SignalCorrespondenceLimits{}.stateSymbols &&
+      std::find(canBeUnknown.begin(), canBeUnknown.end(), true) != canBeUnknown.end()) {
     // With the clock on a schedule, the steps where the outputs are compared:
     // those that start with the clock low.
     const size_t stride = model0.stepsPerClockCycle;
@@ -4802,13 +4940,7 @@ SequentialEquivalenceResult SequentialEquivalenceStrategy::runStartCase(
                         model0.clockLevelInputs.front()))
             ? 1
             : 0;
-    const auto seen =
-        outputsSeenKnownInBothDesigns(proofProblem, {}, stride, first);
-    for (size_t i = 0; i < aligned.outputs.names.size(); ++i) {
-      if (i >= seen.size() || !seen[i]) {
-        aligned.outputCoverage.outputsNeverSeenKnown.push_back(aligned.outputs.names[i]);
-      }
-    }
+    seenKnown = outputsSeenKnownInBothDesigns(proofProblem, {}, stride, first);
   }
   InternalRelationOptions relationOptions = internalRelationOptions_;
   relationOptions.signalCorrespondenceStep *= model0.stepsPerClockCycle;
@@ -4852,6 +4984,7 @@ SequentialEquivalenceResult SequentialEquivalenceStrategy::runStartCase(
   }
 
   const auto completeResult = [&](SequentialEquivalenceResult result) {
+    separateUnknownOutputs(aligned.outputs.names, canBeUnknown, seenKnown, result);
     if (completeCounterexample_ &&
         result.status == SequentialEquivalenceStatus::Different) {
       auto witness = findFullCounterexampleWitness(proofProblem, solverType_,
