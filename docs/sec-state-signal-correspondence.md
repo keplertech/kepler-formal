@@ -336,10 +336,9 @@ They are now compared on three-valued values, in a part of their own:
   add up ([MJTFAF99], section 2.1). Nothing one part proves is assumed in the
   other. A difference in either part is a difference.
 
-The log gives the number of outputs proved this way in a line of its own. A
-random three-valued simulation then looks for a cycle in which such an output
-is known in both designs; the outputs it never saw known are named in a
-warning, since section 1 says nothing about them.
+The log gives the number of outputs proved this way in a line of its own. An
+output that is never known in both designs is not one of them; see
+[sec-reset-bootstrap.md](sec-reset-bootstrap.md), "Outputs that are X".
 
 ## 6. Limits
 

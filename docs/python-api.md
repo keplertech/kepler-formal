@@ -412,7 +412,8 @@ mode: 0 equivalent, 1 partially proved, 2 inconclusive, 3 different, 4 error,
 | `covered_outputs` | Outputs included in the comparison |
 | `total_outputs` | Existing outputs, compared or not |
 | `proven_outputs` | Outputs reported proved by the SEC engine; for LEC without a difference, the outputs compared |
-| `unproven_outputs` | Names of not-yet-proved outputs when the engine reports per-output proof progress |
+| `unproven_outputs` | Names of not-yet-proved outputs when the engine reports per-output proof progress, and of the SEC outputs that are always X |
+| `outputs_can_be_x` | Names of the proved SEC outputs that can be X in some cycles; X values were not compared |
 | `skipped_observed_outputs` | Observed-output names excluded because of extraction or coverage limitations |
 | `mismatches` | `OutputMismatch(output, design1, design2)` for every output that differs in the counterexample; LEC fills it only when a counterexample file is asked for |
 | `waveform` | The trace of a SEC difference as VCD text, or `None` |
@@ -440,6 +441,15 @@ engine may not provide corresponding names, so an empty `unproven_outputs`
 tuple does not by itself mean that every output was proved. Check `status`
 first. `skipped_observed_outputs` belongs to extraction coverage, not to the
 set of covered-but-unproved outputs.
+
+### Outputs that are X
+
+SEC compares known values only. An output that is always X, usually because
+its registers have neither a reset nor a start value, is not proved: `status`
+is then `PARTIALLY_PROVED`, or `INCONCLUSIVE` when no output is left. An
+output that is X in some cycles only can be proved, and `outputs_can_be_x`
+names it. `reason` says both in words. See
+[sec-reset-bootstrap.md](sec-reset-bootstrap.md).
 
 ## Check properties
 

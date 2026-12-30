@@ -14,6 +14,7 @@ from kepler_formal import (
     DesignFormat,
     PropertyCheckOptions,
     PropertyStatus,
+    VerificationMode,
     VerificationOptions,
     VerificationStatus,
     check_properties,
@@ -235,6 +236,38 @@ class LoadDesignTest(unittest.TestCase):
         self.assertEqual(DIFFERENT, self._status(second, other))
         self.assertEqual(DIFFERENT, self._status(swapped, other))
         self.assertEqual(EQUIVALENT, self._status(listed, other))
+
+    def test_an_output_that_never_leaves_x_is_not_proved(self):
+        # The designs differ in `r`, which has no reset and no start value, so
+        # `y` is always X. `w` is X on the first cycle only.
+        def load(name, value):
+            source = self._file(
+                name,
+                "module top(input clk, input d, output y, output reg w);\n"
+                "  reg r;\n"
+                "  always @(posedge clk) begin\n"
+                f"    r <= r ^ {value};\n"
+                "    w <= d;\n"
+                "  end\n"
+                "  assign y = r;\n"
+                "endmodule\n",
+            )
+            return load_design(source, format="systemverilog")
+
+        result = verify_designs(
+            load("one.sv", "d"),
+            load("two.sv", "~d"),
+            options=VerificationOptions(
+                mode=VerificationMode.SEC, max_k=2, log_file=self.root / "sec.log"
+            ),
+        )
+
+        self.assertEqual(VerificationStatus.PARTIALLY_PROVED, result.status)
+        self.assertEqual(("y[0]",), result.unproven_outputs)
+        self.assertEqual(("w[0]",), result.outputs_can_be_x)
+        self.assertIn("1 of 2 outputs not proved", result.reason)
+        log = (self.root / "sec.log").read_text(encoding="utf-8")
+        self.assertIn("SEC: 1 of 2 outputs not proved", log)
 
     def test_other_keywords_reach_the_loader(self):
         report = self.root / "named_report.log"

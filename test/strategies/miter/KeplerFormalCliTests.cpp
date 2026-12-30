@@ -6321,11 +6321,11 @@ TEST_F(KeplerFormalCliTests,
   };
   // SEC models X literals, and Z literals that logic reads, as permanently-X
   // state (see docs/sec-sequential-models.md), so only an output that is a Z
-  // literal itself is reported.
+  // literal itself is reported, and one that is always X.
   const Case cases[] = {
       {"x_ternary", "assign y = sel ? d : 1'bx;", nullptr},
       {"z_bitwise", "assign y = d & 1'bz;", nullptr},
-      {"x_direct", "assign y = 1'bx;", nullptr},
+      {"x_direct", "assign y = 1'bx;", "no known value was ever seen"},
       {"z_direct", "assign y = 1'bz;", "unsupported Z constant (1'bz)"},
       {"x_next_state", "always_ff @(posedge clk) y <= sel ? d : 1'bx;",
        nullptr},
@@ -6369,7 +6369,9 @@ TEST_F(KeplerFormalCliTests,
       if (skipped && !run.result.skippedObservedOutputs.empty()) {
         const auto& detail = run.result.skippedObservedOutputs.front();
         EXPECT_NE(detail.find("bad[0]:"), std::string::npos);
-        if (test.diagnostic != nullptr) {
+        if (std::string(test.name) == "x_direct") {
+          EXPECT_NE(detail.find(test.diagnostic), std::string::npos) << detail;
+        } else if (test.diagnostic != nullptr) {
           EXPECT_NE(detail.find("unknown-constant"), std::string::npos);
           EXPECT_NE(detail.find(test.diagnostic), std::string::npos);
           EXPECT_NE(detail.find("u_literals"), std::string::npos);
@@ -6842,7 +6844,7 @@ TEST_F(KeplerFormalCliTests,
 }
 
 TEST_F(KeplerFormalCliTests,
-       ConfigSystemVerilogSecPdrDualRailReportsSteadyStateXProof) {
+       ConfigSystemVerilogSecPdrDualRailDoesNotProveAnOutputThatIsAlwaysX) {
   const auto fixture = createDesignFixture(
       "sv",
       "module T(input clk, output y);\n"
@@ -6867,13 +6869,11 @@ TEST_F(KeplerFormalCliTests,
       "  - " + fixture.design1Path.string() + "\n"
       "log_file: " + logPath.string() + "\n");
 
-  EXPECT_EQ(runWithConfigFile(cfgPath), kSecProvedExitCode);
+  EXPECT_EQ(runWithConfigFile(cfgPath), kSecInconclusiveExitCode);
   ASSERT_TRUE(std::filesystem::exists(logPath));
   const auto contents = readFileContents(logPath);
-  EXPECT_NE(
-      contents.find(
-          "SEC proved equivalence under the dual-rail steady-state abstraction"),
-      std::string::npos)
+  EXPECT_NE(contents.find("SEC was inconclusive: 0/1 outputs proved."),
+            std::string::npos)
       << contents;
   EXPECT_EQ(contents.find("Difference was found."), std::string::npos);
 
@@ -7026,9 +7026,9 @@ TEST_F(KeplerFormalCliTests, ConfigSecVerificationWritesDefaultLog) {
 
 // A register that reads a net without a driver never has a known value. The
 // binary encoding has no unknown value, so the output that reads it is
-// compared on three-valued values: it is proved there, in a line of its own,
-// and named as never seen known, since such a proof says nothing about it.
-TEST_F(KeplerFormalCliTests, ConfigSecBinaryProvesOutputOnUnknownStateAndNamesIt) {
+// compared on three-valued values. Nothing is ever known there, so nothing is
+// compared: the output is not proved, and the log names it.
+TEST_F(KeplerFormalCliTests, ConfigSecBinaryLeavesOutAnOutputThatIsAlwaysXAndNamesIt) {
   const auto fixture = createEquivalentDesignFixture(
       "sv",
       "module top(\n"
@@ -7060,20 +7060,18 @@ TEST_F(KeplerFormalCliTests, ConfigSecBinaryProvesOutputOnUnknownStateAndNamesIt
       "  - " + fixture.design1Path.string() + "\n"
       "log_file: " + logPath.string() + "\n");
 
-  EXPECT_EQ(runWithConfigFile(cfgPath), kSecProvedExitCode);
+  EXPECT_EQ(runWithConfigFile(cfgPath), kSecPartiallyProvedExitCode);
 
   ASSERT_TRUE(std::filesystem::exists(logPath));
   const auto contents = readFileContents(logPath);
-  EXPECT_NE(contents.find("SEC checked-output coverage: 100.00% (2/2"),
+  EXPECT_NE(contents.find("SEC checked-output coverage: 50.00% (1/2"),
             std::string::npos);
-  const auto provedLine = logLineContaining(
-      contents, "SEC proved 1 of the outputs on three-valued values");
-  ASSERT_FALSE(provedLine.empty());
-  EXPECT_NE(provedLine.find("[info]"), std::string::npos);
+  EXPECT_EQ(contents.find("of the outputs on three-valued values"),
+            std::string::npos);
   const auto neverKnownLine = logLineContaining(
       contents,
-      "SEC: a random simulation never saw 1 of them with a known value in "
-      "both designs: bad[0].");
+      "SEC: 1 of 2 outputs not proved: no known value was ever seen in both "
+      "designs, only X, so there was nothing to compare: bad[0].");
   ASSERT_FALSE(neverKnownLine.empty());
   EXPECT_NE(neverKnownLine.find("[warning]"), std::string::npos);
 
@@ -7375,6 +7373,71 @@ TEST_F(KeplerFormalCliTests, ConfigSecReadsNoPadWhereTheDataMayBeReleasedOrTheCe
   EXPECT_TRUE(leavesOutOnlyThePort(unknownCell));
 }
 
+// Two designs that differ, where the difference sits in registers without a
+// reset or a start value. `y` is always X, so no engine sees the difference:
+// the result is not a proof. `w` is X on the first cycle only, and `n` is
+// loaded on the falling edge, which gives a run for each start level of the
+// clock: both are proved, and named as X at times.
+TEST_F(KeplerFormalCliTests, SecDoesNotProveAnOutputThatNeverLeavesX) {
+  const auto differing = [](const std::string& ports, const std::string& rest) {
+    const auto design = [&](const std::string& value) {
+      return "module top(input clk, input d, output y" + ports + ");\n"
+             "  reg r;\n"
+             "  always @(posedge clk) r <= r ^ " + value + ";\n"
+             "  assign y = r;\n" + rest + "endmodule\n";
+    };
+    return createDesignFixture("sv", design("d"), design("~d"));
+  };
+  const auto alone = differing("", "");
+  const auto among = differing(
+      ", output reg w, output reg n",
+      "  always @(posedge clk) w <= d;\n  always @(negedge clk) n <= d;\n");
+  for (const std::string encoding : {"dual_rail_steady", "binary"}) {
+    for (const std::string engine : {"pdr", "k_induction", "imc"}) {
+      SCOPED_TRACE(encoding + " " + engine);
+      const auto run = [&](const SimpleCliFixture& fixture) {
+        const auto cfgPath = writeTempConfig(
+            "format: systemverilog\n"
+            "verification: sec\n"
+            "sec_engine: " + engine + "\n"
+            "sec_encoding: " + encoding + "\n"
+            "max_k: 4\n"
+            "input_paths:\n"
+            "  - " + fixture.design0Path.string() + "\n"
+            "  - " + fixture.design1Path.string() + "\n"
+            "log_file: " + (fixture.tmpDir / "sec.log").string() + "\n");
+        auto result = runStructuredWithConfigFile(cfgPath);
+        std::filesystem::remove(cfgPath);
+        return result;
+      };
+      const auto only = run(alone);
+      EXPECT_EQ(only.exitCode, kSecInconclusiveExitCode);
+      EXPECT_EQ(only.result.provenOutputs, 0u);
+      EXPECT_EQ(only.result.unprovenOutputs, std::vector<std::string>{"y[0]"});
+      EXPECT_TRUE(only.result.outputsThatCanBeUnknown.empty());
+      EXPECT_EQ(only.result.reason,
+                "1 of 1 outputs not proved: no known value was ever seen in "
+                "both designs, only X, so there was nothing to compare: y[0]. "
+                "Declare a reset that reaches their registers, or give the "
+                "registers a start value, to compare them.");
+
+      const auto mixed = run(among);
+      EXPECT_EQ(mixed.exitCode, kSecPartiallyProvedExitCode);
+      EXPECT_EQ(mixed.result.provenOutputs, 2u);
+      EXPECT_EQ(mixed.result.unprovenOutputs, std::vector<std::string>{"y[0]"});
+      EXPECT_EQ(mixed.result.outputsThatCanBeUnknown,
+                (std::vector<std::string>{"w[0]", "n[0]"}));
+      EXPECT_NE(mixed.result.reason.find(
+                    "2 of the 2 proved outputs can be X in some cycles. X "
+                    "values were not compared: w[0], n[0]."),
+                std::string::npos)
+          << mixed.result.reason;
+    }
+  }
+  std::filesystem::remove_all(alone.tmpDir);
+  std::filesystem::remove_all(among.tmpDir);
+}
+
 // More such outputs than the warning shows by name: it names the first eight
 // and counts the rest.
 TEST_F(KeplerFormalCliTests, ConfigSecBinaryCountsOutputsNeverSeenKnownPastEight) {
@@ -7409,12 +7472,11 @@ TEST_F(KeplerFormalCliTests, ConfigSecBinaryCountsOutputsNeverSeenKnownPastEight
       "  - " + fixture.design1Path.string() + "\n"
       "log_file: " + logPath.string() + "\n");
 
-  EXPECT_EQ(runWithConfigFile(cfgPath), kSecProvedExitCode);
+  EXPECT_EQ(runWithConfigFile(cfgPath), kSecPartiallyProvedExitCode);
 
   ASSERT_TRUE(std::filesystem::exists(logPath));
   const auto contents = readFileContents(logPath);
-  const auto line = logLineContaining(
-      contents, "SEC: a random simulation never saw 9 of them with a known value");
+  const auto line = logLineContaining(contents, "SEC: 9 of 10 outputs not proved");
   ASSERT_FALSE(line.empty()) << contents;
   size_t named = 0;
   for (size_t at = line.find("bad["); at != std::string::npos; at = line.find("bad[", at + 1)) {
@@ -7701,13 +7763,18 @@ TEST_F(KeplerFormalCliTests, CliSecWarnsWhenTheResetLeavesUnknownState) {
         "  - " + fixture.design0Path.string() + "\n"
         "  - " + fixture.design1Path.string() + "\n"
         "log_file: " + logPath.string() + "\n");
-    EXPECT_EQ(runWithConfigFile(cfgPath), kSecProvedExitCode);
+    EXPECT_EQ(runWithConfigFile(cfgPath), kSecPartiallyProvedExitCode);
     std::filesystem::remove(cfgPath);
     return readFileContents(logPath);
   };
 
   // `z` has no reset: it stays X, and the run says so next to the verdict.
   const auto withPasses = run("passes_on.log", "");
+  EXPECT_NE(withPasses.find("SEC: 1 of 2 outputs not proved: no known value was ever "
+                            "seen in both designs, only X, so there was nothing to "
+                            "compare: z[0]."),
+            std::string::npos)
+      << withPasses;
   EXPECT_NE(withPasses.find("SEC reset is incomplete: after the reset window of 1 cycle(s), "
                             "1 of 2 state bits of design 1 and 1 of 2 state bits of design 2"),
             std::string::npos)

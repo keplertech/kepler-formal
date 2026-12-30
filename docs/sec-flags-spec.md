@@ -346,7 +346,7 @@ SEC result handling is currently:
 | --- | --- | --- |
 | Proved | `0` | All checked outputs were proved equivalent. |
 | Partially proved | `1` | Some outputs were proved; all remaining outputs are inconclusive. |
-| Inconclusive | `2` | SEC produced neither a proof nor a counterexample. |
+| Inconclusive | `2` | SEC produced neither a proof nor a counterexample. An output that is always X counts as inconclusive; see [sec-reset-bootstrap.md](sec-reset-bootstrap.md). |
 | Counterexample found | `3` | SEC found a definitive mismatch. |
 | Error | `4` | The run stopped before a result, for example on a wrong option. |
 | Unsupported | `5` | The extracted model was incomplete or unsupported for SEC. |

@@ -115,6 +115,44 @@ has the same value for every such choice, so the proof rules out a known 0 in
 one design against a known 1 in the other. It does not say that the two
 designs power up alike.
 
+## Outputs that are X
+
+SEC compares known values only. While an output is X in one of the designs, a
+difference there cannot be seen. Two designs of one register each, with no
+reset and no start value, show it:
+
+```verilog
+always @(posedge clk) r <= r ^ d;    // design 0
+always @(posedge clk) r <= r ^ ~d;   // design 1
+```
+
+`r` starts as X and every new value depends on the old one, so it stays X. No
+known 0 ever meets a known 1, although the designs differ. That is no proof of
+anything, so the result separates two kinds of outputs:
+
+- **Always X.** SEC simulates both designs side by side for up to 256 cycles, 64
+  random input sequences at a time. An output that never has a known value in
+  both designs in the same cycle does not count as proved. The result is then
+  `partially proved`, or `inconclusive` when no output is left.
+- **X in some cycles only**, for example until a register is first loaded. The
+  output is proved for the cycles in which it is known, and is named in the
+  log. X values were not compared, so a difference may still hide in them.
+
+```text
+SEC: 10 of 15 outputs not proved: no known value was ever seen in both designs, only X, so there was nothing to compare: ..., and 2 more.
+SEC: 3 of the 5 proved outputs can be X in some cycles. X values were not compared: ...
+SEC: Declare a reset that reaches their registers, or give the registers a start value, to compare them.
+```
+
+The simulation runs only when an output can be X. It can only take an output
+out of the proved ones, never add one. A known value that needs a rare input
+sequence can be missed: the output is then reported as not proved although it
+could be compared. So is an output whose known value comes only from an input
+read while a declared reset is held, as inputs count as unknown there. Designs
+above the size limit of signal correspondence, about 4000 registers each, are
+not simulated: an output that is always X still counts as proved there, and is
+only listed in the second line.
+
 With `KEPLER_SEC_DIAG=1` or `KEPLER_SEC_SUMMARY_STATS=1` the counts are also
 printed before the proof starts, as
 `SEC summary: reset_unknown_state reset_cycles=... design0=.../... design1=.../...`.
