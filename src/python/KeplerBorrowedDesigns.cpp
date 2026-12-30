@@ -594,7 +594,11 @@ int checkBorrowedProperties(naja::NL::SNLDesign* design,
                         : options.logFile,
                     options.logLevel, result);
     SPDLOG_INFO("Verification: fpv");
-    SPDLOG_INFO("FPV max_k: {}", options.maxK);
+    if (options.maxCycles != 0) {
+      SPDLOG_INFO("FPV max_cycles: {}", options.maxCycles);
+    } else {
+      SPDLOG_INFO("FPV max_k: {}", options.maxK);
+    }
     SPDLOG_INFO("FPV engine: {}", secEngineName(options.engine));
     if (options.reset.enabled()) {
       SPDLOG_INFO("FPV reset: {} cycle(s)", options.reset.cycles);
@@ -610,11 +614,13 @@ int checkBorrowedProperties(naja::NL::SNLDesign* design,
                                         options.reset);
     strategy.setWaveforms(true);
     strategy.setVacuityQueryLimit(options.vacuityQueryLimit);
+    strategy.setMaxCycles(options.maxCycles);
     properties = strategy.run(options.maxK);
     PropertyRunReportOptions report;
     report.top = design->getName().getString();
     report.engine = options.engine;
     report.maxK = options.maxK;
+    report.maxCycles = options.maxCycles;
     report.outputDirectory = outputDirectory;
     report.waveformDirectory = waveformDirectory;
     report.sources.assign(options.sources.begin(), options.sources.end());

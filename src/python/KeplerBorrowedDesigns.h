@@ -91,6 +91,8 @@ int verifyBorrowedDesigns(naja::NL::SNLDesign* design0,
 struct BorrowedPropertyOptions {
   Config::SolverType solver = Config::SolverType::KISSAT;
   size_t maxK = 32;
+  // The bound in cycles after the reset, used instead of maxK. 0: not given.
+  size_t maxCycles = 0;
   SEC::SecEngine engine = SEC::SecEngine::Pdr;
   // Solver queries that PDR gives each search of the vacuity check; 0 sets
   // no limit.

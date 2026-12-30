@@ -8126,6 +8126,7 @@ class PropertyCheckTests : public ::testing::Test {
     PropertyCheckStrategy strategy(load(text), makeSvaPropertyTranslator(),
                                    Config::SolverType::KISSAT, engine, reset);
     strategy.setWaveforms(waveforms_);
+    strategy.setMaxCycles(maxCycles_);
     const auto result = strategy.run(maxK);
     if (error != nullptr) {
       *error = result.error;
@@ -8184,6 +8185,7 @@ class PropertyCheckTests : public ::testing::Test {
   size_t counter_ = 0;
   // Asks every check for the waveforms of its failed assertions.
   bool waveforms_ = false;
+  size_t maxCycles_ = 0;
 };
 
 TEST_F(PropertyCheckTests, CounterInvariantsImplicationsAndCovers) {
@@ -9080,6 +9082,125 @@ endmodule
   EXPECT_EQ("No cycle after the reset was checked. Raise max_k to finish the "
             "proof.",
             outcomes.at("a_low").detail);
+}
+
+TEST_F(PropertyCheckTests, LimitInCyclesAfterTheReset) {
+  // Each assertion fails when the counter is 3. The model has one step per
+  // cycle for the first two, and one per clock edge for the others, where
+  // the last is read one step late.
+  const auto counter = [](const std::string& property) {
+    return R"sv(
+module top(input logic clk, input logic clk2, input logic rst, input logic a,
+           output logic [3:0] n, output logic m);
+  always_ff @(posedge clk) if (rst) n <= 4'd0; else n <= n + 4'd1;
+  )sv" + property + "\nendmodule\n";
+  };
+  const std::string other =
+      "always_ff @(posedge clk2) if (rst) m <= 1'b0; else m <= !m;\n  ";
+  const std::vector<std::string> designs = {
+      counter("a_bad: assert property (@(posedge clk) n != 4'd3);"),
+      counter("a_bad: assert property (@(negedge clk) n != 4'd3);"),
+      counter(other + "a_bad: assert property (@(posedge clk) n != 4'd3);"),
+      counter("a_bad: assert property (@(posedge (clk & a)) n != 4'd3);")};
+  for (const auto& design : designs) {
+    for (const size_t resetCycles : {size_t{1}, size_t{3}}) {
+      SCOPED_TRACE(design + std::to_string(resetCycles));
+      const auto reset = resetBy("rst", true, resetCycles);
+      maxCycles_ = 0;
+      const auto shortest = check(design, reset, SecEngine::Bmc).at("a_bad");
+      ASSERT_EQ(kFailed, shortest.status);
+      const size_t cycle = shortest.bound;
+      ASSERT_NE(0u, cycle);
+      for (const SecEngine engine :
+           {SecEngine::Bmc, SecEngine::KInduction, SecEngine::Imc,
+            SecEngine::Pdr}) {
+        SCOPED_TRACE(static_cast<int>(engine));
+        if (engine == SecEngine::Imc && resetCycles != 1) {
+          continue;  // Its proof attempts take 17 s with two clocks.
+        }
+        // Cycles 0 to `cycle`, whatever the length of the reset.
+        maxCycles_ = cycle + 1;
+        const auto found = check(design, reset, engine).at("a_bad");
+        EXPECT_EQ(kFailed, found.status);
+        if (engine == SecEngine::Pdr) {
+          continue;  // It may find a longer trace, also beyond the limit.
+        }
+        EXPECT_EQ(cycle, found.bound);
+        maxCycles_ = cycle;
+        const auto open = check(design, reset, engine).at("a_bad");
+        EXPECT_EQ(PropertyStatus::Inconclusive, open.status);
+        EXPECT_EQ("No failure found up to cycle " + std::to_string(cycle - 1) +
+                      "." +
+                      (engine == SecEngine::Bmc
+                           ? ""
+                           : " Raise max_cycles to finish the proof."),
+                  open.detail);
+      }
+    }
+  }
+}
+
+TEST_F(PropertyCheckTests, BoundedSearchFindsFailuresAndProvesNothing) {
+  const char* text = R"sv(
+module top(input logic clk, input logic rst, input logic a, input logic b,
+           output logic [3:0] n);
+  always_ff @(posedge clk) begin
+    if (rst) n <= 4'd0;
+    else if (n != 4'd5) n <= n + 4'd1;
+  end
+  default clocking cb @(posedge clk); endclocking
+  a_true:  assert property (n <= 4'd5);
+  a_bad:   assert property (n != 4'd4);
+  a_logic: assert property (a || !a);
+  c_hit:   cover property (n == 4'd2);
+  c_never: cover property (n == 4'd9);
+  l_bad:   assert property (s_eventually b);
+  l_true:  assert property (s_eventually n == 4'd5);
+  // A safety part that has no answer yet and a liveness part that has one.
+  l_open:  assert property (n <= 4'd5 and s_eventually (a || !a));
+  // The failure is a trace on which n == 5 lasts and b never comes.
+  l_both:  assert property (n == 4'd5 |-> n == 4'd5 s_until b);
+endmodule
+)sv";
+  maxCycles_ = 8;
+  const auto outcomes =
+      check(text, resetBy("rst", true, 2), SecEngine::Bmc);
+  expectStatuses(outcomes, {{"a_true", PropertyStatus::Inconclusive},
+                            {"a_bad", kFailed},
+                            {"a_logic", kProved},
+                            {"c_hit", kCovered},
+                            {"c_never", PropertyStatus::Inconclusive},
+                            {"l_bad", kFailed},
+                            {"l_true", PropertyStatus::Inconclusive},
+                            {"l_open", PropertyStatus::Inconclusive},
+                            {"l_both", kFailed}});
+  EXPECT_EQ("No failure found up to cycle 7.", outcomes.at("a_true").detail);
+  EXPECT_EQ("Not covered up to cycle 7.", outcomes.at("c_never").detail);
+  EXPECT_EQ("No failure found up to cycle 7.", outcomes.at("l_open").detail);
+  EXPECT_EQ(outcomes.at("a_true").bound, outcomes.at("l_open").bound);
+  EXPECT_EQ(4u, outcomes.at("a_bad").bound);
+  EXPECT_EQ(2u, outcomes.at("c_hit").bound);
+  EXPECT_NE(std::string::npos, outcomes.at("l_both").detail.find("Loop: "))
+      << outcomes.at("l_both").detail;
+}
+
+TEST_F(PropertyCheckTests, DepthOfAPropertyReadOneStepLate) {
+  // One reset cycle is two steps here, and the check of cycle 5 ends one step
+  // after it: the bound of step 8 finds the failure and step 7 does not.
+  const char* text = R"sv(
+module top(input logic clk, input logic rst, input logic a,
+           output logic [3:0] n);
+  always_ff @(posedge clk) if (rst) n <= 4'd0; else n <= n + 4'd1;
+  a_bad: assert property (@(posedge (clk & a)) n != 4'd3);
+endmodule
+)sv";
+  const auto reset = resetBy("rst", true, 1);
+  const auto open = check(text, reset, SecEngine::KInduction, nullptr, 7);
+  EXPECT_EQ("No failure found up to cycle 4. Raise max_k to finish the proof.",
+            open.at("a_bad").detail);
+  const auto found = check(text, reset, SecEngine::KInduction, nullptr, 8);
+  EXPECT_EQ(kFailed, found.at("a_bad").status);
+  EXPECT_EQ(5u, found.at("a_bad").bound);
 }
 
 TEST_F(PropertyCheckTests, VacuityCheckStopsAtItsQueryLimit) {

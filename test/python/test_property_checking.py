@@ -44,6 +44,9 @@ class PropertyCheckOptionsTest(unittest.TestCase):
         cases = (
             (TypeError, "max_k", {"max_k": True}),
             (ValueError, "max_k", {"max_k": -1}),
+            (TypeError, "max_cycles", {"max_cycles": True}),
+            (ValueError, "max_cycles", {"max_cycles": 0}),
+            (ValueError, "give one of them", {"max_cycles": 4, "max_k": 4}),
             (TypeError, "vacuity_query_limit", {"vacuity_query_limit": True}),
             (ValueError, "vacuity_query_limit", {"vacuity_query_limit": -1}),
             (ValueError, "solver", {"solver": "other"}),
@@ -194,6 +197,29 @@ class PropertyCheckingTest(unittest.TestCase):
                 self.assertEqual(8, report["max_k"])
                 self.assertEqual(str(log.resolve()), result.log_file)
                 self.assertIn("FPV summary", log.read_text(encoding="utf-8"))
+
+    def test_a_bounded_search_counts_cycles_after_the_reset(self):
+        design = from_najaeda(self._load(counter(
+            "  a_low_bad: assert property (n <= 2'd1);\n"
+        )))
+        for cycles, status in (
+            (3, PropertyStatus.FAILED), (2, PropertyStatus.INCONCLUSIVE)
+        ):
+            with self.subTest(cycles=cycles):
+                output = self.root / f"bmc{cycles}"
+                result = check_properties(
+                    design,
+                    options=PropertyCheckOptions(
+                        sec_engine="bmc", max_cycles=cycles,
+                        output_dir=output, **RESET
+                    ),
+                )
+                self.assertEqual(status, result.properties[0].status)
+                report = json.loads(
+                    (output / "results.json").read_text(encoding="utf-8")
+                )
+                self.assertEqual("bmc", report["engine"])
+                self.assertEqual(cycles, report["max_cycles"])
 
     def test_a_vacuous_proof_is_told(self):
         design = self._load(counter(

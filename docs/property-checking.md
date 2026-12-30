@@ -24,8 +24,9 @@ kepler-formal -sv -v fpv \
 | `-v fpv`, `--verification fpv` | | Selects property checking. Only SystemVerilog input is supported. |
 | `--top <name>` | the single top module | Top module. |
 | `-f <file>` | | SystemVerilog file list, passed to the frontend. |
-| `-k <n>`, `--max-k <n>` | `32` | Proof and search bound of the engine. |
-| `--sec-engine <engine>` | `pdr` | `pdr`, `k_induction` or `imc`. |
+| `-k <n>`, `--max-k <n>` | `32` | Proof and search bound of the engine, in steps from the start of the reset. See [How far the search goes](#how-far-the-search-goes). |
+| `--max-cycles <n>` | none | The bound in cycles after the reset, instead of `--max-k`. |
+| `--sec-engine <engine>` | `pdr` | `pdr`, `k_induction`, `imc` or `bmc`. `bmc` searches for failures and covers and proves nothing. |
 | `--induction-steps <n>` | `0` | With `pdr`, each check first tries induction over at most `n` steps, and no more than the bound. |
 | `--vacuity-query-limit <n>` | `100000` | With `pdr`, the count of solver queries that each search of the vacuity check of a proved assertion gets. `0` sets no limit. |
 | `--sec-reset-cycles <n>` | none | Number of cycles the reset ports are held active, at most 4096. |
@@ -49,14 +50,39 @@ sec_reset:
       active_value: 0
 ```
 
-There `max_k`, `sec_engine`, `vacuity_query_limit` and `output_dir` stand for
-their flags; `--top`,
+There `max_k`, `max_cycles`, `sec_engine`, `vacuity_query_limit` and
+`output_dir` stand for their flags; `--top`,
 `-f` and `--cex-vcd-dir` have no key yet, and other keys are refused. From
 Python the same check is `check_properties()` on a design loaded by NajaEDA;
 see [Python API](python-api.md#check-properties).
 
 Without reset flags, `imc` finds failures but leaves every other property
 `inconclusive`; use `pdr` or `k_induction` there.
+
+### How far the search goes
+
+`--max-cycles 20` searches the first 20 cycles after the reset, cycles 0 to 19
+as the results count them, whatever the length of the reset:
+
+```bash
+kepler-formal -sv -v fpv --sec-engine bmc --max-cycles 20 \
+  --sec-reset-cycles 2 --sec-reset-port rst_n=0 design.sv
+```
+
+In a [model of several clocks](#model) a cycle of the results is one step, an
+instant where any clock may change, so one period of a clock takes two cycles
+or more, and the limit counts these.
+
+`--max-k` counts steps from the start of the reset instead. A failure at cycle
+`c` after `r` reset cycles needs `--max-k` of `r + c`, or `2r + c` in the model
+of several clocks. Give one of the two limits, not both.
+
+`bmc` (bounded model checking) looks for the shortest failure or cover, one
+depth after the other, and stops at the limit. What it did not find is
+`inconclusive`, with the last cycle searched: `No failure found up to cycle
+19.` A property that needs no register is still decided. The other engines use
+the same limit for their proof attempts as well, and `pdr` may report a failure
+beyond it.
 
 ## Supported properties
 
@@ -467,7 +493,7 @@ Property m_end [assume] forms.sv:6: unsupported: a liveness assumption that read
 | `covered` | A trace reaches the cover. |
 | `unreachable` | The cover is proved impossible. |
 | `assumed` | The assumption was applied to every other property. |
-| `inconclusive` | Neither a proof nor a trace within the bound. When the engine tells how far it searched, the reason names the last cycle: `No failure found up to cycle 10. Raise max_k to finish the proof.` at the bound, or, when `pdr` stopped at its work limit first, `... The search stopped at its work limit, before max_k.` |
+| `inconclusive` | Neither a proof nor a trace within the bound. When the engine tells how far it searched, the reason names the last cycle: `No failure found up to cycle 10. Raise max_k to finish the proof.` at the bound (without the second sentence for `bmc`), or, when `pdr` stopped at its work limit first, `... The search stopped at its work limit, before max_k.` |
 | `unsupported` | The property is outside the supported subset. |
 
 Cycle numbers count from the first cycle after reset. A trace lists the input

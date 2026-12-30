@@ -38,6 +38,8 @@ struct PropertyRunReportOptions {
   std::string top;
   SEC::SecEngine engine = SEC::SecEngine::Pdr;
   size_t maxK = 32;
+  // The bound in cycles after the reset, stated instead of maxK. 0: not given.
+  size_t maxCycles = 0;
   // Run folder: results.json and one folder per failed property. Empty: none.
   std::filesystem::path outputDirectory;
   // A copy of the waveform of every failed property. Empty: none.

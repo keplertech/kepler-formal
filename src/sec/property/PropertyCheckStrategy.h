@@ -221,6 +221,11 @@ class PropertyCheckStrategy {
   static constexpr size_t kDefaultVacuityQueryLimit = 100000;
   void setVacuityQueryLimit(size_t queries) { vacuityQueryLimit_ = queries; }
 
+  // Searches the first `cycles` cycles after the reset window, counted as the
+  // results print them, instead of the `maxK` steps of run(), which count the
+  // window too. 0 leaves `maxK`.
+  void setMaxCycles(size_t cycles) { maxCycles_ = cycles; }
+
   PropertyCheckResult run(size_t maxK) const;
 
  private:
@@ -253,6 +258,7 @@ class PropertyCheckStrategy {
   SecResetSpec resetSpec_;
   bool waveforms_ = false;
   size_t inductionSteps_ = 0;
+  size_t maxCycles_ = 0;
   size_t vacuityQueryLimit_ = kDefaultVacuityQueryLimit;
 };
 

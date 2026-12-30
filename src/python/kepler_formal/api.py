@@ -36,6 +36,8 @@ class SecEngine(str, Enum):
     PDR = "pdr"
     K_INDUCTION = "k_induction"
     IMC = "imc"
+    # For check_properties() only: it searches for failures and proves nothing.
+    BMC = "bmc"
 
 
 class SecEncoding(str, Enum):
@@ -115,6 +117,8 @@ class PropertyCheckOptions:
     """Settings of a property check, as in the standalone program.
 
     ``sec_engine`` and ``max_k`` select the proof engine and its bound.
+    ``max_cycles`` is given instead of ``max_k`` to search that many cycles
+    after the reset; ``max_k`` counts the reset cycles too.
     ``vacuity_query_limit`` is the count of solver queries that ``pdr`` gives
     each search of the vacuity check of a proved assertion: 100000 when
     ``None``, and no limit when 0.
@@ -145,6 +149,7 @@ class PropertyCheckOptions:
     log_file: PathLike | None = None
     log_level: str | None = None
     vacuity_query_limit: int | None = None
+    max_cycles: int | None = None
 
 
 NativeDesign = _native.NativeDesign
@@ -471,6 +476,11 @@ def _build_native_property_options(
             raise TypeError("max_k must be an integer")
         if settings.max_k < 0:
             raise ValueError("max_k must be non-negative")
+    max_cycles = _optional_positive_int(settings.max_cycles, "max_cycles")
+    if max_cycles is not None and settings.max_k is not None:
+        raise ValueError(
+            "max_k and max_cycles both limit the search: give one of them"
+        )
     limit = settings.vacuity_query_limit
     if limit is not None:
         if isinstance(limit, bool) or not isinstance(limit, int):
@@ -505,6 +515,7 @@ def _build_native_property_options(
         "log_file": _optional_path(settings.log_file, "log_file"),
         "log_level": log_level,
         "vacuity_query_limit": limit,
+        "max_cycles": max_cycles,
     }
 
 

@@ -537,7 +537,8 @@ std::optional<KInductionResult> validateConcreteBasePrefix(
 
 KInductionResult runMonolithicKInduction(const KInductionProblem& problem,
                                          KEPLER_FORMAL::Config::SolverType solverType,
-                                         size_t maxK) {
+                                         size_t maxK,
+                                         bool searchOnly = false) {
   // Handle the purely combinational mismatch case before any unrolling.
   if (isKInductionDiagEnabled()) {
     emitSecDiag("SEC diag: k-induction base k=0 begin");
@@ -589,8 +590,9 @@ KInductionResult runMonolithicKInduction(const KInductionProblem& problem,
     const std::optional<unsigned> inductionDecisionLimit =
         batchedInductionDecisionLimit(problem, solverType);
     const InductionProofStatus inductionStatus =
-        SEC::proveByInductionStatus(
-            problem, solverType, k, inductionDecisionLimit);
+        searchOnly ? InductionProofStatus::NotProved
+                   : SEC::proveByInductionStatus(
+                         problem, solverType, k, inductionDecisionLimit);
     if (inductionStatus == InductionProofStatus::Proved) {
       if (shouldCheckLocalBaseCase(problem) &&
           proofNeedsConcreteFrontierValidation(problem)) {
@@ -705,8 +707,9 @@ KInductionResult runMonolithicKInduction(const KInductionProblem& problem,
   // frames were already ruled out.  Before reporting inconclusive, run one
   // cumulative base query as a safety net so any interaction with reset
   // bootstrap offsets or observation-only startup semantics cannot hide a real
-  // bounded counterexample.
-  if (shouldCheckLocalBaseCase(problem)) {
+  // bounded counterexample. A property has neither: it starts from one known
+  // state, so the search alone has its exact answer for every frame already.
+  if (!searchOnly && shouldCheckLocalBaseCase(problem)) {
     if (auto validation =
             validateConcreteBasePrefix(problem, solverType, maxK);
         validation.has_value()) {
@@ -1034,6 +1037,12 @@ KInductionResult KInductionEngine::run(size_t maxK) const {
     return runOutputBatchedKInduction(problem_, solverType_, maxK);
   }
   return runSingleOutputKInduction(problem_, solverType_, maxK);
+}
+
+KInductionResult KInductionEngine::search(size_t maxK) const {
+  emitKInductionProblemDiag(problem_, maxK);
+  return runMonolithicKInduction(problem_, solverType_, maxK,
+                                 /*searchOnly=*/true);
 }
 
 }  // namespace KEPLER_FORMAL::SEC

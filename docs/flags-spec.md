@@ -88,7 +88,7 @@ SAT solver finished: UNSAT in <s> s
 | --- | --- | --- |
 | `format` | string | Input format for both designs: `verilog`, `v`, `naja_if`, `systemverilog`, `sv`, `sv2v`, `vhdl`, `vhd`, `python`, or `py`. If omitted, each design uses its own format, which defaults to `verilog`. |
 | `design1_format`, `design2_format` | string | Format of each design when `format` is omitted: `verilog` (the default), `systemverilog`, `vhdl`, `python` or `naja_if`. See [Per-design formats](#per-design-formats). |
-| `verification` | string | `lec`, `sec` or `fpv`. Defaults to `lec`. With `fpv` the config takes `design`, `max_k`, `sec_engine`, `sec_reset` and `output_dir` only; see [property checking](property-checking.md#cli). |
+| `verification` | string | `lec`, `sec` or `fpv`. Defaults to `lec`. With `fpv` the config takes `design`, `max_k` or `max_cycles`, `sec_engine`, `sec_reset` and `output_dir` only; see [property checking](property-checking.md#cli). |
 | `max_k` | integer | SEC proof/search bound. Defaults to `32`. |
 | `sec_engine` | string | `k_induction`, `imc`, or `pdr`. Defaults to `pdr`. |
 | `sec_encoding` | string | `binary` or `dual_rail_steady`. Defaults to `dual_rail_steady`. |
