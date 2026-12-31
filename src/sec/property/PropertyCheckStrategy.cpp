@@ -3050,7 +3050,7 @@ PropertyCheckResult PropertyCheckStrategy::check(
         relationOptions.binaryRelationRound = false;
         strategy.setInternalRelationOptions(relationOptions);
         strategy.setPdrQueryLimit(pdrQueries);
-        sec = strategy.runExtractedModels(candidate, reference, steps);
+        sec = strategy.compareFromInitialStates(candidate, reference, steps);
         return sec.status != SequentialEquivalenceStatus::Inconclusive;
       };
       // Induction over a few steps decides some checks that PDR does not

@@ -2785,12 +2785,6 @@ void addInitialFrontierConstraint(
               : BoolExpr::Not(BoolExpr::Var(symbol)));
     hasInitialConstraint = true;
   }
-  if (!problem.hasExplicitInitialState() && !hasInitialConstraint) {
-    // Resetless SEC observes both designs from an already-matching top-level
-    // frontier. This is an interface property, not an internal state relation.
-    initial = problem.property; // LCOV_EXCL_LINE
-    hasInitialConstraint = initial != nullptr; // LCOV_EXCL_LINE
-  } // LCOV_EXCL_LINE
   if (!hasInitialConstraint) {
     return;
   }

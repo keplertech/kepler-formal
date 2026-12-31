@@ -71,10 +71,10 @@ bits, pruning every prefix no candidate shares. A select whose offset leaves
 no data bit at the output reads X, as in Naja's model: the output's net gets
 an unknown-read variable, which SEC publishes as the same permanently-X state
 as an X literal (`docs/sec-sequential-models.md`, section "X Constant
-Literals"). Under the dual-rail encoding a binary value on the other side is
-then no difference; under the binary encoding the dependent outputs are
-skipped as reset-unanchored. The combinational flow has no X value and skips
-such an output, reporting the select that reads past its vector. An offset
+Literals"). A binary value on the other side is then no difference, and the
+output is not proved either ([sec-reset-bootstrap.md](sec-reset-bootstrap.md)).
+The combinational flow has no X value and skips such an output, reporting the
+select that reads past its vector. An offset
 width whose every pattern hits the vector needs no unknown read. An update
 with the enable low or with no window bit at the output keeps the base bit, so
 a window that runs past the vector is clipped.

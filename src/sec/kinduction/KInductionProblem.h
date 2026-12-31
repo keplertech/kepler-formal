@@ -323,16 +323,6 @@ struct KInductionProblem {
     return stateCount != 0 && bootstrapStateAssignments.size() >= stateCount;
   }
 
-  bool usesResetBootstrapObservationFrontier() const {
-    // Binary SEC cannot compare resetless internal state across designs unless
-    // that relation was proved. Dual rail already carries unknown startup state
-    // on value/known rails, so forcing it onto this frontier can turn an
-    // over-approximate startup state into a false counterexample.
-    return !usesDualRailStateEncoding && hasSequentialState() &&
-           hasResetBootstrap() && resetBootstrapCycles != 0 &&
-           property != nullptr && !hasCompleteBootstrapStateAssignments();
-  }
-
   bool canReportSteadyFrontierMismatchAsCounterexample() const { // LCOV_EXCL_LINE
     // With reset/bootstrap startup, the steady-frontier SAT model can be an
     // over-approximate startup assignment rather than a concrete design trace,

@@ -45,8 +45,8 @@ outputs equal. The conclusion below is ours, drawn from the two facts:
 
 The chosen start state is a device of the proof. It is not an assumption on
 how the designs power up: the conclusion holds for every power-up, because a
-known value does not depend on it. The run says so in one warning line, and
-its summary gives the number of registers that were given a value.
+known value does not depend on it. The summary of the run gives the number of
+registers that were given a value.
 
 The proof covers every input sequence from the boot state on, the reset
 sequence included, so the reset window needs no handling of its own.
@@ -54,7 +54,10 @@ sequence included, so the reset window needs no handling of its own.
 What a proof does not say: that an output ever becomes known. An output that
 stays unknown in one design is equal to anything under the rule above. This
 is the same limit as in the three-valued verdict itself ([KH03], section
-6.2).
+6.2). SEC therefore gives every register behind the output a known value first,
+in both designs, and starts the comparison there; see
+[sec-reset-bootstrap.md](sec-reset-bootstrap.md). In such a run no register is
+left for the step to choose a value for.
 
 ## 2. A small example
 
@@ -90,13 +93,15 @@ By section 1 no input sequence gives a known 0 at one output against a known
 
 **The model.** The two designs stand side by side with common inputs, every
 register as one 0/1 signal, and only the logic the open outputs depend on,
-through any number of cycles. Equal functions of equal operands are one gate
-([KPKG02]).
+through any number of cycles ([BCRZ99], section 4). Equal functions of equal
+operands are one gate ([KPKG02]; with a second operator next to the
+conjunction, [ABE00], section 4).
 
 **A value that is unknown for good.** Some values of a design never become
 known: a high-impedance value that logic reads, an X written in the source, a
 net without a driver. In the three-valued run such a value is unknown in
-every cycle. A multiplexer that selects between it and a signal is known only
+every cycle, as the output of a missing part is ([NS13], definition 9 and
+theorem 4). A multiplexer that selects between it and a signal is known only
 in the cycles where it selects the signal, and has the value of the signal
 there. The model reads this multiplexer as the signal.
 
@@ -172,7 +177,8 @@ takes it from 0 to 1, with those registers at 0, the ones found before at 1
 and all else free; a register that reads one just found is asked again. The
 solver gives the answers; single steps from random states come first and show
 most of the registers that leave a 1 ([vE00], section V; for a signal guessed
-to be a constant, [LWCMH04], section 2.1), and a step the solver finds for
+to be a constant, [LWCMH04], section 2.1; for a step from a random state,
+[K04], sections 5.2 and 6.2), and a step the solver finds for
 one register is tried on the others ([K04], section 5.2), together with steps
 that differ from it in one place ([MCBE06], section 3.1). The search ends at
 a counted work limit.
@@ -203,7 +209,8 @@ kept ([P04], section 2; [RPGN94], section III.B).
   when it keeps a 1, a register with unused codes a code it holds, and the
   0/1 model runs on from there for as long again. Its last state is taken.
 
-Any state is allowed here: the relation is only looked for at this point.
+Any state is allowed here: the relation is only looked for at this point
+([K04], section 5.2, algorithm 3; [vE97], section 4.4.2).
 
 Why the run starts three-valued, from what we saw on a design: with 0 for
 every unknown register at boot, design 0 held a state as the number 0, a
@@ -215,7 +222,7 @@ unknown in both designs and gets the same value.
 
 **One class.** All registers and gates start in one class, each with the
 value it has in that state, so that signals with opposite values are related
-too ([vE00], equation 4).
+too ([vE00], equation 4; [K04], section 5.2, algorithm 3).
 
 **What the relation holds.** The classes with a register in them, and the
 class of the constant. Their registers take part, and their gates that read
@@ -244,7 +251,9 @@ cycle ([vE00], equation 5):
 - A member that the solver shows to differ leaves its class, and the state
   the solver found splits the other classes as well: by its own values, by
   states that differ from it in one signal, and by the states that random
-  inputs lead to from it ([BS98], section 5; [MCBE06], section 3.1). The
+  inputs lead to from it ([BS98], section 5; [MCBE06], section 3.1;
+  [MBMB09], section 4). A state that does not satisfy the relation is not
+  used ([C09], section 2.5.2, algorithm 10). The
   inputs of these cycles come from one distribution per state. In most of
   them an input is 0 or 1 nearly all the time, and each of the runs
   simulated side by side has its own values ([W88], section 1; [C09],
@@ -268,12 +277,17 @@ cycle ([vE00], equation 5):
   question is asked once more with the whole relation and that state is
   used; nothing of the first one is.
 - A member the solver does not decide within its limit is tried in a window
-  of the logic next to it ([KK97]) and, for a window the solver leaves
+  of the logic next to it ([KK97]), a small one first and then a larger one
+  ([BFFF24], section III; [BMPKJ06], section IV.B), and, for a window the
+  solver leaves
   undecided, with decision diagrams ([KK97], section 3; [B86]; [BRB90]). A
   member that is still undecided leaves its class: the relation keeps only
   what was proved.
-- Gates proved equal within a query stand for each other in that query
-  ([MCBE06], section 3.1). The designs themselves are never changed.
+- Gates proved equal stand for each other for the rest of the round
+  ([MCBE06], section 3.1). They may be equal only under the relation the
+  round assumes, so the next round starts from the designs again ([LC06],
+  section III.B, algorithm III.4; [K04], section 4.1). The designs
+  themselves are never changed.
 - A question that is the one of the round before keeps its equal answer, so
   a round asks only what may have changed ([NPMJ03], section 3.2.1).
   Registers that the relation ties together, through logic of a class,
@@ -317,30 +331,7 @@ the outputs closed:
 SEC summary: state_signal_correspondence registers=... rounds=... relation_found=... chosen_start_values=... registers_keeping_one=... discharged_outputs=.../...
 ```
 
-## 5. Outputs on unknown state in the binary encoding
-
-The binary encoding has no unknown value. An output whose logic reads state
-without a known start value cannot be compared there: equal outputs would
-need equal power-up values, which SEC never assumes. Such outputs used to be
-left out of a binary run.
-
-They are now compared on three-valued values, in a part of their own:
-
-- Which outputs go there is decided before any proof, from the designs alone
-  ([EKRSWB15], sections IV and V-A): those that read state without a known
-  start value. All others stay in 0/1.
-- The part uses the engine of the run, state signal correspondence first, and
-  the three-valued rule of section 1: a difference is a known 0 against a
-  known 1 ([KH03], section 6.1).
-- Every output is a proof of its own, so the proved outputs of the two parts
-  add up ([MJTFAF99], section 2.1). Nothing one part proves is assumed in the
-  other. A difference in either part is a difference.
-
-The log gives the number of outputs proved this way in a line of its own. An
-output that is never known in both designs is not one of them; see
-[sec-reset-bootstrap.md](sec-reset-bootstrap.md), "Outputs that are X".
-
-## 6. Limits
+## 5. Limits
 
 - An output that is unknown in one design where the other is known is not
   told apart, here or in any three-valued proof of SEC.
@@ -359,14 +350,21 @@ output that is never known in both designs is not one of them; see
 
 ## References
 
+- [ABE00] P. A. Abdulla, P. Bjesse, N. Een, "Symbolic reachability analysis
+  based on SAT solvers", TACAS 2000.
 - [B86] R. E. Bryant, "Graph-based algorithms for Boolean function
   manipulation", IEEE Transactions on Computers 35(8), 1986.
 - [BBS95] D. Brand, R. A. Bergamaschi, L. Stok, "Be careful with don't
   cares", ICCAD 1995.
 - [BC00] P. Bjesse, K. Claessen, "SAT-based verification without state space
   traversal", FMCAD 2000.
+- [BCRZ99] A. Biere, E. Clarke, R. Raimi, Y. Zhu, "Verifying safety
+  properties of a PowerPC microprocessor using symbolic model checking
+  without BDDs", CAV 1999.
 - [BEM12] R. Brayton, N. Een, A. Mishchenko, "Using speculation for
   sequential equivalence checking", IWLS 2012.
+- [BFFF24] A. Biere, K. Fazekas, M. Fleury, N. Froleyks, "Clausal
+  equivalence sweeping", FMCAD 2024.
 - [BMPKJ06] J. Baumgartner, H. Mony, V. Paruthi, R. Kanzelman, G. Janssen,
   "Scalable sequential equivalence checking across arbitrary design
   transformations", ICCD 2006.
@@ -379,9 +377,6 @@ output that is never known in both designs is not one of them; see
 - [C09] M. L. Case, "On invariants to characterize the state space for
   sequential logic synthesis and formal verification", PhD thesis, UC
   Berkeley, 2009.
-- [EKRSWB15] D. Erb, M. A. Kochte, S. Reimer, M. Sauer, H.-J. Wunderlich,
-  B. Becker, "Accurate QBF-based test pattern generation in presence of
-  unknown values", IEEE Transactions on Computer-Aided Design 34(12), 2015.
 - [FL00] C. Flanagan, K. R. M. Leino, "Houdini, an annotation assistant for
   ESC/Java", 2000.
 - [K04] A. Kuehlmann, "Dynamic transition relation simplification for
@@ -399,16 +394,18 @@ output that is never known in both designs is not one of them; see
 - [LWCMH04] F. Lu, L.-C. Wang, K.-T. Cheng, J. Moondanos, Z. Hanna, "A signal
   correlation guided circuit-SAT solver", Journal of Universal Computer
   Science 10(12), 2004.
+- [MBMB09] H. Mony, J. Baumgartner, A. Mishchenko, R. Brayton, "Speculative
+  reduction-based scalable redundancy identification", DATE 2009.
 - [MBP07] I.-H. Moon, P. Bjesse, C. Pixley, "A compositional approach to the
   combination of combinational and sequential equivalence checking of
-  circuit designs", DATE 2007.
+  circuits without known reset states", DATE 2007.
 - [MCBE06] A. Mishchenko, S. Chatterjee, R. Brayton, N. Een, "Improvements
   to combinational equivalence checking", ICCAD 2006.
-- [MJTFAF99] R. Mukherjee, J. Jain, K. Takayama, M. Fujita, J. A. Abraham,
-  D. S. Fussell, "An efficient filter-based approach for combinational
-  verification", DATE 1999.
 - [NPMJ03] K. Ng, M. R. Prasad, R. Mukherjee, J. Jain, "Solving the latch
   mapping problem in an industrial setting", DAC 2003.
+- [NS13] T. Nopper, C. Scholl, "Symbolic model checking for incomplete
+  designs with flexible modeling of unknowns", IEEE Transactions on
+  Computers 62(6), 2013.
 - [P04] I. Pomeranz, "On the generation of scan-based test sets with
   reachable states for testing under functional operation conditions", DAC
   2004.

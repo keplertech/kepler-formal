@@ -12,3 +12,6 @@ in every cycle while the memory and one register differ inside the step. The
 pair needs `signal_correspondence_step: 4`.
 
 `mode_swapped_order_bug.v` saves a wrong value to word 0 and is not equivalent.
+
+SEC does not model a memory with a write port, and all outputs of these designs
+read one: SEC reports that it cannot compare either pair.

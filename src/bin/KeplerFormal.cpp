@@ -60,8 +60,6 @@
 #include "strategy/SequentialEquivalenceStrategy.h"
 
 static const char* kBoundaryTermsReport = "boundary_terms.txt";
-static const char* kSkippedResetUnanchoredPOReport =
-    "skipped_reset_unanchored_pos.txt";
 static const char* kSkippedMultiClockDomainPOReport =
     "skipped_multi_clock_domain_pos.txt";
 static const char* kSkippedOpaqueCellPOReport =
@@ -3031,8 +3029,8 @@ static int KeplerFormalMainImpl(
             runResult->provenOutputs = result.coveredOutputs;
           }
           runResult->unprovenOutputs.insert(runResult->unprovenOutputs.end(),
-                                            result.outputsNeverSeenKnown.begin(),
-                                            result.outputsNeverSeenKnown.end());
+                                            result.outputsWithoutStartUp.begin(),
+                                            result.outputsWithoutStartUp.end());
           runResult->outputsThatCanBeUnknown = result.outputsThatCanBeUnknown;
         }
         // Naja creates its logger lazily and may replace spdlog's default
@@ -3051,12 +3049,13 @@ static int KeplerFormalMainImpl(
         for (const auto& warning : secIncompleteResetWarnings(result.resetReport)) {
           SPDLOG_WARN("{}", warning);
         }
-        if (result.outputsProvedOnUnknownState != 0) {
+        if (result.startUpSteps != 0) {
           SPDLOG_INFO(
-              "SEC proved {} of the outputs on three-valued values: they read "
-              "state without a known start value, and no input sequence gives "
-              "a known 0 in one design against a known 1 in the other.",
-              result.outputsProvedOnUnknownState);
+              "SEC compares the outputs from the end of an input sequence that "
+              "gives every register behind them a known value, {} steps at "
+              "most. Nothing before that is compared, and the start values "
+              "that the registers declare are not used.",
+              result.startUpSteps);
         }
         for (const auto& line : result.unknownOutputLines()) {
           SPDLOG_WARN("SEC: {}", line);
@@ -3097,9 +3096,6 @@ static int KeplerFormalMainImpl(
           // LCOV_EXCL_START
           writeBoundaryTermsReport(
               kBoundaryTermsReport, result.extractedBoundaryReports);
-          writeResetUnanchoredSkippedOutputsReport(
-              kSkippedResetUnanchoredPOReport,
-              result.resetUnanchoredSkippedOutputs);
           writeMultiClockDomainSkippedOutputsReport(
               kSkippedMultiClockDomainPOReport,
               result.multiClockDomainSkippedOutputs);
@@ -3124,18 +3120,9 @@ static int KeplerFormalMainImpl(
             if (runResult != nullptr) {
               runResult->status = KEPLER_FORMAL::RunStatus::Equivalent;
             }
-            if (secEncoding ==
-                KEPLER_FORMAL::SEC::SecEncoding::DualRailSteady) {
-              SPDLOG_INFO(
-                  "No binary-defined difference was found. SEC proved "
-                  "equivalence under the dual-rail steady-state abstraction "
-                  "at k = {}.",
-                  result.bound);
-            } else {
-              SPDLOG_INFO(
-                  "No difference was found. SEC proved equivalence at k = {}.",
-                  result.bound);
-            }
+            SPDLOG_INFO(
+                "No difference was found. SEC proved equivalence at k = {}.",
+                result.bound);
             return kSecProvedExitCode;
           case KEPLER_FORMAL::SEC::SequentialEquivalenceStatus::PartiallyProved: {
             if (runResult != nullptr) {
@@ -3165,7 +3152,7 @@ static int KeplerFormalMainImpl(
             // LCOV_EXCL_START
             SPDLOG_INFO(
             // LCOV_EXCL_STOP
-                "Difference was found. SEC found a counterexample at k = {}.",
+                "Difference was found. SEC found a counterexample at step {}.",
                 result.bound);
             // LCOV_EXCL_START
             if (!result.reason.empty()) {
@@ -3178,7 +3165,7 @@ static int KeplerFormalMainImpl(
               runResult->status = KEPLER_FORMAL::RunStatus::Inconclusive;
             }
             // LCOV_EXCL_START
-            if (!result.outputsNeverSeenKnown.empty()) {
+            if (!result.outputsWithoutStartUp.empty()) {
               SPDLOG_INFO("SEC was inconclusive: 0/{} outputs proved.",
                           result.totalOutputs);
             } else if (secInconclusiveStoppedBeforeMaxK(result.reason)) {
@@ -3610,8 +3597,7 @@ static int KeplerFormalMainImpl(
               int designIndex,
               int dbID,
               const char* designLabel,
-              std::vector<KEPLER_FORMAL::BoundaryPort>& boundaryPorts,
-              const std::vector<std::string>& clockInputs) {
+              std::vector<KEPLER_FORMAL::BoundaryPort>& boundaryPorts) {
             NLDB* db =
                 loadOneDesign(designPaths, designOptions, designIndex, dbID);
             try {
@@ -3630,7 +3616,7 @@ static int KeplerFormalMainImpl(
               }
               auto model = KEPLER_FORMAL::SEC::SequentialDesignModel::extract(
                   top, boundaryPairs, static_cast<size_t>(designIndex), true,
-                  false, clockInputs, true);
+                  false, {}, true);
               releaseCompactDb(db);
               return model;
             } catch (...) {
@@ -3650,14 +3636,13 @@ static int KeplerFormalMainImpl(
             "SEC compact mode: extracting and releasing design 1 before "
             "loading design 2");
         std::vector<KEPLER_FORMAL::BoundaryPort> boundaryPorts0;
-        auto model0 = extractCompactSecModel(
+        const auto model0 = extractCompactSecModel(
             designInputs.design0,
             systemVerilogOptions.design0,
             0,
             2,
             "design 1",
-            boundaryPorts0,
-            {});
+            boundaryPorts0);
         if (designFormat(0) == designFormat(1) &&
             sameCompactSecDesignSpec(
                 designUsesSystemVerilog(0),
@@ -3702,22 +3687,7 @@ static int KeplerFormalMainImpl(
             1,
             1,
             "design 2",
-            boundaryPorts1,
-            model0.edgeClockInputs);
-        if (KEPLER_FORMAL::SEC::SequentialEquivalenceStrategy::
-                opensLatchesWithClockOf(model0, model1)) {
-          SPDLOG_INFO(
-              "SEC compact mode: extracting design 1 again, design 2 reads "
-              "the edges of an input that opens latches in it");
-          model0 = extractCompactSecModel(
-              designInputs.design0,
-              systemVerilogOptions.design0,
-              0,
-              2,
-              "design 1",
-              boundaryPorts0,
-              model1.edgeClockInputs);
-        }
+            boundaryPorts1);
         if (!boundaryPairs.empty()) {
           KEPLER_FORMAL::validateBoundaryInterfaces(
               boundaryPorts0, boundaryPorts1);

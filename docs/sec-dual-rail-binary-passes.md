@@ -156,6 +156,10 @@ Each open output port is proved by itself, on the three-valued values:
    that only holds its value keeps the one it starts with, so a value
    unknown for good stays unknown.
 
+What this shows is that no known 0 meets a known 1. SEC does not report such an
+output as proved, as the value stays unknown in every cycle
+([sec-reset-bootstrap.md](sec-reset-bootstrap.md)).
+
 Only output ports are proved this way, each alone, and a proved output is
 not used to prove another. The logic taken on is counted first, and the
 outputs above about two million nodes are left to the engine.
@@ -191,9 +195,9 @@ when both are unknown at boot. What rests on it:
   that are both known on the rails are equal.
 
 The start value only matters for state that is still unknown when the
-comparison starts. A run whose reset leaves such state says so in the log,
-and says that these passes are on; see
-[sec-reset-bootstrap.md](sec-reset-bootstrap.md). With
+comparison starts. SEC compares two designs from a state in which every register
+behind the compared outputs is known
+([sec-reset-bootstrap.md](sec-reset-bootstrap.md)), so there it plays no part. With
 `binary_relation_round: false` none of this document runs.
 
 ## 7. Rules for the outputs still open

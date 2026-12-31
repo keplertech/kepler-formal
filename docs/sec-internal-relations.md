@@ -135,7 +135,9 @@ one transition.
     Report, UC Berkeley, 2005, section 5.1.)
   - Undecided within budget: each pair of that partition is asked separately
     on the same solver with its own budget, and only the pairs that stay
-    undecided are dropped. (Mony et al., sections 2 and 4.1.)
+    undecided are dropped. (Mony, Baumgartner, Paruthi and Kanzelman,
+    "Exploiting Suspected Redundancy without Proving It", DAC 2005, section 3
+    for pairs solved by themselves, section 2 for the pairs given up.)
 
 ## 5. Refinement by simulation
 
@@ -146,8 +148,8 @@ values (Mishchenko et al., ICCAD 2006, section 3.1). The
 replay runs for up to 16 steps, and every candidate seen differing on a valid
 pattern is dropped. One counterexample therefore refines all candidates, not
 only the pairs the solver model happens to separate, and candidates of later
-partitions that fall here are not sent to the solver. (Mony et al., section
-3.2.)
+partitions that fall here are not sent to the solver. (Mony et al., DAC 2005,
+section 2.)
 
 Simulation only drops candidates. It never proves one.
 
@@ -308,8 +310,8 @@ reports the pairs it retried, the pairs it proved, the clauses of the rules
 proved for them and the outputs it discharged; each proof of rules prints a
 line `SEC summary: register_rules ...` of its own. The same switch covers the run of section 11 on the binary
 functions. The common initial state matters only for state that is unknown
-when the comparison starts: a run whose reset leaves such state says so in the
-log, and says that these passes are on (see
+when the comparison starts, and SEC starts it from a state in which every
+register behind the compared outputs is known (see
 [sec-reset-bootstrap.md](sec-reset-bootstrap.md)).
 
 ## 11. Signal correspondence

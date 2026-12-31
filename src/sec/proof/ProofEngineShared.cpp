@@ -342,15 +342,6 @@ BoolExpr* buildProofInitFormula(const KInductionProblem& problem) {
       init = BoolExpr::And(init, problem.initialCondition);
       hasConstraint = true;
     }
-    const bool needsObservationFrontier =
-        problem.hasSequentialState() && problem.property != nullptr &&
-        ((!problem.hasExplicitInitialState()) ||
-         (problem.hasExplicitInitialState() &&
-          !problem.hasCompleteInitialState()));
-    if (needsObservationFrontier) {
-      init = BoolExpr::And(init, problem.property);
-      hasConstraint = true;
-    }
   }
 
   if (!hasConstraint) {

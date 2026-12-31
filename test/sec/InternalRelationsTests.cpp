@@ -451,7 +451,7 @@ TEST_F(InternalRelationsTests, PdrProvesGuessedRegisterPairsTogetherWithTheOutpu
     setenv("KEPLER_SEC_DIAG", "1", 1);
     testing::internal::CaptureStdout();
     testing::internal::CaptureStderr();
-    const auto status = strategy.runExtractedModels(design(false, false),
+    const auto status = strategy.compareFromInitialStates(design(false, false),
                                                     design(true, broken), 10).status;
     log = testing::internal::GetCapturedStdout() + testing::internal::GetCapturedStderr();
     unsetenv("KEPLER_SEC_DIAG");
@@ -1382,7 +1382,7 @@ TEST_F(InternalRelationsTests, ExactImcUsesCertifiedRelationsToCloseTheInduction
         strategy.setInternalRelationOptions({learn, allowX});
         // The one-step frontier is not closed, and output equality alone is
         // not inductive. The two jointly certified register equalities close it.
-        const auto result = strategy.runExtractedModels(model, model, 0);
+        const auto result = strategy.compareFromInitialStates(model, model, 0);
         EXPECT_EQ(result.status, learn ? SequentialEquivalenceStatus::Equivalent
                                        : SequentialEquivalenceStatus::Inconclusive);
       }
@@ -1462,7 +1462,7 @@ TEST_F(InternalRelationsTests, ExactImcReachableFrontierStillClosesWithLearningE
     strategy.setInternalRelationOptions({learn, false});
     // Only the unrelated helper matches by name. The public ring equality
     // still needs the exact reachable frontier to cover its four-state cycle.
-    const auto result = strategy.runExtractedModels(model0, model1, 3);
+    const auto result = strategy.compareFromInitialStates(model0, model1, 3);
     EXPECT_EQ(result.status, SequentialEquivalenceStatus::Equivalent);
     EXPECT_EQ(result.bound, 3u);
   }
@@ -1477,7 +1477,7 @@ TEST_F(InternalRelationsTests, ExactImcRetainsCounterexamplesWithValidLearnedRel
       SequentialEquivalenceStrategy strategy(nullptr, nullptr, Config::SolverType::KISSAT,
                                              SecEngine::Imc, SecEncoding::Binary);
       strategy.setInternalRelationOptions({learn, allowX});
-      EXPECT_EQ(strategy.runExtractedModels(model0, model1, 0).status,
+      EXPECT_EQ(strategy.compareFromInitialStates(model0, model1, 0).status,
                 SequentialEquivalenceStatus::Different);
     }
   }

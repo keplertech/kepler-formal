@@ -20,6 +20,10 @@ from <https://github.com/xtofalex/TR-1um_C4004_Clone2Build> at commit
 | `rtl_02_bug.v` | Not equivalent. `rtl_02.v` with one line removed: the register copy stays valid after INC. |
 | `rtl_03_bug.v` | Not equivalent. `rtl_03.v` with one line removed: the register copy stays valid after the early read. |
 
+The table says how the designs relate. SEC does not model a memory with a write
+port: it proves the 4 of the 12 outputs that read none, reports the others as
+not proved, and does not find the two errors.
+
 The reset `rst` is held for three cycles. The memory clock is
 `~clk & rst_n & sram_ce_en`, so the memory must hold during reset.
 

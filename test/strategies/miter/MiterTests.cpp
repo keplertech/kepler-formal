@@ -3689,7 +3689,8 @@ void writeVectorShiftModel(bool isSigned, const std::filesystem::path& path) {
 // VECTOR_SELECT and VECTOR_UPDATE reloaded from NajaIF by a process that never
 // built them. The CLI subprocess gets the primitives, their widths and their
 // signedness from the snapshot alone and must prove them against the shift
-// model of the same signedness. A lost SIGNED parameter, a wrong width or a
+// model of the same signedness, except for the output of the read that can go
+// past the vector, which is X there. A lost SIGNED parameter, a wrong width or a
 // reversed dependency order would instead match the other model or none, so
 // the model of the other signedness has to give a counterexample.
 TEST(KeplerCliSubprocessTests, VectorPrimitivesReloadFromNajaIfInFreshProcess) {
@@ -3697,7 +3698,7 @@ TEST(KeplerCliSubprocessTests, VectorPrimitivesReloadFromNajaIfInFreshProcess) {
   if (!std::filesystem::exists(p)) {
     GTEST_SKIP() << "kepler-formal binary missing";
   }
-  constexpr int kProved = 0;
+  constexpr int kPartiallyProved = 1;
   constexpr int kCounterexample = 3;
 
   const auto tempDir = makeUniqueTestTempDir();
@@ -3725,7 +3726,7 @@ TEST(KeplerCliSubprocessTests, VectorPrimitivesReloadFromNajaIfInFreshProcess) {
             << "\nlog_file: " << (tempDir / "miter.log").string() << "\n";
       }
       EXPECT_EQ(run_kepler_cli_with_args({"--config", config.string()}),
-                dumpSigned == modelSigned ? kProved : kCounterexample);
+                dumpSigned == modelSigned ? kPartiallyProved : kCounterexample);
     }
   }
   std::filesystem::remove_all(tempDir);

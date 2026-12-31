@@ -950,11 +950,11 @@ class KeplerFormalCliTests : public ::testing::Test {
     EXPECT_NE(contents.find("SEC counterexample details:"), std::string::npos);
     EXPECT_NE(
         contents.find(
-            "Counterexample reaches the first bad frame at cycle 1."),
+            "Counterexample reaches the first bad frame at step "),
         std::string::npos);
     EXPECT_NE(contents.find("Input trace:"), std::string::npos);
     EXPECT_NE(
-        contents.find("Observed output mismatches at cycle 1:"),
+        contents.find("Observed output mismatches at step "),
         std::string::npos);
 
     std::filesystem::remove(cfgPath);
@@ -1394,8 +1394,9 @@ TEST_F(KeplerFormalCliTests, SvMemoryReadPortIsCombinational) {
     }
     return KeplerFormalMain(static_cast<int>(argv.size()), argv.data());
   };
-  EXPECT_EQ(run(registers), kSecProvedExitCode);
-  EXPECT_EQ(run(registersMutant), kSecCounterexampleExitCode);
+  // SEC compares nothing that reads a memory.
+  EXPECT_EQ(run(registers), kUnsupportedExitCode);
+  EXPECT_EQ(run(registersMutant), kUnsupportedExitCode);
   std::filesystem::remove_all(tmpDir);
 }
 
@@ -1457,15 +1458,17 @@ TEST_F(KeplerFormalCliTests, SvMemoryWritePortsKeepTheirEnables) {
     }
     return KeplerFormalMain(static_cast<int>(argv.size()), argv.data());
   };
-  EXPECT_EQ(run(registers), kSecProvedExitCode);
-  EXPECT_EQ(run(registersSwapped), kSecCounterexampleExitCode);
+  // SEC compares nothing that reads a memory.
+  EXPECT_EQ(run(registers), kUnsupportedExitCode);
+  EXPECT_EQ(run(registersSwapped), kUnsupportedExitCode);
   std::filesystem::remove_all(tmpDir);
 }
 
 // Dynamic indexed part selects lower to naja's VECTOR_SELECT and VECTOR_UPDATE
 // primitives. Reading a window is a zero-filled shift of the data and writing
 // one is a masked shift of the new bits; a window running past the vector is
-// clipped on both sides. Swapping the written bits must still be found.
+// clipped on both sides. The bit a read can take from past the vector is X, so
+// its output stays open. Swapping the written bits must still be found.
 TEST_F(KeplerFormalCliTests, SvDynamicPartSelectsMatchShiftModels) {
   const auto tmpDir = std::filesystem::temp_directory_path() /
                       "kepler_formal_cli_vector_primitives_test";
@@ -1512,7 +1515,7 @@ TEST_F(KeplerFormalCliTests, SvDynamicPartSelectsMatchShiftModels) {
     }
     return KeplerFormalMain(static_cast<int>(argv.size()), argv.data());
   };
-  EXPECT_EQ(run(shifts), kSecProvedExitCode);
+  EXPECT_EQ(run(shifts), kSecPartiallyProvedExitCode);
   EXPECT_EQ(run(shiftsSwapped), kSecCounterexampleExitCode);
   std::filesystem::remove_all(tmpDir);
 }
@@ -1563,8 +1566,9 @@ TEST_F(KeplerFormalCliTests, SvBlockOnAClockingBlockMatchesOneRegister) {
 
 // A select whose offset can leave its vector reads X there, as in naja's
 // model. Dual rail keeps that X as permanently-X state, so a model that fills
-// the bits past the vector with ones is no binary-defined difference. The
-// binary encoding compares that output on three-valued values as well.
+// the bits past the vector with ones is no binary-defined difference. It is
+// no proof either, as no input sequence gives that X a known value. The binary
+// encoding compares that output on three-valued values as well.
 TEST_F(KeplerFormalCliTests, SvDynamicPartSelectPastVectorReadsUnknown) {
   const auto tmpDir = std::filesystem::temp_directory_path() /
                       "kepler_formal_cli_vector_select_unknown_test";
@@ -1603,10 +1607,10 @@ TEST_F(KeplerFormalCliTests, SvDynamicPartSelectPastVectorReadsUnknown) {
     SCOPED_TRACE("dual_rail_steady");
     const auto cfgPath = configFor("dual_rail_steady");
     const auto run = runStructuredWithConfigFile(cfgPath);
-    EXPECT_EQ(run.exitCode, kSecProvedExitCode);
+    EXPECT_EQ(run.exitCode, kSecPartiallyProvedExitCode);
     EXPECT_EQ(run.result.totalOutputs, 10u);
-    EXPECT_EQ(run.result.provenOutputs, 10u);
-    EXPECT_TRUE(run.result.skippedObservedOutputs.empty());
+    EXPECT_EQ(run.result.provenOutputs, 9u);
+    EXPECT_EQ(run.result.unprovenOutputs, std::vector<std::string>{"rd[1]"});
     KEPLER_FORMAL::cleanupKeplerFormalState();
     std::filesystem::remove(cfgPath);
   }
@@ -1616,10 +1620,10 @@ TEST_F(KeplerFormalCliTests, SvDynamicPartSelectPastVectorReadsUnknown) {
     SCOPED_TRACE("binary");
     const auto cfgPath = configFor("binary");
     const auto run = runStructuredWithConfigFile(cfgPath);
-    EXPECT_EQ(run.exitCode, kSecProvedExitCode);
+    EXPECT_EQ(run.exitCode, kSecPartiallyProvedExitCode);
     EXPECT_EQ(run.result.totalOutputs, 10u);
-    EXPECT_EQ(run.result.provenOutputs, 10u);
-    EXPECT_TRUE(run.result.skippedObservedOutputs.empty());
+    EXPECT_EQ(run.result.provenOutputs, 9u);
+    EXPECT_EQ(run.result.unprovenOutputs, std::vector<std::string>{"rd[1]"});
     KEPLER_FORMAL::cleanupKeplerFormalState();
     std::filesystem::remove(cfgPath);
   }
@@ -2187,8 +2191,7 @@ TEST_F(KeplerFormalCliTests, CliSecLatchEnableClocksTheOtherDesign) {
             args.emplace_back("--compact");
           }
           const auto run = runStructuredWithArgs(std::move(args));
-          EXPECT_EQ(run.exitCode, readsEdge ? kSecProvedExitCode
-                                            : kSecCounterexampleExitCode);
+          EXPECT_EQ(run.exitCode, kSecCounterexampleExitCode);
         }
         std::filesystem::remove_all(fixture.tmpDir);
       }
@@ -2626,8 +2629,9 @@ TEST_F(KeplerFormalCliTests, ConfigSecMemoryReadOnTheOtherClockEdge) {
     std::filesystem::remove(cfgPath);
     return rc;
   };
-  EXPECT_EQ(runSec(memory, registers), kSecProvedExitCode);
-  EXPECT_EQ(runSec(memory, oldWord), kSecCounterexampleExitCode);
+  // SEC compares nothing that reads a memory.
+  EXPECT_EQ(runSec(memory, registers), kUnsupportedExitCode);
+  EXPECT_EQ(runSec(memory, oldWord), kUnsupportedExitCode);
   std::filesystem::remove_all(tmpDir);
 }
 
@@ -2685,10 +2689,11 @@ TEST_F(KeplerFormalCliTests, ConfigSecMemoryWithTwoWritePorts) {
     std::filesystem::remove(cfgPath);
     return rc;
   };
-  EXPECT_EQ(runSec(oneEdge, registers), kSecProvedExitCode);
-  EXPECT_NE(runSec(oneEdge, gated), kSecProvedExitCode);
-  EXPECT_NE(runSec(oneEdge, bothEdges), kSecProvedExitCode);
-  EXPECT_EQ(runSec(switchedOff, onePort), kSecProvedExitCode);
+  // SEC compares nothing that reads a memory.
+  EXPECT_EQ(runSec(oneEdge, registers), kUnsupportedExitCode);
+  EXPECT_EQ(runSec(oneEdge, gated), kUnsupportedExitCode);
+  EXPECT_EQ(runSec(oneEdge, bothEdges), kUnsupportedExitCode);
+  EXPECT_EQ(runSec(switchedOff, onePort), kUnsupportedExitCode);
   std::filesystem::remove_all(tmpDir);
 }
 
@@ -2745,10 +2750,11 @@ TEST_F(KeplerFormalCliTests, ConfigSecMemoryNextToALatchOpenWhileTheClockIsHigh)
     std::filesystem::remove(cfgPath);
     return rc;
   };
-  EXPECT_EQ(runSec(read, readSame), kSecProvedExitCode);
-  EXPECT_EQ(runSec(read, readLate), kSecCounterexampleExitCode);
-  EXPECT_EQ(runSec(written, writtenSame), kSecProvedExitCode);
-  EXPECT_EQ(runSec(written, writtenLate), kSecCounterexampleExitCode);
+  // SEC compares nothing that reads a memory.
+  EXPECT_EQ(runSec(read, readSame), kUnsupportedExitCode);
+  EXPECT_EQ(runSec(read, readLate), kUnsupportedExitCode);
+  EXPECT_EQ(runSec(written, writtenSame), kUnsupportedExitCode);
+  EXPECT_EQ(runSec(written, writtenLate), kUnsupportedExitCode);
   std::filesystem::remove_all(tmpDir);
 }
 
@@ -3212,8 +3218,14 @@ TEST_F(KeplerFormalCliTests,
   for (const auto& [name, qUpdate] : freeDesigns) {
     SCOPED_TRACE(name);
     const auto freeRun = run(write(name, qUpdate));
-    EXPECT_EQ(freeRun.result.status, KEPLER_FORMAL::RunStatus::Equivalent);
     EXPECT_EQ(freeRun.result.totalOutputs, 4u);
+    if (name == "memory") {
+      // SEC compares nothing that reads a memory.
+      EXPECT_EQ(freeRun.result.status, KEPLER_FORMAL::RunStatus::Unsupported);
+      EXPECT_EQ(freeRun.result.skippedObservedOutputs.size(), 4u);
+      continue;
+    }
+    EXPECT_EQ(freeRun.result.status, KEPLER_FORMAL::RunStatus::Equivalent);
     EXPECT_EQ(freeRun.result.coveredOutputs, 4u);
     EXPECT_TRUE(freeRun.result.skippedObservedOutputs.empty());
   }
@@ -6084,15 +6096,13 @@ TEST_F(KeplerFormalCliTests, ConfigSecVerificationAcceptedWithImcEngine) {
       "  - " + fixture.design0IfPath.string() + "\n"
       "  - " + fixture.design1IfPath.string() + "\n"
       "log_file: " + logPath.string() + "\n");
-  // This option-parsing fixture is valid input for IMC, but IMC does not
-  // converge within the small bound.
   const auto run = runStructuredWithConfigFile(cfgPath);
-  EXPECT_EQ(run.exitCode, kSecInconclusiveExitCode);
-  EXPECT_EQ(run.result.exitCode, kSecInconclusiveExitCode);
-  EXPECT_EQ(run.result.status, KEPLER_FORMAL::RunStatus::Inconclusive);
+  EXPECT_EQ(run.exitCode, kSecProvedExitCode);
+  EXPECT_EQ(run.result.exitCode, kSecProvedExitCode);
+  EXPECT_EQ(run.result.status, KEPLER_FORMAL::RunStatus::Equivalent);
   EXPECT_EQ(run.result.totalOutputs, 1u);
-  EXPECT_EQ(run.result.provenOutputs, 0u);
-  EXPECT_EQ(run.result.unprovenOutputs, std::vector<std::string>{"out[0]"});
+  EXPECT_EQ(run.result.provenOutputs, 1u);
+  EXPECT_TRUE(run.result.unprovenOutputs.empty());
   EXPECT_EQ(run.result.logFile, logPath.string());
   std::filesystem::remove(cfgPath);
   std::filesystem::remove_all(fixture.tmpDir);
@@ -6320,15 +6330,17 @@ TEST_F(KeplerFormalCliTests,
     bool undriven = false;
   };
   // SEC models X literals, and Z literals that logic reads, as permanently-X
-  // state (see docs/sec-sequential-models.md), so only an output that is a Z
-  // literal itself is reported, and one that is always X.
+  // state (see docs/sec-sequential-models.md). No input sequence gives that
+  // state a known value, so an output behind it is compared but not proved. An
+  // output that is a Z literal itself is not compared.
+  const char* noStartUp = "no input sequence was found";
   const Case cases[] = {
-      {"x_ternary", "assign y = sel ? d : 1'bx;", nullptr},
-      {"z_bitwise", "assign y = d & 1'bz;", nullptr},
-      {"x_direct", "assign y = 1'bx;", "no known value was ever seen"},
+      {"x_ternary", "assign y = sel ? d : 1'bx;", noStartUp},
+      {"z_bitwise", "assign y = d & 1'bz;", noStartUp},
+      {"x_direct", "assign y = 1'bx;", noStartUp},
       {"z_direct", "assign y = 1'bz;", "unsupported Z constant (1'bz)"},
       {"x_next_state", "always_ff @(posedge clk) y <= sel ? d : 1'bx;",
-       nullptr},
+       noStartUp},
       {"known_zero", "assign y = sel ? d : 1'b0;", nullptr},
       {"undriven", "assign y = undriven;", nullptr, true},
   };
@@ -6369,7 +6381,7 @@ TEST_F(KeplerFormalCliTests,
       if (skipped && !run.result.skippedObservedOutputs.empty()) {
         const auto& detail = run.result.skippedObservedOutputs.front();
         EXPECT_NE(detail.find("bad[0]:"), std::string::npos);
-        if (std::string(test.name) == "x_direct") {
+        if (test.diagnostic == noStartUp) {
           EXPECT_NE(detail.find(test.diagnostic), std::string::npos) << detail;
         } else if (test.diagnostic != nullptr) {
           EXPECT_NE(detail.find("unknown-constant"), std::string::npos);
@@ -7026,8 +7038,8 @@ TEST_F(KeplerFormalCliTests, ConfigSecVerificationWritesDefaultLog) {
 
 // A register that reads a net without a driver never has a known value. The
 // binary encoding has no unknown value, so the output that reads it is
-// compared on three-valued values. Nothing is ever known there, so nothing is
-// compared: the output is not proved, and the log names it.
+// compared on three-valued values. No input sequence starts the register up:
+// the output is not proved, and the log names it.
 TEST_F(KeplerFormalCliTests, ConfigSecBinaryLeavesOutAnOutputThatIsAlwaysXAndNamesIt) {
   const auto fixture = createEquivalentDesignFixture(
       "sv",
@@ -7068,12 +7080,13 @@ TEST_F(KeplerFormalCliTests, ConfigSecBinaryLeavesOutAnOutputThatIsAlwaysXAndNam
             std::string::npos);
   EXPECT_EQ(contents.find("of the outputs on three-valued values"),
             std::string::npos);
-  const auto neverKnownLine = logLineContaining(
+  const auto noStartUpLine = logLineContaining(
       contents,
-      "SEC: 1 of 2 outputs not proved: no known value was ever seen in both "
-      "designs, only X, so there was nothing to compare: bad[0].");
-  ASSERT_FALSE(neverKnownLine.empty());
-  EXPECT_NE(neverKnownLine.find("[warning]"), std::string::npos);
+      "SEC: 1 of 2 outputs not proved: no input sequence was found that gives "
+      "them and every register behind them a known value in both designs, so a "
+      "difference may hide behind X: bad[0].");
+  ASSERT_FALSE(noStartUpLine.empty());
+  EXPECT_NE(noStartUpLine.find("[warning]"), std::string::npos);
 
   std::filesystem::remove(cfgPath);
   std::filesystem::remove_all(fixture.tmpDir);
@@ -7092,17 +7105,18 @@ std::string bidirectionalPadDesign(bool secondForm, bool enabledLow) {
          "endmodule\n"
          "module top(input clk, input d, input en, inout io, output q);\n"
          "  wire p2c;\n"
-         "  reg r;\n"
-         "  always @(posedge clk) r <= p2c ^ d;\n"
+         "  reg r, back;\n"
+         "  always @(posedge clk) begin r <= d; back <= p2c; end\n"
          "  pad_io u(.pad(io), .c2p(r), .c2p_en(en), .p2c(p2c));\n"
-         "  assign q = r;\n"
+         "  assign q = back;\n"
          "endmodule\n";
 }
 
 TEST_F(KeplerFormalCliTests, ConfigSecComparesBidirectionalPortBehindPadCell) {
   // The port has the data of the cell while the cell drives it and the value
   // from outside while it does not. Both designs do the same, written in two
-  // ways; the port and the register that reads it are compared.
+  // ways: the port is compared. The register that reads back a port that the
+  // design may drive itself is left out.
   const auto fixture = createDesignFixture(
       "sv", bidirectionalPadDesign(false, false), bidirectionalPadDesign(true, false));
   for (const std::string encoding : {"dual_rail_steady", "binary"}) {
@@ -7116,10 +7130,12 @@ TEST_F(KeplerFormalCliTests, ConfigSecComparesBidirectionalPortBehindPadCell) {
         "  - " + fixture.design0Path.string() + "\n"
         "  - " + fixture.design1Path.string() + "\n");
     const auto run = runStructuredWithConfigFile(cfgPath);
-    EXPECT_EQ(run.exitCode, kSecProvedExitCode);
+    EXPECT_EQ(run.exitCode, kSecPartiallyProvedExitCode);
     EXPECT_EQ(run.result.totalOutputs, 2u);
-    EXPECT_EQ(run.result.provenOutputs, 2u);
-    EXPECT_TRUE(run.result.skippedObservedOutputs.empty());
+    EXPECT_EQ(run.result.provenOutputs, 1u);
+    ASSERT_EQ(run.result.skippedObservedOutputs.size(), 1u);
+    EXPECT_EQ(run.result.skippedObservedOutputs[0].rfind("q[0]: ", 0), 0u)
+        << run.result.skippedObservedOutputs[0];
     KEPLER_FORMAL::cleanupKeplerFormalState();
     std::filesystem::remove(cfgPath);
   }
@@ -7416,10 +7432,12 @@ TEST_F(KeplerFormalCliTests, SecDoesNotProveAnOutputThatNeverLeavesX) {
       EXPECT_EQ(only.result.unprovenOutputs, std::vector<std::string>{"y[0]"});
       EXPECT_TRUE(only.result.outputsThatCanBeUnknown.empty());
       EXPECT_EQ(only.result.reason,
-                "1 of 1 outputs not proved: no known value was ever seen in "
-                "both designs, only X, so there was nothing to compare: y[0]. "
-                "Declare a reset that reaches their registers, or give the "
-                "registers a start value, to compare them.");
+                "1 of 1 outputs not proved: no input sequence was found that "
+                "gives them and every register behind them a known value in both "
+                "designs, so a difference may hide behind X: y[0]. Declare a "
+                "reset that reaches their registers to compare them. The start "
+                "value that a register declares does not count, and an x literal "
+                "or a net without a driver never gets a known value.");
 
       const auto mixed = run(among);
       EXPECT_EQ(mixed.exitCode, kSecPartiallyProvedExitCode);
@@ -7428,8 +7446,10 @@ TEST_F(KeplerFormalCliTests, SecDoesNotProveAnOutputThatNeverLeavesX) {
       EXPECT_EQ(mixed.result.outputsThatCanBeUnknown,
                 (std::vector<std::string>{"w[0]", "n[0]"}));
       EXPECT_NE(mixed.result.reason.find(
-                    "2 of the 2 proved outputs can be X in some cycles. X "
-                    "values were not compared: w[0], n[0]."),
+                    "2 of the 2 proved outputs can be X, from a register without "
+                    "a known value at the start. They are equal once an input "
+                    "sequence has given the registers known values. X values were "
+                    "not compared: w[0], n[0]."),
                 std::string::npos)
           << mixed.result.reason;
     }
@@ -7440,7 +7460,7 @@ TEST_F(KeplerFormalCliTests, SecDoesNotProveAnOutputThatNeverLeavesX) {
 
 // More such outputs than the warning shows by name: it names the first eight
 // and counts the rest.
-TEST_F(KeplerFormalCliTests, ConfigSecBinaryCountsOutputsNeverSeenKnownPastEight) {
+TEST_F(KeplerFormalCliTests, ConfigSecBinaryCountsOutputsWithoutStartUpPastEight) {
   const auto fixture = createEquivalentDesignFixture(
       "sv",
       "module top(\n"
@@ -7568,7 +7588,9 @@ TEST_F(KeplerFormalCliTests, ConfigTinyRocketSecVerificationAccepted) {
       "  - " + lib2.string() + "\n"
       "  - " + lib3.string() + "\n");
 
-  EXPECT_EQ(runWithConfigFile(cfgPath), kSecProvedExitCode);
+  // The design has no declared reset, and no input sequence is found that
+  // gives the registers of the core known values, so its outputs stay open.
+  EXPECT_EQ(runWithConfigFile(cfgPath), kSecPartiallyProvedExitCode);
   std::filesystem::remove(cfgPath);
 }
 
@@ -7705,11 +7727,10 @@ TEST_F(KeplerFormalCliTests, SecIncompleteResetWarningsNameTheUnknownState) {
   EXPECT_TRUE(secIncompleteResetWarnings(report).empty());
 
   report.resetCycles = 3;
-  report.binaryPasses = true;
   report.unknownState[0] = {10, 12, {"u0.a[0]", "u0.b[0]"}};
   report.unknownState[1] = {0, 14, {}};
   auto warnings = secIncompleteResetWarnings(report);
-  ASSERT_EQ(warnings.size(), 2u);
+  ASSERT_EQ(warnings.size(), 1u);
   EXPECT_NE(warnings[0].find("after the reset window of 3 cycle(s), 10 of 12 state bits of "
                              "design 1 and 0 of 14 state bits of design 2 can still be "
                              "unknown (X)."),
@@ -7718,16 +7739,8 @@ TEST_F(KeplerFormalCliTests, SecIncompleteResetWarningsNameTheUnknownState) {
   EXPECT_NE(warnings[0].find("Design 1: u0.a[0], u0.b[0], and 8 more."), std::string::npos)
       << warnings[0];
   EXPECT_EQ(warnings[0].find("Design 2:"), std::string::npos) << warnings[0];
-  EXPECT_NE(warnings[1].find("--binary-relation-round false"), std::string::npos);
-
-  report.stateSignalPass = true;
-  warnings = secIncompleteResetWarnings(report);
-  ASSERT_EQ(warnings.size(), 3u);
-  EXPECT_NE(warnings[2].find("--signal-correspondence false"), std::string::npos);
 
   report.resetCycles = 0;
-  report.binaryPasses = false;
-  report.stateSignalPass = false;
   report.unknownState[0] = {1, 1, {"q[0]"}};
   warnings = secIncompleteResetWarnings(report);
   ASSERT_EQ(warnings.size(), 1u);
@@ -7748,12 +7761,12 @@ TEST_F(KeplerFormalCliTests, CliSecWarnsWhenTheResetLeavesUnknownState) {
       "    z <= z ^ a;\n"
       "  end\n"
       "endmodule\n");
-  const auto run = [&](const std::string& logName, const std::string& extra) {
+  const auto run = [&](const std::string& logName) {
     const auto logPath = fixture.tmpDir / logName;
     const auto cfgPath = writeTempConfig(
         "format: systemverilog\n"
         "verification: sec\n"
-        "max_k: 2\n" + extra +
+        "max_k: 2\n"
         "sec_reset:\n"
         "  cycles: 1\n"
         "  ports:\n"
@@ -7769,64 +7782,17 @@ TEST_F(KeplerFormalCliTests, CliSecWarnsWhenTheResetLeavesUnknownState) {
   };
 
   // `z` has no reset: it stays X, and the run says so next to the verdict.
-  const auto withPasses = run("passes_on.log", "");
-  EXPECT_NE(withPasses.find("SEC: 1 of 2 outputs not proved: no known value was ever "
-                            "seen in both designs, only X, so there was nothing to "
-                            "compare: z[0]."),
+  const auto log = run("sec.log");
+  EXPECT_NE(log.find("SEC: 1 of 2 outputs not proved: no input sequence was found "
+                            "that gives them and every register behind them a known value "
+                            "in both designs, so a difference may hide behind X: z[0]."),
             std::string::npos)
-      << withPasses;
-  EXPECT_NE(withPasses.find("SEC reset is incomplete: after the reset window of 1 cycle(s), "
+      << log;
+  EXPECT_NE(log.find("SEC reset is incomplete: after the reset window of 1 cycle(s), "
                             "1 of 2 state bits of design 1 and 1 of 2 state bits of design 2"),
             std::string::npos)
-      << withPasses;
-  EXPECT_NE(withPasses.find("SEC binary passes are on"), std::string::npos) << withPasses;
-  EXPECT_NE(withPasses.find("SEC state signal correspondence is on"), std::string::npos)
-      << withPasses;
-
-  const auto withoutSignals = run("signals_off.log", "signal_correspondence: false\n");
-  EXPECT_NE(withoutSignals.find("SEC reset is incomplete"), std::string::npos) << withoutSignals;
-  EXPECT_EQ(withoutSignals.find("SEC state signal correspondence is on"), std::string::npos)
-      << withoutSignals;
-
-  const auto withoutPasses = run("passes_off.log", "binary_relation_round: false\n");
-  EXPECT_NE(withoutPasses.find("SEC reset is incomplete"), std::string::npos) << withoutPasses;
-  EXPECT_EQ(withoutPasses.find("SEC binary passes are on"), std::string::npos) << withoutPasses;
+      << log;
   std::filesystem::remove_all(fixture.tmpDir);
-}
-
-TEST_F(KeplerFormalCliTests, WriteResetUnanchoredSkippedOutputsReportFormatsEntries) {
-  const auto tempDir =
-      makeUniqueTempDir("kepler_formal_cli_reset_unanchored_report");
-  const auto reportPath = tempDir / "skipped_reset_unanchored_pos.txt";
-
-  writeResetUnanchoredSkippedOutputsReport(
-      reportPath,
-      {"bad[0]: design0 depends on reset-unanchored internal state u0.q[0] | "
-       "design1 depends on reset-unanchored internal state u1.q[0]"});
-
-  const auto content = readFileContents(reportPath);
-  EXPECT_NE(
-      content.find("# SEC reset-unanchored skipped observed outputs"),
-      std::string::npos);
-  EXPECT_NE(
-      content.find("SEC does not assume internal flop equality"),
-      std::string::npos);
-  EXPECT_NE(content.find("- bad[0]: design0 depends"), std::string::npos);
-  EXPECT_NE(content.find("u0.q[0]"), std::string::npos);
-  EXPECT_NE(content.find("u1.q[0]"), std::string::npos);
-
-  std::filesystem::remove_all(tempDir);
-}
-
-TEST_F(KeplerFormalCliTests, WriteResetUnanchoredSkippedOutputsReportSkipsEmptyEntries) {
-  const auto tempDir =
-      makeUniqueTempDir("kepler_formal_cli_empty_reset_unanchored_report");
-  const auto reportPath = tempDir / "skipped_reset_unanchored_pos.txt";
-
-  writeResetUnanchoredSkippedOutputsReport(reportPath, {});
-
-  EXPECT_FALSE(std::filesystem::exists(reportPath));
-  std::filesystem::remove_all(tempDir);
 }
 
 TEST_F(KeplerFormalCliTests, WriteMultiClockDomainSkippedOutputsReportFormatsEntries) {
@@ -8038,7 +8004,7 @@ TEST_F(KeplerFormalCliTests, CliImcSecEngineAcceptedBeforeFormat) {
                    "-naja_if",
                    fixture.design0IfPath.string(),
                    fixture.design1IfPath.string()}),
-      kSecInconclusiveExitCode);
+      kSecProvedExitCode);
   std::filesystem::remove_all(fixture.tmpDir);
 }
 
@@ -8364,14 +8330,14 @@ TEST_F(KeplerFormalCliTests, ConfigSecInconclusiveFails) {
       "    input logic a,\n"
       "    output logic q\n"
       ");\n"
-      "  always_ff @(posedge clk) q <= a;\n"
+      "  always_ff @(posedge clk) q <= q ^ a;\n"
       "endmodule\n",
       "module top(\n"
       "    input logic clk,\n"
       "    input logic a,\n"
       "    output logic q\n"
       ");\n"
-      "  always_ff @(posedge clk) q <= ~a;\n"
+      "  always_ff @(posedge clk) q <= q ^ ~a;\n"
       "endmodule\n");
   const auto logPath = fixture.tmpDir / "sec_inconclusive.log";
   const auto cfgPath = writeTempConfig(
@@ -8379,7 +8345,7 @@ TEST_F(KeplerFormalCliTests, ConfigSecInconclusiveFails) {
       "verification: sec\n"
       "sec_engine: pdr\n"
       "sec_encoding: dual_rail_steady\n"
-      "max_k: 0\n"
+      "max_k: 4\n"
       "input_paths:\n"
       "  - " + fixture.design0Path.string() + "\n"
       "  - " + fixture.design1Path.string() + "\n"
@@ -10110,12 +10076,13 @@ TEST_F(KeplerFormalCliTests, SecWritesTheFilesOfARun) {
   std::ofstream(scratch / "exact.sv") << design("a + b", "[3:0]");
   std::ofstream(scratch / "lossy.sv") << design(lossy, "[3:0]");
   std::ofstream(scratch / "turned.sv") << design(lossy, "[0:3]");
-  // A pair that one step of induction does not decide.
+  // A pair that differs, later than the bound of the run.
   std::ofstream(scratch / "low.sv")
-      << "module top(input clk, output y); assign y=0; endmodule\n";
+      << "module top(input clk, input rst, output y); assign y=0; endmodule\n";
   std::ofstream(scratch / "late.sv")
-      << "module top(input clk, output y); reg [1:0] q=0;\n"
-         "  always @(posedge clk) q<={q[0],1'b1}; assign y=q[1]; endmodule\n";
+      << "module top(input clk, input rst, output y); reg [3:0] q;\n"
+         "  always @(posedge clk) if (rst) q<=0; else q<=q+1;\n"
+         "  assign y=(q==4'd9); endmodule\n";
   const auto read = [](const std::filesystem::path& path) {
     std::ifstream file(path, std::ios::binary);
     return std::string(std::istreambuf_iterator<char>(file), {});
@@ -10163,7 +10130,7 @@ TEST_F(KeplerFormalCliTests, SecWritesTheFilesOfARun) {
                 "  \"verification\": \"sec\",\n  \"engine\": \"pdr\",\n"
                 "  \"encoding\": \"dual_rail_steady\",\n  \"max_k\": 32,\n"
                 "  \"exit_code\": 3,\n  \"status\": \"different\",\n"
-                "  \"cycle\": 2,\n  \"outputs\": {\"total\": 4, \"checked\": "
+                "  \"cycle\": 3,\n  \"outputs\": {\"total\": 4, \"checked\": "
                 "4, \"proved\": 0, \"skipped\": 0},\n  \"mismatches\": [\n"
                 "    {\"output\": \"q["),
             std::string::npos)
@@ -10177,13 +10144,13 @@ TEST_F(KeplerFormalCliTests, SecWritesTheFilesOfARun) {
   // the two to open.
   const std::string trace = read(folder / "cex" / "trace.vcd");
   EXPECT_EQ(trace.find("$version kepler-formal $end\n$comment\n"
-                       "  The two designs differ at cycle 2. design1 is the "
+                       "  The two designs differ at step 3. design1 is the "
                        "first design of the run and design2 the second.\n"),
             0u)
       << trace;
   for (const char* text :
-       {"  The first 1 clock period(s) are the reset cycles; cycle 0 follows "
-        "them.\n",
+       {"  The first 3 step(s) give the registers known values; step 0 "
+        "follows them.\n",
         "$scope module design1 $end\n", "$scope module design2 $end\n",
         " d [3:0] $end\n", " acc [3:0] $end\n", " q [3:0] $end\n"}) {
     EXPECT_NE(trace.find(text), std::string::npos) << text << "\n" << trace;
@@ -10297,6 +10264,7 @@ TEST_F(KeplerFormalCliTests, SecWritesTheFilesOfARun) {
   EXPECT_FALSE(std::filesystem::exists(other / "cex"));
   EXPECT_EQ(output.find("Waveform: "), std::string::npos) << output;
   run = runWith({"-sv", "-v", "sec", "-k", "1", "--sec-engine", "k_induction",
+                 "--sec-reset-cycles", "1", "--sec-reset-port", "rst=1",
                  "--design1", "low.sv", "--design2", "late.sv", "--output-dir",
                  other.string()});
   EXPECT_EQ(run.exitCode, kSecInconclusiveExitCode);

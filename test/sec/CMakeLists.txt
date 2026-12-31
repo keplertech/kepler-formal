@@ -4,6 +4,7 @@
 add_executable(secStrategyTests
     InternalRelationsTests.cpp
     SignalCorrespondenceTests.cpp
+    StartStateTests.cpp
     StateSignalCorrespondenceTests.cpp
     SequentialEquivalenceStrategyTests.cpp
     Btor2ExportStrategyTests.cpp)

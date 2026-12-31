@@ -7627,13 +7627,9 @@ class ExactPdrBootstrapInitBuilder {
     addStateDomainRelations(problem_.resetBootstrapCycles, terms);
 
     // The paper requires F[0] = I.  The final reset frame is therefore part of
-    // I as well: reset is deasserted and the observed frontier property is the
-    // same one used by the exact bounded SEC base query.
+    // I as well, with the reset deasserted.
     addResetInputAssignments(
         problem_.resetBootstrapCycles, /*asserted=*/false, terms);
-    if (problem_.usesResetBootstrapObservationFrontier()) {
-      terms.push_back(problem_.property);
-    }
     return makeBalancedConjunction(std::move(terms));
   }
 

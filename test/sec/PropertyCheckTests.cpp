@@ -11162,15 +11162,13 @@ TEST_F(PropertyCheckTests, ComparisonWaveformShowsTheTwoDesigns) {
     request.comparedOutputs.push_back("y[" + std::to_string(bit) + "]");
   }
   request.comparedOutputs.push_back("z[0]");
-  request.resetPorts = {{"rst", true}};
 
-  // One reset cycle, then the cycle of the difference. The reset port is
-  // held active through the reset cycle and released after it, whatever the
-  // trace says of it.
+  // One step of the reset, then the step of the difference, with the inputs
+  // of the trace.
   KInductionResult::CounterexampleWitness witness;
   witness.badFrame = 0;
-  witness.resetInputTrace = {{0, {{"rst[0]", false}, {"d[0]", true}}}};
-  witness.inputTrace = {{0, {{"rst[0]", true}, {"d[0]", true}}},
+  witness.resetInputTrace = {{0, {{"rst[0]", true}, {"d[0]", true}}}};
+  witness.inputTrace = {{0, {{"rst[0]", false}, {"d[0]", true}}},
                         {3, {{"d[0]", false}}}};
   for (const auto& output : request.comparedOutputs) {
     if (output != "z[0]") {
@@ -11182,15 +11180,15 @@ TEST_F(PropertyCheckTests, ComparisonWaveformShowsTheTwoDesigns) {
   // Without the elaborated designs there is no testbench.
   EXPECT_EQ("untouched", testbench);
   EXPECT_EQ(vcd.find("$version kepler-formal $end\n$comment\n"
-                     "  The two designs differ at cycle 0. design1 is the "
+                     "  The two designs differ at step 0. design1 is the "
                      "first design of the run and design2 the second.\n"
                      "  Output y[0] is 0 in design1 and 1 in design2.\n"),
             0u)
       << vcd;
   EXPECT_NE(vcd.find("  Output y[7] is 0 in design1 and 1 in design2.\n"
                      "  And 1 more output bit(s) differ.\n"
-                     "  The first 1 clock period(s) are the reset cycles; "
-                     "cycle 0 follows them.\n"
+                     "  The first 1 step(s) give the registers known values; "
+                     "step 0 follows them.\n"
                      "  x is a value that is not known: a register starts as "
                      "x when the design gives it no first value.\n"),
             std::string::npos)
@@ -11202,11 +11200,11 @@ TEST_F(PropertyCheckTests, ComparisonWaveformShowsTheTwoDesigns) {
                 "design2.d [0]", "design2.r", "design2.hold", "design2.y [8:0]",
                 "design2.z [0]"}),
             dump.names);
-  // The reset cycle: the registers are not known yet.
+  // The step of the reset: the registers are not known yet.
   EXPECT_EQ("1", dump.before("design1.rst [0]", edgeOf(0)));
   EXPECT_EQ("x", dump.before("design1.r", edgeOf(0)));
   EXPECT_EQ("xxxxxxxxx", dump.before("design2.y [8:0]", edgeOf(0)));
-  // The cycle of the difference: the reset has cleared `r` in both designs.
+  // The step of the difference: the reset has cleared `r` in both designs.
   EXPECT_EQ("0", dump.before("design2.rst [0]", edgeOf(1)));
   EXPECT_EQ("0", dump.before("design1.r", edgeOf(1)));
   EXPECT_EQ("000000000", dump.before("design1.y [8:0]", edgeOf(1)));
@@ -11220,8 +11218,8 @@ TEST_F(PropertyCheckTests, ComparisonWaveformShowsTheTwoDesigns) {
   request.comparedOutputs = {"z[0]"};
   EXPECT_EQ("", buildComparisonVcd(request, witness));
 
-  // Without reset cycles the inputs follow the trace: here it clears `r`
-  // itself, so the designs differ one cycle later. No waveform is written
+  // Here the trace of the difference clears `r` itself, so the designs
+  // differ one step later. No waveform is written
   // for values the replay does not show.
   request.comparedOutputs = {"y[0]"};
   witness.resetInputTrace.clear();
@@ -11229,7 +11227,7 @@ TEST_F(PropertyCheckTests, ComparisonWaveformShowsTheTwoDesigns) {
   witness.inputTrace = {{0, {{"rst[0]", true}}}, {1, {{"d[0]", true}}}};
   witness.outputMismatches = {{"y[0]", false, true}};
   const std::string later = buildComparisonVcd(request, witness);
-  EXPECT_EQ(later.find("reset cycles"), std::string::npos) << later;
+  EXPECT_EQ(later.find("known values"), std::string::npos) << later;
   EXPECT_EQ("111111111", readVcd(later).before("design2.y [8:0]", edgeOf(1)));
   witness.outputMismatches = {{"y[0]", true, false}};
   EXPECT_EQ("", buildComparisonVcd(request, witness));

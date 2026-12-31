@@ -1476,7 +1476,7 @@ void SNLLogicCloud::compute() {
     const auto& iso = dnl_.getDNLIsoDB().getIsoFromIsoIDconst(
         getIsoIDCached(seedOutputTerm_, termIsoIDs));
     // LCOV_EXCL_START
-    if (iso.getDrivers().size() > 1 && valueDriver(iso) == DNLID_MAX) {
+    if (iso.getDrivers().size() > 1 && valueDriver(iso, seedOutputTerm_) == DNLID_MAX) {
       #ifdef DEBUG_PRINTS
       for (const auto& driver : iso.getDrivers()) {
         DEBUG_LOG("Driver: %s\n", dnl_.getDNLTerminalFromID(driver)
@@ -1503,7 +1503,7 @@ void SNLLogicCloud::compute() {
     }
     // LCOV_DISABLED_STOP
     // LCOV_EXCL_STOP
-    const DNLID driver = valueDriver(iso);
+    const DNLID driver = valueDriver(iso, seedOutputTerm_);
     auto& inst = dnl_.getDNLTerminalFromID(driver).getDNLInstance();
     if (rejectOpaqueInternalOutput(driver)) {
       return;
@@ -1661,7 +1661,7 @@ void SNLLogicCloud::compute() {
       if (iso.getDrivers().size() >= 1) {
         // proper error with names of all the drivers
         // throw an error and separate names by comma
-        if (iso.getDrivers().size() > 1 && valueDriver(iso) == DNLID_MAX) {
+        if (iso.getDrivers().size() > 1 && valueDriver(iso, input) == DNLID_MAX) {
           skipReason_ = SkipReason::MultiDriver;
           skipReasonText_ = "its iso has multiple drivers during cloud expansion";
           reportCloudSkippedRoot(&dnl_, seedOutputTerm_, input, DNLID_MAX,
@@ -1689,7 +1689,7 @@ void SNLLogicCloud::compute() {
         // LCOV_DISABLED_STOP
         // LCOV_EXCL_STOP
       }
-      const DNLID driver = valueDriver(iso);
+      const DNLID driver = valueDriver(iso, input);
       if (rejectOpaqueInternalOutput(driver)) {
         return;
       }

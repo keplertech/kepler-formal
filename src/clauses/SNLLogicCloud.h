@@ -24,11 +24,13 @@ class SNLLogicCloud {
                 const std::vector<bool>& PIs,
                 const std::vector<bool>& POs,
                 bool stopAtOpaqueInternalOutputs = false,
-                bool undrivenNetsAreLeaves = false)
+                bool undrivenNetsAreLeaves = false,
+                bool readsPads = true)
       : seedOutputTerm_(seedOutputTerm), dnl_(*naja::DNL::get()),
         PIs_(PIs), POs_(POs),
         stopAtOpaqueInternalOutputs_(stopAtOpaqueInternalOutputs),
-        undrivenNetsAreLeaves_(undrivenNetsAreLeaves) {
+        undrivenNetsAreLeaves_(undrivenNetsAreLeaves),
+        readsPads_(readsPads) {
   }
   void compute();
   // Whether logic reads its net at this terminal. An assignment only passes
@@ -126,10 +128,14 @@ class SNLLogicCloud {
   }
   // The terminal a net has its value from: its driver, or the cell of a pad
   // net where the caller has a value for what the outside drives. DNLID_MAX
-  // for a net with no driver or with several.
-  naja::DNL::DNLID valueDriver(const naja::DNL::DNLIso& iso) const {
+  // for a net with no driver or with several. Without readsPads_ only the port
+  // of a pad net has that value: the outside may drive against the cell, and
+  // what the design then reads has no value.
+  naja::DNL::DNLID valueDriver(const naja::DNL::DNLIso& iso, naja::DNL::DNLID reader) const {
     if (iso.getDrivers().size() == 1) return iso.getDrivers().front();
-    return undrivenNetsAreLeaves_ ? padNet(dnl_, iso).driver : naja::DNL::DNLID_MAX;
+    if (!undrivenNetsAreLeaves_) return naja::DNL::DNLID_MAX;
+    const auto pad = padNet(dnl_, iso);
+    return readsPads_ || pad.port == reader ? pad.driver : naja::DNL::DNLID_MAX;
   }
 
   naja::DNL::DNLID seedOutputTerm_;
@@ -140,6 +146,7 @@ class SNLLogicCloud {
   const std::vector<bool>& POs_;
   bool stopAtOpaqueInternalOutputs_ = false;
   bool undrivenNetsAreLeaves_ = false;
+  bool readsPads_ = true;
   SkipReason skipReason_ = SkipReason::None;
   std::string skipReasonText_;
   naja::DNL::DNLID opaqueInternalTerm_ = naja::DNL::DNLID_MAX;

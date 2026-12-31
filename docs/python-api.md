@@ -228,7 +228,7 @@ Enum fields accept either the exported enum member or its exact string value.
 | --- | --- | --- |
 | `mode` | `VerificationMode.LEC` | `lec` or `sec` |
 | `solver` | `Solver.KISSAT` | `kissat`, `cadical`, or `glucose` |
-| `max_k` | native default (32 for SEC) | Non-negative SEC bound |
+| `max_k` | native default (32 for SEC) | Non-negative SEC bound, in clock cycles |
 | `sec_engine` | native default (`pdr`) | `pdr`, `k_induction`, or `imc` |
 | `sec_encoding` | native default (`dual_rail_steady`) | `dual_rail_steady` or `binary` |
 | `learn_internal_relations` | `True` | Learn proved internal register equalities for SEC |
@@ -237,7 +237,7 @@ Enum fields accept either the exported enum member or its exact string value.
 | `signal_correspondence` | `True` | Try outputs the register relations leave open by signal correspondence; state signal correspondence runs first |
 | `latch_abstraction` | `True` | Phase-abstract clock-driven latches; `False` keeps every latch output opaque |
 | `data_latch_model` | `True` | Model data-enabled latches as step-transparent state; `False` leaves them opaque |
-| `sec_reset_cycles` | `None` | Hold the listed reset ports asserted for this many SEC cycles |
+| `sec_reset_cycles` | `None` | Hold the listed reset ports asserted for this many clock cycles at the start |
 | `sec_reset_ports` | `()` | `(name, active_value)` pairs naming top-level reset inputs and their asserted value: `("rst_n", False)` for an active-low reset, `("rst", True)` for an active-high one |
 | `btor2_export_path` | `None` | Write the prepared SEC obligation as BTOR2 to this path before solving |
 | `btor2_dump_only` | `False` | Stop after the BTOR2 export; the result status is `EXPORTED` |
@@ -281,7 +281,7 @@ only when its option is given.
 - `cnf_export_path` and `po_cnf_export_path` write the CNF of a LEC run.
   Their folders are created; a path that cannot be created is an `ERROR`.
 
-A SEC difference is also returned as data, with no option: the cycle in
+A SEC difference is also returned as data, with no option: the step in
 `bound`, the differing outputs in `mismatches`, the trace as VCD text in
 `waveform` and the replay testbench in `testbench`.
 
@@ -407,13 +407,13 @@ mode: 0 equivalent, 1 partially proved, 2 inconclusive, 3 different, 4 error,
 | `input_format` | `naja_design` for live-design verification |
 | `verification` | Selected `lec` or `sec` mode |
 | `log_file` | The actual log path selected by the engine, or `None` if no log was created |
-| `bound` | The SEC bound associated with the result; zero for LEC or when unavailable |
+| `bound` | The step of the difference, or the bound of the proof, in steps; a clock cycle is at least two steps. Zero for LEC or when unavailable |
 | `reason` | Engine detail or an operational error explanation, when available |
 | `covered_outputs` | Outputs included in the comparison |
 | `total_outputs` | Existing outputs, compared or not |
 | `proven_outputs` | Outputs reported proved by the SEC engine; for LEC without a difference, the outputs compared |
-| `unproven_outputs` | Names of not-yet-proved outputs when the engine reports per-output proof progress, and of the SEC outputs that are always X |
-| `outputs_can_be_x` | Names of the proved SEC outputs that can be X in some cycles; X values were not compared |
+| `unproven_outputs` | Names of not-yet-proved outputs when the engine reports per-output proof progress, and of the SEC outputs whose registers no input sequence was found to give known values |
+| `outputs_can_be_x` | Names of the proved SEC outputs that can be X at first; X values were not compared |
 | `skipped_observed_outputs` | Observed-output names excluded because of extraction or coverage limitations |
 | `mismatches` | `OutputMismatch(output, design1, design2)` for every output that differs in the counterexample; LEC fills it only when a counterexample file is asked for |
 | `waveform` | The trace of a SEC difference as VCD text, or `None` |
@@ -444,12 +444,14 @@ set of covered-but-unproved outputs.
 
 ### Outputs that are X
 
-SEC compares known values only. An output that is always X, usually because
-its registers have neither a reset nor a start value, is not proved: `status`
-is then `PARTIALLY_PROVED`, or `INCONCLUSIVE` when no output is left. An
-output that is X in some cycles only can be proved, and `outputs_can_be_x`
-names it. `reason` says both in words. See
-[sec-reset-bootstrap.md](sec-reset-bootstrap.md).
+SEC compares an output from the end of an input sequence that gives every
+register behind it a known value in both designs. Without such a sequence the
+output is not proved, usually because no reset reaches its registers, or because
+an `x` literal or a net without a driver is behind it: `status` is then
+`PARTIALLY_PROVED`, or `INCONCLUSIVE` when no output is left. Declared start
+values do not count. A proved output that can be X at first is named in
+`outputs_can_be_x`. `reason` says both in words. See
+[sec-reset-bootstrap.md](sec-reset-bootstrap.md) for the rule and its sources.
 
 ## Check properties
 

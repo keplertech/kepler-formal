@@ -168,6 +168,8 @@ jobs:
           case_dir: kepler-formal-regress/nangate45_black_parrot
           config: objects/nangate45/bp/base/4_rsz_lec_test.yml
           expectation: positive
+          # Every output is behind a part that SEC leaves out.
+          pdr_dual_rail_expectation: expect-unsupported
         - name: ihp_sg13g2_i2c_gpio_expander
           source: regress
           case_dir: kepler-formal-regress/ihp-sg13g2_i2c-gpio-expander
@@ -237,6 +239,8 @@ jobs:
           case_dir: kepler-formal-examples/nangate45_black_parrot_sec_final
           config: 6_final_sec_test.yml
           expectation: positive
+          # Every output is behind a part that SEC leaves out.
+          pdr_dual_rail_expectation: expect-unsupported
         - name: tinyrocket_naja_if
           source: local
           case_dir: .
@@ -908,6 +912,69 @@ jobs:
         - sky130hs_ibex
         - sky130hs_jpeg
         - sky130hs_riscv32i
+        # Designs with outputs that SEC reports as not proved. In some of them
+        # the edited output is one of these, so the edit is not found.
+        include:
+        - case: asap7_cva6
+          equivalent_expectation: expect-equivalent-or-partial
+          negative_expectation: expect-different-or-partial
+        - case: asap7_jpeg
+          equivalent_expectation: expect-equivalent-or-partial
+          negative_expectation: expect-different-or-partial
+        - case: asap7_jpeg_lvt
+          equivalent_expectation: expect-equivalent-or-partial
+          negative_expectation: expect-different-or-partial
+        - case: asap7_riscv32i
+          equivalent_expectation: expect-equivalent-or-partial
+          negative_expectation: expect-different-or-partial
+        - case: asap7_riscv32i-mock-sram
+          equivalent_expectation: expect-equivalent-or-partial
+          negative_expectation: expect-different-or-partial
+        - case: gf180_jpeg
+          equivalent_expectation: expect-equivalent-or-partial
+        - case: gf180_riscv32i
+          equivalent_expectation: expect-equivalent-or-partial
+        - case: gt2n_jpeg
+          equivalent_expectation: expect-equivalent-or-partial
+        - case: ihp-sg13g2_i2c-gpio-expander_I2cDeviceCtrl
+          equivalent_expectation: expect-equivalent-or-partial
+          negative_expectation: expect-different-or-partial
+        - case: ihp-sg13g2_ibex
+          equivalent_expectation: expect-equivalent-or-partial
+          negative_expectation: expect-different-or-partial
+        - case: ihp-sg13g2_jpeg
+          equivalent_expectation: expect-equivalent-or-partial
+        - case: ihp-sg13g2_riscv32i
+          equivalent_expectation: expect-equivalent-or-partial
+        - case: nangate45_ariane133
+          equivalent_expectation: expect-equivalent-or-partial
+          negative_expectation: expect-different-or-partial
+        - case: nangate45_ariane136
+          equivalent_expectation: expect-equivalent-or-partial
+          negative_expectation: expect-different-or-partial
+        - case: nangate45_black_parrot
+          equivalent_expectation: expect-equivalent-or-partial
+        - case: nangate45_bp_be_top
+          equivalent_expectation: expect-equivalent-or-partial
+          negative_expectation: expect-different-or-partial
+        - case: nangate45_bp_multi_top
+          equivalent_expectation: expect-equivalent-or-partial
+        - case: nangate45_cva6
+          equivalent_expectation: expect-equivalent-or-partial
+          negative_expectation: expect-different-or-partial
+        - case: nangate45_jpeg
+          equivalent_expectation: expect-equivalent-or-partial
+        - case: nangate45_tinyRocket
+          equivalent_expectation: expect-equivalent-or-partial
+          negative_expectation: expect-different-or-partial
+        - case: sky130hd_jpeg
+          equivalent_expectation: expect-equivalent-or-partial
+        - case: sky130hd_riscv32i
+          equivalent_expectation: expect-equivalent-or-partial
+        - case: sky130hs_jpeg
+          equivalent_expectation: expect-equivalent-or-partial
+        - case: sky130hs_riscv32i
+          equivalent_expectation: expect-equivalent-or-partial
 
     steps:
     - uses: actions/checkout@v4
@@ -941,7 +1008,10 @@ jobs:
         CASE: ${{ matrix.case }}
         SUFFIX: ${{ matrix.variant.suffix }}
         SUBDIR: ${{ matrix.variant.subdir }}
-        EXPECTATION: ${{ matrix.variant.expectation }}
+        EXPECTATION: >-
+          ${{ (matrix.variant.suffix == '' && matrix.equivalent_expectation)
+          || (matrix.variant.suffix != '' && matrix.negative_expectation)
+          || matrix.variant.expectation }}
         SEC_ENGINE: ${{ matrix.flow.engine }}
         SEC_ENCODING: ${{ matrix.flow.sec_encoding }}
       run: |
@@ -979,8 +1049,10 @@ jobs:
   # RTL pairs that do the work of one multi-cycle operation in another order,
   # so their memories agree at the end of the operation and not in every cycle
   # (signal_correspondence_step), with the RTL trials of issue 317, whose
-  # memory clock is gated by reset. PDR with the dual-rail encoding only: the
-  # proofs come from signal correspondence, which the other flows do not run.
+  # memory clock is gated by reset. PDR with the dual-rail encoding only. SEC
+  # does not model a memory with a write port: outputs that read one are not
+  # proved, and an error behind them is not found. All outputs of the swap pair
+  # read one.
   run-multi-cycle-sec-regress:
     name: ${{ matrix.flow.name }} / ${{ matrix.case.name }}
     runs-on: ubuntu-22.04
@@ -996,28 +1068,28 @@ jobs:
         case:
         - name: multi_cycle_swap_step4
           config: regress/multi_cycle_swap/swap_step4.yaml
-          expectation: expect-equivalent
+          expectation: expect-unsupported
         - name: multi_cycle_swap_bug_step4
           config: regress/multi_cycle_swap/swap_bug_step4.yaml
-          expectation: expect-different
+          expectation: expect-unsupported
         - name: c4004_rtl_01_vs_02
           config: regress/c4004_rtl/rtl_01_vs_02.yaml
-          expectation: expect-equivalent
+          expectation: expect-equivalent-or-partial
         - name: c4004_rtl_01_vs_02_step8
           config: regress/c4004_rtl/rtl_01_vs_02_step8.yaml
-          expectation: expect-equivalent
+          expectation: expect-equivalent-or-partial
         - name: c4004_rtl_01_vs_02_bug
           config: regress/c4004_rtl/rtl_01_vs_02_bug.yaml
-          expectation: expect-different
+          expectation: expect-different-or-partial
         - name: c4004_rtl_01_vs_03_step8
           config: regress/c4004_rtl/rtl_01_vs_03_step8.yaml
-          expectation: expect-equivalent
+          expectation: expect-equivalent-or-partial
         - name: c4004_rtl_01_vs_03_bug_step8
           config: regress/c4004_rtl/rtl_01_vs_03_bug_step8.yaml
-          expectation: expect-different
+          expectation: expect-different-or-partial
         - name: c4004_rtl_01_vs_04_step8
           config: regress/c4004_rtl/rtl_01_vs_04_step8.yaml
-          expectation: expect-equivalent
+          expectation: expect-equivalent-or-partial
 
     steps:
     - uses: actions/checkout@v4

@@ -334,8 +334,8 @@ void assignSecResult(const SEC::SequentialEquivalenceResult& proof,
     result.provenOutputs = proof.coveredOutputs;
   }
   result.unprovenOutputs.insert(result.unprovenOutputs.end(),
-                                proof.outputsNeverSeenKnown.begin(),
-                                proof.outputsNeverSeenKnown.end());
+                                proof.outputsWithoutStartUp.begin(),
+                                proof.outputsWithoutStartUp.end());
   result.outputsThatCanBeUnknown = proof.outputsThatCanBeUnknown;
   switch (proof.status) {
     case SEC::SequentialEquivalenceStatus::Exported:
@@ -476,8 +476,6 @@ int verifyBorrowedDesigns(naja::NL::SNLDesign* design0,
       }
       if (options.reportSkippedOutputs) {
         writeBoundaryTermsReport("boundary_terms.txt", proof.extractedBoundaryReports);
-        writeResetUnanchoredSkippedOutputsReport(
-            "skipped_reset_unanchored_pos.txt", proof.resetUnanchoredSkippedOutputs);
         writeMultiClockDomainSkippedOutputsReport(
             "skipped_multi_clock_domain_pos.txt", proof.multiClockDomainSkippedOutputs);
         writeOpaqueCellSkippedOutputsReport(

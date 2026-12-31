@@ -320,8 +320,11 @@ class RewriteTable {
 };
 
 // Refines every candidate from one counterexample by replaying it, next to
-// random states that also satisfy the hypotheses, for several steps (Mony et
-// al., DAC 2005, section 3.2). Pairs of the greatest inductive subset stay
+// random states that also satisfy the hypotheses, for several steps (Mony,
+// Baumgartner, Paruthi and Kanzelman, "Exploiting Suspected Redundancy
+// without Proving It", DAC 2005, section 2: the trace is replayed on the
+// original design, with random values where it leaves them open, and
+// extended). Pairs of the greatest inductive subset stay
 // equal along any such trajectory, so a pair seen differing is outside it.
 // This only drops candidates: the certificate remains the SAT proof.
 void refuteBySimulation(const KInductionProblem& problem,
@@ -468,7 +471,7 @@ class BinaryFormulas {
 };
 // The refinement of refuteBySimulation on the 0/1 functions (Mony,
 // Baumgartner, Paruthi and Kanzelman, "Exploiting Suspected Redundancy
-// without Proving It", DAC 2005, section 3.2): each candidate is the one pair
+// without Proving It", DAC 2005, section 2): each candidate is the one pair
 // of symbols its two registers are read by, and there are no rails. Without
 // it a round drops only the pairs one counterexample happens to tell apart,
 // and every round proves the whole design again.
@@ -1761,7 +1764,10 @@ std::vector<std::pair<size_t, size_t>> proveInternalRelations(
       }
       if (status == SATSolverWrapper::SolveStatus::Unknown) {
         // Each pair is then its own obligation with its own budget, and only
-        // the undecided ones are given up (Mony et al., sections 2 and 4.1).
+        // the undecided ones are given up (Mony, Baumgartner, Paruthi and
+        // Kanzelman, "Exploiting Suspected Redundancy without Proving It",
+        // DAC 2005, section 3: every pair is solved by itself; section 2: a
+        // pair that the resource limits leave undecided is discarded).
         // The retries share the unscaled partition budget: the scaled one
         // pays for a single large monolithic query, and a partition can hold
         // tens of thousands of pairs (register files kept as flops), so

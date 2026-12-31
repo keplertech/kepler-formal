@@ -11,7 +11,7 @@ This page covers the flags, YAML keys, reports, and debug environment variables
 that affect Sequential Equivalence Checking (SEC). General input-format,
 library, logging, solver, CNF export, and LEC flags remain documented in
 [flags-spec.md](flags-spec.md).
-SEC clock extraction and multi-clock-domain coverage handling are documented in
+How SEC models clocks, and what a step is, is documented in
 [sec-clock-handling.md](sec-clock-handling.md).
 User-driven reset sequences are documented in
 [sec-reset-bootstrap.md](sec-reset-bootstrap.md).
@@ -109,15 +109,15 @@ liberty_files:
 | CLI flag | YAML key | Default | Values | Effect |
 | --- | --- | --- | --- | --- |
 | `-v <lec\|sec>`, `--verification <lec\|sec>` | `verification: <lec\|sec>` | `lec` | `lec`, `sec` | Selects combinational LEC or sequential SEC. Values are lowercase. |
-| `-k <n>`, `--max-k <n>` | `max_k: <n>` | `32` | Non-negative integer | Sets the SEC proof/search bound. |
+| `-k <n>`, `--max-k <n>` | `max_k: <n>` | `32` | Non-negative integer | Sets the SEC proof/search bound, in clock cycles. A cycle is two steps of the comparison; results count steps, see [sec-clock-handling.md](sec-clock-handling.md). |
 | `--sec-engine <engine>` | `sec_engine: <engine>` | `pdr` | `k_induction`, `imc`, `pdr` | Selects the top-level SEC proof engine. Engine names are lowercase. |
-| `--sec-encoding <mode>` | `sec_encoding: <mode>` | `dual_rail_steady` | `binary`, `dual_rail_steady` | Selects how SEC models unknown or reset-unanchored state values. Omit the key/flag to use the dual-rail default. |
+| `--sec-encoding <mode>` | `sec_encoding: <mode>` | `dual_rail_steady` | `binary`, `dual_rail_steady` | Selects the values the proof works on. Omit the key/flag to use the dual-rail default. |
 | `--learn-internal-relations <bool>` | `learn_internal_relations: <bool>` | `true` | `true`, `false`, `1`, `0` | Discover and prove internal register equalities before the output proof. |
 | `--allow-x-equality-in-internal-relations <bool>` | `allow_x_equality_in_internal_relations: <bool>` | `true` | `true`, `false`, `1`, `0` | Allow X/X in proved internal ternary relations only. Has no effect when learning is disabled or encoding is binary. |
-| `--binary-relation-round <bool>` | `binary_relation_round: <bool>` | `true` | `true`, `false`, `1`, `0` | Retry unproved internal relations on the binary next-state functions, constrain the proved pairs on the rails and discharge outputs equal in binary semantics, and let signal correspondence run on the binary functions; see [sec-dual-rail-binary-passes.md](sec-dual-rail-binary-passes.md). Has no effect when learning is disabled or the encoding is binary. A run whose reset leaves state unknown warns that these passes are on; see [sec-reset-bootstrap.md](sec-reset-bootstrap.md). |
+| `--binary-relation-round <bool>` | `binary_relation_round: <bool>` | `true` | `true`, `false`, `1`, `0` | Retry unproved internal relations on the binary next-state functions, constrain the proved pairs on the rails and discharge outputs equal in binary semantics, and let signal correspondence run on the binary functions; see [sec-dual-rail-binary-passes.md](sec-dual-rail-binary-passes.md). Has no effect when learning is disabled or the encoding is binary. |
 | `--signal-correspondence <bool>` | `signal_correspondence: <bool>` | `true` | `true`, `false`, `1`, `0` | Try the outputs the register relations leave open by signal correspondence, which relates signals and not only registers and starts from the state the reset bootstrap leaves, first on the binary functions (with `binary_relation_round`) and then on the rail values; see [sec-internal-relations.md](sec-internal-relations.md). Has no effect when learning is disabled, X equality in internal relations is disallowed or the encoding is binary. With it on, state signal correspondence runs first: it proves outputs by a relation between the registers and signals of the two designs, from one start state it chooses among those the unknown registers allow; see [sec-state-signal-correspondence.md](sec-state-signal-correspondence.md). |
 | `--signal-correspondence-step <n>` | `signal_correspondence_step: <n>` | `1` | Positive integer | Clock cycles one induction step of the runs of signal correspondence on the binary functions spans. Above 1 the registers are compared every `n` cycles and the outputs at every cycle, for two designs that order the work of one multi-cycle operation differently, such as one instruction of a processor; `n` is then the length of that operation. Any `n` is sound; a wrong one only proves less. The rail runs keep one cycle per step. See [sec-internal-relations.md](sec-internal-relations.md). |
-| `--sec-reset-cycles <n>` | `sec_reset.cycles: <n>` | omitted | Positive integer | Holds user-listed reset ports active for the first `n` SEC cycles. |
+| `--sec-reset-cycles <n>` | `sec_reset.cycles: <n>` | omitted | Positive integer | Holds user-listed reset ports active for the first `n` clock cycles of the start-up; see [sec-reset-bootstrap.md](sec-reset-bootstrap.md). |
 | `--sec-reset-port <name=0\|1>` | `sec_reset.ports` | omitted | Repeatable reset port assignment | Adds a top-level reset input and asserted value. Repeat for multiple reset ports. |
 | `--dump-btor2 <file>` | `btor2_export: true`, `btor2_export_path: <file>` | disabled; YAML path `miter.btor2` when enabled | Non-empty file path | Writes the prepared bit-level equivalence obligation before solving. Includes both designs, startup/reset semantics, and the mismatch property for covered outputs. |
 | `--dump-only` | `dump_only: true` | `false` | boolean | Stops after BTOR2 export. Requires export to be enabled. Success is an export result, not a proof verdict. |
@@ -126,8 +126,8 @@ liberty_files:
 | `--compact` | `compact_mode: true` | `false` | boolean | Enables compact SEC extraction: design 1 is extracted and released before design 2 is loaded; identical SEC inputs can reuse the extracted design 1 model. |
 | `--set-as-boundary <design1-path> <design2-path>` | `set_as_boundary: [[design1_path, design2_path], ...]` | omitted | Repeatable paired top-relative leaf-instance paths | Treats each paired leaf instance as a verification boundary. The underscore spelling `--set_as_boundary` is accepted as a compatibility alias. |
 | `--report-skipped-pos` | `report_skipped_pos: true` | `false` | boolean | Enables skipped-output reporting and writes SEC boundary reporting when entries exist. |
-| `--latch-abstraction <bool>` | `latch_abstraction: <bool>` | `true` | `true`, `false`, `1`, `0` | Phase-abstract clock-driven latches as described in [sec-latch-support.md](sec-latch-support.md). `false` makes every latch output opaque again, as before, and disables the data-enabled latch model with it. |
-| `--data-latch-model <bool>` | `data_latch_model: <bool>` | `true` | `true`, `false`, `1`, `0` | Model latches whose enable is not a clock phase as step-transparent state, as described in [sec-latch-support.md](sec-latch-support.md). `false` leaves them opaque. |
+| `--latch-abstraction <bool>` | `latch_abstraction: <bool>` | `true` | `true`, `false`, `1`, `0` | Model latches; see [sec-latch-support.md](sec-latch-support.md). `false` makes every latch output opaque, and disables the data-enabled latch model with it. |
+| `--data-latch-model <bool>` | `data_latch_model: <bool>` | `true` | `true`, `false`, `1`, `0` | Model latches whose enable is not a clock phase as step-transparent state in property checking, as described in [sec-latch-support.md](sec-latch-support.md). `false` leaves them opaque there. Has no effect when two designs are compared. |
 
 Accepted values for `sec_engine`:
 
@@ -141,8 +141,8 @@ Accepted values for `sec_encoding`:
 
 | Encoding | Accepted value | Meaning |
 | --- | --- | --- |
-| Dual-rail steady-state mode | `dual_rail_steady` | Default SEC mode. Tracks value/knownness rails so outputs driven by resetless or reset-unanchored state can be represented without assuming cross-design internal flop equality. |
-| Binary mode | `binary` | Historical concrete 0/1 SEC mode. Outputs whose cones depend on reset-unanchored internal state are not compared in 0/1, because SEC cannot assume equality between internal flops in different designs: they are compared on three-valued values instead, with the selected engine, and reported in a line of their own; see [sec-state-signal-correspondence.md](sec-state-signal-correspondence.md), section 5. |
+| Dual-rail steady-state mode | `dual_rail_steady` | Default SEC mode. Every value has two rails, may-be-one and may-be-zero, so that unknown values can be represented. |
+| Binary mode | `binary` | 0/1 values. The [start-up](sec-reset-bootstrap.md) gives every register behind a compared output a known value first, so both modes compare the same outputs. |
 
 There is no `default` token for `sec_encoding`. To use the default, omit
 `--sec-encoding` or omit `sec_encoding` from YAML. Tests, scripts, and regression
@@ -236,21 +236,21 @@ kepler_formal_results/
 
 `results.json` gives the status, the engine, the encoding, the bound, the exit
 code and the counts of the outputs: total, checked, proved and skipped. For a
-difference it also gives the cycle and the outputs that differ, with the value
+difference it also gives the step (`cycle`) and the outputs that differ, with the value
 of each in the two designs, and the folder of the counterexample.
 
 `trace.vcd` shows the two designs side by side, under the scopes `design1`
 and `design2`: the inputs, which take the same values in both, the registers
-and the outputs, one clock period per cycle. The reset cycles of the run come
-first. A register its design gives no first value starts unknown, and an
-unknown value is shown as `x`. Example: with one reset cycle and a difference
-at cycle 2 the waveform has four clock periods, and the outputs part in the
-last one. When the clocks are independent (see
-[sec-clock-handling.md](sec-clock-handling.md)), a clock rises only in the
-cycles where the trace gives it an edge, in `trace.vcd` and in `replay.sv`.
+and the outputs, step by step. A step is a moment in which any input may change,
+clocks included (see [sec-clock-handling.md](sec-clock-handling.md)), so a clock
+cycle is at least two steps. The steps that give the registers known values come
+first. A register its design gives no first value starts unknown in the waveform,
+and an unknown value is shown as `x`.
+Example: with a start-up of 3 steps and a difference at step 1 the waveform has
+five steps, and the outputs part in the last one.
 
 `replay.sv` holds both designs, driven by the same inputs. It gives the
-registers the first values the trace knows and, in the last cycle, compares
+registers the first values the trace knows and, in the last step, compares
 the registers and the compared outputs with the trace, on the bits the trace
 knows. `debug.sh` takes no argument. It builds the testbench with Verilator,
 each design in a library of its own so that the two may use the same module
@@ -346,7 +346,7 @@ SEC result handling is currently:
 | --- | --- | --- |
 | Proved | `0` | All checked outputs were proved equivalent. |
 | Partially proved | `1` | Some outputs were proved; all remaining outputs are inconclusive. |
-| Inconclusive | `2` | SEC produced neither a proof nor a counterexample. An output that is always X counts as inconclusive; see [sec-reset-bootstrap.md](sec-reset-bootstrap.md). |
+| Inconclusive | `2` | SEC produced neither a proof nor a counterexample. An output whose registers no input sequence was found to give known values counts as inconclusive; see [sec-reset-bootstrap.md](sec-reset-bootstrap.md). |
 | Counterexample found | `3` | SEC found a definitive mismatch. |
 | Error | `4` | The run stopped before a result, for example on a wrong option. |
 | Unsupported | `5` | The extracted model was incomplete or unsupported for SEC. |
@@ -373,8 +373,6 @@ write the following files in the current working directory:
 | `skipped_no_driver_pos.txt` | shared cone builder | Outputs skipped because the relevant iso has no driver. |
 | `skipped_multi_driver_pos.txt` | shared cone builder | Outputs skipped because the relevant iso has multiple drivers. A bidirectional port with one three-state driver is compared and is not listed (`docs/sec-sequential-models.md`, section "Bidirectional Ports"). |
 | `skipped_logical_loop_pos.txt` | shared cone builder | Outputs skipped because the relevant cone contains a logical loop. |
-| `skipped_reset_unanchored_pos.txt` | SEC | Outputs of binary SEC whose cones depend on reset-unanchored internal state and that the three-valued comparison left unproved. |
-| `skipped_multi_clock_domain_pos.txt` | SEC clock model | Outputs skipped because the observed output cone spans multiple extracted clock domains and the run takes every step as an edge of all clocks; see [sec-clock-handling.md](sec-clock-handling.md). |
 | `skipped_opaque_cells_pos.txt` | SEC | One entry per ignored top-level output whose backward cone reached an opaque internal cell or pin. Each entry names the output, cell, pin, and reason. |
 
 `boundary_terms.txt` starts with a category legend. Current categories are:
@@ -385,8 +383,8 @@ write the following files in the current working directory:
 | `top_output` | Original top-level output term. |
 
 Skipped outputs are also summarized in the main run log, including no-driver,
-multi-driver, logical-loop, reset-unanchored, multi-clock-domain, clock-edge,
-and opaque internal skips.
+multi-driver, logical-loop and opaque internal skips, and outputs without a
+start-up.
 
 A sequential cell pin that has no net at all is recorded as a connectivity
 skip with the reason `its pin is not connected`. The state behind it and the

@@ -294,26 +294,30 @@ TEST_F(SecBtor2ExporterTests, EagerTransitionsPreserveSequentialDivergence) {
             std::vector<bool>({false, true, false, true}));
 }
 
-TEST_F(SecBtor2ExporterTests, UninitializedObservationAssumesEqualityAtFrameZero) {
+TEST_F(SecBtor2ExporterTests, UninitializedStateIsComparedFromFrameZero) {
   auto problem = stateProblem(BoolExpr::Var(2), false);
   const auto behavior = TinyBtor2Model(dump(problem)).explore(3);
-  EXPECT_EQ(behavior.bad, std::vector<bool>({false, false, false}));
+  EXPECT_EQ(behavior.bad, std::vector<bool>({true, true, true}));
   EXPECT_EQ(behavior.legal, std::vector<bool>({true, true, true}));
   problem.transitions0 = {{2, BoolExpr::createTrue()}};
   EXPECT_EQ(TinyBtor2Model(dump(problem)).explore(3).bad,
-            std::vector<bool>({false, true, true}));
+            std::vector<bool>({true, true, true}));
 }
 
-TEST_F(SecBtor2ExporterTests, PartialInitializationPreservesKnownBitAndObservation) {
+TEST_F(SecBtor2ExporterTests, PartialInitializationPreservesKnownBit) {
   auto problem = stateProblem(BoolExpr::Var(2));
   problem.state1Symbols = {3};
   problem.allSymbols.push_back(3);
   problem.transitions1 = {{3, BoolExpr::Var(3)}};
   problem.totalStateCount = 2;
-  setBad(problem, BoolExpr::Or(BoolExpr::Var(2), BoolExpr::Var(3)));
+  setBad(problem, BoolExpr::Var(2));
   const auto behavior = TinyBtor2Model(dump(problem)).explore(3);
   EXPECT_EQ(behavior.bad, std::vector<bool>({false, false, false}));
   EXPECT_EQ(behavior.legal, std::vector<bool>({true, true, true}));
+  // The other bit has no start value: it is free on the first frame.
+  setBad(problem, BoolExpr::Var(3));
+  EXPECT_EQ(TinyBtor2Model(dump(problem)).explore(3).bad,
+            std::vector<bool>({true, true, true}));
 }
 
 TEST_F(SecBtor2ExporterTests, LazyTransitionsUseCombinedSymbolRemapping) {
@@ -396,7 +400,7 @@ TEST_F(SecBtor2ExporterTests, ResetPrefixIsForcedThenPermanentlyDeasserted) {
   EXPECT_EQ(behavior.legal, std::vector<bool>({true, true, true, true, true}));
 }
 
-TEST_F(SecBtor2ExporterTests, IncompleteResetUsesSafeObservationFrontier) {
+TEST_F(SecBtor2ExporterTests, IncompleteResetIsComparedFromItsEnd) {
   auto problem = stateProblem(BoolExpr::Not(BoolExpr::Var(3)), false);
   problem.inputSymbols = {3};
   problem.allSymbols.push_back(3);
@@ -404,12 +408,11 @@ TEST_F(SecBtor2ExporterTests, IncompleteResetUsesSafeObservationFrontier) {
   problem.resetBootstrapCycles = 1;
   EXPECT_EQ(TinyBtor2Model(dump(problem)).explore(4).bad,
             std::vector<bool>({false, false, true, true}));
-  // If the observation itself is unsafe, it must exclude that trace rather
-  // than merely hide its first bad output.
+  // A difference at the end of the reset is reported there.
   problem.transitions0 = {{2, BoolExpr::createTrue()}};
   const auto behavior = TinyBtor2Model(dump(problem)).explore(4);
-  EXPECT_EQ(behavior.bad, std::vector<bool>({false, false, false, false}));
-  EXPECT_EQ(behavior.legal, std::vector<bool>({true, false, false, false}));
+  EXPECT_EQ(behavior.bad, std::vector<bool>({false, true, true, true}));
+  EXPECT_EQ(behavior.legal, std::vector<bool>({true, true, true, true}));
 }
 
 TEST_F(SecBtor2ExporterTests, DualRailResetChecksFirstPostResetFrame) {

@@ -11,6 +11,8 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
+#include <functional>
 #include <iterator>
 #include <map>
 #include <memory>
@@ -42,10 +44,12 @@
 #include "kinduction/KInductionEngine.h"
 #include "kinduction/OutputBatching.h"
 #include "kinduction/SatEncoding.h"
+#include "model/ClockLevels.h"
 #include "model/SequentialDesignModel.h"
 #include "pdr/PDREngine.h"
 #include "proof/DualRailEncoding.h"
 #include "proof/SignalCorrespondence.h"
+#include "proof/StartState.h"
 #include "proof/TransitionExprResolver.h"
 #include "property/PropertyWaveform.h"
 #include "../../sat/SATSolverWrapper.h"
@@ -63,21 +67,6 @@ namespace KEPLER_FORMAL::SEC {
 //    translate its result back into user-facing SEC diagnostics.
 
 namespace {
-
-using PublicInputAbstractMap = std::unordered_map<size_t, size_t>;
-
-struct PublicInputExprPairHash {
-  size_t operator()(const std::pair<BoolExpr*, BoolExpr*>& pair) const noexcept {
-    size_t seed = std::hash<const void*>()(pair.first);
-    seed ^= std::hash<const void*>()(pair.second) + 0x9e3779b9 +
-            (seed << 6) + (seed >> 2);
-    return seed;
-  }
-};
-
-using PublicInputExprPairMemo =
-    std::unordered_map<std::pair<BoolExpr*, BoolExpr*>, bool,
-                       PublicInputExprPairHash>;
 
 void releasePdrBatchAllocatorPages() {
   // Recursive output batching destroys property-local PDR solvers between
@@ -99,149 +88,6 @@ std::string joinReasons(const std::vector<std::string>& reasons) {
     oss << reasons[i];
   }
   return oss.str();
-}
-
-bool isCommutativeOutputCompareOp(Op op) {
-  return op == Op::AND || op == Op::OR || op == Op::XOR;
-}
-
-void cachePublicInputOutputEquivalence(
-    PublicInputExprPairMemo& memo,
-    const std::pair<BoolExpr*, BoolExpr*>& key,
-    bool equivalent) {
-  memo[key] = equivalent;
-}
-
-std::pair<PublicInputAbstractMap, PublicInputAbstractMap>
-buildPublicInputAbstractMaps(const SequentialDesignModel& model0,
-                             const SequentialDesignModel& model1,
-                             const AlignedSignals& alignedInputs) {
-  PublicInputAbstractMap abstractMap0;
-  PublicInputAbstractMap abstractMap1;
-  abstractMap0.reserve(alignedInputs.names.size());
-  abstractMap1.reserve(alignedInputs.names.size());
-
-  // Only aligned SEC inputs are shared between designs here.  Internal state is
-  // deliberately left unmapped so this comparison cannot create a hidden
-  // cross-design state relation.
-  size_t nextAbstractSymbol = 2;
-  for (size_t i = 0; i < alignedInputs.names.size(); ++i) {
-    const size_t symbol = nextAbstractSymbol++;
-    abstractMap0.emplace(model0.inputVarByKey.at(alignedInputs.keys0[i]), symbol);
-    abstractMap1.emplace(model1.inputVarByKey.at(alignedInputs.keys1[i]), symbol);
-  }
-  return {std::move(abstractMap0), std::move(abstractMap1)};
-}
-
-bool publicInputVarsMatch(size_t var0,
-                          size_t var1,
-                          const PublicInputAbstractMap& abstractMap0,
-                          const PublicInputAbstractMap& abstractMap1) {
-  if (var0 < 2 || var1 < 2) {
-    return var0 == var1;
-  }
-  const auto it0 = abstractMap0.find(var0);
-  const auto it1 = abstractMap1.find(var1);
-  return it0 != abstractMap0.end() && it1 != abstractMap1.end() &&
-         it0->second == it1->second;
-}
-
-bool areOutputExprsEquivalentUnderPublicInputs(
-    BoolExpr* expr0,
-    BoolExpr* expr1,
-    const PublicInputAbstractMap& abstractMap0,
-    const PublicInputAbstractMap& abstractMap1) {
-  struct StackFrame {
-    BoolExpr* lhs = nullptr;
-    BoolExpr* rhs = nullptr;
-    bool visited = false;
-  };
-
-  PublicInputExprPairMemo memo;
-  std::vector<StackFrame> stack{{expr0, expr1, false}};
-  while (!stack.empty()) {
-    const StackFrame current = stack.back();
-    stack.pop_back();
-    const auto key = std::make_pair(current.lhs, current.rhs);
-    if (memo.find(key) != memo.end()) {
-      continue;
-    }
-
-    if (current.lhs == nullptr || current.rhs == nullptr) {
-      cachePublicInputOutputEquivalence(
-          memo, key, current.lhs == current.rhs);
-      continue;
-    }
-
-    const Op lhsOp = current.lhs->getOp();
-    const Op rhsOp = current.rhs->getOp();
-    if (lhsOp == Op::VAR && rhsOp == Op::VAR) {
-      cachePublicInputOutputEquivalence(
-          memo,
-          key,
-          publicInputVarsMatch(
-              current.lhs->getId(),
-              current.rhs->getId(),
-              abstractMap0,
-              abstractMap1));
-      continue;
-    }
-    if (lhsOp != rhsOp) {
-      cachePublicInputOutputEquivalence(memo, key, false);
-      continue;
-    }
-
-    if (!current.visited) {
-      stack.push_back({current.lhs, current.rhs, true});
-      const auto rightKey =
-          std::make_pair(current.lhs->getRight(), current.rhs->getRight());
-      if (memo.find(rightKey) == memo.end()) {
-        stack.push_back(
-            {current.lhs->getRight(), current.rhs->getRight(), false});
-      }
-      const auto leftKey =
-          std::make_pair(current.lhs->getLeft(), current.rhs->getLeft());
-      if (memo.find(leftKey) == memo.end()) {
-        stack.push_back(
-            {current.lhs->getLeft(), current.rhs->getLeft(), false});
-      }
-      continue;
-    }
-
-    const bool leftEquivalent =
-        memo.at(std::make_pair(current.lhs->getLeft(), current.rhs->getLeft()));
-    const bool rightEquivalent =
-        memo.at(std::make_pair(current.lhs->getRight(), current.rhs->getRight()));
-    bool equivalent = leftEquivalent && rightEquivalent;
-    if (!equivalent && isCommutativeOutputCompareOp(lhsOp)) {
-      const auto crossLeftKey =
-          std::make_pair(current.lhs->getLeft(), current.rhs->getRight());
-      const auto crossRightKey =
-          std::make_pair(current.lhs->getRight(), current.rhs->getLeft());
-      bool deferred = false;
-      if (memo.find(crossRightKey) == memo.end()) {
-        stack.push_back({current.lhs, current.rhs, true});
-        stack.push_back(
-            {current.lhs->getRight(), current.rhs->getLeft(), false});
-        deferred = true;
-      }
-      if (memo.find(crossLeftKey) == memo.end()) {
-        if (!deferred) {
-          stack.push_back({current.lhs, current.rhs, true});
-        }
-        stack.push_back(
-            {current.lhs->getLeft(), current.rhs->getRight(), false});
-        deferred = true;
-      }
-      if (deferred) {
-        continue;
-      }
-      equivalent = memo.at(crossLeftKey) && memo.at(crossRightKey);
-    }
-    cachePublicInputOutputEquivalence(memo, key, equivalent);
-  }
-
-  return memo.at(std::make_pair(expr0, expr1));
 }
 
 std::string describeMismatchedNames(const std::vector<std::string>& lhs,
@@ -380,7 +226,6 @@ void appendUniqueRole(std::vector<std::string>& roles, const char* role) {
 struct OutputCoverageSelection {
   AlignedSignals checkedOutputs;
   std::vector<std::string> skippedOutputs;
-  std::vector<std::string> resetUnanchoredSkippedOutputs;
   std::vector<std::string> multiClockDomainSkippedOutputs;
   std::vector<std::string> opaqueCellSkippedOutputs;
   size_t totalOutputs = 0;
@@ -424,11 +269,10 @@ bool isBusBitName(const std::string& name, const std::string& base) {
          name.back() == ']';
 }
 
-std::optional<std::string> resolveResetPortSymbol(
+std::optional<std::string> resolveResetPort(
     const SecResetPortSpec& port,
     const AlignedSignals& alignedInputs,
-    const KInductionProblem& problem,
-    size_t& symbol) {
+    size_t& position) {
   std::vector<size_t> exactMatches;
   std::vector<size_t> bitMatches;
   for (size_t i = 0; i < alignedInputs.names.size(); ++i) {
@@ -442,7 +286,7 @@ std::optional<std::string> resolveResetPortSymbol(
   }
 
   if (exactMatches.size() == 1) {
-    symbol = problem.inputSymbols.at(exactMatches.front());
+    position = exactMatches.front();
     return std::nullopt;
   }
   if (exactMatches.size() > 1) {
@@ -453,7 +297,7 @@ std::optional<std::string> resolveResetPortSymbol(
   }
   if (bitMatches.size() == 1 &&
       alignedInputs.names[bitMatches.front()] == port.name + "[0]") {
-    symbol = problem.inputSymbols.at(bitMatches.front());
+    position = bitMatches.front();
     return std::nullopt;
   }
   if (!bitMatches.empty()) {
@@ -464,51 +308,28 @@ std::optional<std::string> resolveResetPortSymbol(
          "` was not found among aligned top-level inputs";
 }
 
-std::optional<std::string> applyResetBootstrapSpec(
+// The ports of a declared reset as positions in the inputs, with their active
+// values. Returns what is wrong with them, if anything.
+std::optional<std::string> resolveResetInputs(
     const SecResetSpec& resetSpec,
     const AlignedSignals& alignedInputs,
-    KInductionProblem& problem,
-    bool secDiagEnabled) {
+    std::vector<std::pair<size_t, bool>>& resetInputs) {
   if (!resetSpec.enabled()) {
     return std::nullopt;
   }
-  if (problem.inputSymbols.size() != alignedInputs.names.size()) {
-    // LCOV_EXCL_START
-    return "Internal SEC error while resolving reset bootstrap inputs";
-    // LCOV_EXCL_STOP
-  }
-
-  problem.resetBootstrapCycles = resetSpec.cycles;
-  problem.resetBootstrapInputs.clear();
-  problem.resetBootstrapInputs.reserve(resetSpec.ports.size());
-  std::unordered_set<size_t> resolvedSymbols;
+  std::unordered_set<size_t> resolved;
   for (const auto& port : resetSpec.ports) {
-    size_t symbol = 0;
-    if (auto error =
-            resolveResetPortSymbol(port, alignedInputs, problem, symbol)) {
+    size_t position = 0;
+    if (auto error = resolveResetPort(port, alignedInputs, position)) {
       return error;
     }
-    if (!resolvedSymbols.insert(symbol).second) {
+    if (!resolved.insert(position).second) {
       return "Reset bootstrap input `" + port.name +
              "` resolves to the same top-level input as another reset port";
     }
-    problem.resetBootstrapInputs.emplace_back(symbol, port.activeValue);
-  }
-  if (secDiagEnabled) {
-    fprintf(
-        stderr,
-        "SEC diag: reset bootstrap cycles=%zu ports=%zu\n",
-        problem.resetBootstrapCycles,
-        problem.resetBootstrapInputs.size());
-    fflush(stderr);
+    resetInputs.emplace_back(position, port.activeValue);
   }
   return std::nullopt;
-}
-
-void copyResetBootstrapSpec(const KInductionProblem& source,
-                            KInductionProblem& target) {
-  target.resetBootstrapCycles = source.resetBootstrapCycles;
-  target.resetBootstrapInputs = source.resetBootstrapInputs;
 }
 
 // LCOV_EXCL_START
@@ -838,7 +659,8 @@ std::string formatConeTraceback(const KInductionResult::CounterexampleWitness& w
 
   std::ostringstream oss;
   oss << "Traceback for first differing point `" << differencePoint.signal
-      << "` at cycle " << witness.badFrame << ":\n";
+      << "` at " << (model0.clockLevelInputs.empty() ? "cycle " : "step ")
+      << witness.badFrame << ":\n";
 
 
 // LCOV_EXCL_STOP
@@ -892,30 +714,6 @@ std::string formatConeTraceback(const KInductionResult::CounterexampleWitness& w
   return oss.str();
 }
 
-// With the clock on a schedule the clock is no input of the proof: a trace
-// shows it with the level its schedule gives it in each step.
-KInductionResult::CounterexampleWitness withScheduledClock(
-    KInductionResult::CounterexampleWitness witness,
-    const SequentialDesignModel& model) {
-  if (model.stepsPerClockCycle != 2) {
-    return witness;
-  }
-  const SignalKey& clock = model.clockLevelInputs.front();
-  const std::string& name = model.displayNameByKey.at(clock);
-  const bool startsHigh = model.initialStateValueByKey.at(
-      SequentialDesignModel::clockLevelStateKey(clock));
-  for (auto* trace : {&witness.resetInputTrace, &witness.inputTrace}) {
-    for (auto& frame : *trace) {
-      for (auto& assignment : frame.assignments) {
-        if (assignment.signal == name) {
-          assignment.value = (frame.frame % 2 == 0) != startsHigh;
-        }
-      }
-    }
-  }
-  return witness;
-}
-
 std::string formatCounterexampleWitness(const KInductionResult& result,
                                         const SequentialDesignModel& model0,
                                         const SequentialDesignModel& model1,
@@ -925,9 +723,15 @@ std::string formatCounterexampleWitness(const KInductionResult& result,
     return "";  // LCOV_EXCL_LINE
   }
 
-  const auto witness = withScheduledClock(*result.witness, model0);
+  const auto& witness = *result.witness;
+  // With clock levels a step is no clock cycle.
+  const std::string unit = model0.clockLevelInputs.empty() ? "cycle " : "step ";
   std::ostringstream oss;
-  oss << "Counterexample reaches the first bad frame at cycle "
+  if (!witness.resetInputTrace.empty()) {
+    oss << "The trace starts after " << witness.resetInputTrace.size()
+        << " steps that give every register behind the output a known value.\n";
+  }
+  oss << "Counterexample reaches the first bad frame at " << unit
       << witness.badFrame << ".\n";
 
   if (witness.inputTrace.empty()) {
@@ -935,7 +739,7 @@ std::string formatCounterexampleWitness(const KInductionResult& result,
   } else {  // LCOV_EXCL_LINE
     oss << "Input trace:\n";
     for (const auto& frame : witness.inputTrace) {
-      oss << "  cycle " << frame.frame << ": ";
+      oss << "  " << unit << frame.frame << ": ";
       if (frame.assignments.empty()) {
         oss << "<no environment inputs>";  // LCOV_EXCL_LINE
       } else {  // LCOV_EXCL_LINE
@@ -954,7 +758,7 @@ std::string formatCounterexampleWitness(const KInductionResult& result,
   // LCOV_EXCL_STOP
 
   if (!witness.outputMismatches.empty()) {
-    oss << "Observed output mismatches at cycle " << witness.badFrame << ":\n";
+    oss << "Observed output mismatches at " << unit << witness.badFrame << ":\n";
     // LCOV_EXCL_START
     for (const auto& mismatch : witness.outputMismatches) {
       oss << "  " << mismatch.signal << ": design0="
@@ -1127,10 +931,6 @@ SequentialEquivalenceResult makeSecResult(
     result.status = SequentialEquivalenceStatus::PartiallyProved;
   }
   result.skippedObservedOutputs = coverage.skippedOutputs;
-  result.resetUnanchoredSkippedOutputs =
-      // LCOV_EXCL_START
-      coverage.resetUnanchoredSkippedOutputs;
-      // LCOV_EXCL_STOP
   result.multiClockDomainSkippedOutputs =
       coverage.multiClockDomainSkippedOutputs;
   result.opaqueCellSkippedOutputs = coverage.opaqueCellSkippedOutputs;
@@ -1346,529 +1146,27 @@ OutputCoverageSelection buildCoverageSkippingOutputIndices( // LCOV_EXCL_LINE
       baseCoverage, problem, coveredOutputs, skipReasons); // LCOV_EXCL_LINE
 } // LCOV_EXCL_LINE
 
-std::unordered_map<size_t, SignalKey> buildStateKeyByLocalVar(
-    const SequentialDesignModel& model) {
-  std::unordered_map<size_t, SignalKey> stateKeyByVar;
-  stateKeyByVar.reserve(model.stateBits.size());
-  for (const auto& key : model.stateBits) {
-    // LCOV_DISABLED_START
-    const auto varIt = model.inputVarByKey.find(key);
-    // LCOV_DISABLED_STOP
-    if (varIt != model.inputVarByKey.end()) {
-      stateKeyByVar.emplace(varIt->second, key);
-    }
-  }
-  return stateKeyByVar;
-}
-
-std::optional<SignalKey> findFirstUnanchoredStateSupportKey(
-    BoolExpr* expr,
-    const std::unordered_map<size_t, SignalKey>& stateKeyByVar,
-    const std::unordered_set<SignalKey, SignalKeyHash>& anchoredKeys) {
-  if (expr == nullptr) {
-    return std::nullopt;  // LCOV_EXCL_LINE
-  }
-  for (const auto var : expr->getSupportVars()) {
-    const auto stateIt = stateKeyByVar.find(var);
-    if (stateIt == stateKeyByVar.end()) {
-      continue;  // LCOV_EXCL_LINE
-    }
-    if (anchoredKeys.find(stateIt->second) == anchoredKeys.end()) {
-      return stateIt->second;
-    }
-  }
-  return std::nullopt;  // LCOV_EXCL_LINE
-}
-
-std::string describeUnanchoredStateSupport(
-    const SequentialDesignModel& model,
-    const SignalKey& key) {
-  return "depends on reset-unanchored internal state " +
-         describeSecSignalKey(model, key);
-}  // LCOV_EXCL_LINE
-
 void logSecDiagLine(bool secDiagEnabled, const char* message);
 
-// How a signal relates across the two copies of a design once a reset
-// bootstrap has run: a constant, the same function of the shared inputs and of
-// reset-determined state in both copies, or possibly a function of state the
-// reset window left free, which the two copies may hold differently.
-enum class ResetAbstractValue : uint8_t { Zero, One, Shared, Free };
-
-ResetAbstractValue joinResetAbstractValues(ResetAbstractValue a,
-                                           ResetAbstractValue b) {
-  if (a == b) {
-    return a;
-  }
-  if (a == ResetAbstractValue::Free || b == ResetAbstractValue::Free) {
-    return ResetAbstractValue::Free;
-  }
-  return ResetAbstractValue::Shared;
-}
-
-bool isResetAbstractConstant(ResetAbstractValue value) {
-  return value == ResetAbstractValue::Zero || value == ResetAbstractValue::One;
-}
-
-// Evaluates formulas over the abstract values: constants fold, a constant
-// decides an AND or OR, and otherwise a Free operand makes the result Free.
-// Every leaf is a constant, a state bit from `valueByVar` or a top input;
-// memory read data was replaced by its cell formula at extraction.
-class ResetAbstractEvaluator {
- public:
-  explicit ResetAbstractEvaluator(
-      const std::unordered_map<size_t, ResetAbstractValue>& valueByVar)
-      : valueByVar_(valueByVar) {}
-
-  ResetAbstractValue evaluate(BoolExpr* root) {
-    if (root == nullptr) {
-      return ResetAbstractValue::Shared;  // LCOV_EXCL_LINE
-    }
-    struct Frame {
-      BoolExpr* node = nullptr;
-      bool visited = false;
-    };
-    std::vector<Frame> stack;
-    stack.push_back({root, false});
-    while (!stack.empty()) {
-      const Frame frame = stack.back();
-      stack.pop_back();
-      BoolExpr* node = frame.node;
-      if (memo_.find(node) != memo_.end()) {
-        continue;
-      }
-      if (node->getOp() == Op::VAR) {
-        const size_t id = node->getId();
-        if (id < 2) {
-          memo_.emplace(node, id == 1 ? ResetAbstractValue::One
-                                      : ResetAbstractValue::Zero);
-        } else if (const auto valueIt = valueByVar_.find(id);
-                   valueIt != valueByVar_.end()) {
-          memo_.emplace(node, valueIt->second);
-        } else {
-          // Every other leaf is a top input, the same in both copies.
-          memo_.emplace(node, ResetAbstractValue::Shared);
-        }
-        continue;
-      }
-      if (!frame.visited) {
-        stack.push_back({node, true});
-        if (node->getRight() != nullptr) {
-          stack.push_back({node->getRight(), false});
-        }
-        if (node->getLeft() != nullptr) {
-          stack.push_back({node->getLeft(), false});
-        }
-        continue;
-      }
-      memo_.emplace(node, combine(node));
-    }
-    return memo_.at(root);
-  }
-
- private:
-  ResetAbstractValue combine(BoolExpr* node) const {
-    const auto left = memo_.at(node->getLeft());
-    switch (node->getOp()) {
-      case Op::NOT:
-        if (left == ResetAbstractValue::Zero) {
-          return ResetAbstractValue::One;
-        }
-        if (left == ResetAbstractValue::One) {
-          return ResetAbstractValue::Zero;
-        }
-        return left;
-      case Op::AND: {
-        const auto right = memo_.at(node->getRight());
-        if (left == ResetAbstractValue::Zero ||
-            right == ResetAbstractValue::Zero) {
-          return ResetAbstractValue::Zero;
-        }
-        if (left == ResetAbstractValue::One) {
-          return right;
-        }
-        if (right == ResetAbstractValue::One) {
-          return left;
-        }
-        return joinResetAbstractValues(left, right);
-      }
-      case Op::OR: {
-        const auto right = memo_.at(node->getRight());
-        if (left == ResetAbstractValue::One ||
-            right == ResetAbstractValue::One) {
-          return ResetAbstractValue::One;
-        }
-        if (left == ResetAbstractValue::Zero) {
-          return right;
-        }
-        if (right == ResetAbstractValue::Zero) {
-          return left;
-        }
-        return joinResetAbstractValues(left, right);
-      }
-      case Op::XOR: {
-        const auto right = memo_.at(node->getRight());
-        if (isResetAbstractConstant(left) && isResetAbstractConstant(right)) {
-          return left == right ? ResetAbstractValue::Zero
-                               : ResetAbstractValue::One;
-        }
-        if (isResetAbstractConstant(left)) {
-          return right;
-        }
-        if (isResetAbstractConstant(right)) {
-          return left;
-        }
-        return joinResetAbstractValues(left, right);
-      }
-      // LCOV_EXCL_START
-      default:
-        return ResetAbstractValue::Free;
-      // LCOV_EXCL_STOP
-    }
-  }
-
-  const std::unordered_map<size_t, ResetAbstractValue>& valueByVar_;
-  std::unordered_map<BoolExpr*, ResetAbstractValue> memo_;
-};
-
-// The reset bootstrap ports of one design as (local variable, active value).
-std::vector<std::pair<size_t, bool>> resolveResetBootstrapModelVars(
-    const SequentialDesignModel& model,
-    const std::vector<SignalKey>& alignedInputKeys,
-    const KInductionProblem& problem) {
-  std::vector<std::pair<size_t, bool>> vars;
-  for (const auto& [symbol, activeValue] : problem.resetBootstrapInputs) {
-    for (size_t i = 0;
-         i < problem.inputSymbols.size() && i < alignedInputKeys.size(); ++i) {
-      if (problem.inputSymbols[i] != symbol) {
-        continue;
-      }
-      if (const auto varIt = model.inputVarByKey.find(alignedInputKeys[i]);
-          varIt != model.inputVarByKey.end()) {
-        vars.emplace_back(varIt->second, activeValue);
-      }
-      break;
-    }
-  }
-  return vars;
-}
-
-// One design's state bits with their next-state formulas, stepped over the
-// abstract values with the reset ports held at one level and every other input
-// a value the two copies share.
-class ResetWindowStepper {
- public:
-  ResetWindowStepper(const SequentialDesignModel& model,
-                     const std::vector<std::pair<size_t, bool>>& resetVars)
-      : resetVars_(resetVars) {
-    for (const auto& key : model.stateBits) {
-      const auto varIt = model.inputVarByKey.find(key);
-      const auto exprIt = model.nextStateExprByStateKey.find(key);
-      if (varIt == model.inputVarByKey.end() ||
-          exprIt == model.nextStateExprByStateKey.end()) {
-        continue;  // LCOV_EXCL_LINE
-      }
-      keys_.push_back(key);
-      stateVars_.push_back(varIt->second);
-      nextExprs_.push_back(exprIt->second);
-    }
-  }
-
-  const std::vector<SignalKey>& keys() const { return keys_; }
-
-  void holdResetPorts(bool active) {
-    for (const auto& [var, activeValue] : resetVars_) {
-      valueByVar_[var] = activeValue == active ? ResetAbstractValue::One
-                                               : ResetAbstractValue::Zero;
-    }
-  }
-
-  std::vector<ResetAbstractValue> step(
-      const std::vector<ResetAbstractValue>& current) {
-    for (size_t i = 0; i < stateVars_.size(); ++i) {
-      valueByVar_[stateVars_[i]] = current[i];
-    }
-    ResetAbstractEvaluator evaluator(valueByVar_);
-    std::vector<ResetAbstractValue> next(current.size());
-    for (size_t i = 0; i < nextExprs_.size(); ++i) {
-      next[i] = evaluator.evaluate(nextExprs_[i]);
-    }
-    return next;
-  }
-
-  // Holds the reset for `cycles` frames from `state`; a frame that changes
-  // nothing fixes the rest of the window.
-  std::vector<ResetAbstractValue> holdReset(
-      std::vector<ResetAbstractValue> state, size_t cycles) {
-    holdResetPorts(true);
-    for (size_t cycle = 0; cycle < cycles; ++cycle) {
-      auto next = step(state);
-      if (next == state) {
-        break;
-      }
-      state = std::move(next);
-    }
-    return state;
-  }
-
-  // After the window the outputs are compared on every frame, so join each
-  // later frame into the state until nothing can still change.
-  std::vector<ResetAbstractValue> joinLaterFrames(
-      std::vector<ResetAbstractValue> state) {
-    holdResetPorts(false);
-    for (size_t round = 0; round <= 2 * keys_.size() + 1; ++round) {
-      const auto next = step(state);
-      bool changed = false;
-      for (size_t i = 0; i < state.size(); ++i) {
-        const auto joined = joinResetAbstractValues(state[i], next[i]);
-        if (joined != state[i]) {
-          state[i] = joined;
-          changed = true;
-        }
-      }
-      if (!changed) {
-        break;
-      }
-    }
-    return state;
-  }
-
-  // Marks the outputs that can be Free in `state`.
-  void markFreeOutputs(const SequentialDesignModel& model,
-                       const std::vector<SignalKey>& outputKeys,
-                       const std::vector<ResetAbstractValue>& state,
-                       std::vector<bool>& marked) {
-    for (size_t i = 0; i < stateVars_.size(); ++i) {
-      valueByVar_[stateVars_[i]] = state[i];
-    }
-    ResetAbstractEvaluator evaluator(valueByVar_);
-    for (size_t i = 0; i < outputKeys.size(); ++i) {
-      marked[i] = marked[i] ||
-                  evaluator.evaluate(model.observedOutputExprByKey.at(
-                      outputKeys[i])) == ResetAbstractValue::Free;
-    }
-  }
-
- private:
-  const std::vector<std::pair<size_t, bool>>& resetVars_;
-  std::vector<SignalKey> keys_;
-  std::vector<size_t> stateVars_;
-  std::vector<BoolExpr*> nextExprs_;
-  std::unordered_map<size_t, ResetAbstractValue> valueByVar_;
-};
-
-// The state bits a reset bootstrap leaves free in one design: every bit the
-// window does not determine with the reset ports held active and every other
-// input unknown, and every bit that can read one of them once the ports are
-// released. The two copies of such a bit may differ, so binary SEC must not
-// compare the outputs that read it. Memory cells are state bits like any
-// other.
-std::unordered_set<SignalKey, SignalKeyHash> collectResetFreeStateKeys(
-    const SequentialDesignModel& model,
-    const std::vector<std::pair<size_t, bool>>& resetVars,
-    size_t cycles) {
-  ResetWindowStepper window(model, resetVars);
-  const auto& keys = window.keys();
-
-  // The proof starts every state bit free, then holds the reset for `cycles`
-  // frames.
-  const auto state = window.joinLaterFrames(window.holdReset(
-      std::vector<ResetAbstractValue>(keys.size(), ResetAbstractValue::Free),
-      cycles));
-
-  std::unordered_set<SignalKey, SignalKeyHash> freeKeys;
-  for (size_t i = 0; i < keys.size(); ++i) {
-    if (state[i] == ResetAbstractValue::Free) {
-      freeKeys.insert(keys[i]);
-    }
-  }
-  return freeKeys;
-}
-
-// The state bits of one design that a dual-rail proof may still hold as X when
-// the outputs are first compared. The proof starts every bit at its boot
-// value, X where the design gives none, and holds the reset ports active for
-// `cycles` frames. Every other input is a 0 or a 1 there, so a bit is X only
-// where X reaches it through the logic: the Free value of the evaluation.
-// Marks in `canBeUnknown` the outputs X can reach then or in a later frame.
-SequentialEquivalenceUnknownState collectUnknownStateAfterReset(
-    const SequentialDesignModel& model,
-    const std::vector<std::pair<size_t, bool>>& resetVars,
-    size_t cycles,
-    const std::vector<SignalKey>& outputKeys,
-    std::vector<bool>& canBeUnknown) {
+// What the declared start values and the declared reset leave unknown.
+SequentialEquivalenceResetReport resetReport(const SequentialDesignModel& model0,
+                                             const SequentialDesignModel& model1,
+                                             const StartStates& starts,
+                                             size_t resetCycles) {
   constexpr size_t kExamples = 8;
-  ResetWindowStepper window(model, resetVars);
-  const auto& keys = window.keys();
-  std::vector<ResetAbstractValue> boot;
-  boot.reserve(keys.size());
-  for (const auto& key : keys) {
-    const auto valueIt = model.initialStateValueByKey.find(key);
-    boot.push_back(valueIt == model.initialStateValueByKey.end()
-                       ? ResetAbstractValue::Free
-                       : valueIt->second ? ResetAbstractValue::One
-                                         : ResetAbstractValue::Zero);
-  }
-  const auto state = window.holdReset(std::move(boot), cycles);
-
-  SequentialEquivalenceUnknownState unknown;
-  unknown.stateBits = model.stateBits.size();
-  for (size_t i = 0; i < keys.size(); ++i) {
-    if (state[i] != ResetAbstractValue::Free) {
-      continue;
-    }
-    ++unknown.unknownBits;
-    if (unknown.examples.size() < kExamples) {
-      unknown.examples.push_back(describeSecSignalKey(model, keys[i]));
+  SequentialEquivalenceResetReport report;
+  report.resetCycles = resetCycles;
+  for (size_t design = 0; design < 2; ++design) {
+    const auto& model = design == 0 ? model0 : model1;
+    const auto& unknown = starts.unknownStateAfterReset[design];
+    auto& state = report.unknownState[design];
+    state.unknownBits = unknown.size();
+    state.stateBits = model.stateBits.size() - model.clockLevelInputs.size();
+    for (size_t i = 0; i < std::min(kExamples, unknown.size()); ++i) {
+      state.examples.push_back(describeSecSignalKey(model, unknown[i]));
     }
   }
-  if (unknown.unknownBits != 0) {
-    window.markFreeOutputs(model, outputKeys, window.joinLaterFrames(state),
-                           canBeUnknown);
-  }
-  return unknown;
-}
-
-std::unordered_set<SignalKey, SignalKeyHash> anchoredStateKeysExcept(
-    const SequentialDesignModel& model,
-    const std::unordered_set<SignalKey, SignalKeyHash>& freeKeys) {
-  std::unordered_set<SignalKey, SignalKeyHash> anchored;
-  for (const auto& key : model.stateBits) {
-    if (freeKeys.find(key) == freeKeys.end()) {
-      anchored.insert(key);
-    }
-  }
-  return anchored;
-}
-
-void logResetFreeStateKeys(
-    bool secDiagEnabled,
-    const SequentialDesignModel& model,
-    const std::unordered_set<SignalKey, SignalKeyHash>& freeKeys,
-    size_t designIndex) {
-  if (!secDiagEnabled) {
-    return;
-  }
-  std::vector<std::string> names;
-  names.reserve(freeKeys.size());
-  for (const auto& key : model.stateBits) {
-    if (freeKeys.find(key) != freeKeys.end()) {
-      names.push_back(describeSecSignalKey(model, key));
-    }
-  }
-  fprintf(  // LCOV_EXCL_LINE
-      stderr,  // LCOV_EXCL_LINE
-      "SEC diag: reset bootstrap leaves design%zu state free=%zu/%zu: %s\n",
-      designIndex,  // LCOV_EXCL_LINE
-      freeKeys.size(),  // LCOV_EXCL_LINE
-      model.stateBits.size(),  // LCOV_EXCL_LINE
-      formatStringList(names, 16).c_str());  // LCOV_EXCL_LINE
-  fflush(stderr);  // LCOV_EXCL_LINE
-}
-
-// Drops the outputs whose cones read state the two copies may hold
-// differently: every state bit outside `anchoredStateKeys` of its design.
-void filterOutputsRequiringUninitializedState(
-    const SequentialDesignModel& model0,
-    const SequentialDesignModel& model1,
-    bool hasIncompleteInitialState,
-    AlignedSecInterface& aligned,
-    bool secDiagEnabled,
-    const std::unordered_set<SignalKey, SignalKeyHash>& anchoredStateKeys0,
-    const std::unordered_set<SignalKey, SignalKeyHash>& anchoredStateKeys1) {
-  if (!hasIncompleteInitialState || aligned.outputs.names.empty()) {
-    return;
-  }
-
-  const auto stateKeyByVar0 = buildStateKeyByLocalVar(model0);
-  const auto stateKeyByVar1 = buildStateKeyByLocalVar(model1);
-  if (stateKeyByVar0.empty() && stateKeyByVar1.empty()) {
-    return;  // LCOV_EXCL_LINE
-  }
-
-  const auto [abstractOutputMap0, abstractOutputMap1] =
-      buildPublicInputAbstractMaps(model0, model1, aligned.inputs);
-
-  AlignedSignals filteredOutputs;
-  filteredOutputs.names.reserve(aligned.outputs.names.size());
-  filteredOutputs.keys0.reserve(aligned.outputs.keys0.size());
-  filteredOutputs.keys1.reserve(aligned.outputs.keys1.size());
-
-  size_t resetUnanchoredSkipCount = 0;
-  for (size_t i = 0; i < aligned.outputs.names.size(); ++i) {
-    const auto& name = aligned.outputs.names[i];
-    const auto& key0 = aligned.outputs.keys0[i];
-    // LCOV_DISABLED_START
-    const auto& key1 = aligned.outputs.keys1[i];
-    std::vector<std::string> reasons;
-
-
-// LCOV_DISABLED_STOP
-    if (areOutputExprsEquivalentUnderPublicInputs(
-            model0.observedOutputExprByKey.at(key0),
-            model1.observedOutputExprByKey.at(key1),
-            abstractOutputMap0,
-            abstractOutputMap1)) {
-      // LCOV_DISABLED_START
-      filteredOutputs.names.push_back(name);
-      filteredOutputs.keys0.push_back(key0);
-      // LCOV_DISABLED_STOP
-      filteredOutputs.keys1.push_back(key1);
-      // LCOV_DISABLED_START
-      continue;
-    }
-
-    const auto unanchored0 = findFirstUnanchoredStateSupportKey(
-        model0.observedOutputExprByKey.at(key0),
-        // LCOV_DISABLED_STOP
-        stateKeyByVar0,
-        // LCOV_DISABLED_START
-        anchoredStateKeys0);
-    if (unanchored0.has_value()) {
-      reasons.push_back(
-      // LCOV_DISABLED_STOP
-          "design0 " + describeUnanchoredStateSupport(model0, *unanchored0));
-    }
-    const auto unanchored1 = findFirstUnanchoredStateSupportKey(
-        model1.observedOutputExprByKey.at(key1),
-        stateKeyByVar1,
-        anchoredStateKeys1);
-    if (unanchored1.has_value()) {
-      reasons.push_back(
-          "design1 " + describeUnanchoredStateSupport(model1, *unanchored1));
-    }
-
-    if (!reasons.empty()) {
-      // Binary SEC cannot distinguish an initialization-only mismatch from a
-      // concrete design mismatch without an initial value for this state.
-      const auto skippedOutput = name + ": " + joinReasons(reasons);
-      aligned.outputCoverage.skippedOutputs.push_back(skippedOutput);
-      aligned.outputCoverage.resetUnanchoredSkippedOutputs.push_back(
-          skippedOutput);
-      ++resetUnanchoredSkipCount;
-      continue;
-    }
-
-    filteredOutputs.names.push_back(name);  // LCOV_EXCL_LINE
-    filteredOutputs.keys0.push_back(key0);  // LCOV_EXCL_LINE
-    filteredOutputs.keys1.push_back(key1);  // LCOV_EXCL_LINE
-  }
-
-  aligned.outputs = std::move(filteredOutputs);
-  aligned.outputCoverage.checkedOutputs = aligned.outputs;
-  if (secDiagEnabled && resetUnanchoredSkipCount != 0) {
-    fprintf(  // LCOV_EXCL_LINE
-        stderr,  // LCOV_EXCL_LINE
-        "SEC diag: reset-unanchored output skips=%zu checked_outputs=%zu total_outputs=%zu\n",
-        resetUnanchoredSkipCount,  // LCOV_EXCL_LINE
-        aligned.outputs.names.size(),  // LCOV_EXCL_LINE
-        aligned.outputCoverage.totalOutputs);  // LCOV_EXCL_LINE
-    fprintf(  // LCOV_EXCL_LINE
-        stderr,  // LCOV_EXCL_LINE
-        "SEC diag: reset-anchored checked outputs=%s\n",
-        formatStringList(aligned.outputs.names, aligned.outputs.names.size()).c_str());  // LCOV_EXCL_LINE
-    fflush(stderr);  // LCOV_EXCL_LINE
-  }  // LCOV_EXCL_LINE
+  return report;
 }
 
 template <typename MapT>
@@ -2625,12 +1923,10 @@ SequentialDesignModel extractSecDesign(naja::NL::SNLDesign* top,
                                        const char* extractedMessage,
                                        bool secDiagEnabled,
                                        const BoundaryPairs& pairs,
-                                       size_t side,
-                                       const std::vector<std::string>&
-                                           clockInputs = {}) {
+                                       size_t side) {
   // LCOV_DISABLED_START
   SequentialDesignModel model = SequentialDesignModel::extract(
-      top, pairs, side, true, false, clockInputs, true);
+      top, pairs, side, /*clockLevels=*/true, /*clockEdgesApart=*/false, {}, true);
   // LCOV_DISABLED_STOP
   logSecDiagLine(secDiagEnabled, extractedMessage);
   return model;
@@ -3112,8 +2408,14 @@ DualRailOutputProperties buildDualRailOutputProperties(
       makeEqualityExpr(value0.mayBeOne, value1.mayBeOne),
       makeEqualityExpr(value0.mayBeZero, value1.mayBeZero)));
   // Steady-state dual-rail SEC ignores cycles where either value is X and
-  // rejects only opposite binary values. Strict rail equality remains metadata
-  // for shared exact query surfaces.
+  // rejects only opposite binary values (Khasidashvili and Hanna, "SAT-based
+  // methods for sequential hardware equivalence verification without
+  // synchronization", ENTCS 89(4), 2003, section 6.1: steady-state
+  // equivalence compares the outputs only where both have binary values). An
+  // output that is never known in both designs in the same cycle therefore
+  // holds with nothing compared, and the start-up check after the proof keeps
+  // it from counting as proved. Strict rail equality remains metadata for
+  // shared exact query surfaces.
   BoolExpr* binaryMismatch = BoolExpr::And(
       bothValuesDefined,
       BoolExpr::Xor(value0.mayBeOne, value1.mayBeOne));
@@ -4289,17 +3591,6 @@ SequentialEquivalenceStrategy::SequentialEquivalenceStrategy(
   }
 }
 
-bool SequentialEquivalenceStrategy::opensLatchesWithClockOf(
-    const SequentialDesignModel& model, const SequentialDesignModel& other) {
-  return std::any_of(
-      model.latchEnableInputs.begin(), model.latchEnableInputs.end(),
-      [&](const std::string& name) {
-        return std::find(other.edgeClockInputs.begin(),
-                         other.edgeClockInputs.end(),
-                         name) != other.edgeClockInputs.end();
-      });
-}
-
 SequentialEquivalenceResult SequentialEquivalenceStrategy::run(size_t maxK) const {
   const bool secDiagEnabled = std::getenv("KEPLER_SEC_DIAG") != nullptr;
   logSecDiagLine(secDiagEnabled, "SEC diag: start run");
@@ -4312,7 +3603,7 @@ SequentialEquivalenceResult SequentialEquivalenceStrategy::run(size_t maxK) cons
   // Phase 1: extract both designs into the normalized SEC model used by every
   // downstream engine. If either side cannot be modeled soundly, stop before we
   // spend time aligning interfaces or building proof problems.
-  auto model0 =
+  const auto model0 =
       extractSecDesign(top0_, "SEC diag: extracted design0", secDiagEnabled,
                        boundaryPairs_, 0);
   if (model0.hasUnsupportedFeatures()) {
@@ -4328,113 +3619,11 @@ SequentialEquivalenceResult SequentialEquivalenceStrategy::run(size_t maxK) cons
 
   const auto model1 =
       extractSecDesign(top1_, "SEC diag: extracted design1", secDiagEnabled,
-                       boundaryPairs_, 1, model0.edgeClockInputs);
-  if (opensLatchesWithClockOf(model0, model1)) {
-    model0 = extractSecDesign(top0_, "SEC diag: extracted design0 again",
-                              secDiagEnabled, boundaryPairs_, 0,
-                              model1.edgeClockInputs);
-  }
+                       boundaryPairs_, 1);
   return runExtractedModels(model0, model1, maxK);
 }
 
 namespace {
-
-// The output a line of the skipped ones is about.
-std::string skippedOutputName(const std::string& skipped) {
-  return skipped.substr(0, skipped.find(": "));
-}
-
-std::unordered_set<std::string> skippedOutputNames(
-    const SequentialEquivalenceResult& result) {
-  std::unordered_set<std::string> names;
-  for (const auto& skipped : result.skippedObservedOutputs) {
-    names.insert(skippedOutputName(skipped));
-  }
-  return names;
-}
-
-// Sorts the proved outputs that can be X. A proof on three-valued values says
-// that no known 0 meets a known 1, which is true of any two designs where an
-// output is never known in both (Khasidashvili and Hanna, "SAT-based methods
-// for sequential hardware equivalence verification without synchronization",
-// ENTCS 89(4), 2003, section 6.2). Such an output is not a proved one. The
-// others are, and the result names them, as the cycles in which they are X
-// were not compared. `seenKnown` is empty when the design was too large to
-// simulate.
-void separateUnknownOutputs(const std::vector<std::string>& names,
-                            const std::vector<bool>& canBeUnknown,
-                            const std::vector<bool>& seenKnown,
-                            SequentialEquivalenceResult& result) {
-  if (result.status != SequentialEquivalenceStatus::Equivalent &&
-      result.status != SequentialEquivalenceStatus::PartiallyProved) {
-    return;
-  }
-  const auto left = skippedOutputNames(result);
-  for (size_t i = 0; i < names.size(); ++i) {
-    if (!canBeUnknown[i] || left.contains(names[i])) {
-      continue;
-    }
-    if (seenKnown.empty() || seenKnown[i]) {
-      result.outputsThatCanBeUnknown.push_back(names[i]);
-      continue;
-    }
-    result.outputsNeverSeenKnown.push_back(names[i]);
-    result.skippedObservedOutputs.push_back(
-        names[i] + ": no known value was ever seen in both designs");
-  }
-  const size_t neverKnown = result.outputsNeverSeenKnown.size();
-  if (neverKnown == 0) {
-    return;
-  }
-  result.coveredOutputs -= neverKnown;
-  if (result.proofProgress.has_value()) {
-    result.proofProgress->provenOutputs -= neverKnown;
-  }
-  result.status = result.coveredOutputs == 0
-                      ? SequentialEquivalenceStatus::Inconclusive
-                      : SequentialEquivalenceStatus::PartiallyProved;
-  // The engine's text counts the outputs it proved.
-  result.reason.clear();
-}
-
-// Outputs proved in two cases of the clocks' start levels are the outputs
-// proved in both: `merged` keeps the weaker verdict and every output either
-// case left out.
-void mergeStartCase(SequentialEquivalenceResult& merged,
-                    SequentialEquivalenceResult other) {
-  const auto rank = [](const SequentialEquivalenceResult& result) {
-    return result.status == SequentialEquivalenceStatus::Equivalent ? 0
-           : result.status == SequentialEquivalenceStatus::PartiallyProved ? 1
-           : result.status == SequentialEquivalenceStatus::Inconclusive ? 2
-                                                                        : 3;
-  };
-  if (rank(other) > rank(merged)) {
-    std::swap(merged, other);
-  }
-  const auto unite = [](std::vector<std::string>& to, const std::vector<std::string>& from) {
-    for (const auto& name : from) {
-      if (std::find(to.begin(), to.end(), name) == to.end()) {
-        to.push_back(name);
-      }
-    }
-  };
-  unite(merged.outputsNeverSeenKnown, other.outputsNeverSeenKnown);
-  unite(merged.outputsThatCanBeUnknown, other.outputsThatCanBeUnknown);
-  if (merged.status != SequentialEquivalenceStatus::PartiallyProved ||
-      other.status != SequentialEquivalenceStatus::PartiallyProved) {
-    return;
-  }
-  auto left = skippedOutputNames(merged);
-  for (const auto& skipped : other.skippedObservedOutputs) {
-    if (left.insert(skippedOutputName(skipped)).second) {
-      merged.skippedObservedOutputs.push_back(skipped);
-      merged.coveredOutputs -= merged.coveredOutputs == 0 ? 0 : 1;
-    }
-  }
-  if (merged.coveredOutputs == 0) {
-    merged.status = SequentialEquivalenceStatus::Inconclusive;
-  }
-}
 
 // Keeps only the outputs named in `names`, as if the designs had no other.
 void keepOutputs(AlignedSecInterface& aligned,
@@ -4479,23 +3668,27 @@ std::vector<std::string> SequentialEquivalenceResult::unknownOutputLines() const
     return text + ".";
   };
   std::vector<std::string> lines;
-  if (!outputsNeverSeenKnown.empty()) {
-    lines.push_back(std::to_string(outputsNeverSeenKnown.size()) + " of " +
+  if (!outputsWithoutStartUp.empty()) {
+    lines.push_back(std::to_string(outputsWithoutStartUp.size()) + " of " +
                     std::to_string(totalOutputs) +
-                    " outputs not proved: no known value was ever seen in both "
-                    "designs, only X, so there was nothing to compare: " +
-                    listed(outputsNeverSeenKnown));
+                    " outputs not proved: no input sequence was found that gives "
+                    "them and every register behind them a known value in both "
+                    "designs, so a difference may hide behind X: " +
+                    listed(outputsWithoutStartUp));
   }
   if (!outputsThatCanBeUnknown.empty()) {
     lines.push_back(std::to_string(outputsThatCanBeUnknown.size()) + " of the " +
                     std::to_string(provedOutputCount(*this)) +
-                    " proved outputs can be X in some cycles. X values were not "
-                    "compared: " + listed(outputsThatCanBeUnknown));
+                    " proved outputs can be X, from a register without a known "
+                    "value at the start. They are equal once an input sequence has "
+                    "given the registers known values. X values were not compared: " +
+                    listed(outputsThatCanBeUnknown));
   }
   if (!lines.empty()) {
     lines.emplace_back(
-        "Declare a reset that reaches their registers, or give the registers a "
-        "start value, to compare them.");
+        "Declare a reset that reaches their registers to compare them. The start "
+        "value that a register declares does not count, and an x literal or a net "
+        "without a driver never gets a known value.");
   }
   return lines;
 }
@@ -4508,206 +3701,132 @@ std::string SequentialEquivalenceResult::fullReason() const {
   return text;
 }
 
-// Which encoding an output is proved in is decided before any proof, from the
-// designs alone: an output whose logic reads state without a known start
-// value goes to the three-valued encoding, every other output stays in 0/1
-// (Erb, Kochte, Reimer, Sauer, Wunderlich and Becker, "Accurate QBF-based
-// test pattern generation in presence of unknown values", IEEE TCAD 34(12),
-// 2015, sections IV and V-A: the targets that depend on a source of unknown
-// values get the three-valued encoding, the others the two-valued one). There
-// such state is the unknown value, and a difference is a known 0 against a
-// known 1 (Khasidashvili and Hanna, ENTCS 89(4), 2003, section 6.1). Every
-// output pair is a proof of its own, so the proved outputs of the two parts
-// add up (Mukherjee, Jain, Takayama, Fujita, Abraham and Fussell, "An
-// efficient filter-based approach for combinational verification", DATE
-// 1999, section 2.1). Nothing one part proves is assumed in the other, and
-// the three-valued part uses no relation that holds only where values are
-// known.
-void SequentialEquivalenceStrategy::proveUnanchoredOutputs(
-    const SequentialDesignModel& model0,
-    const SequentialDesignModel& model1,
-    size_t maxK,
-    SequentialEquivalenceResult& result) const {
-  if (encoding_ != SecEncoding::Binary || exportOptions_.enabled() ||
-      result.status == SequentialEquivalenceStatus::Different ||
-      result.resetUnanchoredSkippedOutputs.empty()) {
-    return;
-  }
-  SequentialEquivalenceStrategy rails(*this);
-  rails.encoding_ = SecEncoding::DualRailSteady;
-  rails.internalRelationOptions_.binaryRelationRound = false;
-  rails.internalRelationOptions_.compatibleRegisterGuesses = false;
-  for (const auto& skipped : result.resetUnanchoredSkippedOutputs) {
-    rails.comparedOutputs_.insert(skippedOutputName(skipped));
-  }
-  SequentialEquivalenceResult added = rails.runStartCase(model0, model1, maxK);
-  if (added.status == SequentialEquivalenceStatus::Unsupported ||
-      added.status == SequentialEquivalenceStatus::Exported) {
-    return;
-  }
-  if (added.status == SequentialEquivalenceStatus::Different) {
-    // A known 0 against a known 1 with unknown state is a difference for
-    // every value of that state.
-    added.coveredOutputs += result.coveredOutputs;
-    added.totalOutputs = result.totalOutputs;
-    result = std::move(added);
-    return;
-  }
-  const size_t provedOnRails = provedOutputCount(added);
-  const size_t proved = provedOutputCount(result) + provedOnRails;
-  const size_t covered = result.coveredOutputs + added.coveredOutputs;
-  std::erase_if(result.skippedObservedOutputs, [&](const std::string& skipped) {
-    return rails.comparedOutputs_.contains(skippedOutputName(skipped));
+namespace {
+
+// `model` with the state bits of `start` alone, which start with its values.
+SequentialDesignModel startedModel(
+    const SequentialDesignModel& model,
+    const std::unordered_map<SignalKey, bool, SignalKeyHash>& start) {
+  SequentialDesignModel started = model;
+  started.initialStateValueByKey = start;
+  std::erase_if(started.stateBits, [&](const SignalKey& key) {
+    if (start.contains(key)) {
+      return false;
+    }
+    started.nextStateExprByStateKey.erase(key);
+    started.inputVarByKey.erase(key);
+    return true;
   });
+  return started;
+}
+
+// The inputs of a trace by step. An input that the trace does not name is
+// free: 0.
+using InputSteps = std::vector<std::vector<bool>>;
+
+std::vector<KInductionResult::FrameInputAssignments> inputFrames(
+    const InputSteps& steps, const std::vector<std::string>& names) {
+  std::vector<KInductionResult::FrameInputAssignments> frames;
+  for (const auto& values : steps) {
+    auto& frame = frames.emplace_back();
+    frame.frame = frames.size() - 1;
+    for (size_t i = 0; i < names.size(); ++i) {
+      frame.assignments.push_back({names[i], values[i]});
+    }
+  }
+  return frames;
+}
+
+// The trace `witness` of a proof that started at the end of `startUp`, as a
+// trace of the designs. An input that a clock pin reads is in the proof the
+// value it changes to in a step (addInputLevels); here every step lists the
+// values that its outputs were compared with.
+KInductionResult::CounterexampleWitness designTrace(
+    KInductionResult::CounterexampleWitness witness, const InputSteps& startUp,
+    const SequentialDesignModel& model, const AlignedSignals& inputs) {
+  std::unordered_map<std::string, size_t> position;
+  for (size_t i = 0; i < inputs.names.size(); ++i) {
+    position.emplace(inputs.names[i], i);
+  }
+  InputSteps steps = startUp;
+  steps.resize(startUp.size() + witness.badFrame + 1, std::vector<bool>(inputs.names.size()));
+  for (const auto& frame : witness.inputTrace) {
+    if (frame.frame > witness.badFrame) {
+      continue;
+    }
+    for (const auto& assignment : frame.assignments) {
+      if (const auto it = position.find(assignment.signal); it != position.end()) {
+        steps[startUp.size() + frame.frame][it->second] = assignment.value;
+      }
+    }
+  }
+  const std::unordered_set<SignalKey, SignalKeyHash> levels(model.clockLevelInputs.begin(),
+                                                            model.clockLevelInputs.end());
+  for (size_t i = 0; i < inputs.keys0.size(); ++i) {
+    if (levels.contains(inputs.keys0[i])) {
+      for (size_t step = steps.size(); step-- > 0;) {
+        steps[step][i] = step != 0 && steps[step - 1][i];
+      }
+    }
+  }
+  const auto middle = steps.begin() + static_cast<std::ptrdiff_t>(startUp.size());
+  witness.resetInputTrace = inputFrames({steps.begin(), middle}, inputs.names);
+  witness.inputTrace = inputFrames({middle, steps.end()}, inputs.names);
+  return witness;
+}
+
+// Adds the proof of some outputs to `result`. Every output pair is a proof of
+// its own, so the proved outputs add up (Mukherjee, Jain, Takayama, Fujita,
+// Abraham and Fussell, "An efficient filter-based approach for combinational
+// verification", DATE 1999, section 2.1).
+void addPart(SequentialEquivalenceResult& result, SequentialEquivalenceResult part,
+             const std::vector<size_t>& outputs, const std::vector<std::string>& names) {
+  std::unordered_map<std::string, size_t> position;
+  for (const size_t output : outputs) {
+    position.emplace(names[output], output);
+  }
   const auto append = [](std::vector<std::string>& to, const std::vector<std::string>& from) {
     to.insert(to.end(), from.begin(), from.end());
   };
-  append(result.skippedObservedOutputs, added.skippedObservedOutputs);
-  append(result.multiClockDomainSkippedOutputs, added.multiClockDomainSkippedOutputs);
-  append(result.opaqueCellSkippedOutputs, added.opaqueCellSkippedOutputs);
-  result.resetUnanchoredSkippedOutputs.clear();
-  if (result.status == SequentialEquivalenceStatus::Unsupported) {
-    // It had no output of its own to compare, and now there are some.
-    result.reason.clear();
-  }
-  result.outputsProvedOnUnknownState = provedOnRails;
-  result.outputsNeverSeenKnown = std::move(added.outputsNeverSeenKnown);
-  result.outputsThatCanBeUnknown = std::move(added.outputsThatCanBeUnknown);
-  if (proved == covered) {
-    result.proofProgress.reset();
-  } else {
-    SequentialEquivalenceProofProgress progress;
-    for (const auto* part : {&result, &added}) {
-      if (part->proofProgress.has_value()) {
-        progress.engineLabel = part->proofProgress->engineLabel;
-        progress.unprovenOutputs.insert(progress.unprovenOutputs.end(),
-                                        part->proofProgress->unprovenOutputs.begin(),
-                                        part->proofProgress->unprovenOutputs.end());
-      }
+  append(result.skippedObservedOutputs, part.skippedObservedOutputs);
+  append(result.multiClockDomainSkippedOutputs, part.multiClockDomainSkippedOutputs);
+  append(result.opaqueCellSkippedOutputs, part.opaqueCellSkippedOutputs);
+  auto& progress = *result.proofProgress;
+  progress.provenOutputs += provedOutputCount(part);
+  progress.totalOutputs += part.coveredOutputs;
+  result.coveredOutputs += part.coveredOutputs;
+  if (part.proofProgress.has_value()) {
+    progress.engineLabel = part.proofProgress->engineLabel;
+    for (auto& output : part.proofProgress->unprovenOutputs) {
+      const auto it = position.find(output.name);
+      progress.unprovenOutputs.push_back(
+          {it == position.end() ? output.index : it->second, std::move(output.name)});
     }
-    progress.provenOutputs = proved;
-    progress.totalOutputs = covered;
-    result.proofProgress = std::move(progress);
   }
-  result.coveredOutputs = covered;
-  result.bound = std::max(result.bound, added.bound);
-  result.reachedMaxK = result.reachedMaxK || added.reachedMaxK;
-  result.resetReport = added.resetReport;
-  result.status = proved == 0 ? SequentialEquivalenceStatus::Inconclusive
-                  : proved == result.totalOutputs ? SequentialEquivalenceStatus::Equivalent
-                                                  : SequentialEquivalenceStatus::PartiallyProved;
-  if (result.status == SequentialEquivalenceStatus::Equivalent) {
-    result.reason.clear();
-  } else if (!added.reason.empty()) {
-    result.reason = std::move(added.reason);
+  result.bound = std::max(result.bound, part.bound);
+  result.reachedMaxK = result.reachedMaxK || part.reachedMaxK;
+  if (part.searchedSteps.has_value()) {
+    result.searchedSteps = std::min(result.searchedSteps.value_or(*part.searchedSteps),
+                                    *part.searchedSteps);
+  }
+  if (result.reason.empty()) {
+    result.reason = std::move(part.reason);
   }
 }
 
+}  // namespace
+
+// The comparison has two stages (Kaiss, Goldenberg, Hanna and Khasidashvili,
+// "Seqver: A Sequential Equivalence Verifier for Hardware Designs", ICCD 2006,
+// section III). The first looks for an input sequence that gives every
+// register behind an output a known value in both designs (StartState.h). An
+// output without one does not proceed to the second stage: nothing is claimed
+// about it. The second proves the outputs equal in every step from the state
+// the sequence ends in, with all inputs free, clocks and resets as well. A
+// difference it finds is a difference of the designs.
 SequentialEquivalenceResult SequentialEquivalenceStrategy::runExtractedModels(
     const SequentialDesignModel& extracted0,
     const SequentialDesignModel& extracted1,
-    size_t maxK) const {
-  // A step is an edge of some of the clocks only where both designs have the
-  // same clocks with edges of their own and no reset is declared, as the
-  // reset cycles load a register only at an edge of its clock; otherwise both
-  // take every step as an edge of all clocks.
-  const bool sameClocks =
-      extracted0.clockEdgeInputs == extracted1.clockEdgeInputs &&
-      extracted0.clockLevelInputs == extracted1.clockLevelInputs;
-  const bool sameClockEdges = sameClocks && !resetSpec_.enabled();
-  // With a reset declared and one clock that has state on its falling edge,
-  // the clock follows a schedule: a rising and a falling edge in turn, each a
-  // step, so the reset cycles are whole clock cycles.
-  std::optional<SequentialDesignModel> scheduled0;
-  std::optional<SequentialDesignModel> scheduled1;
-  // A schedule has no step between two edges: an input read there, by an
-  // asynchronous control or the gate of a clock, has to be a reset port,
-  // which keeps its value after the reset cycles.
-  const auto readsOnlyResetPorts = [&](const SequentialDesignModel& model) {
-    return std::all_of(
-        model.inputsReadBetweenClockEdges.begin(),
-        model.inputsReadBetweenClockEdges.end(), [&](const SignalKey& key) {
-          const auto nameIt = model.displayNameByKey.find(key);
-          return nameIt != model.displayNameByKey.end() &&
-                 std::any_of(resetSpec_.ports.begin(), resetSpec_.ports.end(),
-                             [&](const SecResetPortSpec& port) {
-                               return nameIt->second == port.name ||
-                                      nameIt->second == port.name + "[0]";
-                             });
-        });
-  };
-  if (sameClocks && resetSpec_.enabled() &&
-      extracted0.clockEdgeInputs.size() == 1 &&
-      extracted0.clockLevelInputs.size() == 1 &&
-      readsOnlyResetPorts(extracted0) && readsOnlyResetPorts(extracted1)) {
-    scheduled0 = extracted0.withClockSchedule();
-    scheduled1 = extracted1.withClockSchedule();
-  }
-  const auto& stepped0 = scheduled0 ? *scheduled0
-                         : sameClockEdges || !extracted0.withoutClockEdges
-                             ? extracted0
-                             : *extracted0.withoutClockEdges;
-  const auto& stepped1 = scheduled1 ? *scheduled1
-                         : sameClockEdges || !extracted1.withoutClockEdges
-                             ? extracted1
-                             : *extracted1.withoutClockEdges;
-  // Where every step is an edge of all clocks, a register on a falling edge
-  // has no step of its own: it is left out with what reads it. With a latch
-  // in a design both edges of a clock stay one step, as the latch
-  // abstraction needs (docs/sec-latch-support.md).
-  std::optional<SequentialDesignModel> rising0;
-  std::optional<SequentialDesignModel> rising1;
-  if (stepped0.clockEdgeInputs.empty() && !extracted0.hasLatches &&
-      !extracted1.hasLatches) {
-    if (!stepped0.fallingEdgeStateKeys.empty()) {
-      rising0 = stepped0.withoutFallingEdgeState();
-    }
-    if (!stepped1.fallingEdgeStateKeys.empty()) {
-      rising1 = stepped1.withoutFallingEdgeState();
-    }
-  }
-  const auto& model0 = rising0 ? *rising0 : stepped0;
-  const auto& model1 = rising1 ? *rising1 : stepped1;
-  // One proof for each start level of a clock with state on its falling edge
-  // (Ganai and Gupta, ASP-DAC 2007, section III.A: one case of the initial
-  // phases at a time). The models start with those clocks low. A difference
-  // in one case is a difference of the designs.
-  // The bound counts clock cycles.
-  maxK *= model0.stepsPerClockCycle;
-  SequentialEquivalenceResult result = runStartCase(model0, model1, maxK);
-  proveUnanchoredOutputs(model0, model1, maxK, result);
-  const auto& clocks = model0.clockLevelInputs;
-  for (size_t levels = 1;
-       levels < size_t{1} << clocks.size() &&
-       (result.status == SequentialEquivalenceStatus::Equivalent ||
-        result.status == SequentialEquivalenceStatus::PartiallyProved ||
-        result.status == SequentialEquivalenceStatus::Inconclusive);
-       ++levels) {
-    SequentialDesignModel case0 = model0;
-    SequentialDesignModel case1 = model1;
-    for (size_t i = 0; i < clocks.size(); ++i) {
-      const auto key = SequentialDesignModel::clockLevelStateKey(clocks[i]);
-      case0.initialStateValueByKey[key] = (levels >> i) & 1;
-      case1.initialStateValueByKey[key] = (levels >> i) & 1;
-    }
-    SequentialEquivalenceResult other = runStartCase(case0, case1, maxK);
-    proveUnanchoredOutputs(case0, case1, maxK, other);
-    mergeStartCase(result, std::move(other));
-  }
-  // An output is a proved one only where every start case proved it.
-  const auto left = skippedOutputNames(result);
-  std::erase_if(result.outputsThatCanBeUnknown, [&](const std::string& name) {
-    return left.contains(name) || provedOutputCount(result) == 0;
-  });
-  if (result.status == SequentialEquivalenceStatus::Different) {
-    result.outputsNeverSeenKnown.clear();
-  }
-  return result;
-}
-
-SequentialEquivalenceResult SequentialEquivalenceStrategy::runStartCase(
-    const SequentialDesignModel& model0,
-    const SequentialDesignModel& model1,
     size_t maxK) const {
   const bool secDiagEnabled = std::getenv("KEPLER_SEC_DIAG") != nullptr;
   logSecDiagLine(secDiagEnabled, "SEC diag: start run from extracted models");
@@ -4716,32 +3835,151 @@ SequentialEquivalenceResult SequentialEquivalenceStrategy::runStartCase(
   // entirely from these value-type models. Rebuilding the boundary summaries
   // here keeps normal and compact flows reporting the same coverage details.
   std::vector<ExtractedBoundaryReportEntry> extractedBoundaryReports;
-  appendExtractedBoundaryReports(model0, "design0", extractedBoundaryReports);
-  if (model0.hasUnsupportedFeatures()) {
-    return makeSecResult(
-        SequentialEquivalenceStatus::Unsupported,
-        0,
-        joinReasons(model0.unsupportedReasons),
-        OutputCoverageSelection{},
-        extractedBoundaryReports);
-  }
-  appendExtractedBoundaryReports(model1, "design1", extractedBoundaryReports);
-  if (model1.hasUnsupportedFeatures()) {
-    return makeSecResult(
-        SequentialEquivalenceStatus::Unsupported,
-        0,
-        joinReasons(model1.unsupportedReasons),
-        OutputCoverageSelection{},
-        extractedBoundaryReports);
+  const auto unsupported = [&](std::string reason, const OutputCoverageSelection& coverage) {
+    return makeSecResult(SequentialEquivalenceStatus::Unsupported, 0, std::move(reason), coverage,
+                         extractedBoundaryReports);
+  };
+  for (const auto& [model, design] :
+       {std::pair{&extracted0, "design0"}, {&extracted1, "design1"}}) {
+    appendExtractedBoundaryReports(*model, design, extractedBoundaryReports);
+    if (model->hasUnsupportedFeatures()) {
+      return unsupported(joinReasons(model->unsupportedReasons), {});
+    }
   }
 
-  // Phase 2: align the externally visible SEC interface, then drop any outputs
-  // whose cones were already classified as skipped by extraction.
-  // Internal names are candidate hints only; relations are certified below.
-  AlignedSecInterface aligned = alignSecInterface(
-      model0,
-      model1,
-      secDiagEnabled);
+  // Both designs read one set of inputs, so an input whose change one of them
+  // sees changes for both.
+  SequentialDesignModel model0 = extracted0;
+  SequentialDesignModel model1 = extracted1;
+  auto levels = inputsReadAfterStep(model0);
+  const auto levels1 = inputsReadAfterStep(model1);
+  levels.insert(levels.end(), levels1.begin(), levels1.end());
+  addInputLevels(model0, levels);
+  addInputLevels(model1, levels);
+
+  // Align the externally visible interface, and leave out the outputs whose
+  // logic the extraction could not model. Internal names are candidate hints
+  // only; relations are certified below.
+  const AlignedSecInterface aligned = alignSecInterface(model0, model1, secDiagEnabled);
+  if (aligned.outputs.names.empty()) {
+    return unsupported(
+        "No aligned observed outputs remain after skipping unverifiable cones, "
+        "including opaque internal cells and connectivity failures.",
+        aligned.outputCoverage);
+  }
+  StartStateSearch search;
+  search.models = {&model0, &model1};
+  for (size_t i = 0; i < aligned.inputs.names.size(); ++i) {
+    search.inputs.push_back({aligned.inputs.keys0[i], aligned.inputs.keys1[i]});
+  }
+  for (size_t i = 0; i < aligned.outputs.names.size(); ++i) {
+    search.outputs.push_back({aligned.outputs.keys0[i], aligned.outputs.keys1[i]});
+  }
+  if (auto error = resolveResetInputs(resetSpec_, aligned.inputs, search.resetInputs)) {
+    return unsupported(*error, aligned.outputCoverage);
+  }
+  search.resetCycles = resetSpec_.cycles;
+  const StartStates starts =
+      findStartStates(search, secDiagEnabled || secSummaryStatsEnabled());
+
+  SequentialEquivalenceResult result = makeSecResult(
+      SequentialEquivalenceStatus::Inconclusive, 0, "", aligned.outputCoverage,
+      extractedBoundaryReports);
+  result.coveredOutputs = 0;
+  result.resetReport = resetReport(model0, model1, starts, search.resetInputs.empty()
+                                                               ? 0
+                                                               : search.resetCycles);
+  for (const size_t output : starts.notFound) {
+    const std::string& name = aligned.outputs.names[output];
+    result.outputsWithoutStartUp.push_back(name);
+    result.skippedObservedOutputs.push_back(
+        name + ": no input sequence was found that gives it and every register "
+               "behind it a known value in both designs");
+  }
+  result.proofProgress.emplace();
+  for (size_t i = 0; i < starts.found.size(); ++i) {
+    const StartState& start = starts.found[i];
+    result.startUpSteps = std::max(result.startUpSteps, start.inputs.size());
+    SequentialEquivalenceStrategy stage(*this);
+    for (const size_t output : start.outputs) {
+      stage.comparedOutputs_.insert(aligned.outputs.names[output]);
+    }
+    if (i != 0 && exportOptions_.enabled()) {
+      std::filesystem::path path = exportOptions_.path;
+      path.replace_filename(path.stem().string() + "-" + std::to_string(i + 1) +
+                            path.extension().string());
+      stage.exportOptions_.path = path.string();
+    }
+    SequentialEquivalenceResult part =
+        stage.compareFromInitialStates(startedModel(model0, start.state[0]),
+                                       startedModel(model1, start.state[1]), maxK);
+    if (part.status == SequentialEquivalenceStatus::Different) {
+      if (part.witness.has_value()) {
+        KInductionResult::CounterexampleWitness proofTrace = *part.witness;
+        part.witness = designTrace(std::move(*part.witness), start.inputs, model0, aligned.inputs);
+        part.reason = formatCounterexampleWitness(
+            {KInductionStatus::Different, part.bound, part.witness}, model0, model1, top0_, top1_);
+        if (waveform_) {
+          proofTrace.resetInputTrace = inputFrames(start.inputs, aligned.inputs.names);
+          ComparisonWaveformRequest request;
+          request.designs = {{{&model0, top0_}, {&model1, top1_}}};
+          request.comparedOutputs = aligned.outputs.names;
+          part.waveform = buildComparisonVcd(request, proofTrace, &part.testbench);
+        }
+      }
+      part.totalOutputs = result.totalOutputs;
+      part.coveredOutputs += result.coveredOutputs;
+      part.resetReport = result.resetReport;
+      part.startUpSteps = start.inputs.size();
+      return part;
+    }
+    if (part.status == SequentialEquivalenceStatus::Exported) {
+      result.reason += (result.reason.empty() ? "" : "; ") + part.reason;
+      result.status = part.status;
+      result.coveredOutputs += part.coveredOutputs;
+      continue;
+    }
+    for (const size_t output : start.outputs) {
+      if (starts.unknownAfterReset[output]) {
+        result.outputsThatCanBeUnknown.push_back(aligned.outputs.names[output]);
+      }
+    }
+    addPart(result, std::move(part), start.outputs, aligned.outputs.names);
+  }
+  if (result.status == SequentialEquivalenceStatus::Exported) {
+    return result;
+  }
+  // Only a proved output is said to be equal once its registers are known.
+  std::unordered_set<std::string> open;
+  for (const auto& output : result.proofProgress->unprovenOutputs) {
+    open.insert(output.name);
+  }
+  std::erase_if(result.outputsThatCanBeUnknown,
+                [&](const std::string& name) { return open.contains(name); });
+  const size_t proved = result.proofProgress->provenOutputs;
+  if (proved == result.proofProgress->totalOutputs) {
+    result.proofProgress.reset();
+  }
+  if (proved == 0) {
+    result.outputsThatCanBeUnknown.clear();
+  } else {
+    result.status = proved == result.totalOutputs ? SequentialEquivalenceStatus::Equivalent
+                                                  : SequentialEquivalenceStatus::PartiallyProved;
+  }
+  return result;
+}
+
+SequentialEquivalenceResult SequentialEquivalenceStrategy::compareFromInitialStates(
+    const SequentialDesignModel& model0,
+    const SequentialDesignModel& model1,
+    size_t maxK) const {
+  const bool secDiagEnabled = std::getenv("KEPLER_SEC_DIAG") != nullptr;
+  // A clock cycle is a step in which the clock rises and one in which it falls.
+  // The bounds count cycles.
+  const size_t stepsPerCycle = model0.clockLevelInputs.empty() ? 1 : 2;
+  maxK *= stepsPerCycle;
+  const std::vector<ExtractedBoundaryReportEntry> extractedBoundaryReports;
+  AlignedSecInterface aligned = alignSecInterface(model0, model1, secDiagEnabled);
   if (!comparedOutputs_.empty()) {
     keepOutputs(aligned, comparedOutputs_);
   }
@@ -4776,97 +4014,7 @@ SequentialEquivalenceResult SequentialEquivalenceStrategy::runStartCase(
       symbolSpace.state0Symbols,
       symbolSpace.state1Symbols,
       symbolSpace.problem);
-  if (auto resetError = applyResetBootstrapSpec(
-          resetSpec_, aligned.inputs, symbolSpace.problem, secDiagEnabled)) {
-    return makeSecResult(
-        SequentialEquivalenceStatus::Unsupported,
-        0,
-        *resetError,
-        aligned.outputCoverage,
-        extractedBoundaryReports);
-  }
-  symbolSpace.problem.resetBootstrapCycles *= model0.stepsPerClockCycle;
-  // The outputs that can be X when they are compared.
-  std::vector<bool> canBeUnknown(aligned.outputs.names.size(), false);
-  if (encoding_ == SecEncoding::Binary) {
-    if (symbolSpace.problem.hasResetBootstrap()) {
-      // The proof starts every register free and only assumes the outputs
-      // agree on the first frame after the reset window. A register the window
-      // leaves free, or one that can read it later, may still differ between
-      // the two copies, so the outputs reading it are skipped as
-      // reset-unanchored, exactly as without a bootstrap.
-      const auto& problem = symbolSpace.problem;
-      const auto resetVars0 =
-          resolveResetBootstrapModelVars(model0, aligned.inputs.keys0, problem);
-      const auto resetVars1 =
-          resolveResetBootstrapModelVars(model1, aligned.inputs.keys1, problem);
-      const auto freeKeys0 = collectResetFreeStateKeys(
-          model0, resetVars0, problem.resetBootstrapCycles);
-      const auto freeKeys1 = collectResetFreeStateKeys(
-          model1, resetVars1, problem.resetBootstrapCycles);
-      logResetFreeStateKeys(secDiagEnabled, model0, freeKeys0, 0);
-      logResetFreeStateKeys(secDiagEnabled, model1, freeKeys1, 1);
-      filterOutputsRequiringUninitializedState(
-          model0,
-          model1,
-          !freeKeys0.empty() || !freeKeys1.empty(),
-          aligned,
-          secDiagEnabled,
-          anchoredStateKeysExcept(model0, freeKeys0),
-          anchoredStateKeysExcept(model1, freeKeys1));
-    } else {
-      const bool hasIncompleteInitialState =
-          model0.initialStateValueByKey.size() != model0.stateBits.size() ||
-          model1.initialStateValueByKey.size() != model1.stateBits.size();
-      filterOutputsRequiringUninitializedState(
-          model0,
-          model1,
-          hasIncompleteInitialState,
-          aligned,
-          secDiagEnabled,
-          /*anchoredStateKeys0=*/{},
-          /*anchoredStateKeys1=*/{});
-    }
-  } else {
-    logSecDiagLine(
-        secDiagEnabled,
-        "SEC diag: dual-rail mode keeps reset-unanchored outputs in the "
-        "rail-encoded proof");
-    // The proof carries the state a reset does not reach as X. Report it: the
-    // binary passes start such registers of the two designs from one value.
-    const auto& problem = symbolSpace.problem;
-    auto& report = aligned.outputCoverage.resetReport;
-    report.resetCycles = problem.hasResetBootstrap() ? problem.resetBootstrapCycles : 0;
-    report.binaryPasses = internalRelationOptions_.learnInternalRelations &&
-                          internalRelationOptions_.binaryRelationRound;
-    report.stateSignalPass = internalRelationOptions_.learnInternalRelations &&
-                             internalRelationOptions_.signalCorrespondence &&
-                             internalRelationOptions_.stateSignalCorrespondence &&
-                             internalRelationOptions_.allowXEqualityInInternalRelations;
-    report.unknownState[0] = collectUnknownStateAfterReset(
-        model0, resolveResetBootstrapModelVars(model0, aligned.inputs.keys0, problem),
-        report.resetCycles, aligned.outputs.keys0, canBeUnknown);
-    report.unknownState[1] = collectUnknownStateAfterReset(
-        model1, resolveResetBootstrapModelVars(model1, aligned.inputs.keys1, problem),
-        report.resetCycles, aligned.outputs.keys1, canBeUnknown);
-    if (secDiagEnabled || secSummaryStatsEnabled()) {
-      printf("SEC summary: reset_unknown_state reset_cycles=%zu design0=%zu/%zu design1=%zu/%zu\n",
-             report.resetCycles, report.unknownState[0].unknownBits,
-             report.unknownState[0].stateBits, report.unknownState[1].unknownBits,
-             report.unknownState[1].stateBits);
-      fflush(stdout);
-    }
-  }
   symbolSpace.problem.observedOutputNames = aligned.outputs.names;
-  if (aligned.outputs.names.empty()) {
-    return makeSecResult(  // LCOV_EXCL_LINE
-        SequentialEquivalenceStatus::Unsupported,
-        0,
-        "No aligned observed outputs remain after skipping cones that depend "  // LCOV_EXCL_LINE
-        "on reset-unanchored internal state.",
-        aligned.outputCoverage,  // LCOV_EXCL_LINE
-        extractedBoundaryReports);  // LCOV_EXCL_LINE
-  }
   // KI and PDR both work on small COI slices of a potentially huge SEC
   // problem. Keep next-state formulas in their extracted-model symbol space
   // until the proof engine actually asks for a transition; otherwise PDR
@@ -4920,30 +4068,8 @@ SequentialEquivalenceResult SequentialEquivalenceStrategy::runStartCase(
         secDiagEnabled);
     proofProblem = symbolSpace.problem;
   }
-  copyResetBootstrapSpec(symbolSpace.problem, proofProblem);
-  // Read here, as the steps below rewrite the problem; it decides nothing
-  // before the proof is done.
-  // Empty for a design the simulation does not take: it would report every
-  // output as never seen.
-  std::vector<bool> seenKnown;
-  if (proofProblem.state0Symbols.size() + proofProblem.state1Symbols.size() +
-              proofProblem.auxiliaryStateSymbols.size() <=
-          SignalCorrespondenceLimits{}.stateSymbols &&
-      std::find(canBeUnknown.begin(), canBeUnknown.end(), true) != canBeUnknown.end()) {
-    // With the clock on a schedule, the steps where the outputs are compared:
-    // those that start with the clock low.
-    const size_t stride = model0.stepsPerClockCycle;
-    const size_t first =
-        stride == 2 &&
-                model0.initialStateValueByKey.at(
-                    SequentialDesignModel::clockLevelStateKey(
-                        model0.clockLevelInputs.front()))
-            ? 1
-            : 0;
-    seenKnown = outputsSeenKnownInBothDesigns(proofProblem, {}, stride, first);
-  }
   InternalRelationOptions relationOptions = internalRelationOptions_;
-  relationOptions.signalCorrespondenceStep *= model0.stepsPerClockCycle;
+  relationOptions.signalCorrespondenceStep *= stepsPerCycle;
   learnInternalStateRelations(model0, model1, proofProblem,
       relationOptions, solverType_, secDiagEnabled || secSummaryStatsEnabled());
   // An output the passes proved carries a true obligation. On a large design
@@ -4984,7 +4110,6 @@ SequentialEquivalenceResult SequentialEquivalenceStrategy::runStartCase(
   }
 
   const auto completeResult = [&](SequentialEquivalenceResult result) {
-    separateUnknownOutputs(aligned.outputs.names, canBeUnknown, seenKnown, result);
     if (completeCounterexample_ &&
         result.status == SequentialEquivalenceStatus::Different) {
       auto witness = findFullCounterexampleWitness(proofProblem, solverType_,
@@ -4994,38 +4119,9 @@ SequentialEquivalenceResult SequentialEquivalenceStrategy::runStartCase(
             "Cannot reconstruct full counterexample report witness");
       result.bound = witness->badFrame;
       result.witness = std::move(witness);
-      result.reason = formatCounterexampleWitness(
-          {KInductionStatus::Different, result.bound, result.witness}, model0,
-          model1, top0_, top1_);
-    }
-    if (result.witness.has_value()) {
-      result.witness = withScheduledClock(std::move(*result.witness), model0);
-    }
-    if (waveform_ && result.status == SequentialEquivalenceStatus::Different &&
-        result.witness.has_value()) {
-      ComparisonWaveformRequest request;
-      request.designs = {{{&model0, top0_}, {&model1, top1_}}};
-      request.comparedOutputs = aligned.outputs.names;
-      for (const auto& port : resetSpec_.ports) {
-        request.resetPorts.emplace_back(port.name, port.activeValue);
-      }
-      result.waveform =
-          buildComparisonVcd(request, *result.witness, &result.testbench);
     }
     return result;
   };
-
-  if (auto witness = SEC::findResetFrontierMismatch(proofProblem, solverType_)) {
-    const KInductionResult mismatch{
-        KInductionStatus::Different, 0, std::move(witness)};
-    return completeResult(makeSecResult(
-        SequentialEquivalenceStatus::Different,
-        0,
-        formatCounterexampleWitness(mismatch, model0, model1, top0_, top1_),
-        aligned.outputCoverage,
-        extractedBoundaryReports,
-        mismatch.witness));
-  }
 
   if (provedByPasses) {
     return completeResult(finishDualRailImcProof(

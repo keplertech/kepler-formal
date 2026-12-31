@@ -24,9 +24,10 @@ as described in [sec-primitive-expansion.md](sec-primitive-expansion.md).
 ## Flip-Flops
 
 SEC consumes flip-flop models when their state expressions and physical output
-mapping are valid. The clock expression is classified using the clock model
-described in [sec-clock-handling.md](sec-clock-handling.md), and the extracted
-state is used by all three SEC engines.
+mapping are valid. When two designs are compared, every pin of a register is
+read as it is, clock and clear included; the rules are in
+[sec-clock-handling.md](sec-clock-handling.md). Property checking classifies the
+clock expression as described at the end of that document.
 
 Invalid or incomplete state fragments are opaque at output-terminal
 granularity. Other independently modeled outputs of the same instance remain
@@ -48,10 +49,16 @@ This is different from a flip-flop's edge-triggered update. Naja represents
 that distinction with `SequentialModel::Kind::Latch`, and its built-in
 `naja_dlatch` has such a model.
 
-Kepler SEC does not implement generic level-sensitive transition semantics.
-Instead it applies phase abstraction (Hasteer, Mathur, Banerjee, "Efficient
-equivalence checking of multi-phase designs using phase abstraction and
-retiming", ACM TODAES 1998) to latches whose enable resolves to one phase of a
+When two designs are compared, this equation is the model: a step is a moment
+in time, and the latch shows its data while its enable is on (Khasidashvili and
+Hanna, "SAT-based methods for sequential hardware equivalence verification
+without synchronization", ENTCS 89(4), 2003, example 2.1). A latch with a clear
+or preset pin is left out, also when the pin is tied off.
+
+In property checking a step is a clock cycle, and the rest of this section
+applies. Latches take a form by phase abstraction (Hasteer, Mathur, Banerjee,
+"Efficient equivalence checking of multi-phase designs using phase abstraction
+and retiming", ACM TODAES 1998) when their enable resolves to one phase of a
 clock through the clock carrier:
 
 - Enable active while the clock is high: the latch closes at the falling edge
@@ -100,8 +107,15 @@ latches opaque.
 A memory primitive with read ports but no write port holds no state. SEC keeps
 it out of the structured-memory model and expands each read-data bit as a
 constant table lookup over the address bits, as described in
-[sec-primitive-expansion.md](sec-primitive-expansion.md). Memories with write
-ports keep the structured-memory model.
+[sec-primitive-expansion.md](sec-primitive-expansion.md).
+
+## Memories With Write Ports
+
+When two designs are compared, a memory with a write port is not modelled: an
+output that reads one is left out and reported. A published rule for reads and
+writes that covers every level of the clock was not found. A small memory that
+the frontend turns into registers is compared like any register. Property
+checking models memories as the next two sections describe.
 
 ## Registered Memory Reads
 
@@ -143,31 +157,37 @@ kept by the frontends as an X-constant net. SEC models each such net as a
 state bit with no initial value whose next state is itself: under the
 dual-rail encoding it is X forever, so a binary value on the other side is not
 a binary-defined difference. This is the usual don't-care reading of such
-literals. Under the binary encoding the bit behaves like any uninitialized
-register, and dependent outputs are skipped.
+literals. Without a difference the outputs behind the bit are not proved
+either: nothing gives it a known value
+([sec-reset-bootstrap.md](sec-reset-bootstrap.md)). This holds for both
+encodings.
 
 A high-impedance value is unknown to the logic that reads it (IEEE Std
 1800-2017, 11.4.2, 11.4.4 and 11.4.5), and a net that nothing drives holds
-high impedance (6.7.1). So in SEC a `z` literal and an undriven net get the
+high impedance (6.7.1). A gate that reads an unknown value gives an unknown
+one where its output depends on it (Nopper and Scholl, "Symbolic model
+checking for incomplete designs with flexible modeling of unknowns", IEEE
+Transactions on Computers 62(6), 2013, section 4, "Symbolic Z-simulation").
+So in SEC a `z` literal and an undriven net get the
 same state when a gate or a register reads them, displayed as `1'bz#<iso>` and
 `undriven#<iso>`. A register whose data pin sits on such a net loads that
 state, like a register behind a gate that reads it. An assignment passes the
 value on unchanged, so an output that is such a net, directly or through
 assignments only, is still skipped: it has no value to compare.
 
-A memory reads such a value on its pins, on the net itself or behind a gate.
-Its cells are state bits behind address comparators and multiplexers, so the
-unknown value travels through them as through any gate (Bryant, "Formal
-verification of memory circuits by switch-level simulation", IEEE TCAD 10(1),
-1991, sections 3.2 and 3.3): a read with an unknown address bit is unknown
-where the cells it may select differ, and a write with an unknown address bit,
-unknown data or an unknown enable leaves the cells it may touch unknown where
-old and new value differ (Velev and Bryant, "Efficient modeling of memory
-arrays in symbolic ternary simulation", TACAS 1998, sections 1, 4 and 5.2). An
-unknown reset does the same between the reset value and the next value. Two
-rules stay as they were: the clock is not read as a value, and a write enable
-that is itself an undriven net or an `x` or `z` literal, with no gate in
-between, is a write that never happens.
+In property checking a memory reads such a value on its pins, on the net itself
+or behind a gate. Its cells are state bits behind address comparators and
+multiplexers, so the unknown value travels through them as through any gate
+(Bryant, "Formal verification of memory circuits by switch-level simulation",
+IEEE TCAD 10(1), 1991, sections 3.2 and 3.3): a read with an unknown address
+bit is unknown where the cells it may select differ, and a write with an
+unknown address bit, unknown data or an unknown enable leaves the cells it may
+touch unknown where old and new value differ (Velev and Bryant, "Efficient
+modeling of memory arrays in symbolic ternary simulation", TACAS 1998, sections
+1, 4 and 5.2). An unknown reset does the same between the reset value and the
+next value. Two rules stay as they were: the clock is not read as a value, and
+a write enable that is itself an undriven net or an `x` or `z` literal, with no
+gate in between, is a write that never happens.
 
 A primitive output that reads X somewhere gets the same state: a
 `VECTOR_SELECT` whose offset can leave its vector
@@ -176,6 +196,10 @@ unknown-read state, displayed as `x-read#<iso>`, for the window bits outside
 the vector.
 
 ## Bidirectional Ports
+
+When two designs are compared, the port itself is compared as described here,
+and logic inside that reads a port the design may drive is left out: what it
+reads while the outside drives against the driver is not defined.
 
 A bidirectional port of the top design that one three-state driver drives is
 read as a pad. SEC splits the port in two: the value the outside drives, a

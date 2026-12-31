@@ -175,9 +175,7 @@ SATSolverWrapper::SolveStatus solveResetFrontierUnitClauseQuery(  // LCOV_EXCL_L
 enum class InitialConstraintMode {
 // LCOV_EXCL_STOP
   None,
-  ObservationOnly,
-  PartialInit,
-  CompleteInit,
+  Init,
 };
 
 size_t resetBootstrapFrames(const KInductionProblem& problem) {
@@ -188,19 +186,13 @@ size_t resetBootstrapFrames(const KInductionProblem& problem) {
 }
 
 InitialConstraintMode determineInitialConstraintMode(const KInductionProblem& problem) {
-  if (!problem.hasSequentialState()) {
-    return InitialConstraintMode::None;
-  }
-
-  if (problem.hasCompleteInitialState()) {
-    return InitialConstraintMode::CompleteInit;
-  }
-
-  if (problem.hasExplicitInitialState()) {
-    return InitialConstraintMode::PartialInit;
-  }
-
-  return InitialConstraintMode::ObservationOnly;
+  // A register without a start value is free on the first frame. Nothing is
+  // assumed about the outputs there: they are compared from that frame on
+  // (Bradley, "SAT-Based Model Checking without Unrolling", VMCAI 2011,
+  // section 4: the property must hold in the initial states).
+  return problem.hasSequentialState() && problem.hasExplicitInitialState()
+             ? InitialConstraintMode::Init
+             : InitialConstraintMode::None;
 }
 
 const std::vector<std::pair<size_t, size_t>>& emptySymbolPairs() {
@@ -546,7 +538,6 @@ void addRelevantDualRailPartners(
 BaseCaseCoi buildBaseCaseCoi(const KInductionProblem& problem,
                              InitialConstraintMode initialMode,
                              size_t bootstrapFrames,
-                             bool resetBootstrapObservationFrontier,
                              size_t firstBadFrame,
                              size_t internalK,
                              bool constrainPreviouslySafeFrames,
@@ -599,8 +590,7 @@ BaseCaseCoi buildBaseCaseCoi(const KInductionProblem& problem,
   } // LCOV_EXCL_LINE
 
   if (bootstrapFrames == 0) {
-    if (initialMode == InitialConstraintMode::CompleteInit ||
-        initialMode == InitialConstraintMode::PartialInit) {
+    if (initialMode == InitialConstraintMode::Init) {
       if (!hasStructuredInitialAssignments(problem)) {
         // Compatibility path for hand-built unit-test problems and older
         // callers.  Production SEC builds initial state as structured unit
@@ -610,18 +600,6 @@ BaseCaseCoi buildBaseCaseCoi(const KInductionProblem& problem,
             problem.initialCondition, stateSymbols, requiredStates[0]);
       }
     }
-    if (initialMode == InitialConstraintMode::ObservationOnly ||
-        initialMode == InitialConstraintMode::PartialInit) {
-      addFormulaSupport(problem.property, solverSymbols);
-      addFormulaStateSupport(problem.property, stateSymbols, requiredStates[0]);
-    }
-  } else if (resetBootstrapObservationFrontier) {
-    // Reset/bootstrap can leave internal memories or FIFOs arbitrary.  The
-    // user-visible SEC frontier in that case is the top observation, not a
-    // cross-design equality on those internal state bits.
-    addFormulaSupport(problem.property, solverSymbols);
-    addFormulaStateSupport(
-        problem.property, stateSymbols, requiredStates[bootstrapFrames]);
   }
 
   std::vector<std::vector<size_t>> transitionTargetsByFrame(internalK);
@@ -663,7 +641,6 @@ BaseCaseCoi buildImcCachedBaseCaseCoi(
     const ImcBaseCounterexampleCache& cache,
     InitialConstraintMode initialMode,
     size_t bootstrapFrames,
-    bool resetBootstrapObservationFrontier,
     size_t firstBadFrame,
     size_t internalK,
     bool constrainPreviouslySafeFrames) {
@@ -688,25 +665,14 @@ BaseCaseCoi buildImcCachedBaseCaseCoi(
   } // LCOV_EXCL_LINE
 
   if (bootstrapFrames == 0) {
-    if (initialMode == InitialConstraintMode::CompleteInit ||
-        initialMode == InitialConstraintMode::PartialInit) {
+    if (initialMode == InitialConstraintMode::Init) {
       if (!hasStructuredInitialAssignments(problem)) {
         addFormulaSupport(problem.initialCondition, solverSymbols);
         addFormulaStateSupport(
             problem.initialCondition, cache.stateSymbols, requiredStates[0]);
       }
     }
-    if (initialMode == InitialConstraintMode::ObservationOnly ||
-        initialMode == InitialConstraintMode::PartialInit) {
-      addFormulaSupport(problem.property, solverSymbols);
-      addFormulaStateSupport(
-          problem.property, cache.stateSymbols, requiredStates[0]);
-    }
-  } else if (resetBootstrapObservationFrontier) {
-    addFormulaSupport(problem.property, solverSymbols); // LCOV_EXCL_LINE
-    addFormulaStateSupport( // LCOV_EXCL_LINE
-        problem.property, cache.stateSymbols, requiredStates[bootstrapFrames]); // LCOV_EXCL_LINE
-  } // LCOV_EXCL_LINE
+  }
 
   std::vector<std::vector<size_t>> transitionTargetsByFrame(internalK);
   for (size_t frame = internalK; frame > 0; --frame) {
@@ -785,8 +751,7 @@ BaseCaseCoi buildStateCubeReachabilityCoiForTargetFrames(
   }
 
   if (context.bootstrapFrames == 0 &&
-      (context.initialMode == InitialConstraintMode::CompleteInit ||
-       context.initialMode == InitialConstraintMode::PartialInit) &&
+      context.initialMode == InitialConstraintMode::Init &&
       !hasStructuredInitialAssignments(problem)) {
     addFormulaSupport(problem.initialCondition, solverSymbols);
     addFormulaStateSupport(
@@ -995,9 +960,7 @@ void addInitialConstraints(SATSolverWrapper& solver,
     return;
   }
 
-  if ((mode == InitialConstraintMode::CompleteInit ||
-       mode == InitialConstraintMode::PartialInit) &&
-      problem.initialCondition != nullptr) {
+  if (problem.initialCondition != nullptr) {
     if (hasStructuredInitialAssignments(problem)) {
       addInitialStateAssignments(solver, variables, problem, solverSymbols);
     } else {
@@ -1008,26 +971,6 @@ void addInitialConstraints(SATSolverWrapper& solver,
       solver.addClause({encoder.encode(problem.initialCondition)});
     }
   }
-
-  if (mode == InitialConstraintMode::ObservationOnly ||
-      mode == InitialConstraintMode::PartialInit) {
-    FrameFormulaEncoder encoder(
-        solver,
-        variables.makeLeafLits(
-            0, formulaSupportOrThrow(problem.property, "observation property")));
-    solver.addClause({encoder.encode(problem.property)});
-  }
-}
-
-void addObservationPropertyConstraint(SATSolverWrapper& solver,
-                                      const FrameVariableStore& variables,
-                                      const KInductionProblem& problem,
-                                      size_t frame) {
-  FrameFormulaEncoder encoder(
-      solver,
-      variables.makeLeafLits(
-          frame, formulaSupportOrThrow(problem.property, "observation property")));
-  solver.addClause({encoder.encode(problem.property)});
 }
 
 void addResetFrontierFrameInvariantConstraints(
@@ -1455,8 +1398,7 @@ std::optional<KInductionResult::CounterexampleWitness> findBaseCounterexampleImp
     std::optional<size_t> exactPublicBadFrame,
     bool localizeMultiOutputFrontier = true,
     BaseCaseSolverProfile solverProfile = BaseCaseSolverProfile::SecConeProof,
-    SATSolverWrapper::SolveStatus* solveStatusOut = nullptr,
-    bool assumeResetFrontierProperty = true);
+    SATSolverWrapper::SolveStatus* solveStatusOut = nullptr);
 
 // LCOV_EXCL_START
 KInductionProblem makeSingleObservedOutputProblem(  // LCOV_EXCL_LINE
@@ -1651,8 +1593,7 @@ std::optional<KInductionResult::CounterexampleWitness> findBaseCounterexampleImp
     std::optional<size_t> exactPublicBadFrame,
     bool localizeMultiOutputFrontier,
     BaseCaseSolverProfile solverProfile,
-    SATSolverWrapper::SolveStatus* solveStatusOut,
-    bool assumeResetFrontierProperty) {
+    SATSolverWrapper::SolveStatus* solveStatusOut) {
   if (solveStatusOut != nullptr) {
     *solveStatusOut = SATSolverWrapper::SolveStatus::Unsat;
   }
@@ -1665,9 +1606,6 @@ std::optional<KInductionResult::CounterexampleWitness> findBaseCounterexampleImp
   }
 
   const size_t bootstrapFrames = resetBootstrapFrames(problem);
-  const bool resetBootstrapObservationFrontier =
-      assumeResetFrontierProperty && bootstrapFrames != 0 &&
-      problem.usesResetBootstrapObservationFrontier();
   const size_t internalK = k + bootstrapFrames;
   // Base BMC only needs to assert the requested bad frame(s).  For frontier
   // sweeps, earlier depths are checked by the caller; for cumulative base
@@ -1677,14 +1615,7 @@ std::optional<KInductionResult::CounterexampleWitness> findBaseCounterexampleImp
       bootstrapFrames == 0 ? determineInitialConstraintMode(problem)
                            : InitialConstraintMode::None;
 
-  size_t firstBadFrame = 0;
-  if (bootstrapFrames != 0) {
-    firstBadFrame =
-        bootstrapFrames + (resetBootstrapObservationFrontier ? 1u : 0u);
-  } else if (initialMode == InitialConstraintMode::ObservationOnly ||
-             initialMode == InitialConstraintMode::PartialInit) {
-    firstBadFrame = 1;
-  }
+  size_t firstBadFrame = bootstrapFrames;
   if (firstBadFrame > internalK) {
     return std::nullopt;
   }
@@ -1708,7 +1639,6 @@ std::optional<KInductionResult::CounterexampleWitness> findBaseCounterexampleImp
       problem,
       initialMode,
       bootstrapFrames,
-      resetBootstrapObservationFrontier,
       firstBadFrame,
       internalK,
       constrainPreviouslySafeFrames,
@@ -1749,10 +1679,6 @@ std::optional<KInductionResult::CounterexampleWitness> findBaseCounterexampleImp
     // its final state is derived by transitions, not a per-register summary.
     addInitialStateAssignments(
         solver, variables, problem, coi.solverSymbolSet);
-  }
-  if (resetBootstrapObservationFrontier) {
-    addObservationPropertyConstraint(
-        solver, variables, problem, bootstrapFrames);
   }
 
   addComplementedStateRelations(
@@ -1866,21 +1792,12 @@ findImcCachedBaseCounterexampleAtFrontierQuery(
     SATSolverWrapper::SolveStatus* solveStatusOut = nullptr) {
   const auto& problem = cache.problem;
   const size_t bootstrapFrames = resetBootstrapFrames(problem);
-  const bool resetBootstrapObservationFrontier =
-      bootstrapFrames != 0 && problem.usesResetBootstrapObservationFrontier();
   const size_t internalK = k + bootstrapFrames;
   const InitialConstraintMode initialMode =
       bootstrapFrames == 0 ? determineInitialConstraintMode(problem)
                            : InitialConstraintMode::None;
 
-  size_t firstBadFrame = 0;
-  if (bootstrapFrames != 0) {
-    firstBadFrame =
-        bootstrapFrames + (resetBootstrapObservationFrontier ? 1u : 0u);
-  } else if (initialMode == InitialConstraintMode::ObservationOnly ||
-             initialMode == InitialConstraintMode::PartialInit) {
-    firstBadFrame = 1;
-  }
+  size_t firstBadFrame = bootstrapFrames;
   const size_t exactInternalBadFrame = k + bootstrapFrames;
   if (firstBadFrame > internalK ||
       exactInternalBadFrame < firstBadFrame ||
@@ -1894,7 +1811,6 @@ findImcCachedBaseCounterexampleAtFrontierQuery(
       cache,
       initialMode,
       bootstrapFrames,
-      resetBootstrapObservationFrontier,
       firstBadFrame,
       internalK,
       /*constrainPreviouslySafeFrames=*/false);
@@ -1914,10 +1830,6 @@ findImcCachedBaseCounterexampleAtFrontierQuery(
   FrameVariableStore variables(solver, coi.solverSymbols, internalK + 1);
   addResetBootstrapConstraints(solver, variables, problem, internalK + 1);
   addInitialConstraints(solver, variables, problem, coi.solverSymbolSet, initialMode);
-  if (resetBootstrapObservationFrontier) {
-    addObservationPropertyConstraint( // LCOV_EXCL_LINE
-        solver, variables, problem, bootstrapFrames); // LCOV_EXCL_LINE
-  } // LCOV_EXCL_LINE
 
   addComplementedStateRelations(
       solver, variables, problem.complementedStatePairs0, coi.solverSymbolSet,
@@ -1992,21 +1904,12 @@ findImcAssumptionBaseCounterexampleAtFrontier( // LCOV_EXCL_LINE
   }
 
   const size_t bootstrapFrames = resetBootstrapFrames(problem); // LCOV_EXCL_LINE
-  const bool resetBootstrapObservationFrontier = // LCOV_EXCL_LINE
-      bootstrapFrames != 0 && problem.usesResetBootstrapObservationFrontier(); // LCOV_EXCL_LINE
   const size_t internalK = k + bootstrapFrames; // LCOV_EXCL_LINE
   const InitialConstraintMode initialMode = // LCOV_EXCL_LINE
       bootstrapFrames == 0 ? determineInitialConstraintMode(problem) // LCOV_EXCL_LINE
                            : InitialConstraintMode::None;
 
-  size_t firstBadFrame = 0; // LCOV_EXCL_LINE
-  if (bootstrapFrames != 0) { // LCOV_EXCL_LINE
-    firstBadFrame = // LCOV_EXCL_LINE
-        bootstrapFrames + (resetBootstrapObservationFrontier ? 1u : 0u); // LCOV_EXCL_LINE
-  } else if (initialMode == InitialConstraintMode::ObservationOnly || // LCOV_EXCL_LINE
-             initialMode == InitialConstraintMode::PartialInit) { // LCOV_EXCL_LINE
-    firstBadFrame = 1; // LCOV_EXCL_LINE
-  } // LCOV_EXCL_LINE
+  size_t firstBadFrame = bootstrapFrames; // LCOV_EXCL_LINE
   const size_t exactInternalBadFrame = k + bootstrapFrames; // LCOV_EXCL_LINE
   if (firstBadFrame > internalK || // LCOV_EXCL_LINE
       exactInternalBadFrame < firstBadFrame || // LCOV_EXCL_LINE
@@ -2019,7 +1922,6 @@ findImcAssumptionBaseCounterexampleAtFrontier( // LCOV_EXCL_LINE
       cache, // LCOV_EXCL_LINE
       initialMode, // LCOV_EXCL_LINE
       bootstrapFrames, // LCOV_EXCL_LINE
-      resetBootstrapObservationFrontier, // LCOV_EXCL_LINE
       firstBadFrame, // LCOV_EXCL_LINE
       internalK, // LCOV_EXCL_LINE
       /*constrainPreviouslySafeFrames=*/false);
@@ -2041,10 +1943,6 @@ findImcAssumptionBaseCounterexampleAtFrontier( // LCOV_EXCL_LINE
   FrameVariableStore variables(solver, coi.solverSymbols, internalK + 1); // LCOV_EXCL_LINE
   addResetBootstrapConstraints(solver, variables, problem, internalK + 1); // LCOV_EXCL_LINE
   addInitialConstraints(solver, variables, problem, coi.solverSymbolSet, initialMode); // LCOV_EXCL_LINE
-  if (resetBootstrapObservationFrontier) { // LCOV_EXCL_LINE
-    addObservationPropertyConstraint( // LCOV_EXCL_LINE
-        solver, variables, problem, bootstrapFrames); // LCOV_EXCL_LINE
-  } // LCOV_EXCL_LINE
 
   addComplementedStateRelations( // LCOV_EXCL_LINE
       solver, variables, problem.complementedStatePairs0, coi.solverSymbolSet, // LCOV_EXCL_LINE
@@ -2333,31 +2231,6 @@ bool baseCaseValidationUsesLocalQueryProfile(
   // profile and Glucose keeps its own native defaults.
   return solverType == KEPLER_FORMAL::Config::SolverType::CADICAL ||
          solverType == KEPLER_FORMAL::Config::SolverType::KISSAT;
-}
-
-std::optional<KInductionResult::CounterexampleWitness>
-findResetFrontierMismatch(const KInductionProblem& problem,
-                          KEPLER_FORMAL::Config::SolverType solverType) {
-  if (resetBootstrapFrames(problem) == 0 ||
-      !problem.usesResetBootstrapObservationFrontier()) {
-    return std::nullopt;
-  }
-  // Ask whether any reset trace lets the outputs agree on the frontier frame.
-  KInductionProblem agreeing = problem;
-  agreeing.bad = problem.property;
-  SATSolverWrapper::SolveStatus status = SATSolverWrapper::SolveStatus::Unknown;
-  findBaseCounterexampleImpl(
-      agreeing, solverType, 0, 0, /*localizeMultiOutputFrontier=*/false,
-      BaseCaseSolverProfile::PdrValidationProofOnly, &status,
-      /*assumeResetFrontierProperty=*/false);
-  if (status != SATSolverWrapper::SolveStatus::Unsat) {
-    return std::nullopt;
-  }
-  // None does, so every reset trace is a mismatch on that frame.
-  return findBaseCounterexampleImpl(
-      problem, solverType, 0, 0, /*localizeMultiOutputFrontier=*/false,
-      BaseCaseSolverProfile::SecConeProof, nullptr,
-      /*assumeResetFrontierProperty=*/false);
 }
 
 std::optional<KInductionResult::CounterexampleWitness>
