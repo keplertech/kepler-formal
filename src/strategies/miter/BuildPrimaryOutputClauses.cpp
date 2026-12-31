@@ -942,8 +942,12 @@ void BuildPrimaryOutputClauses::initVarNames() {
   size_t nextVar = termDNLID2varID_.size() + 2;
   if (modelXConstants_) {
     // A high-impedance value that logic reads is unknown there (IEEE Std
-    // 1800-2017, 11.4.2, 11.4.4 and 11.4.5), so the `1'bz` nets and the nets
-    // without a driver, which hold z (6.7.1), get a variable like an X
+    // 1800-2017, 11.4.2, 11.4.4 and 11.4.5; for an unknown value that gates
+    // read: Nopper and Scholl, "Symbolic model checking for incomplete designs
+    // with flexible modeling of unknowns", IEEE Transactions on Computers
+    // 62(6), 2013, section 4, "Symbolic Z-simulation": the output of the gate
+    // is unknown where it depends on that value), so the `1'bz` nets and the
+    // nets without a driver, which hold z (6.7.1), get a variable like an X
     // constant where logic reads them. An assignment passes the value on, so
     // an output that is such a net, directly or by assignments, is still
     // skipped.

@@ -239,7 +239,9 @@ Clocks", ICCD 2003):
   and a synchronous reset or set only in a step with an edge. As in the
   single-clock model, a clear or preset shows in the step after the one where
   it is active.
-- A memory word is written only in a step where its write clock has an edge.
+- A memory word is written only in a step where its write clock has an edge
+  (Velev, Bryant and Jain, "Efficient modeling of memory arrays in symbolic
+  simulation", CAV 1997, section 4).
 - Outputs are compared in every step.
 
 Example: a register `a` on clock `clk_a` feeds a register `b` on clock
@@ -251,7 +253,10 @@ A clock with a register on its falling edge is modeled with its level
 (section III.A and figure 4 of the same article by Ganai and Gupta):
 
 - The clock input gives the level of the clock in the step, and one added
-  register holds the level of the step before: the clock delayed by one step.
+  register holds the level of the step before: the clock delayed by one step
+  (Cheng, "Gate-level test generation for sequential circuits", ACM TODAES
+  1(4), 1996, section 2.1 and figure 12). A step where the level stays has no
+  edge.
 - A step where the level goes from low to high is the rising edge, and a step
   where it goes from high to low is the falling edge. Each register takes its
   next value at its own edge and otherwise keeps its value.
@@ -324,7 +329,10 @@ wherever else cycles are counted. With the schedule:
 - The outputs are compared at the rising edge, where the logic around the
   design reads them: the comparison is a property clocked on that edge (the
   clocked specifications of the same article). Two designs whose outputs
-  differ only between the two edges of a period are equivalent.
+  differ only between the two edges of a period are equivalent. The verdict
+  then means equal at every rising edge (Melham, "Formalizing abstraction
+  mechanisms for hardware verification in higher order logic", Technical
+  Report UCAM-CL-TR-201, University of Cambridge, 1990, sections 6.1 and 6.2).
 - The proof runs once with the clock low before the first step and once with
   it high, as above.
 

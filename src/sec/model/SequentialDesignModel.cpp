@@ -4855,7 +4855,10 @@ void gateStructuredMemoryWritesByClock(
 // With the clocks as signals a memory cell is written as a register is: it
 // takes its next value at an edge of its clock and keeps its own otherwise
 // (Ganai and Gupta, "Efficient BMC for Multi-Clock Systems with Clocked
-// Specifications", ASP-DAC 2007, section III.A). A cell that several clocks
+// Specifications", ASP-DAC 2007, section III.A; for a memory: Velev, Bryant
+// and Jain, "Efficient modeling of memory arrays in symbolic simulation", CAV
+// 1997, section 4, where a port writes on the rising edge of its enable
+// signal). A cell that several clocks
 // write takes the data of each port at the edges of the clock of that port
 // (IEEE 1800-2017, 9.4.2; FIRRTL specification, "Memory Instances", "Write
 // Ports": each port has a clock, an enable and an address of its own).
@@ -6855,7 +6858,11 @@ std::optional<ClockEvent> clockPinEdge(const SequentialDesignModel& model,
 // Fig. 4 of that section: its input carries the level of the clock in the
 // step and a register holds the level of the step before, the clock delayed
 // by one step, so low then high is the rising edge and high then low the
-// falling one. That register starts low here; the proof is run once for each
+// falling one, and a step in which the level stays has no edge (Cheng,
+// "Gate-level test generation for sequential circuits", ACM TODAES 1(4),
+// 1996, section 2.1 and figure 12: the clock signals are primary inputs with
+// values left to the search, and a delay element holds the previous value of
+// the clock). That register starts low here; the proof is run once for each
 // start level (the article takes one case of the initial phases at a time).
 // Used only when a cone reads two clock domains or a clock has state on its
 // falling edge, and every flip-flop and memory cell samples an edge of a top
@@ -7818,7 +7825,12 @@ SignalKey SequentialDesignModel::clockLevelStateKey(const SignalKey& clock) {
 // comparison of the outputs is a property clocked on the rising edge (the
 // same article, "clocked specifications": a clocked property is read where
 // its clock ticks): what reads an output reads it at that edge, so the
-// outputs are compared in the steps that start with the clock low.
+// outputs are compared in the steps that start with the clock low. A proof
+// then says that the outputs are equal at every rising edge, and nothing
+// about the time between two of them (Melham, "Formalizing abstraction
+// mechanisms for hardware verification in higher order logic", Technical
+// Report UCAM-CL-TR-201, University of Cambridge, 1990, sections 6.1 and 6.2:
+// a specification of the values sampled at the rising edges of the clock).
 SequentialDesignModel SequentialDesignModel::withClockSchedule() const {
   SequentialDesignModel model = *this;
   const SignalKey& clock = clockLevelInputs.front();

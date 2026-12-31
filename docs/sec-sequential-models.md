@@ -148,7 +148,11 @@ register, and dependent outputs are skipped.
 
 A high-impedance value is unknown to the logic that reads it (IEEE Std
 1800-2017, 11.4.2, 11.4.4 and 11.4.5), and a net that nothing drives holds
-high impedance (6.7.1). So in SEC a `z` literal and an undriven net get the
+high impedance (6.7.1). A gate that reads an unknown value gives an unknown
+one where its output depends on it (Nopper and Scholl, "Symbolic model
+checking for incomplete designs with flexible modeling of unknowns", IEEE
+Transactions on Computers 62(6), 2013, section 4, "Symbolic Z-simulation").
+So in SEC a `z` literal and an undriven net get the
 same state when a gate or a register reads them, displayed as `1'bz#<iso>` and
 `undriven#<iso>`. A register whose data pin sits on such a net loads that
 state, like a register behind a gate that reads it. An assignment passes the

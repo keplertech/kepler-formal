@@ -3086,7 +3086,12 @@ DualRailOutputProperties buildDualRailOutputProperties(
       makeEqualityExpr(value0.mayBeOne, value1.mayBeOne),
       makeEqualityExpr(value0.mayBeZero, value1.mayBeZero)));
   // Steady-state dual-rail SEC ignores cycles where either value is X and
-  // rejects only opposite binary values. Strict rail equality remains metadata
+  // rejects only opposite binary values (Khasidashvili and Hanna, "SAT-based
+  // methods for sequential hardware equivalence verification without
+  // synchronization", ENTCS 89(4), 2003, section 6.1: steady-state
+  // equivalence compares the outputs only where both have binary values). An
+  // output that is never known in both designs in the same cycle therefore
+  // holds with nothing compared. Strict rail equality remains metadata
   // for shared exact query surfaces.
   BoolExpr* binaryMismatch = BoolExpr::And(
       bothValuesDefined,
@@ -4387,7 +4392,9 @@ size_t provedOutputCount(const SequentialEquivalenceResult& part) {
 // 2015, sections IV and V-A: the targets that depend on a source of unknown
 // values get the three-valued encoding, the others the two-valued one). There
 // such state is the unknown value, and a difference is a known 0 against a
-// known 1 (Khasidashvili and Hanna, ENTCS 89(4), 2003, section 6.1). Every
+// known 1 (steady-state equivalence: Khasidashvili and Hanna, "SAT-based
+// methods for sequential hardware equivalence verification without
+// synchronization", ENTCS 89(4), 2003, section 6.1). Every
 // output pair is a proof of its own, so the proved outputs of the two parts
 // add up (Mukherjee, Jain, Takayama, Fujita, Abraham and Fussell, "An
 // efficient filter-based approach for combinational verification", DATE
