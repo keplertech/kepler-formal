@@ -547,7 +547,7 @@ bool parseBorrowedOptions(PyObject *object,
       "learn_internal_relations", "allow_x_equality_in_internal_relations",
       "binary_relation_round", "signal_correspondence", "latch_abstraction",
       "data_latch_model",
-      "sec_reset_cycles", "sec_reset_ports", "btor2_export_path",
+      "sec_reset_cycles", "sec_reset_ports", "sec_reset_clocks", "btor2_export_path",
       "btor2_dump_only", "signal_correspondence_step",
       "ignore_unconnected_ports", "cnf_export_path", "po_cnf_export_path",
       "cex_report", "export_schematic_trace", "output_dir",
@@ -583,6 +583,7 @@ bool parseBorrowedOptions(PyObject *object,
       !dictionaryBoolean(object, "data_latch_model", options.dataLatchModel) ||
       !dictionarySize(object, "sec_reset_cycles", options.secReset.cycles) ||
       !dictionaryResetPorts(object, "sec_reset_ports", options.secReset) ||
+      !dictionaryStrings(object, "sec_reset_clocks", options.secReset.clocks) ||
       !dictionaryString(object, "btor2_export_path", options.btor2Export.path,
                         true) ||
       !dictionaryBoolean(object, "btor2_dump_only",
@@ -607,7 +608,8 @@ bool parseBorrowedOptions(PyObject *object,
   }
 
   const bool resetRequested =
-      options.secReset.cycles != 0 || !options.secReset.ports.empty();
+      options.secReset.cycles != 0 || !options.secReset.ports.empty() ||
+      !options.secReset.clocks.empty();
   const bool exportRequested =
       options.btor2Export.enabled() || options.btor2Export.dumpOnly;
   if (mode == "lec") {

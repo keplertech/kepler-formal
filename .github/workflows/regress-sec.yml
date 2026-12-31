@@ -163,6 +163,8 @@ jobs:
           config: objects/sky130hd/gcd/base/4_rsz_lec_test.yml
           expectation: positive
           ki_dual_rail_pr_max_k: 8
+          # No reset is declared, so no output has a known start value.
+          pdr_dual_rail_expectation: allow-inconclusive
         - name: nangate45_black_parrot
           source: regress
           case_dir: kepler-formal-regress/nangate45_black_parrot
@@ -596,8 +598,8 @@ jobs:
           case_dir: kepler-formal-examples/sky130hd_gcd
           config_prefix: sv2v
           expectation: positive
-          # Guard the resetless PDR path that previously exhausted the 6h job.
-          pdr_dual_rail_expectation: expect-full-coverage
+          # The reset leaves registers behind every output unknown.
+          pdr_dual_rail_expectation: allow-inconclusive
         # TODO: Re-enable after SV2V example config is fixed in regress.
         # - name: sv2v_sky130hd_riscv32i
         #   case_dir: kepler-formal-examples/sky130hd_riscv32i
@@ -912,10 +914,33 @@ jobs:
         - sky130hs_ibex
         - sky130hs_jpeg
         - sky130hs_riscv32i
-        # Designs with outputs that SEC reports as not proved. In some of them
-        # the edited output is one of these, so the edit is not found.
+        # Designs with outputs that SEC reports as not proved, because the
+        # declared reset, if there is one, leaves a register behind them
+        # unknown. Where that holds for every output the result is
+        # inconclusive. Where it holds for the edited output, the edit is not
+        # found.
         include:
+        - case: asap7_aes
+          equivalent_expectation: expect-equivalent-or-partial
+        - case: asap7_aes-block
+          equivalent_expectation: expect-equivalent-or-partial
+        - case: asap7_aes-block_aes_rcon
+          equivalent_expectation: expect-equivalent-or-partial
+          negative_expectation: expect-different-or-partial
+        - case: asap7_aes-mbff
+          equivalent_expectation: expect-equivalent-or-partial
+        - case: asap7_aes_lvt
+          equivalent_expectation: expect-equivalent-or-partial
         - case: asap7_cva6
+          equivalent_expectation: expect-equivalent-or-partial
+          negative_expectation: expect-different-or-partial
+        - case: asap7_gcd
+          equivalent_expectation: allow-inconclusive
+          negative_expectation: expect-different-or-inconclusive
+        - case: asap7_gcd-ccs
+          equivalent_expectation: allow-inconclusive
+          negative_expectation: expect-different-or-inconclusive
+        - case: asap7_ibex
           equivalent_expectation: expect-equivalent-or-partial
           negative_expectation: expect-different-or-partial
         - case: asap7_jpeg
@@ -924,18 +949,49 @@ jobs:
         - case: asap7_jpeg_lvt
           equivalent_expectation: expect-equivalent-or-partial
           negative_expectation: expect-different-or-partial
+        - case: asap7_mock-alu
+          equivalent_expectation: allow-inconclusive
+          negative_expectation: expect-different-or-inconclusive
         - case: asap7_riscv32i
           equivalent_expectation: expect-equivalent-or-partial
           negative_expectation: expect-different-or-partial
         - case: asap7_riscv32i-mock-sram
           equivalent_expectation: expect-equivalent-or-partial
           negative_expectation: expect-different-or-partial
+        - case: asap7_riscv32i-mock-sram_fakeram7_256x32
+          equivalent_expectation: allow-inconclusive
+          negative_expectation: expect-different-or-inconclusive
+        - case: asap7_uart
+          equivalent_expectation: expect-equivalent-or-partial
+        - case: gf180_aes
+          equivalent_expectation: expect-equivalent-or-partial
+        - case: gf180_aes-hybrid
+          equivalent_expectation: expect-equivalent-or-partial
+        - case: gf180_ibex
+          equivalent_expectation: expect-equivalent-or-partial
+          negative_expectation: expect-different-or-partial
         - case: gf180_jpeg
           equivalent_expectation: expect-equivalent-or-partial
+          negative_expectation: expect-different-or-partial
         - case: gf180_riscv32i
           equivalent_expectation: expect-equivalent-or-partial
+        - case: gf180_uart-blocks
+          equivalent_expectation: expect-equivalent-or-partial
+        - case: gf180_uart-blocks_uart_rx
+          equivalent_expectation: expect-equivalent-or-partial
+        - case: gt2n_aes
+          equivalent_expectation: expect-equivalent-or-partial
+        - case: gt2n_gcd
+          equivalent_expectation: allow-inconclusive
+          negative_expectation: expect-different-or-inconclusive
         - case: gt2n_jpeg
           equivalent_expectation: expect-equivalent-or-partial
+          negative_expectation: expect-different-or-partial
+        - case: ihp-sg13g2_aes
+          equivalent_expectation: expect-equivalent-or-partial
+        - case: ihp-sg13g2_gcd
+          equivalent_expectation: allow-inconclusive
+          negative_expectation: expect-different-or-inconclusive
         - case: ihp-sg13g2_i2c-gpio-expander_I2cDeviceCtrl
           equivalent_expectation: expect-equivalent-or-partial
           negative_expectation: expect-different-or-partial
@@ -944,7 +1000,13 @@ jobs:
           negative_expectation: expect-different-or-partial
         - case: ihp-sg13g2_jpeg
           equivalent_expectation: expect-equivalent-or-partial
+          negative_expectation: expect-different-or-partial
         - case: ihp-sg13g2_riscv32i
+          equivalent_expectation: expect-equivalent-or-partial
+        - case: ihp-sg13g2_spi
+          equivalent_expectation: allow-inconclusive
+          negative_expectation: expect-different-or-inconclusive
+        - case: nangate45_aes
           equivalent_expectation: expect-equivalent-or-partial
         - case: nangate45_ariane133
           equivalent_expectation: expect-equivalent-or-partial
@@ -957,22 +1019,52 @@ jobs:
         - case: nangate45_bp_be_top
           equivalent_expectation: expect-equivalent-or-partial
           negative_expectation: expect-different-or-partial
+        - case: nangate45_bp_fe_top
+          equivalent_expectation: expect-equivalent-or-partial
         - case: nangate45_bp_multi_top
           equivalent_expectation: expect-equivalent-or-partial
         - case: nangate45_cva6
           equivalent_expectation: expect-equivalent-or-partial
           negative_expectation: expect-different-or-partial
+        - case: nangate45_dynamic_node
+          equivalent_expectation: allow-inconclusive
+          negative_expectation: expect-different-or-inconclusive
+        - case: nangate45_gcd
+          equivalent_expectation: allow-inconclusive
+          negative_expectation: expect-different-or-inconclusive
+        - case: nangate45_ibex
+          equivalent_expectation: expect-equivalent-or-partial
+          negative_expectation: expect-different-or-partial
         - case: nangate45_jpeg
           equivalent_expectation: expect-equivalent-or-partial
+          negative_expectation: expect-different-or-partial
         - case: nangate45_tinyRocket
+          equivalent_expectation: expect-equivalent-or-partial
+          negative_expectation: expect-different-or-partial
+        - case: sky130hd_aes
+          equivalent_expectation: expect-equivalent-or-partial
+        - case: sky130hd_gcd
+          equivalent_expectation: allow-inconclusive
+          negative_expectation: expect-different-or-inconclusive
+        - case: sky130hd_ibex
           equivalent_expectation: expect-equivalent-or-partial
           negative_expectation: expect-different-or-partial
         - case: sky130hd_jpeg
           equivalent_expectation: expect-equivalent-or-partial
+          negative_expectation: expect-different-or-partial
         - case: sky130hd_riscv32i
           equivalent_expectation: expect-equivalent-or-partial
+        - case: sky130hs_aes
+          equivalent_expectation: expect-equivalent-or-partial
+        - case: sky130hs_gcd
+          equivalent_expectation: allow-inconclusive
+          negative_expectation: expect-different-or-inconclusive
+        - case: sky130hs_ibex
+          equivalent_expectation: expect-equivalent-or-partial
+          negative_expectation: expect-different-or-partial
         - case: sky130hs_jpeg
           equivalent_expectation: expect-equivalent-or-partial
+          negative_expectation: expect-different-or-partial
         - case: sky130hs_riscv32i
           equivalent_expectation: expect-equivalent-or-partial
 

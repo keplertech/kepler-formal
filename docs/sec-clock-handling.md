@@ -104,7 +104,7 @@ all, so a clock gate with a latch is not affected.
 ## The Proof
 
 The comparison starts at the declared start values of the registers or at the
-end of a declared reset, during which the clocks run; see
+end of a declared reset, during which the one clock or the named clocks run; see
 [sec-reset-bootstrap.md](sec-reset-bootstrap.md). From there the outputs are
 proved equal in every step, for all inputs. An output with a register behind it
 that has no known value at the start is not proved.

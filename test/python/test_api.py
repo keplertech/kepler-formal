@@ -231,6 +231,16 @@ class PythonApiTest(unittest.TestCase):
                 sec_reset_ports=[("a", True)],
                 log_file=self.root / "reset.log"))
         self.assertEqual(VerificationStatus.EQUIVALENT, result.status)
+        missing = verify_designs(
+            self.reference, self.equivalent,
+            options=VerificationOptions(
+                mode=VerificationMode.SEC,
+                sec_reset_cycles=2,
+                sec_reset_ports=[("a", True)],
+                sec_reset_clocks=["b"],
+                log_file=self.root / "reset-clock.log"))
+        self.assertEqual(VerificationStatus.UNSUPPORTED, missing.status)
+        self.assertIn("`b` was not found", missing.reason)
 
     def test_btor2_export(self):
         exported = self.root / "obligation.btor2"
@@ -294,6 +304,15 @@ class PythonApiTest(unittest.TestCase):
             (ValueError, "duplicate", VerificationOptions(
                 mode=sec, sec_reset_cycles=2,
                 sec_reset_ports=[("a", True), ("a", False)])),
+            (ValueError, "SEC", VerificationOptions(sec_reset_clocks=["b"])),
+            (ValueError, "requires sec_reset_ports", VerificationOptions(
+                mode=sec, sec_reset_clocks=["b"])),
+            (TypeError, "sec_reset_clocks", VerificationOptions(
+                mode=sec, sec_reset_cycles=2, sec_reset_ports=[("a", True)],
+                sec_reset_clocks="b")),
+            (ValueError, "duplicate reset clock", VerificationOptions(
+                mode=sec, sec_reset_cycles=2, sec_reset_ports=[("a", True)],
+                sec_reset_clocks=["b", "b"])),
             (ValueError, "btor2_export_path", VerificationOptions(
                 mode=sec, btor2_dump_only=True)),
             (ValueError, "btor2_export_path", VerificationOptions(

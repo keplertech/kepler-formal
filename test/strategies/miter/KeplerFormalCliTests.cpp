@@ -5892,7 +5892,25 @@ TEST_F(KeplerFormalCliTests, ConfigSecResetBootstrapRejectsMalformedYaml) {
       "  cycles: 0\n"
       "  ports:\n"
       "    - name: reset\n"
-      "      active_value: 1\n"};
+      "      active_value: 1\n",
+      "sec_reset:\n"
+      "  cycles: 1\n"
+      "  ports:\n"
+      "    - name: reset\n"
+      "      active_value: 1\n"
+      "  clocks: clk\n",
+      "sec_reset:\n"
+      "  cycles: 1\n"
+      "  ports:\n"
+      "    - name: reset\n"
+      "      active_value: 1\n"
+      "  clocks: [[clk]]\n",
+      "sec_reset:\n"
+      "  cycles: 1\n"
+      "  ports:\n"
+      "    - name: reset\n"
+      "      active_value: 1\n"
+      "  clocks: [clk, clk]\n"};
 
   for (const auto& resetBlock : invalidResetBlocks) {
     const auto cfgPath = writeTempConfig(
@@ -5915,6 +5933,102 @@ TEST_F(KeplerFormalCliTests, CliSecResetBootstrapRejectsMalformedPortTokens) {
                      "-verilog"}),
         kErrorExitCode) << resetPort;
   }
+}
+
+// Two clocks: none runs in the declared reset without a name, and the run says
+// so. A register whose clock runs is cleared, the other one is not.
+TEST_F(KeplerFormalCliTests, SecResetRunsTheNamedClocks) {
+  const auto fixture = createEquivalentDesignFixture(
+      "sv",
+      "module top(input logic clk_a, input logic clk_b, input logic rst,\n"
+      "    input logic d, output logic y, output logic z);\n"
+      "  always_ff @(posedge clk_a) y <= rst ? 1'b0 : d;\n"
+      "  always_ff @(posedge clk_b) z <= rst ? 1'b0 : d;\n"
+      "endmodule\n");
+  const auto runWithClocks = [&](const std::vector<std::string>& clocks, bool config,
+                                 int expected) {
+    const auto logPath = fixture.tmpDir / "clocks.log";
+    std::filesystem::remove(logPath);
+    std::string text =
+        "format: systemverilog\nverification: sec\nmax_k: 2\n"
+        "sec_reset:\n  cycles: 1\n  ports:\n    - name: rst\n      active_value: 1\n";
+    if (config && !clocks.empty()) {
+      text += "  clocks:\n";
+      for (const auto& clock : clocks) text += "    - " + clock + "\n";
+    }
+    text += "input_paths:\n  - " + fixture.design0Path.string() + "\n  - " +
+            fixture.design1Path.string() + "\nlog_file: " + logPath.string() + "\n";
+    const auto cfgPath = writeTempConfig(text);
+    if (config) {
+      EXPECT_EQ(runWithConfigFile(cfgPath), expected);
+    } else {
+      std::vector<std::string> args = {"kepler-formal", "-v", "sec", "-k", "2",
+                                       "--sec-reset-cycles", "1", "--sec-reset-port", "rst=1"};
+      for (const auto& clock : clocks) {
+        args.push_back("--sec-reset-clock");
+        args.push_back(clock);
+      }
+      args.insert(args.end(), {"-sv", "--design1", fixture.design0Path.string(), "--design2",
+                               fixture.design1Path.string()});
+      EXPECT_EQ(runWithArgs(args), expected);
+    }
+    std::filesystem::remove(cfgPath);
+    return config ? readFileContents(logPath) : std::string();
+  };
+
+  const auto none = runWithClocks({}, true, kSecInconclusiveExitCode);
+  EXPECT_NE(none.find("SEC ran no clock in the declared reset. The registers have several: "
+                      "clk_a[0], clk_b[0]. Name the clocks that run in it"),
+            std::string::npos)
+      << none;
+  const auto one = runWithClocks({"clk_b"}, true, kSecPartiallyProvedExitCode);
+  EXPECT_NE(one.find("SEC clock of the declared reset: clk_b[0]"), std::string::npos) << one;
+  EXPECT_NE(one.find("SEC: 1 of 2 outputs not proved"), std::string::npos) << one;
+  EXPECT_EQ(one.find("SEC ran no clock"), std::string::npos) << one;
+  runWithClocks({"clk_a", "clk_b"}, true, EXIT_SUCCESS);
+  runWithClocks({"clk_a", "clk_b"}, false, EXIT_SUCCESS);
+  runWithClocks({"clk_a"}, false, kSecPartiallyProvedExitCode);
+  runWithClocks({"clk_a", "clk_a"}, false, kErrorExitCode);
+  runWithClocks({""}, false, kErrorExitCode);
+  const auto missing = runWithClocks({"clk_c"}, true, kUnsupportedExitCode);
+  EXPECT_NE(missing.find("`clk_c` was not found among aligned"), std::string::npos) << missing;
+  const auto twice = runWithClocks({"rst"}, true, kUnsupportedExitCode);
+  EXPECT_NE(twice.find("Reset bootstrap clock `rst` resolves to the same top-level input"),
+            std::string::npos)
+      << twice;
+  std::filesystem::remove_all(fixture.tmpDir);
+}
+
+// A clock that `test` gates: the register is cleared only in a reset with `test`
+// at 0. With `test` at 1 it keeps what it held, so nothing is proved unless the
+// reset says that `test` is 0.
+TEST_F(KeplerFormalCliTests, SecResetLeavesAClockGateInputUnknown) {
+  const std::string ports =
+      "(input logic clk, input logic test, input logic rst, output logic y);\n";
+  const auto fixture = createEquivalentDesignFixture(
+      "sv", "module top" + ports + "  assign y = 1'b0;\nendmodule\n");
+  std::ofstream(fixture.design0Path)
+      << "module top" << ports
+      << "  logic g;\n  assign g = clk | test;\n"
+         "  always_ff @(posedge g) if (rst) y <= 1'b0;\nendmodule\n";
+  for (const std::string encoding : {"binary", "dual_rail_steady"}) {
+    for (const auto& [declared, expected] :
+         std::vector<std::pair<std::string, int>>{{"", kSecInconclusiveExitCode},
+                                                  {"test=1", kSecInconclusiveExitCode},
+                                                  {"test=0", EXIT_SUCCESS}}) {
+      SCOPED_TRACE(encoding + " " + declared);
+      std::vector<std::string> args = {
+          "kepler-formal", "-v", "sec", "-k", "4", "--sec-encoding", encoding,
+          "--sec-reset-cycles", "2", "--sec-reset-port", "rst=1"};
+      if (!declared.empty()) {
+        args.insert(args.end(), {"--sec-reset-port", declared});
+      }
+      args.insert(args.end(), {"-sv", "--design1", fixture.design0Path.string(), "--design2",
+                               fixture.design1Path.string()});
+      EXPECT_EQ(runWithArgs(args), expected);
+    }
+  }
+  std::filesystem::remove_all(fixture.tmpDir);
 }
 
 TEST_F(KeplerFormalCliTests, CliSecResetBootstrapIncompleteSpecFails) {
@@ -7872,6 +7986,7 @@ TEST_F(KeplerFormalCliTests, SecIncompleteResetWarningsNameTheUnknownState) {
   EXPECT_TRUE(secIncompleteResetWarnings(report).empty());
 
   report.resetCycles = 3;
+  report.runningClocks = {"clk[0]"};
   report.unknownState[0] = {10, 12, {"u0.a[0]", "u0.b[0]"}};
   report.unknownState[1] = {0, 14, {}};
   auto warnings = secIncompleteResetWarnings(report);
@@ -7884,6 +7999,18 @@ TEST_F(KeplerFormalCliTests, SecIncompleteResetWarningsNameTheUnknownState) {
   EXPECT_NE(warnings[0].find("Design 1: u0.a[0], u0.b[0], and 8 more."), std::string::npos)
       << warnings[0];
   EXPECT_EQ(warnings[0].find("Design 2:"), std::string::npos) << warnings[0];
+
+  // A clock that does not run in the reset is a second line.
+  report.runningClocks.clear();
+  warnings = secIncompleteResetWarnings(report);
+  ASSERT_EQ(warnings.size(), 2u);
+  EXPECT_NE(warnings[1].find("No input is itself the clock of a register"), std::string::npos)
+      << warnings[1];
+  report.clocks = {"a[0]", "b[0]"};
+  warnings = secIncompleteResetWarnings(report);
+  ASSERT_EQ(warnings.size(), 2u);
+  EXPECT_NE(warnings[1].find("The registers have several: a[0], b[0]."), std::string::npos)
+      << warnings[1];
 
   report.resetCycles = 0;
   report.unknownState[0] = {1, 1, {"q[0]"}};
@@ -9647,6 +9774,7 @@ TEST_F(KeplerFormalCliTests, PropertyCheckFromConfig) {
       "design0:\n  files:\n    - top.sv\n",
       section + "log_level: info\n",
       section + "sec_reset: 3\n",
+      section + reset + "  clocks: [clk]\n",
   };
   for (const auto& config : rejected) {
     SCOPED_TRACE(config);

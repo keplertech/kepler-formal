@@ -53,6 +53,9 @@ struct SecResetPortSpec {
 struct SecResetSpec {
   size_t cycles = 0;
   std::vector<SecResetPortSpec> ports;
+  // The clocks that run in the reset. Without a name the clock runs if the
+  // designs have only one.
+  std::vector<std::string> clocks;
 
   bool enabled() const {
     return cycles != 0 && !ports.empty();
@@ -91,6 +94,9 @@ struct SequentialEquivalenceUnknownState {  // LCOV_EXCL_LINE
 struct SequentialEquivalenceResetReport {  // LCOV_EXCL_LINE
   // Zero when no reset window was given.
   size_t resetCycles = 0;
+  // The clocks that ran in the reset, and the clocks of the registers.
+  std::vector<std::string> runningClocks;
+  std::vector<std::string> clocks;
   std::array<SequentialEquivalenceUnknownState, 2> unknownState;
 
   bool leavesUnknownState() const {

@@ -49,6 +49,7 @@ SAT solver finished: UNSAT in <s> s
 | `--signal-correspondence-step <n>` | Clock cycles one induction step of the binary signal correspondence runs spans; registers are compared every `n` cycles, outputs every cycle. Defaults to `1`; SEC only. |
 | `--sec-reset-cycles <n>` | Hold user-listed reset ports active for the first `n` clock cycles; SEC only. |
 | `--sec-reset-port <name=0\|1>` | Add a top-level reset port asserted value. Repeat for multiple reset ports; SEC only. |
+| `--sec-reset-clock <name>` | Name a clock that runs during the reset, when the designs have several. Repeat for more; SEC only. |
 | `--cex-report <file>` | Write a [JSON counterexample report](cex-report.md) on SEC or LEC differences only. |
 | `--export-schematic-trace <bool>` | Write the [schematic trace](cex-report.md#schematic-trace) of a SEC or LEC difference: the counterexample report with the schematic items. Defaults to `false`. |
 | `--output-dir <dir>` | Folder that receives the [files of a SEC run](sec-flags-spec.md#files-of-a-run). Defaults to `kepler_formal_results`; SEC only. |

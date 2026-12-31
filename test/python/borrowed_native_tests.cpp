@@ -401,21 +401,19 @@ void runTests() {
   options.secEngine = SEC::SecEngine::KInduction;
   options.secEncoding = SEC::SecEncoding::Binary;
   options.maxK = 1;
+  // The register starts unknown, so only the output on the wire is proved.
   check(verifyBorrowedDesigns(partialFirst, partialSecond, options, result) == 1 &&
             result.status == RunStatus::PartiallyProved &&
-            result.provenOutputs == 2 && result.coveredOutputs == 2 &&
+            result.provenOutputs == 1 && result.coveredOutputs == 1 &&
             result.totalOutputs == 3 && !result.skippedObservedOutputs.empty(),
         "partial SEC verdict/counts changed: " + result.reason);
   checkState();
   options.secEncoding = SEC::SecEncoding::DualRailSteady;
   options.maxK = 0;
-  // The relation passes would prove the pair; without them nothing does at k = 0.
-  options.internalRelationOptions.learnInternalRelations = false;
   check(verifyBorrowedDesigns(inconclusiveFirst, inconclusiveSecond, options, result) == 2 &&
             result.status == RunStatus::Inconclusive && result.provenOutputs == 0,
         "inconclusive SEC verdict/exit code changed: " + result.reason);
   checkState();
-  options.internalRelationOptions.learnInternalRelations = true;
 
   // SEC-only controls: reset bootstrap, BTOR2 export and latch models. The
   // process-wide latch settings are restored after each call, and an

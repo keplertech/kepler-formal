@@ -174,7 +174,7 @@ class BorrowedRunState {
 };
 
 void validateResetSpec(const SEC::SecResetSpec& reset) {
-  if (reset.cycles == 0 && reset.ports.empty()) {
+  if (reset.cycles == 0 && reset.ports.empty() && reset.clocks.empty()) {
     return;
   }
   if (reset.cycles == 0) {
@@ -190,6 +190,14 @@ void validateResetSpec(const SEC::SecResetSpec& reset) {
     }
     if (!names.insert(port.name).second) {
       throw std::invalid_argument("duplicate reset port `" + port.name + "`");
+    }
+  }
+  for (const auto& clock : reset.clocks) {
+    if (clock.empty()) {
+      throw std::invalid_argument("reset clock name must not be empty");
+    }
+    if (!names.insert(clock).second) {
+      throw std::invalid_argument("duplicate reset clock `" + clock + "`");
     }
   }
 }

@@ -179,36 +179,40 @@ class Circuit {
   std::vector<Rails> values_;
 };
 
-using Keys = std::unordered_set<SignalKey, SignalKeyHash>;
-
-// The inputs that are a clock of one of the designs, a declared reset aside:
-// the recognized clocks, and any input at the clock pin of a register, such as
-// the output of a block set as a boundary.
-std::vector<bool> clocksOf(const StartStateRequest& request) {
-  std::vector<bool> result(request.inputs.size());
+// The inputs that are the clock of a register in one of the designs, itself or
+// inverted, with the declared values put in.
+std::vector<size_t> clocksOf(const StartStateRequest& request) {
+  std::vector<size_t> result;
+  std::array<std::unordered_set<size_t>, 2> clocks;
   for (size_t d = 0; d < 2; ++d) {
     const auto& model = *request.models[d];
-    std::unordered_set<size_t> clocks(model.clockCarrierVarIDs.begin(),
-                                      model.clockCarrierVarIDs.end());
+    std::unordered_map<size_t, BoolExpr*> declared;
+    std::unordered_map<BoolExpr*, BoolExpr*> memo;
+    for (const auto& [input, active] : request.resetInputs) {
+      declared.emplace(model.inputVarByKey.at(request.inputs[input][d]),
+                       active ? BoolExpr::createTrue() : BoolExpr::createFalse());
+    }
     for (const auto& [_, pins] : model.pinsByStateKey) {
       if (pins.isLatch || pins.clock == nullptr) {
         continue;
       }
       const BoolExpr* pin =
-          pins.clock->getOp() == Op::NOT ? pins.clock->getLeft() : pins.clock;
+          substituteBoolExprVariableExpressions(pins.clock, declared, memo);
+      if (pin->getOp() == Op::NOT) {
+        pin = pin->getLeft();
+      }
       if (pin->getOp() == Op::VAR) {
-        clocks.insert(pin->getId());
+        clocks[d].insert(pin->getId());
       }
     }
-    const Keys levels(model.clockLevelInputs.begin(), model.clockLevelInputs.end());
-    for (size_t i = 0; i < result.size(); ++i) {
-      const SignalKey& key = request.inputs[i][d];
-      result[i] = result[i] ||
-                  (levels.contains(key) && clocks.contains(model.inputVarByKey.at(key)));
-    }
   }
-  for (const auto& [input, _] : request.resetInputs) {
-    result[input] = false;
+  for (size_t i = 0; i < request.inputs.size(); ++i) {
+    for (size_t d = 0; d < 2; ++d) {
+      if (clocks[d].contains(request.models[d]->inputVarByKey.at(request.inputs[i][d]))) {
+        result.push_back(i);
+        break;
+      }
+    }
   }
   return result;
 }
@@ -220,15 +224,24 @@ StartState findStartState(const StartStateRequest& request) {
   const bool hasReset = request.resetInputs.size() != 0 && request.resetCycles != 0;
   // One step before the first clock edge, and two for each clock cycle.
   const size_t resetSteps = hasReset ? 1 + 2 * request.resetCycles : 0;
-  const auto isClock = clocksOf(request);
-  std::vector<bool> isKnownInput = isClock;
+  std::vector<bool> isKnownInput(request.inputs.size());
+  if (hasReset) {
+    result.clocks = clocksOf(request);
+    result.runningClocks = request.resetClocks;
+    if (request.resetClocks.size() == 0 && result.clocks.size() == 1) {
+      result.runningClocks = result.clocks;
+    }
+  }
+  for (const size_t clock : result.runningClocks) {
+    isKnownInput[clock] = true;
+  }
   for (const auto& [input, _] : request.resetInputs) {
     isKnownInput[input] = true;
   }
   for (size_t step = 0; step < resetSteps; ++step) {
-    auto& values = result.resetTrace.emplace_back(isClock);
-    for (size_t i = 0; i < values.size(); ++i) {
-      values[i] = isClock[i] && step % 2 == 1;
+    auto& values = result.resetTrace.emplace_back(request.inputs.size());
+    for (const size_t clock : result.runningClocks) {
+      values[clock] = step % 2 == 1;
     }
     for (const auto& [input, active] : request.resetInputs) {
       values[input] = active;

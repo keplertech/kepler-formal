@@ -247,10 +247,10 @@ TEST_F(StartStateTests, ADeclaredResetTakesThePlaceOfStartValues) {
   EXPECT_THAT(find().notCompared, ElementsAre(0u));
 }
 
-// The clocks run during the reset, and `clock` is low at its end. The value of
-// `en`, which a clock pin reads too, is open there. Without a reset the values
+// The one clock runs during the reset, and `clock` is low at its end. The value
+// of `en`, which a clock pin reads too, is open there. Without a reset the values
 // of both are open at the start.
-TEST_F(StartStateTests, TheClocksRunDuringTheReset) {
+TEST_F(StartStateTests, TheOneClockRunsDuringTheReset) {
   const auto clock = input("clock");
   const auto enable = input("en");
   const auto reset = input("rst");
@@ -258,7 +258,7 @@ TEST_F(StartStateTests, TheClocksRunDuringTheReset) {
   for (size_t design = 0; design < 2; ++design) {
     auto& model = models_[design];
     model.displayNameByKey = {{key("clock"), "clock"}, {key("en"), "en"}, {key("rst"), "rst"}};
-    model.clockCarrierVarIDs = {clock[design]->getId()};
+    model.pinsByStateKey[key("r")].clock = clock[design];
     addInputLevels(model, {"clock", "en"});
     const auto level = [&](const std::string& name) {
       return BoolExpr::Var(
@@ -287,10 +287,54 @@ TEST_F(StartStateTests, TheClocksRunDuringTheReset) {
                           ElementsAre(false, false, true)));
 }
 
-// Any input at the clock pin of a register runs during the reset, such as the
-// output of a block that is set as a boundary, and an inverted one as well. An
-// input that a clock pin reads through a gate stays unknown.
-TEST_F(StartStateTests, AnInputAtAClockPinRunsDuringTheReset) {
+// `r` is cleared by the clock of the pin `clock | test`. During the reset `test`
+// is unknown like every input, so the clock may never fall and `r` may keep what
+// it held. It is known only if the reset declares that `test` is 0.
+TEST_F(StartStateTests, AnInputThatGatesAClockIsUnknownDuringTheReset) {
+  const auto clock = input("clock");
+  const auto test = input("test");
+  const auto reset = input("rst");
+  std::array<BoolExpr*, 2> r{};
+  for (size_t design = 0; design < 2; ++design) {
+    auto& model = models_[design];
+    model.displayNameByKey = {{key("clock"), "clock"}, {key("test"), "test"}, {key("rst"), "rst"}};
+    // `other` makes `clock` the clock of a register in every case.
+    model.pinsByStateKey[key("other")].clock = BoolExpr::Not(clock[design]);
+    model.pinsByStateKey[key("r")].clock = BoolExpr::Or(clock[design], test[design]);
+    addInputLevels(model, {"clock", "test"});
+    const auto level = [&](const std::string& name) {
+      return BoolExpr::Var(
+          model.inputVarByKey.at(SequentialDesignModel::clockLevelStateKey(key(name))));
+    };
+    nextVar_ = std::max({nextVar_, level("clock")->getId() + 1, level("test")->getId() + 1});
+    r[design] = addRegister(design, "r", [&](BoolExpr* old) {
+      BoolExpr* rises = BoolExpr::And(BoolExpr::Not(BoolExpr::Or(level("clock"), level("test"))),
+                                      BoolExpr::Or(clock[design], test[design]));
+      return mux(BoolExpr::And(rises, reset[design]), BoolExpr::createFalse(), old);
+    });
+  }
+  addOutput("y", r[0], r[1]);
+  request_.resetCycles = 2;
+  request_.resetInputs = {{2, true}};
+  EXPECT_THAT(find().notCompared, ElementsAre(0u));
+  EXPECT_THAT(find().runningClocks, ElementsAre(0u));
+  request_.resetInputs = {{2, true}, {1, true}};
+  EXPECT_THAT(find().notCompared, ElementsAre(0u));
+  request_.resetInputs = {{2, true}, {1, false}};
+  EXPECT_THAT(find().compared, ElementsAre(0u));
+  // The declared value makes `clock` the clock of `r`, also without `other`.
+  for (auto& model : models_) {
+    model.pinsByStateKey.erase(key("other"));
+  }
+  EXPECT_THAT(find().compared, ElementsAre(0u));
+  request_.resetInputs = {{2, true}};
+  EXPECT_THAT(find().clocks, IsEmpty());
+  EXPECT_THAT(find().notCompared, ElementsAre(0u));
+}
+
+// Of several clocks only those run in the reset that it names. The output of a
+// block that is set as a boundary can be one, and an inverted input as well.
+TEST_F(StartStateTests, OnlyTheNamedOnesOfSeveralClocksRun) {
   const auto plain = input("block_clk");
   const auto inverted = input("other_clk");
   const auto gate = input("en");
@@ -308,14 +352,21 @@ TEST_F(StartStateTests, AnInputAtAClockPinRunsDuringTheReset) {
   }
   request_.resetInputs = {{3, true}};
   request_.resetCycles = 1;
-  const auto start = find();
   using Step = std::vector<bool>;
-  EXPECT_THAT(start.resetTrace, ElementsAre(Step{false, false, false, true},
-                                            Step{true, true, false, true},
-                                            Step{false, false, false, true}));
+  const Step rests{false, false, false, true};
+  auto start = find();
+  EXPECT_THAT(start.clocks, ElementsAre(0u, 1u));
+  EXPECT_THAT(start.runningClocks, IsEmpty());
+  EXPECT_THAT(start.resetTrace, ElementsAre(rests, rests, rests));
+  request_.resetClocks = {1};
+  start = find();
+  EXPECT_THAT(start.runningClocks, ElementsAre(1u));
+  EXPECT_THAT(start.resetTrace, ElementsAre(rests, Step{false, true, false, true}, rests));
   for (size_t design = 0; design < 2; ++design) {
-    EXPECT_THAT(start.openLevels[design], ElementsAre(key("en")));
+    EXPECT_THAT(start.openLevels[design], ElementsAre(key("block_clk"), key("en")));
   }
+  request_.resetClocks = {0, 1};
+  EXPECT_THAT(find().resetTrace, ElementsAre(rests, Step{true, true, false, true}, rests));
 }
 
 // `latch` is open while `clock` is low and follows `en`, which the reset leaves
@@ -330,7 +381,6 @@ TEST_F(StartStateTests, AnOpenLatchShowsItsData) {
   for (size_t design = 0; design < 2; ++design) {
     auto& model = models_[design];
     model.displayNameByKey = {{key("clock"), "clock"}, {key("en"), "en"}, {key("rst"), "rst"}};
-    model.clockCarrierVarIDs = {clock[design]->getId()};
     addInputLevels(model, {"clock", "en"});
     const auto level = [&](const std::string& name) {
       return BoolExpr::Var(
@@ -351,6 +401,9 @@ TEST_F(StartStateTests, AnOpenLatchShowsItsData) {
   EXPECT_THAT(find().notCompared, ElementsAre(0u, 1u));
   request_.resetInputs = {{2, true}};
   request_.resetCycles = 2;
+  // No register has `clock` as its clock, so the reset has to name it.
+  EXPECT_THAT(find().notCompared, ElementsAre(0u, 1u));
+  request_.resetClocks = {0};
   const auto start = find();
   EXPECT_THAT(start.compared, ElementsAre(0u));
   EXPECT_THAT(start.notCompared, ElementsAre(1u));

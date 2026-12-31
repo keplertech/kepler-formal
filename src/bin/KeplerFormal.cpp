@@ -74,7 +74,7 @@ static void print_usage(const char* prog) {
   SPDLOG_INFO(
   // LCOV_EXCL_STOP
       "Usage: {} --version | [--config <file>] | [-naja_if/-verilog/-systemverilog/-sv/-sv2v/-vhdl/-python] "
-      "[-v <lec|sec>] [-k <max-k>] [--sec-engine <k_induction|imc|pdr>] [--sec-encoding <binary|dual_rail_steady>] [--learn-internal-relations <true|false>] [--allow-x-equality-in-internal-relations <true|false>] [--binary-relation-round <true|false>] [--signal-correspondence <true|false>] [--signal-correspondence-step <n>] [--sec-reset-cycles <n>] [--sec-reset-port <name=0|1>...] "
+      "[-v <lec|sec>] [-k <max-k>] [--sec-engine <k_induction|imc|pdr>] [--sec-encoding <binary|dual_rail_steady>] [--learn-internal-relations <true|false>] [--allow-x-equality-in-internal-relations <true|false>] [--binary-relation-round <true|false>] [--signal-correspondence <true|false>] [--signal-correspondence-step <n>] [--sec-reset-cycles <n>] [--sec-reset-port <name=0|1>...] [--sec-reset-clock <name>...] "
       "[--verilog_design1_top <name>] [--verilog_design2_top <name>] "
       "[--vhdl_design1_top <name>] [--vhdl_design2_top <name>] "
       "[--python_design1_top <name>] [--python_design2_top <name>] "
@@ -85,12 +85,12 @@ static void print_usage(const char* prog) {
       "[--design2_format <verilog|systemverilog|vhdl|python|naja_if>] "
       "(without a format flag; default verilog) "
       "--design1 <file...> --design2 "
-      "<file...> [--verilog_design1_top <name>] [--verilog_design2_top <name>] [--vhdl_design1_top <name>] [--vhdl_design2_top <name>] [--python_design1_top <name>] [--python_design2_top <name>] [--liberty <library-file>...] [-v <lec|sec>] [-k <max-k>] [--sec-engine <k_induction|imc|pdr>] [--sec-encoding <binary|dual_rail_steady>] [--learn-internal-relations <true|false>] [--allow-x-equality-in-internal-relations <true|false>] [--binary-relation-round <true|false>] [--signal-correspondence <true|false>] [--signal-correspondence-step <n>] [--sec-reset-cycles <n>] [--sec-reset-port <name=0|1>...] "
+      "<file...> [--verilog_design1_top <name>] [--verilog_design2_top <name>] [--vhdl_design1_top <name>] [--vhdl_design2_top <name>] [--python_design1_top <name>] [--python_design2_top <name>] [--liberty <library-file>...] [-v <lec|sec>] [-k <max-k>] [--sec-engine <k_induction|imc|pdr>] [--sec-encoding <binary|dual_rail_steady>] [--learn-internal-relations <true|false>] [--allow-x-equality-in-internal-relations <true|false>] [--binary-relation-round <true|false>] [--signal-correspondence <true|false>] [--signal-correspondence-step <n>] [--sec-reset-cycles <n>] [--sec-reset-port <name=0|1>...] [--sec-reset-clock <name>...] "
       "[--allow-boundary-mismatch] [--ignore-unconnected-ports <true|false>] [--compact] "
       "[--set-as-boundary <design1-path> <design2-path>]... "
       "[--report-skipped-pos] [--latch-abstraction <true|false>] [--data-latch-model <true|false>] | "
       "-systemverilog/-sv [--sv_design1_flist <file>] [--sv_design1_top <name>] "
-      "[--sv_design2_flist <file>] [--sv_design2_top <name>] [--sv_single_unit] [-v <lec|sec>] [-k <max-k>] [--sec-engine <k_induction|imc|pdr>] [--sec-encoding <binary|dual_rail_steady>] [--learn-internal-relations <true|false>] [--allow-x-equality-in-internal-relations <true|false>] [--binary-relation-round <true|false>] [--signal-correspondence <true|false>] [--signal-correspondence-step <n>] [--sec-reset-cycles <n>] [--sec-reset-port <name=0|1>...] "
+      "[--sv_design2_flist <file>] [--sv_design2_top <name>] [--sv_single_unit] [-v <lec|sec>] [-k <max-k>] [--sec-engine <k_induction|imc|pdr>] [--sec-encoding <binary|dual_rail_steady>] [--learn-internal-relations <true|false>] [--allow-x-equality-in-internal-relations <true|false>] [--binary-relation-round <true|false>] [--signal-correspondence <true|false>] [--signal-correspondence-step <n>] [--sec-reset-cycles <n>] [--sec-reset-port <name=0|1>...] [--sec-reset-clock <name>...] "
       "[--design1 <file...>] [--design2 <file...>] "
       "[--allow-boundary-mismatch] [--ignore-unconnected-ports <true|false>] [--compact] "
       "[--set-as-boundary <design1-path> <design2-path>]... "
@@ -385,6 +385,23 @@ static bool appendSecResetPortSpec(
   return true;
 }
 
+static bool appendSecResetClock(
+    KEPLER_FORMAL::SEC::SecResetSpec& resetSpec,
+    const std::string& name,
+    std::string& error) {
+  if (name.empty()) {
+    error = "reset clock name must not be empty";
+    return false;
+  }
+  if (std::find(resetSpec.clocks.begin(), resetSpec.clocks.end(), name) !=
+      resetSpec.clocks.end()) {
+    error = "duplicate reset clock `" + name + "`";
+    return false;
+  }
+  resetSpec.clocks.push_back(name);
+  return true;
+}
+
 static bool parseSecResetPortToken(
     const std::string& token,
     KEPLER_FORMAL::SEC::SecResetSpec& resetSpec,
@@ -474,6 +491,22 @@ static bool parseSecResetConfigNode(
             activeValue,
             error)) {
       return false;
+    }
+  }
+
+  if (const YAML::Node clocks = node["clocks"]) {
+    if (!clocks.IsSequence()) {
+      error = "sec_reset.clocks must be a sequence of names";
+      return false;
+    }
+    for (const YAML::Node& clock : clocks) {
+      if (!clock.IsScalar()) {
+        error = "sec_reset.clocks must be a sequence of names";
+        return false;
+      }
+      if (!appendSecResetClock(parsed, clock.as<std::string>(), error)) {
+        return false;
+      }
     }
   }
 
@@ -2085,6 +2118,20 @@ static int KeplerFormalMainImpl(
         parseStart += 2;
         continue;
       }
+      if (arg == "--sec-reset-clock") {
+        if (parseStart + 1 >= argc) {
+          SPDLOG_CRITICAL("Missing SEC reset clock after {}", arg);
+          return EXIT_FAILURE;
+        }
+        std::string secResetError;
+        if (!appendSecResetClock(secResetSpec, argv[parseStart + 1], secResetError)) {
+          SPDLOG_CRITICAL("Invalid SEC reset clock: {}", secResetError);
+          return EXIT_FAILURE;
+        }
+        secResetExplicit = true;
+        parseStart += 2;
+        continue;
+      }
       if (arg == "--allow-boundary-mismatch") {
         allowBoundaryMismatch = true;
         ++parseStart;
@@ -2345,6 +2392,19 @@ static int KeplerFormalMainImpl(
         std::string secResetError;
         if (!parseSecResetPortToken(argv[++i], secResetSpec, secResetError)) {
           SPDLOG_CRITICAL("Invalid SEC reset port: {}", secResetError);
+          return EXIT_FAILURE;
+        }
+        secResetExplicit = true;
+        continue;
+      }
+      if (arg == "--sec-reset-clock") {
+        if (i + 1 >= argc) {
+          SPDLOG_CRITICAL("Missing SEC reset clock after {}", arg);
+          return EXIT_FAILURE;
+        }
+        std::string secResetError;
+        if (!appendSecResetClock(secResetSpec, argv[++i], secResetError)) {
+          SPDLOG_CRITICAL("Invalid SEC reset clock: {}", secResetError);
           return EXIT_FAILURE;
         }
         secResetExplicit = true;
@@ -3053,6 +3113,9 @@ static int KeplerFormalMainImpl(
               "SEC compares the outputs from the end of the declared reset of "
               "{} cycle(s). Nothing before that is compared.",
               result.resetReport.resetCycles);
+          for (const auto& clock : result.resetReport.runningClocks) {
+            SPDLOG_INFO("SEC clock of the declared reset: {}", clock);
+          }
         }
         for (const auto& line : result.unknownOutputLines()) {
           SPDLOG_WARN("SEC: {}", line);
@@ -4537,6 +4600,10 @@ static bool propertyVerificationConfigArgs(int argc, char** argv,
     if (key == "sec_reset") {
       KEPLER_FORMAL::SEC::SecResetSpec resetSpec;
       if (!parseSecResetConfigNode(value, resetSpec, error)) {
+        return true;
+      }
+      if (!resetSpec.clocks.empty()) {
+        error = "sec_reset.clocks is not valid with verification: fpv";
         return true;
       }
       args.push_back("--sec-reset-cycles");

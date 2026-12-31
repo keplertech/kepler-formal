@@ -15,7 +15,8 @@ sec_reset:
       active_value: 1
 ```
 
-For multiple reset ports, list each port:
+For multiple reset ports, list each port, and with several clocks name those
+that run during the reset ([Semantics](#semantics)):
 
 ```yaml
 sec_reset:
@@ -25,6 +26,7 @@ sec_reset:
       active_value: 1
     - name: scan_reset_n
       active_value: 0
+  clocks: [clk_core, clk_bus]
 ```
 
 ## CLI
@@ -50,9 +52,23 @@ kepler-formal -verilog -v sec \
 
 `cycles` must be greater than zero. Each listed port is held at its
 `active_value` for one step before the first clock edge and for `cycles` clock
-cycles, two steps each. The clocks run during that time. So does every other
-input that a register uses as its clock, such as the output of a block set as
-boundary.
+cycles, two steps each.
+
+The reset is the input sequence that you declare, and SEC adds nothing to it
+([KKB09], sections IV and V.C: a given sequence is simulated from the unknown
+state, and its inputs can be unknown too):
+
+- **One clock.** A design with one clock takes one clock cycle for each cycle of
+  the reset. A clock is an input that is the clock of a register, itself or
+  inverted, with the declared values put in.
+- **Several clocks.** Name the ones that run, in `clocks` or with one
+  `--sec-reset-clock` each. They rise and fall together, and the other ones are
+  unknown. A name is also needed when no input is itself the clock of a register,
+  for example when every register is behind a clock gate with a latch.
+- **Every other input is unknown**, also one that gates a clock. In
+  `assign g = clk | test;` a `test` that stays at 1 stops the clock, and the
+  registers on `g` keep what they held. The outputs behind them are therefore not
+  proved, unless the reset declares `test` at 0.
 
 The reset is not a condition on the comparison. After it every input is free,
 the reset ports included: a reset that comes again, for a moment or between two
@@ -64,7 +80,7 @@ is reported as `reset[0]`. For a bus reset, name each reset bit explicitly, such
 as `reset_bus[0]`.
 
 An input that has to rest at a value during the reset, such as a test enable, is
-listed in the same way.
+listed in `ports` in the same way.
 
 ## Where the comparison starts
 
@@ -91,8 +107,10 @@ The start is therefore a state in which the registers have known values
 An output is compared when every register behind it has a known value at the
 start, in both designs. No input can then make the output unknown, which is what
 a reset has to guarantee before two designs can be compared after it ([KKB09],
-definition 4.2, lemma 4.3 and section V.C). The registers behind an output are
-those it reads, those that these read, and so on. **Every other output is not
+definition 4.2, lemma 4.3 and section V.C). The article asks a model checker
+whether an output can become unknown; SEC leaves an output out as soon as such a
+register is behind it, which can leave out more. The registers behind an output
+are those it reads, those that these read, and so on. **Every other output is not
 proved**: nothing is claimed about it. From the start on all inputs are free,
 clocks and resets included, and the output is proved equal in every step, or a
 difference is found. All values are known from there on, so every difference is
@@ -112,13 +130,11 @@ power-up at these values. An FPGA loads them; most chips do not, and a netlist
 usually declares none. With a declared reset the proof holds from the end of the
 reset. Nothing before that is compared.
 
-**How the clocks run during the reset** does not limit the result. All clocks
-are simulated together, but the comparison leaves every input free, clocks and
-resets included. The proof therefore holds after every real reset that brings
-both designs from any power-up state to known outputs, whatever the clocks do in
-it ([KKB09], theorem 3.1; [MBP07], section 4). A reset that does not do that,
-for example because a clock is off, leaves the outputs to the power-up values,
-and nothing is claimed after it.
+The comparison leaves every input free, clocks and resets included. The proof
+therefore also holds after any other reset that brings both designs from every
+power-up state to known outputs ([KKB09], theorem 3.1; [MBP07], section 4). A
+reset that does not do that, for example because a clock is off, leaves the
+outputs to the power-up values, and nothing is claimed after it.
 
 ## The first step
 
@@ -135,6 +151,14 @@ With a declared reset a run states what it covers:
 
 ```text
 SEC compares the outputs from the end of the declared reset of 2 cycle(s). Nothing before that is compared.
+SEC clock of the declared reset: clk[0]
+```
+
+It warns when no clock ran, because there are several and none is named, or
+because no input is itself the clock of a register:
+
+```text
+SEC ran no clock in the declared reset. The registers have several: clk_a[0], clk_b[0]. Name the clocks that run in it (sec_reset.clocks, --sec-reset-clock).
 ```
 
 The result is `partially proved` when some outputs are not compared, or

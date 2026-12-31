@@ -270,17 +270,17 @@ bool isBusBitName(const std::string& name, const std::string& base) {
 }
 
 std::optional<std::string> resolveResetPort(
-    const SecResetPortSpec& port,
+    const std::string& port,
     const AlignedSignals& alignedInputs,
     size_t& position) {
   std::vector<size_t> exactMatches;
   std::vector<size_t> bitMatches;
   for (size_t i = 0; i < alignedInputs.names.size(); ++i) {
     const std::string& inputName = alignedInputs.names[i];
-    if (inputName == port.name) {
+    if (inputName == port) {
       exactMatches.push_back(i);
-    } else if (port.name.find('[') == std::string::npos &&
-               isBusBitName(inputName, port.name)) {
+    } else if (port.find('[') == std::string::npos &&
+               isBusBitName(inputName, port)) {
       bitMatches.push_back(i);
     }
   }
@@ -291,36 +291,37 @@ std::optional<std::string> resolveResetPort(
   }
   if (exactMatches.size() > 1) {
     // LCOV_EXCL_START
-    return "Reset bootstrap port `" + port.name +
+    return "Reset bootstrap port `" + port +
            "` matched multiple aligned top-level inputs";
     // LCOV_EXCL_STOP
   }
   if (bitMatches.size() == 1 &&
-      alignedInputs.names[bitMatches.front()] == port.name + "[0]") {
+      alignedInputs.names[bitMatches.front()] == port + "[0]") {
     position = bitMatches.front();
     return std::nullopt;
   }
   if (!bitMatches.empty()) {
-    return "Reset bootstrap port `" + port.name +
+    return "Reset bootstrap port `" + port +
            "` matched multiple input bits; name each reset bit explicitly";
   }
-  return "Reset bootstrap port `" + port.name +
+  return "Reset bootstrap port `" + port +
          "` was not found among aligned top-level inputs";
 }
 
 // The ports of a declared reset as positions in the inputs, with their active
-// values. Returns what is wrong with them, if anything.
+// values, and its clocks. Returns what is wrong with them, if anything.
 std::optional<std::string> resolveResetInputs(
     const SecResetSpec& resetSpec,
     const AlignedSignals& alignedInputs,
-    std::vector<std::pair<size_t, bool>>& resetInputs) {
+    std::vector<std::pair<size_t, bool>>& resetInputs,
+    std::vector<size_t>& resetClocks) {
   if (!resetSpec.enabled()) {
     return std::nullopt;
   }
   std::unordered_set<size_t> resolved;
   for (const auto& port : resetSpec.ports) {
     size_t position = 0;
-    if (auto error = resolveResetPort(port, alignedInputs, position)) {
+    if (auto error = resolveResetPort(port.name, alignedInputs, position)) {
       return error;
     }
     if (!resolved.insert(position).second) {
@@ -328,6 +329,17 @@ std::optional<std::string> resolveResetInputs(
              "` resolves to the same top-level input as another reset port";
     }
     resetInputs.emplace_back(position, port.activeValue);
+  }
+  for (const auto& clock : resetSpec.clocks) {
+    size_t position = 0;
+    if (auto error = resolveResetPort(clock, alignedInputs, position)) {
+      return error;
+    }
+    if (!resolved.insert(position).second) {
+      return "Reset bootstrap clock `" + clock +
+             "` resolves to the same top-level input as another port of the reset";
+    }
+    resetClocks.push_back(position);
   }
   return std::nullopt;
 }
@@ -3802,10 +3814,10 @@ KInductionResult::CounterexampleWitness designTrace(
   return witness;
 }
 
-// Adds the proof of the compared outputs to `result`. Every output pair is a
-// proof of its own, so the proved ones count without the others (Mukherjee,
-// Jain, Takayama, Fujita, Abraham and Fussell, "An efficient filter-based
-// approach for combinational verification", DATE 1999, section 2.1).
+// Adds the proof of the compared outputs to `result`. Every output is a circuit
+// of its own, so the proved ones count without the others (Khasidashvili and
+// Hanna, "SAT-based methods for sequential hardware equivalence verification
+// without synchronization", ENTCS 89(4), 2003, section 2).
 void addProof(SequentialEquivalenceResult& result, SequentialEquivalenceResult part,
               const std::vector<size_t>& outputs, const std::vector<std::string>& names) {
   std::unordered_map<std::string, size_t> position;
@@ -3901,7 +3913,8 @@ SequentialEquivalenceResult SequentialEquivalenceStrategy::runExtractedModels(
   for (size_t i = 0; i < aligned.outputs.names.size(); ++i) {
     request.outputs.push_back({aligned.outputs.keys0[i], aligned.outputs.keys1[i]});
   }
-  if (auto error = resolveResetInputs(resetSpec_, aligned.inputs, request.resetInputs)) {
+  if (auto error = resolveResetInputs(resetSpec_, aligned.inputs, request.resetInputs,
+                                      request.resetClocks)) {
     return unsupported(*error, aligned.outputCoverage);
   }
   request.resetCycles = resetSpec_.cycles;
@@ -3913,6 +3926,12 @@ SequentialEquivalenceResult SequentialEquivalenceStrategy::runExtractedModels(
   result.coveredOutputs = 0;
   result.resetReport = resetReport(model0, model1, start,
                                    request.resetInputs.empty() ? 0 : request.resetCycles);
+  for (const size_t clock : start.runningClocks) {
+    result.resetReport.runningClocks.push_back(aligned.inputs.names[clock]);
+  }
+  for (const size_t clock : start.clocks) {
+    result.resetReport.clocks.push_back(aligned.inputs.names[clock]);
+  }
   for (const size_t output : start.notCompared) {
     const std::string& name = aligned.outputs.names[output];
     result.outputsNotCompared.push_back(name);

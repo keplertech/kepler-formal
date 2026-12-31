@@ -152,5 +152,21 @@ std::vector<std::string> secIncompleteResetWarnings(
     }
     fact << ".";
   }
-  return {fact.str()};
+  std::vector<std::string> warnings{fact.str()};
+  if (report.resetCycles != 0 && report.runningClocks.empty()) {
+    std::ostringstream clocks;
+    clocks << "SEC ran no clock in the declared reset. ";
+    if (report.clocks.empty()) {
+      clocks << "No input is itself the clock of a register.";
+    } else {
+      clocks << "The registers have several";
+      for (size_t i = 0; i < report.clocks.size(); ++i) {
+        clocks << (i == 0 ? ": " : ", ") << report.clocks[i];
+      }
+      clocks << ".";
+    }
+    clocks << " Name the clocks that run in it (sec_reset.clocks, --sec-reset-clock).";
+    warnings.push_back(clocks.str());
+  }
+  return warnings;
 }

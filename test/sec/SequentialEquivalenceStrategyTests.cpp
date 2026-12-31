@@ -5765,10 +5765,11 @@ TEST_F(SequentialEquivalenceStrategyTests,
             top0->getInstance(NLName("clock_gate"))->getModel());
   EXPECT_EQ(libraryCount, db->getLibraries().size());
 
-  // The flop takes 0 while the gate is held open.
+  // The flop takes 0 while the gate is held open. Its clock is behind the gate,
+  // so the reset names it.
   SequentialEquivalenceStrategy strategy(
       top0, top1, KEPLER_FORMAL::Config::SolverType::KISSAT, SecEngine::Pdr,
-      SecEncoding::DualRailSteady, SecResetSpec{2, {{"en", true}, {"d", false}}});
+      SecEncoding::DualRailSteady, SecResetSpec{2, {{"en", true}, {"d", false}}, {"clk"}});
   const auto result = strategy.run(4);
   EXPECT_EQ(result.status, SequentialEquivalenceStatus::Equivalent);
   EXPECT_EQ(result.coveredOutputs, 1u);
@@ -20114,10 +20115,17 @@ TEST_F(SequentialEquivalenceStrategyTests,
                                         invModel, andModel);
   SequentialEquivalenceStrategy strategy(
       top0, top1, KEPLER_FORMAL::Config::SolverType::KISSAT, SecEngine::Pdr,
-      SecEncoding::DualRailSteady, SecResetSpec{2, {{"rst", true}}});
+      SecEncoding::DualRailSteady, SecResetSpec{2, {{"rst", true}}, {"a_clk", "b_clk"}});
   const auto result = strategy.run(8);
   EXPECT_EQ(result.status, SequentialEquivalenceStatus::Equivalent) << result.reason;
   EXPECT_EQ(result.coveredOutputs, result.totalOutputs);
+  // None of the two clocks runs in the reset without its name.
+  SequentialEquivalenceStrategy unnamed(
+      top0, top1, KEPLER_FORMAL::Config::SolverType::KISSAT, SecEngine::Pdr,
+      SecEncoding::DualRailSteady, SecResetSpec{2, {{"rst", true}}});
+  const auto open = unnamed.run(8);
+  EXPECT_EQ(open.status, SequentialEquivalenceStatus::Inconclusive) << open.reason;
+  EXPECT_EQ(open.resetReport.clocks, (std::vector<std::string>{"a_clk[0]", "b_clk[0]"}));
 }
 
 TEST_F(SequentialEquivalenceStrategyTests,

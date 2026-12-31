@@ -239,6 +239,7 @@ Enum fields accept either the exported enum member or its exact string value.
 | `data_latch_model` | `True` | Model data-enabled latches as step-transparent state; `False` leaves them opaque |
 | `sec_reset_cycles` | `None` | Hold the listed reset ports asserted for this many clock cycles at the start |
 | `sec_reset_ports` | `()` | `(name, active_value)` pairs naming top-level reset inputs and their asserted value: `("rst_n", False)` for an active-low reset, `("rst", True)` for an active-high one |
+| `sec_reset_clocks` | `()` | Names of the clocks that run during the reset, when the designs have more than one |
 | `btor2_export_path` | `None` | Write the prepared SEC obligation as BTOR2 to this path before solving |
 | `btor2_dump_only` | `False` | Stop after the BTOR2 export; the result status is `EXPORTED` |
 | `allow_boundary_mismatch` | `False` | Permit supported extracted-boundary mismatches |
@@ -305,7 +306,8 @@ if result.status is VerificationStatus.DIFFERENT:
 `sec_reset_cycles` and `sec_reset_ports` are given together and match the
 CLI's `--sec-reset-cycles` and `--sec-reset-port`; see
 [SEC reset bootstrap](sec-reset-bootstrap.md). The cycle count must be
-positive, and port names must be non-empty and unique.
+positive, and port names must be non-empty and unique. `sec_reset_clocks`
+matches `--sec-reset-clock`.
 
 `btor2_export_path` matches `--dump-btor2`. With `btor2_dump_only=True` the
 call returns `VerificationStatus.EXPORTED` with `exit_code` 6 and no proof
