@@ -78,8 +78,7 @@ struct SequentialEquivalenceProofProgress { // LCOV_EXCL_LINE
   std::vector<SequentialEquivalenceUnprovenOutput> unprovenOutputs;
 };
 
-// The state bits of one design that a dual-rail proof may still hold as X when
-// the outputs are first compared.
+// The registers of one design without a known value where the comparison starts.
 struct SequentialEquivalenceUnknownState {  // LCOV_EXCL_LINE
   size_t unknownBits = 0;
   size_t stateBits = 0;
@@ -87,10 +86,8 @@ struct SequentialEquivalenceUnknownState {  // LCOV_EXCL_LINE
   std::vector<std::string> examples;
 };
 
-// What a dual-rail proof starts from. The proof takes every state bit at its
-// boot value, X where the design gives none, through the reset window; a bit
-// the window cannot reach with a value stays X. Empty in the binary encoding,
-// which skips the outputs reading such state.
+// What the declared start values, or the declared reset, leave unknown
+// (StartState.h).
 struct SequentialEquivalenceResetReport {  // LCOV_EXCL_LINE
   // Zero when no reset window was given.
   size_t resetCycles = 0;
@@ -119,18 +116,10 @@ struct SequentialEquivalenceResult {  // LCOV_EXCL_LINE
   std::vector<std::string> opaqueCellSkippedOutputs;
   std::vector<ExtractedBoundaryReportEntry> extractedBoundaryReports;
   SequentialEquivalenceResetReport resetReport;
-  // The length of the longest input sequence that the comparison starts after.
-  // Nothing before the end of the sequence is compared.
-  size_t startUpSteps = 0;
-  // The outputs without a known 0 against a known 1 for which no input
-  // sequence was found that gives every register behind them a known value in
-  // both designs. They are not among the proved ones: a difference may hide
-  // behind the unknown values.
-  std::vector<std::string> outputsWithoutStartUp;
-  // The proved outputs that read registers without a known value after the
-  // reset. An input sequence that gives these one exists; before it the
-  // outputs can be X, and X values were not compared.
-  std::vector<std::string> outputsThatCanBeUnknown;
+  // The outputs with a register behind them, in either design, that has no
+  // known value where the comparison starts. They are not among the proved
+  // ones: a difference may hide behind the unknown values.
+  std::vector<std::string> outputsNotCompared;
   std::optional<KInductionResult::CounterexampleWitness> witness;
   // With a difference, when a waveform was asked for: the counterexample
   // replayed on the two designs as a value change dump, and a SystemVerilog

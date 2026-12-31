@@ -40,8 +40,8 @@ contains:
 - `inputs`: every step through the bad one, with port values as bit
   strings, highest bit index first. Inputs outside the solved cone are completed
   with zero. The value of a clock is its level in that step. `reset.inputs`
-  separately records the steps before, which give the registers known values;
-  replay them before step zero. `reset.cycles` and `reset.ports` record the
+  separately records the steps of a declared reset; replay them before step
+  zero. `reset.cycles` and `reset.ports` record the
   requested reset setup, in clock cycles.
 - `mismatches`: output port, bit, step (`cycle`), and `values.reference` /
   `values.candidate`. Dual-rail values are decoded from each design's rails;

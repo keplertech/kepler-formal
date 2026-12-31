@@ -3029,9 +3029,8 @@ static int KeplerFormalMainImpl(
             runResult->provenOutputs = result.coveredOutputs;
           }
           runResult->unprovenOutputs.insert(runResult->unprovenOutputs.end(),
-                                            result.outputsWithoutStartUp.begin(),
-                                            result.outputsWithoutStartUp.end());
-          runResult->outputsThatCanBeUnknown = result.outputsThatCanBeUnknown;
+                                            result.outputsNotCompared.begin(),
+                                            result.outputsNotCompared.end());
         }
         // Naja creates its logger lazily and may replace spdlog's default
         // logger while loading SystemVerilog. Restore the run logger before
@@ -3049,12 +3048,11 @@ static int KeplerFormalMainImpl(
         for (const auto& warning : secIncompleteResetWarnings(result.resetReport)) {
           SPDLOG_WARN("{}", warning);
         }
-        if (result.startUpSteps != 0) {
+        if (result.resetReport.resetCycles != 0) {
           SPDLOG_INFO(
-              "SEC compares the outputs from the end of an input sequence that "
-              "gives every register behind them a known value, {} steps at "
-              "most. Nothing before that is compared.",
-              result.startUpSteps);
+              "SEC compares the outputs from the end of the declared reset of "
+              "{} cycle(s). Nothing before that is compared.",
+              result.resetReport.resetCycles);
         }
         for (const auto& line : result.unknownOutputLines()) {
           SPDLOG_WARN("SEC: {}", line);
@@ -3164,7 +3162,7 @@ static int KeplerFormalMainImpl(
               runResult->status = KEPLER_FORMAL::RunStatus::Inconclusive;
             }
             // LCOV_EXCL_START
-            if (!result.outputsWithoutStartUp.empty()) {
+            if (!result.outputsNotCompared.empty()) {
               SPDLOG_INFO("SEC was inconclusive: 0/{} outputs proved.",
                           result.totalOutputs);
             } else if (secInconclusiveStoppedBeforeMaxK(result.reason)) {

@@ -54,8 +54,8 @@ sequence included, so the reset window needs no handling of its own.
 What a proof does not say: that an output ever becomes known. An output that
 stays unknown in one design is equal to anything under the rule above. This
 is the same limit as in the three-valued verdict itself ([KH03], section
-6.2). SEC therefore gives every register behind the output a known value first,
-in both designs, and starts the comparison there; see
+6.2). SEC therefore compares only outputs whose registers have a known value where
+the comparison starts, in both designs; see
 [sec-reset-bootstrap.md](sec-reset-bootstrap.md). In such a run no register is
 left for the step to choose a value for.
 

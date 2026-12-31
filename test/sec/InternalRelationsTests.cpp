@@ -387,7 +387,8 @@ TEST_F(InternalRelationsTests, SameNamesAndMatchingStartupXCannotHideBinaryMisma
           SequentialEquivalenceStrategy strategy(nullptr, nullptr, Config::SolverType::KISSAT, engine);
           strategy.setInternalRelationOptions({learn, allowX});
           EXPECT_EQ(strategy.runExtractedModels(zero, diverging, 2).status,
-                    SequentialEquivalenceStatus::Different);
+                    initialized ? SequentialEquivalenceStatus::Different
+                                : SequentialEquivalenceStatus::Inconclusive);
           if (initialized) {
             EXPECT_EQ(strategy.runExtractedModels(zero, zero, 2).status,
                       SequentialEquivalenceStatus::Equivalent);
@@ -481,8 +482,8 @@ TEST_F(InternalRelationsTests, RegisterRulesCloseOutputsOverDifferentStateEncodi
   // round and `clear` returns to waiting. Design 1 keeps the state in two
   // bits, design 2 in three, one per state, and both call the register
   // `phase`. In the ready state a data register takes an input; design 2 holds
-  // its complement in a flop named after it. Nothing is reset or initialized,
-  // so every register starts unknown.
+  // its complement in a flop named after it. Both start in the waiting state
+  // with the data register at 0.
   const SignalKey ready{{1}, {1}}, held{{2}, {2}}, data{{3}, {3}};
   const std::array<SignalKey, 3> phase{SignalKey{{4}, {4}}, SignalKey{{5}, {5}},
                                        SignalKey{{6}, {6}}};
@@ -533,6 +534,10 @@ TEST_F(InternalRelationsTests, RegisterRulesCloseOutputsOverDifferentStateEncodi
     }
     model.nextStateExprByStateKey[data] =
         BoolExpr::Or(both(isReady, in), both(BoolExpr::Not(isReady), q));
+    model.initialStateValueByKey = {{data, oneHot}, {phase[0], oneHot}, {phase[1], false}};
+    if (oneHot) {
+      model.initialStateValueByKey.emplace(phase[2], false);
+    }
     model.allObservedOutputs = model.observedOutputs = {ready, held};
     model.displayNameByKey[ready] = "ready";
     model.displayNameByKey[held] = "held";

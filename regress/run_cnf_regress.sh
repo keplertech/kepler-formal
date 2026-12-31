@@ -110,6 +110,9 @@ rm -f "${output_cnf}" "${output_cnf_archive}" "${output_po_cnf_archive}"
     # export settings.
     /^[[:space:]]*verification:/ { next }
     /^[[:space:]]*sec_engine:/ { next }
+    /^sec_reset:/ { in_reset = 1; next }
+    in_reset && /^[[:space:]]+[^[:space:]]/ { next }
+    { in_reset = 0 }
     /^[[:space:]]*max_k:/ { next }
     /^[[:space:]]*compact_mode:/ { next }
     /^[[:space:]]*cnf_export:/ { next }

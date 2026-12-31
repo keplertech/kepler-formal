@@ -334,9 +334,8 @@ void assignSecResult(const SEC::SequentialEquivalenceResult& proof,
     result.provenOutputs = proof.coveredOutputs;
   }
   result.unprovenOutputs.insert(result.unprovenOutputs.end(),
-                                proof.outputsWithoutStartUp.begin(),
-                                proof.outputsWithoutStartUp.end());
-  result.outputsThatCanBeUnknown = proof.outputsThatCanBeUnknown;
+                                proof.outputsNotCompared.begin(),
+                                proof.outputsNotCompared.end());
   switch (proof.status) {
     case SEC::SequentialEquivalenceStatus::Exported:
       result.status = RunStatus::Exported;

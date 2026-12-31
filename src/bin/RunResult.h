@@ -34,8 +34,6 @@ struct RunResult {
   size_t totalOutputs = 0;
   size_t provenOutputs = 0;
   std::vector<std::string> unprovenOutputs;
-  // The proved outputs that can be X in some cycles, not compared there.
-  std::vector<std::string> outputsThatCanBeUnknown;
   std::vector<std::string> skippedObservedOutputs;
 };
 

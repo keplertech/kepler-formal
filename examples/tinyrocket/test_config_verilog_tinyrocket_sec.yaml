@@ -4,6 +4,12 @@
 format: verilog
 verification: sec
 sec_engine: k_induction
+# Reset as in the testbench of https://github.com/chipsalliance/rocket-chip
+sec_reset:
+  cycles: 10
+  ports:
+    - name: reset
+      active_value: 1
 sec_encoding: dual_rail_steady
 max_k: 32
 input_paths:

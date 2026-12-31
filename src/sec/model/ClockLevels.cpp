@@ -621,11 +621,11 @@ void addInputLevels(SequentialDesignModel& model, const std::vector<std::string>
   }
 }
 
-void startAtAnyLevel(SequentialDesignModel& model) {
+void startAtAnyLevel(SequentialDesignModel& model, const std::vector<SignalKey>& keys) {
   const size_t begun = model.nextSyntheticVarID();
   std::unordered_map<size_t, BoolExpr*> before;
   std::vector<std::pair<SignalKey, BoolExpr*>> levels;
-  for (const auto& key : model.clockLevelInputs) {
+  for (const auto& key : keys) {
     const SignalKey levelKey = SequentialDesignModel::clockLevelStateKey(key);
     if (const auto level = model.inputVarByKey.find(levelKey);
         level != model.inputVarByKey.end()) {

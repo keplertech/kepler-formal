@@ -36,11 +36,11 @@ std::vector<std::string> inputsReadAfterStep(const SequentialDesignModel& model)
 // the first step these inputs are low.
 void addInputLevels(SequentialDesignModel& model, const std::vector<std::string>& names);
 
-// Lets a model that starts at time 0 have these inputs at either level there:
-// in the first step their value before the step is the value they have, so no
-// clock pin changes. A flip-flop is defined by its values at two moments
-// (Melham, "Formalizing abstraction mechanisms for hardware verification in
-// higher order logic", 1990, section 3.1.3), and there is none before time 0.
-void startAtAnyLevel(SequentialDesignModel& model);
+// Lets the inputs `keys` of clockLevelInputs be at either level where the model
+// starts: in the first step their value before the step is the value they have,
+// so they change no clock pin. A flip-flop is defined by its values at two
+// moments (Melham, "Formalizing abstraction mechanisms for hardware verification
+// in higher order logic", 1990, section 3.1.3), and there is none before time 0.
+void startAtAnyLevel(SequentialDesignModel& model, const std::vector<SignalKey>& keys);
 
 }  // namespace KEPLER_FORMAL::SEC

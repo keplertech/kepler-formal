@@ -60,7 +60,6 @@ class VerificationResult:
     waveform: str | None = None
     testbench: str | None = None
     output_dir: str | None = None
-    outputs_can_be_x: tuple[str, ...] = ()
 
     @property
     def equivalent(self) -> bool:
@@ -102,7 +101,6 @@ class VerificationResult:
             waveform=value.get("waveform"),
             testbench=value.get("testbench"),
             output_dir=value.get("output_dir"),
-            outputs_can_be_x=tuple(value.get("outputs_can_be_x", ())),
         )
 
 

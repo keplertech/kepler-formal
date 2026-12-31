@@ -117,7 +117,7 @@ liberty_files:
 | `--binary-relation-round <bool>` | `binary_relation_round: <bool>` | `true` | `true`, `false`, `1`, `0` | Retry unproved internal relations on the binary next-state functions, constrain the proved pairs on the rails and discharge outputs equal in binary semantics, and let signal correspondence run on the binary functions; see [sec-dual-rail-binary-passes.md](sec-dual-rail-binary-passes.md). Has no effect when learning is disabled or the encoding is binary. |
 | `--signal-correspondence <bool>` | `signal_correspondence: <bool>` | `true` | `true`, `false`, `1`, `0` | Try the outputs the register relations leave open by signal correspondence, which relates signals and not only registers and starts from the state the reset bootstrap leaves, first on the binary functions (with `binary_relation_round`) and then on the rail values; see [sec-internal-relations.md](sec-internal-relations.md). Has no effect when learning is disabled, X equality in internal relations is disallowed or the encoding is binary. With it on, state signal correspondence runs first: it proves outputs by a relation between the registers and signals of the two designs, from one start state it chooses among those the unknown registers allow; see [sec-state-signal-correspondence.md](sec-state-signal-correspondence.md). |
 | `--signal-correspondence-step <n>` | `signal_correspondence_step: <n>` | `1` | Positive integer | Clock cycles one induction step of the runs of signal correspondence on the binary functions spans. Above 1 the registers are compared every `n` cycles and the outputs at every cycle, for two designs that order the work of one multi-cycle operation differently, such as one instruction of a processor; `n` is then the length of that operation. Any `n` is sound; a wrong one only proves less. The rail runs keep one cycle per step. See [sec-internal-relations.md](sec-internal-relations.md). |
-| `--sec-reset-cycles <n>` | `sec_reset.cycles: <n>` | omitted | Positive integer | Holds user-listed reset ports active for the first `n` clock cycles of the start-up; see [sec-reset-bootstrap.md](sec-reset-bootstrap.md). |
+| `--sec-reset-cycles <n>` | `sec_reset.cycles: <n>` | omitted | Positive integer | Holds user-listed reset ports active for `n` clock cycles. The comparison starts where they end; see [sec-reset-bootstrap.md](sec-reset-bootstrap.md). |
 | `--sec-reset-port <name=0\|1>` | `sec_reset.ports` | omitted | Repeatable reset port assignment | Adds a top-level reset input and asserted value. Repeat for multiple reset ports. |
 | `--dump-btor2 <file>` | `btor2_export: true`, `btor2_export_path: <file>` | disabled; YAML path `miter.btor2` when enabled | Non-empty file path | Writes the prepared bit-level equivalence obligation before solving. Includes both designs, startup/reset semantics, and the mismatch property for covered outputs. |
 | `--dump-only` | `dump_only: true` | `false` | boolean | Stops after BTOR2 export. Requires export to be enabled. Success is an export result, not a proof verdict. |
@@ -142,7 +142,7 @@ Accepted values for `sec_encoding`:
 | Encoding | Accepted value | Meaning |
 | --- | --- | --- |
 | Dual-rail steady-state mode | `dual_rail_steady` | Default SEC mode. Every value has two rails, may-be-one and may-be-zero, so that unknown values can be represented. |
-| Binary mode | `binary` | 0/1 values. The [start-up](sec-reset-bootstrap.md) gives every register behind a compared output a known value first, so both modes compare the same outputs. |
+| Binary mode | `binary` | 0/1 values. Every register behind a compared output has a known value [where the comparison starts](sec-reset-bootstrap.md), so both modes compare the same outputs. |
 
 There is no `default` token for `sec_encoding`. To use the default, omit
 `--sec-encoding` or omit `sec_encoding` from YAML. Tests, scripts, and regression
@@ -243,11 +243,11 @@ of each in the two designs, and the folder of the counterexample.
 and `design2`: the inputs, which take the same values in both, the registers
 and the outputs, step by step. A step is a moment in which any input may change,
 clocks included (see [sec-clock-handling.md](sec-clock-handling.md)), so a clock
-cycle is at least two steps. The steps that give the registers known values come
+cycle is at least two steps. The steps of a declared reset come
 first. A register its design gives no first value starts unknown in the waveform,
 and an unknown value is shown as `x`.
-Example: with a start-up of 3 steps and a difference at step 1 the waveform has
-five steps, and the outputs part in the last one.
+Example: with a reset of one cycle, which is 3 steps, and a difference at step 1
+the waveform has five steps, and the outputs part in the last one.
 
 `replay.sv` holds both designs, driven by the same inputs. It gives the
 registers the first values the trace knows and, in the last step, compares
@@ -346,7 +346,7 @@ SEC result handling is currently:
 | --- | --- | --- |
 | Proved | `0` | All checked outputs were proved equivalent. |
 | Partially proved | `1` | Some outputs were proved; all remaining outputs are inconclusive. |
-| Inconclusive | `2` | SEC produced neither a proof nor a counterexample. An output whose registers no input sequence was found to give known values counts as inconclusive; see [sec-reset-bootstrap.md](sec-reset-bootstrap.md). |
+| Inconclusive | `2` | SEC produced neither a proof nor a counterexample. An output with a register behind it that has no known value where the comparison starts counts as inconclusive; see [sec-reset-bootstrap.md](sec-reset-bootstrap.md). |
 | Counterexample found | `3` | SEC found a definitive mismatch. |
 | Error | `4` | The run stopped before a result, for example on a wrong option. |
 | Unsupported | `5` | The extracted model was incomplete or unsupported for SEC. |
@@ -383,8 +383,8 @@ write the following files in the current working directory:
 | `top_output` | Original top-level output term. |
 
 Skipped outputs are also summarized in the main run log, including no-driver,
-multi-driver, logical-loop and opaque internal skips, and outputs without a
-start-up.
+multi-driver, logical-loop and opaque internal skips, and outputs
+whose registers have no known value where the comparison starts.
 
 A sequential cell pin that has no net at all is recorded as a connectivity
 skip with the reason `its pin is not connected`. The state behind it and the

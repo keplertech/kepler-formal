@@ -237,19 +237,21 @@ class LoadDesignTest(unittest.TestCase):
         self.assertEqual(DIFFERENT, self._status(swapped, other))
         self.assertEqual(EQUIVALENT, self._status(listed, other))
 
-    def test_an_output_that_never_leaves_x_is_not_proved(self):
+    def test_an_output_without_a_known_start_is_not_proved(self):
         # The designs differ in `r`, which has no reset and no start value, so
-        # `y` is always X. `w` is X on the first cycle only.
+        # `y` is always X. The register behind `w` starts at 0.
         def load(name, value):
             source = self._file(
                 name,
-                "module top(input clk, input d, output y, output reg w);\n"
+                "module top(input clk, input d, output y, output w);\n"
                 "  reg r;\n"
+                "  reg loaded = 0;\n"
                 "  always @(posedge clk) begin\n"
                 f"    r <= r ^ {value};\n"
-                "    w <= d;\n"
+                "    loaded <= d;\n"
                 "  end\n"
                 "  assign y = r;\n"
+                "  assign w = loaded;\n"
                 "endmodule\n",
             )
             return load_design(source, format="systemverilog")
@@ -264,7 +266,6 @@ class LoadDesignTest(unittest.TestCase):
 
         self.assertEqual(VerificationStatus.PARTIALLY_PROVED, result.status)
         self.assertEqual(("y[0]",), result.unproven_outputs)
-        self.assertEqual(("w[0]",), result.outputs_can_be_x)
         self.assertIn("1 of 2 outputs not proved", result.reason)
         log = (self.root / "sec.log").read_text(encoding="utf-8")
         self.assertIn("SEC: 1 of 2 outputs not proved", log)

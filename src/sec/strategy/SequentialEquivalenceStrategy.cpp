@@ -1148,17 +1148,17 @@ OutputCoverageSelection buildCoverageSkippingOutputIndices( // LCOV_EXCL_LINE
 
 void logSecDiagLine(bool secDiagEnabled, const char* message);
 
-// What the declared start values and the declared reset leave unknown.
+// What the declared start values, or the declared reset, leave unknown.
 SequentialEquivalenceResetReport resetReport(const SequentialDesignModel& model0,
                                              const SequentialDesignModel& model1,
-                                             const StartStates& starts,
+                                             const StartState& start,
                                              size_t resetCycles) {
   constexpr size_t kExamples = 8;
   SequentialEquivalenceResetReport report;
   report.resetCycles = resetCycles;
   for (size_t design = 0; design < 2; ++design) {
     const auto& model = design == 0 ? model0 : model1;
-    const auto& unknown = starts.unknownStateAfterReset[design];
+    const auto& unknown = start.unknownState[design];
     auto& state = report.unknownState[design];
     state.unknownBits = unknown.size();
     state.stateBits = model.stateBits.size() - model.clockLevelInputs.size();
@@ -2413,8 +2413,8 @@ DualRailOutputProperties buildDualRailOutputProperties(
   // synchronization", ENTCS 89(4), 2003, section 6.1: steady-state
   // equivalence compares the outputs only where both have binary values). An
   // output that is never known in both designs in the same cycle therefore
-  // holds with nothing compared, and the start-up check after the proof keeps
-  // it from counting as proved. Strict rail equality remains metadata for
+  // holds with nothing compared; findStartState() leaves such an output out
+  // before the proof. Strict rail equality remains metadata for
   // shared exact query surfaces.
   BoolExpr* binaryMismatch = BoolExpr::And(
       bothValuesDefined,
@@ -3668,23 +3668,13 @@ std::vector<std::string> SequentialEquivalenceResult::unknownOutputLines() const
     return text + ".";
   };
   std::vector<std::string> lines;
-  if (!outputsWithoutStartUp.empty()) {
-    lines.push_back(std::to_string(outputsWithoutStartUp.size()) + " of " +
+  if (!outputsNotCompared.empty()) {
+    lines.push_back(std::to_string(outputsNotCompared.size()) + " of " +
                     std::to_string(totalOutputs) +
-                    " outputs not proved: no input sequence was found that gives "
-                    "them and every register behind them a known value in both "
-                    "designs, so a difference may hide behind X: " +
-                    listed(outputsWithoutStartUp));
-  }
-  if (!outputsThatCanBeUnknown.empty()) {
-    lines.push_back(std::to_string(outputsThatCanBeUnknown.size()) + " of the " +
-                    std::to_string(provedOutputCount(*this)) +
-                    " proved outputs can be X, from a register without a known "
-                    "value at the start. They are equal once an input sequence has "
-                    "given the registers known values. X values were not compared: " +
-                    listed(outputsThatCanBeUnknown));
-  }
-  if (!lines.empty()) {
+                    " outputs not proved: a register behind them has no known "
+                    "value where the comparison starts, so a difference may hide "
+                    "behind X: " +
+                    listed(outputsNotCompared));
     lines.emplace_back(
         "Declare a reset that reaches their registers to compare them. An x "
         "literal or a net without a driver never gets a known value.");
@@ -3719,12 +3709,17 @@ SequentialDesignModel startedModel(
   return started;
 }
 
-// `model` as the proof from `start` reads it: at time 0 the clocks can be at
-// either level.
-SequentialDesignModel modelFrom(const StartState& start, SequentialDesignModel model) {
-  if (start.inputs.empty()) {
-    startAtAnyLevel(model);
-  }
+// The model that the comparison from `start` runs on.
+SequentialDesignModel startedModel(const SequentialDesignModel& model, const StartState& start,
+                                   size_t design) {
+  SequentialDesignModel started = startedModel(model, start.state[design]);
+  startAtAnyLevel(started, start.openLevels[design]);
+  return started;
+}
+
+// `model` for a waveform: it starts at time 0, with every input at any level.
+SequentialDesignModel shownModel(SequentialDesignModel model) {
+  startAtAnyLevel(model, std::vector<SignalKey>(model.clockLevelInputs));
   return model;
 }
 
@@ -3745,26 +3740,49 @@ std::vector<KInductionResult::FrameInputAssignments> inputFrames(
   return frames;
 }
 
-// The trace `witness` of a proof that started at the end of `startUp`, as a
+// The steps of the declared reset before the trace `witness`. An input whose
+// value before the first compared step is open has the value it has in it.
+InputSteps resetSteps(const StartState& start,
+                      const KInductionResult::CounterexampleWitness& witness,
+                      const SequentialDesignModel& model, const AlignedSignals& inputs) {
+  std::unordered_set<std::string> open;
+  for (const auto& key : start.openLevels[0]) {
+    open.insert(model.displayNameByKey.at(key));
+  }
+  InputSteps steps = start.resetTrace;
+  for (const auto& frame : witness.inputTrace) {
+    for (const auto& assignment : frame.assignments) {
+      if (frame.frame == 0 && open.contains(assignment.signal)) {
+        const auto it = std::find(inputs.names.begin(), inputs.names.end(), assignment.signal);
+        for (auto& step : steps) {
+          step[it - inputs.names.begin()] = assignment.value;
+        }
+      }
+    }
+  }
+  return steps;
+}
+
+// The trace `witness` of a proof that started after the steps `reset`, as a
 // trace of the designs. An input that a clock pin reads is in the proof the
 // value it changes to in a step (addInputLevels); here every step lists the
 // values that its outputs were compared with.
 KInductionResult::CounterexampleWitness designTrace(
-    KInductionResult::CounterexampleWitness witness, const InputSteps& startUp,
+    KInductionResult::CounterexampleWitness witness, const InputSteps& reset,
     const SequentialDesignModel& model, const AlignedSignals& inputs) {
   std::unordered_map<std::string, size_t> position;
   for (size_t i = 0; i < inputs.names.size(); ++i) {
     position.emplace(inputs.names[i], i);
   }
-  InputSteps steps = startUp;
-  steps.resize(startUp.size() + witness.badFrame + 1, std::vector<bool>(inputs.names.size()));
+  InputSteps steps = reset;
+  steps.resize(reset.size() + witness.badFrame + 1, std::vector<bool>(inputs.names.size()));
   for (const auto& frame : witness.inputTrace) {
     if (frame.frame > witness.badFrame) {
       continue;
     }
     for (const auto& assignment : frame.assignments) {
       if (const auto it = position.find(assignment.signal); it != position.end()) {
-        steps[startUp.size() + frame.frame][it->second] = assignment.value;
+        steps[reset.size() + frame.frame][it->second] = assignment.value;
       }
     }
   }
@@ -3772,24 +3790,24 @@ KInductionResult::CounterexampleWitness designTrace(
                                                             model.clockLevelInputs.end());
   for (size_t i = 0; i < inputs.keys0.size(); ++i) {
     if (levels.contains(inputs.keys0[i])) {
-      for (size_t step = steps.size(); step-- > 0;) {
-        // At time 0 the value before the step is the value itself.
-        steps[step][i] = step != 0 ? steps[step - 1][i] : startUp.empty() && steps[0][i];
+      // At time 0 the value before the step is the value itself.
+      for (size_t step = steps.size() - 1; step > 0; --step) {
+        steps[step][i] = steps[step - 1][i];
       }
     }
   }
-  const auto middle = steps.begin() + static_cast<std::ptrdiff_t>(startUp.size());
+  const auto middle = steps.begin() + static_cast<std::ptrdiff_t>(reset.size());
   witness.resetInputTrace = inputFrames({steps.begin(), middle}, inputs.names);
   witness.inputTrace = inputFrames({middle, steps.end()}, inputs.names);
   return witness;
 }
 
-// Adds the proof of some outputs to `result`. Every output pair is a proof of
-// its own, so the proved outputs add up (Mukherjee, Jain, Takayama, Fujita,
-// Abraham and Fussell, "An efficient filter-based approach for combinational
-// verification", DATE 1999, section 2.1).
-void addPart(SequentialEquivalenceResult& result, SequentialEquivalenceResult part,
-             const std::vector<size_t>& outputs, const std::vector<std::string>& names) {
+// Adds the proof of the compared outputs to `result`. Every output pair is a
+// proof of its own, so the proved ones count without the others (Mukherjee,
+// Jain, Takayama, Fujita, Abraham and Fussell, "An efficient filter-based
+// approach for combinational verification", DATE 1999, section 2.1).
+void addProof(SequentialEquivalenceResult& result, SequentialEquivalenceResult part,
+              const std::vector<size_t>& outputs, const std::vector<std::string>& names) {
   std::unordered_map<std::string, size_t> position;
   for (const size_t output : outputs) {
     position.emplace(names[output], output);
@@ -3800,40 +3818,38 @@ void addPart(SequentialEquivalenceResult& result, SequentialEquivalenceResult pa
   append(result.skippedObservedOutputs, part.skippedObservedOutputs);
   append(result.multiClockDomainSkippedOutputs, part.multiClockDomainSkippedOutputs);
   append(result.opaqueCellSkippedOutputs, part.opaqueCellSkippedOutputs);
-  auto& progress = *result.proofProgress;
-  progress.provenOutputs += provedOutputCount(part);
-  progress.totalOutputs += part.coveredOutputs;
-  result.coveredOutputs += part.coveredOutputs;
-  if (part.proofProgress.has_value()) {
-    progress.engineLabel = part.proofProgress->engineLabel;
-    for (auto& output : part.proofProgress->unprovenOutputs) {
-      const auto it = position.find(output.name);
-      progress.unprovenOutputs.push_back(
-          {it == position.end() ? output.index : it->second, std::move(output.name)});
+  const size_t proved = provedOutputCount(part);
+  if (proved != part.coveredOutputs) {
+    auto& progress = result.proofProgress.emplace();
+    progress.provenOutputs = proved;
+    progress.totalOutputs = part.coveredOutputs;
+    if (part.proofProgress.has_value()) {
+      progress.engineLabel = part.proofProgress->engineLabel;
+      for (auto& output : part.proofProgress->unprovenOutputs) {
+        const auto it = position.find(output.name);
+        progress.unprovenOutputs.push_back(
+            {it == position.end() ? output.index : it->second, std::move(output.name)});
+      }
     }
   }
-  result.bound = std::max(result.bound, part.bound);
-  result.reachedMaxK = result.reachedMaxK || part.reachedMaxK;
-  if (part.searchedSteps.has_value()) {
-    result.searchedSteps = std::min(result.searchedSteps.value_or(*part.searchedSteps),
-                                    *part.searchedSteps);
-  }
-  if (result.reason.empty()) {
-    result.reason = std::move(part.reason);
+  result.coveredOutputs = part.coveredOutputs;
+  result.bound = part.bound;
+  result.reachedMaxK = part.reachedMaxK;
+  result.searchedSteps = part.searchedSteps;
+  result.reason = std::move(part.reason);
+  if (proved != 0) {
+    result.status = proved == result.totalOutputs ? SequentialEquivalenceStatus::Equivalent
+                                                  : SequentialEquivalenceStatus::PartiallyProved;
   }
 }
 
 }  // namespace
 
-// The comparison has two stages (Kaiss, Goldenberg, Hanna and Khasidashvili,
-// "Seqver: A Sequential Equivalence Verifier for Hardware Designs", ICCD 2006,
-// section III). The first looks for an input sequence that gives every
-// register behind an output a known value in both designs, with no steps when
-// the declared start values do (StartState.h). An
-// output without one does not proceed to the second stage: nothing is claimed
-// about it. The second proves the outputs equal in every step from the state
-// the sequence ends in, with all inputs free, clocks and resets as well. A
-// difference it finds is a difference of the designs.
+// The comparison starts in the state that the declared start values, or the
+// declared reset, give (StartState.h). An output with a register behind it that
+// has no known value there is not compared: nothing is claimed about it. The
+// others are proved equal in every step from that state, with all inputs free,
+// clocks and resets as well. A difference is a difference of the designs.
 SequentialEquivalenceResult SequentialEquivalenceStrategy::runExtractedModels(
     const SequentialDesignModel& extracted0,
     const SequentialDesignModel& extracted1,
@@ -3877,108 +3893,69 @@ SequentialEquivalenceResult SequentialEquivalenceStrategy::runExtractedModels(
         "including opaque internal cells and connectivity failures.",
         aligned.outputCoverage);
   }
-  StartStateSearch search;
-  search.models = {&model0, &model1};
+  StartStateRequest request;
+  request.models = {&model0, &model1};
   for (size_t i = 0; i < aligned.inputs.names.size(); ++i) {
-    search.inputs.push_back({aligned.inputs.keys0[i], aligned.inputs.keys1[i]});
+    request.inputs.push_back({aligned.inputs.keys0[i], aligned.inputs.keys1[i]});
   }
   for (size_t i = 0; i < aligned.outputs.names.size(); ++i) {
-    search.outputs.push_back({aligned.outputs.keys0[i], aligned.outputs.keys1[i]});
+    request.outputs.push_back({aligned.outputs.keys0[i], aligned.outputs.keys1[i]});
   }
-  if (auto error = resolveResetInputs(resetSpec_, aligned.inputs, search.resetInputs)) {
+  if (auto error = resolveResetInputs(resetSpec_, aligned.inputs, request.resetInputs)) {
     return unsupported(*error, aligned.outputCoverage);
   }
-  search.resetCycles = resetSpec_.cycles;
-  const StartStates starts =
-      findStartStates(search, secDiagEnabled || secSummaryStatsEnabled());
+  request.resetCycles = resetSpec_.cycles;
+  const StartState start = findStartState(request);
 
   SequentialEquivalenceResult result = makeSecResult(
       SequentialEquivalenceStatus::Inconclusive, 0, "", aligned.outputCoverage,
       extractedBoundaryReports);
   result.coveredOutputs = 0;
-  result.resetReport = resetReport(model0, model1, starts, search.resetInputs.empty()
-                                                               ? 0
-                                                               : search.resetCycles);
-  for (const size_t output : starts.notFound) {
+  result.resetReport = resetReport(model0, model1, start,
+                                   request.resetInputs.empty() ? 0 : request.resetCycles);
+  for (const size_t output : start.notCompared) {
     const std::string& name = aligned.outputs.names[output];
-    result.outputsWithoutStartUp.push_back(name);
+    result.outputsNotCompared.push_back(name);
     result.skippedObservedOutputs.push_back(
-        name + ": no input sequence was found that gives it and every register "
-               "behind it a known value in both designs");
+        name + ": a register behind it has no known value where the comparison starts");
   }
-  result.proofProgress.emplace();
-  for (size_t i = 0; i < starts.found.size(); ++i) {
-    const StartState& start = starts.found[i];
-    result.startUpSteps = std::max(result.startUpSteps, start.inputs.size());
-    SequentialEquivalenceStrategy stage(*this);
-    for (const size_t output : start.outputs) {
-      stage.comparedOutputs_.insert(aligned.outputs.names[output]);
-    }
-    if (i != 0 && exportOptions_.enabled()) {
-      std::filesystem::path path = exportOptions_.path;
-      path.replace_filename(path.stem().string() + "-" + std::to_string(i + 1) +
-                            path.extension().string());
-      stage.exportOptions_.path = path.string();
-    }
-    SequentialEquivalenceResult part =
-        stage.compareFromInitialStates(modelFrom(start, startedModel(model0, start.state[0])),
-                                       modelFrom(start, startedModel(model1, start.state[1])),
-                                       maxK);
-    if (part.status == SequentialEquivalenceStatus::Different) {
-      if (part.witness.has_value()) {
-        KInductionResult::CounterexampleWitness proofTrace = *part.witness;
-        part.witness = designTrace(std::move(*part.witness), start.inputs, model0, aligned.inputs);
-        part.reason = formatCounterexampleWitness(
-            {KInductionStatus::Different, part.bound, part.witness}, model0, model1, top0_, top1_);
-        if (waveform_) {
-          proofTrace.resetInputTrace = inputFrames(start.inputs, aligned.inputs.names);
-          const SequentialDesignModel shown0 = modelFrom(start, model0);
-          const SequentialDesignModel shown1 = modelFrom(start, model1);
-          ComparisonWaveformRequest request;
-          request.designs = {{{&shown0, top0_}, {&shown1, top1_}}};
-          request.comparedOutputs = aligned.outputs.names;
-          part.waveform = buildComparisonVcd(request, proofTrace, &part.testbench);
-        }
-      }
-      part.totalOutputs = result.totalOutputs;
-      part.coveredOutputs += result.coveredOutputs;
-      part.resetReport = result.resetReport;
-      part.startUpSteps = start.inputs.size();
-      return part;
-    }
-    if (part.status == SequentialEquivalenceStatus::Exported) {
-      result.reason += (result.reason.empty() ? "" : "; ") + part.reason;
-      result.status = part.status;
-      result.coveredOutputs += part.coveredOutputs;
-      continue;
-    }
-    for (const size_t output : start.outputs) {
-      if (starts.unknownAfterReset[output]) {
-        result.outputsThatCanBeUnknown.push_back(aligned.outputs.names[output]);
-      }
-    }
-    addPart(result, std::move(part), start.outputs, aligned.outputs.names);
-  }
-  if (result.status == SequentialEquivalenceStatus::Exported) {
+  if (start.compared.size() == 0) {
     return result;
   }
-  // Only a proved output is said to be equal once its registers are known.
-  std::unordered_set<std::string> open;
-  for (const auto& output : result.proofProgress->unprovenOutputs) {
-    open.insert(output.name);
+  SequentialEquivalenceStrategy stage(*this);
+  for (const size_t output : start.compared) {
+    stage.comparedOutputs_.insert(aligned.outputs.names[output]);
   }
-  std::erase_if(result.outputsThatCanBeUnknown,
-                [&](const std::string& name) { return open.contains(name); });
-  const size_t proved = result.proofProgress->provenOutputs;
-  if (proved == result.proofProgress->totalOutputs) {
-    result.proofProgress.reset();
+  SequentialEquivalenceResult part = stage.compareFromInitialStates(
+      startedModel(model0, start, 0), startedModel(model1, start, 1), maxK);
+  if (part.status == SequentialEquivalenceStatus::Different) {
+    if (part.witness.has_value()) {
+      KInductionResult::CounterexampleWitness proofTrace = *part.witness;
+      const InputSteps reset = resetSteps(start, proofTrace, model0, aligned.inputs);
+      part.witness = designTrace(std::move(*part.witness), reset, model0, aligned.inputs);
+      part.reason = formatCounterexampleWitness(
+          {KInductionStatus::Different, part.bound, part.witness}, model0, model1, top0_, top1_);
+      if (waveform_) {
+        proofTrace.resetInputTrace = inputFrames(reset, aligned.inputs.names);
+        const SequentialDesignModel shown0 = shownModel(model0);
+        const SequentialDesignModel shown1 = shownModel(model1);
+        ComparisonWaveformRequest waveform;
+        waveform.designs = {{{&shown0, top0_}, {&shown1, top1_}}};
+        waveform.comparedOutputs = aligned.outputs.names;
+        part.waveform = buildComparisonVcd(waveform, proofTrace, &part.testbench);
+      }
+    }
+    part.totalOutputs = result.totalOutputs;
+    part.resetReport = result.resetReport;
+    return part;
   }
-  if (proved == 0) {
-    result.outputsThatCanBeUnknown.clear();
-  } else {
-    result.status = proved == result.totalOutputs ? SequentialEquivalenceStatus::Equivalent
-                                                  : SequentialEquivalenceStatus::PartiallyProved;
+  if (part.status == SequentialEquivalenceStatus::Exported) {
+    result.reason = part.reason;
+    result.status = part.status;
+    result.coveredOutputs = part.coveredOutputs;
+    return result;
   }
+  addProof(result, std::move(part), start.compared, aligned.outputs.names);
   return result;
 }
 

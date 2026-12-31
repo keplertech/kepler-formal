@@ -2,6 +2,12 @@
 # SPDX-License-Identifier: Apache-2.0
 
 format: verilog
+# Reset as in the testbench of https://github.com/chipsalliance/rocket-chip
+sec_reset:
+  cycles: 10
+  ports:
+    - name: reset
+      active_value: 1
 input_paths:
   - ./examples/tinyrocket/tinyrocket.v
   - ./examples/tinyrocket/tinyrocket.v

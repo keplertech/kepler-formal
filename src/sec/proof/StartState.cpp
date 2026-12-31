@@ -3,26 +3,25 @@
 
 #include "proof/StartState.h"
 
-#include <algorithm>
-#include <bit>
-#include <cstdio>
+#include <cstdint>
 #include <limits>
-#include <random>
 #include <unordered_set>
 
 #include "BoolExpr.h"
+#include "clocks/SecClockModel.h"
 
 namespace KEPLER_FORMAL::SEC {
 namespace {
 
 constexpr uint32_t kNoGate = std::numeric_limits<uint32_t>::max();
-constexpr uint64_t kAll = ~uint64_t{0};
 
-// A value in each of 64 runs: whether it can be 1 and whether it can be 0.
-// Both bits set is the unknown value.
+// Whether a value can be 1 and whether it can be 0: both for the unknown value.
 struct Rails {
-  uint64_t one = kAll;
-  uint64_t zero = kAll;
+  bool one = true;
+  bool zero = true;
+
+  static Rails of(bool value) { return {value, !value}; }
+  bool isKnown() const { return one != zero; }
 };
 
 // The formulas of one design as gates, each after the ones it reads.
@@ -40,6 +39,7 @@ class Circuit {
     const auto [it, isNew] = leafOf_.try_emplace(var, static_cast<uint32_t>(gates_.size()));
     if (isNew) {
       gates_.push_back({Op::VAR});
+      signals_.push_back(var < 2 ? Rails::of(var == 1) : Rails{});
     }
     return it->second;
   }
@@ -68,36 +68,13 @@ class Circuit {
       }
       gates_.push_back({node->getOp(), gateOf_.at(node->getLeft()),
                         node->getRight() == nullptr ? kNoGate : gateOf_.at(node->getRight())});
+      signals_.push_back({});
       gateOf_.emplace(node, static_cast<uint32_t>(gates_.size() - 1));
       stack.pop_back();
     }
     return gateOf_.at(root);
   }
 
-  // Once all formulas are in: who reads each gate, a state bit reading its
-  // next value.
-  void connect() {
-    signals_.assign(gates_.size(), Rails{});
-    for (const auto& [constant, value] : {std::pair{0, Rails{0, kAll}}, {1, Rails{kAll, 0}}}) {
-      if (const auto it = leafOf_.find(constant); it != leafOf_.end()) {
-        signals_[it->second] = value;
-      }
-    }
-    readers_.assign(gates_.size(), {});
-    for (uint32_t i = 0; i < gates_.size(); ++i) {
-      if (gates_[i].op != Op::VAR) {
-        readers_[gates_[i].left].push_back(i);
-        if (gates_[i].right != kNoGate) {
-          readers_[gates_[i].right].push_back(i);
-        }
-      }
-    }
-    for (size_t i = 0; i < state_.size(); ++i) {
-      readers_[next_[i]].push_back(state_[i]);
-    }
-  }
-
-  size_t size() const { return gates_.size(); }
   std::vector<Rails>& state() { return values_; }
   void set(uint32_t leaf, Rails value) { signals_[leaf] = value; }
 
@@ -117,46 +94,44 @@ class Circuit {
         continue;
       }
       const Rails b = signals_[gate.right];
-      signals_[i] = gate.op == Op::AND  ? Rails{a.one & b.one, a.zero | b.zero}
-                    : gate.op == Op::OR ? Rails{a.one | b.one, a.zero & b.zero}
-                                        : Rails{(a.one & b.zero) | (a.zero & b.one),
-                                                (a.one & b.one) | (a.zero & b.zero)};
+      signals_[i] = gate.op == Op::AND  ? Rails{a.one && b.one, a.zero || b.zero}
+                    : gate.op == Op::OR ? Rails{a.one || b.one, a.zero && b.zero}
+                                        : Rails{(a.one && b.zero) || (a.zero && b.one),
+                                                (a.one && b.one) || (a.zero && b.zero)};
     }
     for (size_t i = 0; i < state_.size(); ++i) {
       values_[i] = signals_[next_[i]];
     }
   }
 
-  // Per gate, the runs in which a state bit behind it is unknown.
-  const std::vector<uint64_t>& unknownBehind() {
-    std::vector<uint64_t> unknown;
-    for (const Rails& value : values_) {
-      unknown.push_back(value.one & value.zero);
-    }
-    return behind(unknown);
-  }
-
-  // Per gate, the runs that `marks` gives for a state bit behind it, behind it
-  // directly or through other state bits.
-  const std::vector<uint64_t>& behind(const std::vector<uint64_t>& marks) {
-    behind_.assign(gates_.size(), 0);
-    std::vector<uint32_t> stack;
-    for (size_t i = 0; i < state_.size(); ++i) {
-      if ((behind_[state_[i]] = marks[i]) != 0) {
-        stack.push_back(state_[i]);
-      }
-    }
-    while (stack.size() != 0) {
-      const uint32_t gate = stack.back();
-      stack.pop_back();
-      for (const uint32_t reader : readers_[gate]) {
-        if ((behind_[gate] & ~behind_[reader]) != 0) {
-          behind_[reader] |= behind_[gate];
-          stack.push_back(reader);
+  // Per gate, whether it reads one of the state bits `marked`, directly or
+  // through other state bits.
+  std::vector<bool> reading(const std::vector<bool>& marked) const {
+    std::vector<std::vector<uint32_t>> readers(gates_.size());
+    for (uint32_t i = 0; i < gates_.size(); ++i) {
+      for (const uint32_t read : {gates_[i].left, gates_[i].right}) {
+        if (read != kNoGate) {
+          readers[read].push_back(i);
         }
       }
     }
-    return behind_;
+    std::vector<uint32_t> stack;
+    for (size_t i = 0; i < state_.size(); ++i) {
+      readers[next_[i]].push_back(state_[i]);
+      if (marked[i]) {
+        stack.push_back(state_[i]);
+      }
+    }
+    std::vector<bool> result(gates_.size());
+    while (stack.size() != 0) {
+      const uint32_t gate = stack.back();
+      stack.pop_back();
+      if (!result[gate]) {
+        result[gate] = true;
+        stack.insert(stack.end(), readers[gate].begin(), readers[gate].end());
+      }
+    }
+    return result;
   }
 
   // Whether each state bit is behind one of the gates `roots`.
@@ -196,333 +171,158 @@ class Circuit {
   };
 
   std::vector<Gate> gates_;
+  std::vector<Rails> signals_;
   std::unordered_map<size_t, uint32_t> leafOf_;
   std::unordered_map<BoolExpr*, uint32_t> gateOf_;
   std::vector<uint32_t> state_;
   std::vector<uint32_t> next_;
   std::vector<Rails> values_;
-  std::vector<Rails> signals_;
-  std::vector<std::vector<uint32_t>> readers_;
-  std::vector<uint64_t> behind_;
 };
 
-class Search {
- public:
-  explicit Search(const StartStateSearch& search)
-      : search_(search), circuits_{Circuit(*search.models[0]), Circuit(*search.models[1])} {
-    for (size_t d = 0; d < 2; ++d) {
-      const auto& model = *search.models[d];
-      for (const auto& keys : search.outputs) {
-        outputs_[d].push_back(circuits_[d].add(model.observedOutputExprByKey.at(keys[d])));
-      }
-      for (const auto& keys : search.inputs) {
-        inputs_[d].push_back(circuits_[d].leaf(model.inputVarByKey.at(keys[d])));
-      }
-      circuits_[d].connect();
-    }
-    findClocks();
-    resetSteps_ = search.resetInputs.size() == 0 || search.resetCycles == 0
-                      ? 0
-                      : 1 + 2 * search.resetCycles;
-  }
+using Keys = std::unordered_set<SignalKey, SignalKeyHash>;
 
-  StartStates run(bool diagnostics) {
-    StartStates result;
-    result.unknownAfterReset = afterResetAlone(result);
-    startValues();
-    std::mt19937_64 random(1);
-    // An input is 1 with a probability of 1/8, 1/2 or 7/8, one of them in each
-    // run, so that a reset input that nobody declared rests in some runs.
-    std::vector<uint64_t> seldom(inputs_[0].size());
-    std::vector<uint64_t> often(seldom.size());
-    for (size_t i = 0; i < seldom.size(); ++i) {
-      const uint64_t biased = random();
-      const uint64_t high = random();
-      seldom[i] = biased & ~high;
-      often[i] = biased & high;
-    }
-    // In these runs every clock moves in every step.
-    constexpr uint64_t kSteadyClocks = 0xffffffffffff;
-    // The inputs of every step, and what each look found: the outputs that are
-    // started up, by run.
-    std::vector<std::vector<uint64_t>> trace;
-    std::vector<std::pair<size_t, std::vector<uint64_t>>> looks;
-    uint64_t work = 0;
-    for (size_t step = 0;; ++step) {
-      const bool last = step == resetSteps_ + search_.steps || work >= search_.work;
-      if (last || (step >= resetSteps_ && isLook(step - resetSteps_))) {
-        looks.emplace_back(step, startedUp());
-        if (last || coversAll(looks.back().second)) {
-          break;
-        }
+// The inputs that are a clock of one of the designs, a declared reset aside:
+// the recognized clocks, and any input at the clock pin of a register, such as
+// the output of a block set as a boundary.
+std::vector<bool> clocksOf(const StartStateRequest& request) {
+  std::vector<bool> result(request.inputs.size());
+  for (size_t d = 0; d < 2; ++d) {
+    const auto& model = *request.models[d];
+    std::unordered_set<size_t> clocks(model.clockCarrierVarIDs.begin(),
+                                      model.clockCarrierVarIDs.end());
+    for (const auto& [_, pins] : model.pinsByStateKey) {
+      if (pins.isLatch || pins.clock == nullptr) {
+        continue;
       }
-      std::vector<uint64_t> word(seldom.size());
-      for (size_t i = 0; i < word.size(); ++i) {
-        const uint64_t fair = random();
-        const uint64_t oneInEight = fair & random() & random();
-        word[i] = (fair & ~(seldom[i] | often[i])) | (oneInEight & seldom[i]) |
-                  (~oneInEight & often[i]);
-        if (isClock_[i]) {
-          const uint64_t steady = step < resetSteps_ ? kAll : kSteadyClocks;
-          word[i] = step == 0 ? 0 : (~trace.back()[i] & steady) | (fair & ~steady);
-        }
-      }
-      if (resetSteps_ != 0) {
-        for (const auto& [input, active] : search_.resetInputs) {
-          word[input] = active == (step < resetSteps_) ? kAll : 0;
-        }
-      }
-      drive(word);
-      trace.push_back(std::move(word));
-      work += circuits_[0].size() + circuits_[1].size();
-    }
-    collect(trace, looks, result);
-    if (diagnostics) {
-      size_t steps = 0;
-      for (const auto& found : result.found) {
-        steps = std::max(steps, found.inputs.size());
-      }
-      printf("SEC summary: start_state outputs=%zu not_found=%zu sequences=%zu longest=%zu "
-             "steps=%zu gates=%zu\n",
-             search_.outputs.size(), result.notFound.size(), result.found.size(), steps,
-             trace.size(), circuits_[0].size() + circuits_[1].size());
-      fflush(stdout);
-    }
-    return result;
-  }
-
- private:
-  static bool isLook(size_t step) { return step % 64 == 0 || std::has_single_bit(step); }
-
-  // The inputs to move in every step: the clocks, or without a recognized
-  // one every input that a clock pin reads, a reset aside.
-  void findClocks() {
-    isClock_.assign(search_.inputs.size(), false);
-    std::vector<bool> isRead(search_.inputs.size());
-    for (size_t d = 0; d < 2; ++d) {
-      const auto& model = *search_.models[d];
-      const std::unordered_set<size_t> clocks(model.clockCarrierVarIDs.begin(),
-                                              model.clockCarrierVarIDs.end());
-      const std::unordered_set<SignalKey, SignalKeyHash> levels(model.clockLevelInputs.begin(),
-                                                                model.clockLevelInputs.end());
-      for (size_t i = 0; i < search_.inputs.size(); ++i) {
-        const SignalKey& key = search_.inputs[i][d];
-        isRead[i] = isRead[i] || levels.contains(key);
-        isClock_[i] = isClock_[i] ||
-                      (levels.contains(key) && clocks.contains(model.inputVarByKey.at(key)));
+      const BoolExpr* pin =
+          pins.clock->getOp() == Op::NOT ? pins.clock->getLeft() : pins.clock;
+      if (pin->getOp() == Op::VAR) {
+        clocks.insert(pin->getId());
       }
     }
-    for (const auto& [input, _] : search_.resetInputs) {
-      isClock_[input] = false;
-      isRead[input] = false;
-    }
-    if (std::find(isClock_.begin(), isClock_.end(), true) == isClock_.end()) {
-      isClock_ = std::move(isRead);
+    const Keys levels(model.clockLevelInputs.begin(), model.clockLevelInputs.end());
+    for (size_t i = 0; i < result.size(); ++i) {
+      const SignalKey& key = request.inputs[i][d];
+      result[i] = result[i] ||
+                  (levels.contains(key) && clocks.contains(model.inputVarByKey.at(key)));
     }
   }
-
-  // Every register at its declared start value, or unknown without one. Before
-  // the first step the inputs that clock pins read are low (addInputLevels).
-  void startValues() {
-    for (size_t d = 0; d < 2; ++d) {
-      const auto& model = *search_.models[d];
-      for (size_t i = 0; i < model.stateBits.size(); ++i) {
-        const auto it = model.initialStateValueByKey.find(model.stateBits[i]);
-        circuits_[d].state()[i] = it == model.initialStateValueByKey.end() ? Rails{}
-                                  : it->second                             ? Rails{kAll, 0}
-                                                                           : Rails{0, kAll};
-      }
-    }
+  for (const auto& [input, _] : request.resetInputs) {
+    result[input] = false;
   }
-
-  // Per output, whether a register behind it has a declared start value.
-  std::vector<bool> readsStartValue() {
-    std::vector<bool> result(search_.outputs.size());
-    for (size_t d = 0; d < 2; ++d) {
-      const auto& model = *search_.models[d];
-      std::unordered_set<SignalKey, SignalKeyHash> levels;
-      for (const auto& key : model.clockLevelInputs) {
-        levels.insert(SequentialDesignModel::clockLevelStateKey(key));
-      }
-      std::vector<uint64_t> marks;
-      for (const auto& key : model.stateBits) {
-        marks.push_back(model.initialStateValueByKey.contains(key) && !levels.contains(key) ? 1
-                                                                                            : 0);
-      }
-      const auto& marked = circuits_[d].behind(marks);
-      for (size_t i = 0; i < result.size(); ++i) {
-        result[i] = result[i] || marked[outputs_[d][i]] != 0;
-      }
-    }
-    return result;
-  }
-
-  void drive(const std::vector<uint64_t>& word) {
-    for (size_t d = 0; d < 2; ++d) {
-      for (size_t i = 0; i < word.size(); ++i) {
-        circuits_[d].set(inputs_[d][i], {word[i], ~word[i]});
-      }
-      circuits_[d].step();
-    }
-  }
-
-  // Per output, the runs in which every state bit behind it is known.
-  std::vector<uint64_t> startedUp() {
-    std::vector<uint64_t> result(search_.outputs.size(), kAll);
-    for (size_t d = 0; d < 2; ++d) {
-      const auto& unknown = circuits_[d].unknownBehind();
-      for (size_t i = 0; i < result.size(); ++i) {
-        result[i] &= ~unknown[outputs_[d][i]];
-      }
-    }
-    return result;
-  }
-
-  static bool coversAll(const std::vector<uint64_t>& started) {
-    uint64_t runs = kAll;
-    for (const uint64_t word : started) {
-      runs &= word;
-    }
-    return runs != 0;
-  }
-
-  // What the declared start values and the declared reset give alone, with
-  // every other input but the clocks unknown.
-  std::vector<bool> afterResetAlone(StartStates& result) {
-    startValues();
-    std::vector<Rails> values(search_.inputs.size());
-    for (const auto& [input, active] : search_.resetInputs) {
-      values[input] = active ? Rails{kAll, 0} : Rails{0, kAll};
-    }
-    for (size_t step = 0; step < resetSteps_; ++step) {
-      for (size_t d = 0; d < 2; ++d) {
-        for (size_t i = 0; i < values.size(); ++i) {
-          circuits_[d].set(inputs_[d][i], !isClock_[i]    ? values[i]
-                                          : step % 2 == 1 ? Rails{kAll, 0}
-                                                          : Rails{0, kAll});
-        }
-        circuits_[d].step();
-      }
-    }
-    for (size_t d = 0; d < 2; ++d) {
-      for (size_t i = 0; i < search_.models[d]->stateBits.size(); ++i) {
-        const Rails value = circuits_[d].state()[i];
-        if ((value.one & value.zero) != 0) {
-          result.unknownStateAfterReset[d].push_back(search_.models[d]->stateBits[i]);
-        }
-      }
-    }
-    std::vector<bool> unknown;
-    for (const uint64_t started : startedUp()) {
-      unknown.push_back(started != kAll);
-    }
-    return unknown;
-  }
-
-  // Shares the outputs out to as few runs as a greedy choice needs, each cut
-  // off at the first look that has them all. What the declared start values, or
-  // the declared reset after them, make known is compared from there: no input
-  // needs to bring such a state back later.
-  void collect(const std::vector<std::vector<uint64_t>>& trace,
-               const std::vector<std::pair<size_t, std::vector<uint64_t>>>& looks,
-               StartStates& result) {
-    const auto& first = looks.front().second;
-    const auto& final = looks.back().second;
-    const auto fromStartValue = readsStartValue();
-    bool atOnce = false;
-    for (size_t i = 0; i < first.size(); ++i) {
-      atOnce = atOnce || (first[i] != 0 && fromStartValue[i]);
-    }
-    std::vector<size_t> early;
-    std::vector<size_t> open;
-    for (size_t i = 0; i < final.size(); ++i) {
-      (final[i] == 0 ? result.notFound : atOnce && first[i] != 0 ? early : open).push_back(i);
-    }
-    struct Chosen {
-      size_t run = 0;
-      size_t step = 0;
-    };
-    std::vector<Chosen> chosen;
-    const auto choose = [&](std::vector<size_t>& outputs, const std::vector<uint64_t>& started) {
-      while (outputs.size() != 0) {
-        size_t best = 0;
-        size_t bestCount = 0;
-        for (size_t run = 0; run < 64; ++run) {
-          const size_t count = std::count_if(outputs.begin(), outputs.end(),
-                                             [&](size_t i) { return (started[i] >> run) & 1; });
-          if (count > bestCount) {
-            best = run;
-            bestCount = count;
-          }
-        }
-        StartState found;
-        std::erase_if(outputs, [&](size_t i) {
-          if (((started[i] >> best) & 1) == 0) {
-            return false;
-          }
-          found.outputs.push_back(i);
-          return true;
-        });
-        const auto look = std::find_if(looks.begin(), looks.end(), [&](const auto& candidate) {
-          return std::all_of(found.outputs.begin(), found.outputs.end(),
-                             [&](size_t i) { return (candidate.second[i] >> best) & 1; });
-        });
-        chosen.push_back({best, look->first});
-        result.found.push_back(std::move(found));
-      }
-    };
-    choose(early, first);
-    choose(open, final);
-    // The states: the chosen runs once more.
-    startValues();
-    for (size_t step = 0; step <= trace.size(); ++step) {
-      for (size_t i = 0; i < chosen.size(); ++i) {
-        if (chosen[i].step == step) {
-          readState(chosen[i].run, result.found[i]);
-        } else if (chosen[i].step > step) {
-          auto& values = result.found[i].inputs.emplace_back();
-          for (const uint64_t word : trace[step]) {
-            values.push_back((word >> chosen[i].run) & 1);
-          }
-        }
-      }
-      if (step == trace.size() ||
-          std::all_of(chosen.begin(), chosen.end(),
-                      [&](const Chosen& run) { return run.step <= step; })) {
-        break;
-      }
-      drive(trace[step]);
-    }
-  }
-
-  void readState(size_t run, StartState& found) {
-    for (size_t d = 0; d < 2; ++d) {
-      std::vector<uint32_t> roots;
-      for (const size_t output : found.outputs) {
-        roots.push_back(outputs_[d][output]);
-      }
-      const auto behind = circuits_[d].stateBehind(roots);
-      for (size_t i = 0; i < behind.size(); ++i) {
-        if (behind[i]) {
-          found.state[d].emplace(search_.models[d]->stateBits[i],
-                                 (circuits_[d].state()[i].one >> run) & 1);
-        }
-      }
-    }
-  }
-
-  const StartStateSearch& search_;
-  std::array<Circuit, 2> circuits_;
-  std::array<std::vector<uint32_t>, 2> inputs_;
-  std::array<std::vector<uint32_t>, 2> outputs_;
-  std::vector<bool> isClock_;
-  size_t resetSteps_ = 0;
-};
+  return result;
+}
 
 }  // namespace
 
-StartStates findStartStates(const StartStateSearch& search, bool diagnostics) {
-  return Search(search).run(diagnostics);
+StartState findStartState(const StartStateRequest& request) {
+  StartState result;
+  const bool hasReset = request.resetInputs.size() != 0 && request.resetCycles != 0;
+  // One step before the first clock edge, and two for each clock cycle.
+  const size_t resetSteps = hasReset ? 1 + 2 * request.resetCycles : 0;
+  const auto isClock = clocksOf(request);
+  std::vector<bool> isKnownInput = isClock;
+  for (const auto& [input, _] : request.resetInputs) {
+    isKnownInput[input] = true;
+  }
+  for (size_t step = 0; step < resetSteps; ++step) {
+    auto& values = result.resetTrace.emplace_back(isClock);
+    for (size_t i = 0; i < values.size(); ++i) {
+      values[i] = isClock[i] && step % 2 == 1;
+    }
+    for (const auto& [input, active] : request.resetInputs) {
+      values[input] = active;
+    }
+  }
+
+  std::vector<bool> isUnknown(request.outputs.size());
+  std::array<std::vector<uint32_t>, 2> outputs;
+  std::array<Circuit, 2> circuits{Circuit(*request.models[0]), Circuit(*request.models[1])};
+  for (size_t d = 0; d < 2; ++d) {
+    const auto& model = *request.models[d];
+    Circuit& circuit = circuits[d];
+    std::vector<uint32_t> inputs;
+    for (const auto& keys : request.inputs) {
+      inputs.push_back(circuit.leaf(model.inputVarByKey.at(keys[d])));
+    }
+    for (const auto& keys : request.outputs) {
+      outputs[d].push_back(circuit.add(model.observedOutputExprByKey.at(keys[d])));
+    }
+    if (!hasReset) {
+      for (size_t i = 0; i < model.stateBits.size(); ++i) {
+        const auto it = model.initialStateValueByKey.find(model.stateBits[i]);
+        if (it != model.initialStateValueByKey.end()) {
+          circuit.state()[i] = Rails::of(it->second);
+        }
+      }
+    }
+    for (const auto& values : result.resetTrace) {
+      for (size_t i = 0; i < inputs.size(); ++i) {
+        circuit.set(inputs[i], isKnownInput[i] ? Rails::of(values[i]) : Rails{});
+      }
+      circuit.step();
+    }
+    // A state bit for the value of an input before the step is no register.
+    std::unordered_map<SignalKey, SignalKey, SignalKeyHash> inputOfLevel;
+    for (const auto& key : model.clockLevelInputs) {
+      inputOfLevel.emplace(SequentialDesignModel::clockLevelStateKey(key), key);
+    }
+    // What a register shows after the reset can be known, or be the value of an
+    // input, while its state bit is not: a clear acts, or a latch is open.
+    std::unordered_map<size_t, BoolExpr*> known;
+    std::unordered_map<BoolExpr*, BoolExpr*> memo;
+    if (hasReset) {
+      for (size_t i = 0; i < model.stateBits.size(); ++i) {
+        if (const Rails value = circuit.state()[i]; value.isKnown()) {
+          known.emplace(model.inputVarByKey.at(model.stateBits[i]),
+                        value.one ? BoolExpr::createTrue() : BoolExpr::createFalse());
+        }
+      }
+    }
+    const auto isRead = [&](const SignalKey& key) {
+      const auto shown = model.shownStateExprByStateKey.find(key);
+      return shown == model.shownStateExprByStateKey.end() ||
+             substituteBoolExprVariableExpressions(shown->second, known, memo)
+                 ->getSupportVars()
+                 .contains(model.inputVarByKey.at(key));
+    };
+    std::vector<bool> unknown;
+    for (size_t i = 0; i < model.stateBits.size(); ++i) {
+      const SignalKey& key = model.stateBits[i];
+      const auto level = inputOfLevel.find(key);
+      const Rails value = circuit.state()[i];
+      const bool isOpen = !hasReset || !value.isKnown();
+      if (level != inputOfLevel.end() && isOpen) {
+        result.openLevels[d].push_back(level->second);
+      }
+      unknown.push_back(level == inputOfLevel.end() && !value.isKnown() && isRead(key));
+      if (unknown.back()) {
+        result.unknownState[d].push_back(key);
+      }
+    }
+    const auto reads = circuit.reading(unknown);
+    for (size_t i = 0; i < isUnknown.size(); ++i) {
+      isUnknown[i] = isUnknown[i] || reads[outputs[d][i]];
+    }
+  }
+  for (size_t i = 0; i < isUnknown.size(); ++i) {
+    (isUnknown[i] ? result.notCompared : result.compared).push_back(i);
+  }
+  for (size_t d = 0; d < 2; ++d) {
+    Circuit& circuit = circuits[d];
+    std::vector<uint32_t> roots;
+    for (const size_t output : result.compared) {
+      roots.push_back(outputs[d][output]);
+    }
+    const auto behind = circuit.stateBehind(roots);
+    for (size_t i = 0; i < behind.size(); ++i) {
+      if (behind[i]) {
+        const Rails value = circuit.state()[i];
+        result.state[d].emplace(request.models[d]->stateBits[i], value.isKnown() && value.one);
+      }
+    }
+  }
+  return result;
 }
 
 }  // namespace KEPLER_FORMAL::SEC

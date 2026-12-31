@@ -103,11 +103,11 @@ all, so a clock gate with a latch is not affected.
 
 ## The Proof
 
-The comparison has two stages ([KGHK06], section III). The first looks for an
-input sequence that gives every register behind an output a known value in both
-designs; see [sec-reset-bootstrap.md](sec-reset-bootstrap.md). The second
-starts where that sequence ends and proves the outputs equal in every step,
-for all inputs. An output without a sequence is not proved.
+The comparison starts at the declared start values of the registers or at the
+end of a declared reset, during which the clocks run; see
+[sec-reset-bootstrap.md](sec-reset-bootstrap.md). From there the outputs are
+proved equal in every step, for all inputs. An output with a register behind it
+that has no known value at the start is not proved.
 
 Bounds that the user gives, `max_k` and the reset cycles, count clock cycles.
 Everything that a run reports counts steps: the bound of a proof, the step of
@@ -255,7 +255,7 @@ design, not to relate internal names across the two compared designs.
 | --- | --- |
 | Full coverage | Every output was compared in every step, for every order of the clock edges. |
 | Outputs listed with "is not modelled" | They read one of the parts [above](#what-is-not-modelled). |
-| Outputs without a known value | No input sequence was found that starts them up; see [sec-reset-bootstrap.md](sec-reset-bootstrap.md). |
+| Outputs without a known value | A register behind them has no start value and no declared reset reaches it; see [sec-reset-bootstrap.md](sec-reset-bootstrap.md). |
 | A difference while the clock is high | It is real: outputs are compared in every step. |
 
 `--report-skipped-pos` (`report_skipped_pos: true`) writes the outputs that are

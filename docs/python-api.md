@@ -412,8 +412,7 @@ mode: 0 equivalent, 1 partially proved, 2 inconclusive, 3 different, 4 error,
 | `covered_outputs` | Outputs included in the comparison |
 | `total_outputs` | Existing outputs, compared or not |
 | `proven_outputs` | Outputs reported proved by the SEC engine; for LEC without a difference, the outputs compared |
-| `unproven_outputs` | Names of not-yet-proved outputs when the engine reports per-output proof progress, and of the SEC outputs whose registers no input sequence was found to give known values |
-| `outputs_can_be_x` | Names of the proved SEC outputs that can be X at first; X values were not compared |
+| `unproven_outputs` | Names of not-yet-proved outputs when the engine reports per-output proof progress, and of the SEC outputs with a register behind them that has no known value where the comparison starts |
 | `skipped_observed_outputs` | Observed-output names excluded because of extraction or coverage limitations |
 | `mismatches` | `OutputMismatch(output, design1, design2)` for every output that differs in the counterexample; LEC fills it only when a counterexample file is asked for |
 | `waveform` | The trace of a SEC difference as VCD text, or `None` |
@@ -444,13 +443,12 @@ set of covered-but-unproved outputs.
 
 ### Outputs that are X
 
-SEC compares an output from the end of an input sequence that gives every
-register behind it a known value in both designs, or from the start when the
-declared start values do. Without such a sequence the
-output is not proved, usually because no reset reaches its registers, or because
-an `x` literal or a net without a driver is behind it: `status` is then
-`PARTIALLY_PROVED`, or `INCONCLUSIVE` when no output is left. A proved output
-that can be X at first is named in `outputs_can_be_x`. `reason` says both in words. See
+SEC compares an output from the declared start values of its registers, or from
+the end of a declared reset. An output with a register behind it that has no
+known value there is not proved: no start value is declared for the register, no
+reset reaches it, or an `x` literal or a net without a driver is behind it.
+`status` is then `PARTIALLY_PROVED`, or `INCONCLUSIVE` when no output is left,
+and `reason` says it in words. See
 [sec-reset-bootstrap.md](sec-reset-bootstrap.md) for the rule and its sources.
 
 ## Check properties

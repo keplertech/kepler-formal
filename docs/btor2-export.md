@@ -61,10 +61,9 @@ SEC loading, including the identical-input model reuse path.
   output coverage and encoding.
 - In `dual_rail_steady`, a mismatch requires both outputs to be binary-defined
   and opposite. Cycles with an unknown output remain outside that property.
-- Startup and reset timing follow KF's concrete bounded-counterexample
-  semantics. The effective `sec_reset` bootstrap is encoded; as in KF's
-  counterexample checker, a complete binary initial-state assignment can
-  bypass a configured reset prefix.
+- The file starts in the state where the comparison starts
+  ([SEC Reset Bootstrap](sec-reset-bootstrap.md)). The steps of a declared reset
+  come before that state and are not in the file.
 - The file describes the prepared transition-system obligation, rather than
   an engine's SAT clauses. Independently certified internal relations are
   included as constraints when learning is enabled. The selected `max_k` is a KF

@@ -16,7 +16,6 @@ class NativeResult(TypedDict):
     total_outputs: int
     proven_outputs: int
     unproven_outputs: list[str]
-    outputs_can_be_x: list[str]
     skipped_observed_outputs: list[str]
 
 

@@ -1,8 +1,8 @@
 # SEC Reset Bootstrap
 
-SEC compares two designs only after an input sequence has given their registers
-known values. This page describes how that sequence is found and how a declared
-reset helps to find it.
+SEC compares two designs from a start that the designs themselves give: the
+declared start values of their registers, or a reset that the user declares.
+This page describes both.
 
 ## YAML
 
@@ -48,22 +48,27 @@ kepler-formal -verilog -v sec \
 
 ## Semantics
 
-`cycles` must be greater than zero. The declared reset is the first thing SEC
-tries as a start-up: each listed port is held at its `active_value` for one step
-before the first clock edge and for `cycles` clock cycles, two steps each.
+`cycles` must be greater than zero. Each listed port is held at its
+`active_value` for one step before the first clock edge and for `cycles` clock
+cycles, two steps each. The clocks run during that time. So does every other
+input that a register uses as its clock, such as the output of a block set as
+boundary.
 
-The reset is not a condition on the comparison. After the start-up every input
-is free, the reset ports included: a reset that comes again, for a moment or
-between two clock edges, is compared like everything else.
+The reset is not a condition on the comparison. After it every input is free,
+the reset ports included: a reset that comes again, for a moment or between two
+clock edges, is compared like everything else.
 
 Port names are resolved after SEC aligns top-level inputs between the two
 designs. A scalar top input can be named as `reset` even if the aligned bit name
 is reported as `reset[0]`. For a bus reset, name each reset bit explicitly, such
 as `reset_bus[0]`.
 
-## The two stages
+An input that has to rest at a value during the reset, such as a test enable, is
+listed in the same way.
 
-Two designs of one register each, with no reset, show why a start-up is needed:
+## Where the comparison starts
+
+Two designs of one register each, with no reset, show why the start matters:
 
 ```verilog
 always @(posedge clk) r <= r ^ d;    // design 0
@@ -71,48 +76,49 @@ always @(posedge clk) r <= r ^ ~d;   // design 1
 ```
 
 `r` starts unknown and every new value depends on the old one, so it stays
-unknown (X). No known 0 ever meets a known 1, although the designs differ. An
-output that is known at times is no better off: `y = en ? d : r` is known, and
-equal, whenever `en` is set, and hides the same difference in the other steps.
+unknown (X). No known 0 ever meets a known 1, although the designs differ.
 
-SEC therefore compares in two stages ([KGHK06], section III):
+The start is therefore a state in which the registers have known values
+([BMPKJ06], section II). There are two ways to have one:
 
-1. **Start-up.** A register starts at its declared start value, and unknown
-   without one. SEC looks for one input sequence that gives every register behind an output a known value,
-   in both designs. The registers behind an output are those it reads, those
-   that these read, and so on. An output without such a sequence does not go to
-   the second stage and is not proved.
-2. **Comparison.** From the state where the sequence ends all inputs are free,
-   clocks and resets included. The output is proved equal in every step, or a
-   difference is found. All values are known from there on, so every difference
-   is a real one.
+- **Declared start values.** Without a declared reset the comparison starts at
+  time 0. A register with `logic r = 1'b0;` starts at 0, and a register without
+  a start value is unknown. The clocks can be at either level.
+- **A declared reset.** Every register starts unknown, also one with a start
+  value. The reset is simulated on three values, 0, 1 and X, with every other
+  input at X. The comparison starts in the state that the reset ends in.
 
-No register is taken to power up alike in the two designs. Each output is a
-circuit of its own ([KGHK06], section II; [KH03], section 2), so one output
-without a start-up does not hold up the others.
+An output is compared when every register behind it has a known value at the
+start, in both designs. No input can then make the output unknown, which is what
+a reset has to guarantee before two designs can be compared after it ([KKB09],
+definition 4.2, lemma 4.3 and section V.C). The registers behind an output are
+those it reads, those that these read, and so on. **Every other output is not
+proved**: nothing is claimed about it. From the start on all inputs are free,
+clocks and resets included, and the output is proved equal in every step, or a
+difference is found. All values are known from there on, so every difference is
+a real one.
 
-**Declared start values.** A register with `logic r = 1'b0;` starts at 0:
-registers have initial values that define what they do at time 0, and the
-designs are compared with respect to these ([BMPKJ06], section II). When the
-start values make every register behind an output known, the output needs no
-start-up and is compared from time 0, with the clocks at either level. With a
-declared reset the reset runs first, and the comparison starts after it.
+No register is taken to power up alike in the two designs. SEC does not look for
+an input sequence of its own either. A sequence that happens to give the
+registers known values says nothing about the steps before it: a register that
+starts at 0 and can only be set is at 1 after it, and a difference that shows
+while it is 0 would be missed.
 
-The proof then holds for a power-up at these values. An FPGA loads them; most
-chips do not, and a netlist usually declares none, so its registers start
-unknown.
+Each output is a circuit of its own ([KH03], section 2), so one output that is
+not compared does not hold up the others.
 
-**How the sequence is searched for** is ours. It decides only whether one is
-found, never whether two outputs are equal:
+**What each start covers.** With declared start values the proof holds for a
+power-up at these values. An FPGA loads them; most chips do not, and a netlist
+usually declares none. With a declared reset the proof holds from the end of the
+reset. Nothing before that is compared.
 
-- The declared reset comes first, with random values on the other inputs.
-- Then up to 2048 steps follow with the reset at rest. 64 runs go side by side,
-  each with its own probability for every input, so that in some of them a
-  reset input that nobody declared is active first and then stays at rest.
-- In most of the runs the clocks move in every step.
-
-A sequence can exist and not be found. The output is then not proved although
-the designs may be equal.
+**How the clocks run during the reset** does not limit the result. All clocks
+are simulated together, but the comparison leaves every input free, clocks and
+resets included. The proof therefore holds after every real reset that brings
+both designs from any power-up state to known outputs, whatever the clocks do in
+it ([KKB09], theorem 3.1; [MBP07], section 4). A reset that does not do that,
+for example because a clock is off, leaves the outputs to the power-up values,
+and nothing is claimed after it.
 
 ## The first step
 
@@ -125,32 +131,21 @@ and different as soon as it is 1.
 
 ## What the log says
 
-A run states how long the start-up was, unless all outputs are compared from
-time 0:
+With a declared reset a run states what it covers:
 
 ```text
-SEC compares the outputs from the end of an input sequence that gives every register behind them a known value, 5 steps at most. Nothing before that is compared.
+SEC compares the outputs from the end of the declared reset of 2 cycle(s). Nothing before that is compared.
 ```
 
-The result is `partially proved` when some outputs have no start-up, or
+The result is `partially proved` when some outputs are not compared, or
 `inconclusive` when no output is left:
 
 ```text
-SEC: 1 of 1 outputs not proved: no input sequence was found that gives them and every register behind them a known value in both designs, so a difference may hide behind X: y[0].
+SEC: 1 of 1 outputs not proved: a register behind them has no known value where the comparison starts, so a difference may hide behind X: y[0].
 SEC: Declare a reset that reaches their registers to compare them. An x literal or a net without a driver never gets a known value.
 ```
 
-A proved output can still show X before its start-up. SEC names it when the
-declared start values and the declared reset alone do not give its registers
-known values:
-
-```text
-SEC: 1 of the 1 proved outputs can be X, from a register without a known value at the start. They are equal once an input sequence has given the registers known values. X values were not compared: y[0].
-```
-
-A third line counts the state bits that the declared start values and the
-declared reset leave unknown, with every other input unknown. Without a declared
-reset it counts the state without a start value:
+Another line counts the state bits without a known value at the start:
 
 ```text
 SEC reset is incomplete: after the reset window of 3 cycle(s), 128 of 134 state bits of design 1 and 132 of 139 state bits of design 2 can still be unknown (X). Design 1: ..., and 120 more. Design 2: ..., and 124 more.
@@ -158,20 +153,20 @@ SEC reset is incomplete: after the reset window of 3 cycle(s), 128 of 134 state 
 
 ## What stays open although the designs are equal
 
+- **A register that the reset does not reach.** A data register without a reset
+  is the usual case: it loads an input, and that input is unknown during the
+  reset. Every output behind it is not proved.
 - **The `x` of a design.** An `x` literal, a net without a driver, or a part
   select that reads past its vector
   ([sec-sequential-models.md](sec-sequential-models.md)) is X in every step. No
   output behind it is proved. A difference between known values is not looked
   for there either.
 - **A register that no input can write.** Entry 0 of a RISC-V register file is
-  the usual case, when the synthesis keeps its registers: every output behind
-  the register file is then not proved, also when a design is compared with
-  itself. A reset that reaches those registers closes it.
-- **Unknown values are cautious.** `r ^ r` is X while `r` is X, so a design can
-  have a start-up that is not seen.
-
-With `KEPLER_SEC_DIAG=1` or `KEPLER_SEC_SUMMARY_STATS=1` the counts of the
-search are printed before the proof starts, as `SEC summary: start_state ...`.
+  an example, when the synthesis keeps its registers: every output behind the
+  register file is then not proved, also when a design is compared with itself.
+  A reset that reaches those registers closes it.
+- **Unknown values are cautious.** `r ^ r` is X while `r` is X, so the reset can
+  give a register a value that the simulation does not see.
 
 Reset bootstrap is SEC-only. It does not discover internal reset nets, infer
 reset polarity, or relax top-level input matching; every listed reset port must
@@ -185,10 +180,13 @@ exist as an aligned top-level input in both designs.
   Transformations", ICCD 2006.
 - [EMB11] N. Een, A. Mishchenko, R. Brayton, "Efficient Implementation of
   Property Directed Reachability", FMCAD 2011.
-- [KGHK06] D. Kaiss, S. Goldenberg, Z. Hanna, Z. Khasidashvili, "Seqver: A
-  Sequential Equivalence Verifier for Hardware Designs", ICCD 2006.
 - [KH03] Z. Khasidashvili, Z. Hanna, "SAT-based methods for sequential
   hardware equivalence verification without synchronization", Electronic
   Notes in Theoretical Computer Science 89(4), 2003.
+- [KKB09] Z. Khasidashvili, D. Kaiss, D. Bustan, "A Compositional Theory for
+  Post-Reboot Observational Equivalence Checking of Hardware", FMCAD 2009.
+- [MBP07] I.-H. Moon, P. Bjesse, C. Pixley, "A Compositional Approach to the
+  Combination of Combinational and Sequential Equivalence Checking of Circuits
+  Without Known Reset States", DATE 2007.
 - [MCBJ08] A. Mishchenko, M. Case, R. Brayton, S. Jang, "Scalable and
   Scalably-Verifiable Sequential Synthesis", ICCAD 2008.

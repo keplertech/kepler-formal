@@ -4,11 +4,13 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <functional>
 #include <string>
 #include <unordered_map>
 
 #include "BoolExprCache.h"
+#include "model/ClockLevels.h"
 #include "proof/StartState.h"
 
 namespace KEPLER_FORMAL::SEC {
@@ -37,7 +39,7 @@ class StartStateTests : public ::testing::Test {
     return BoolExpr::Var(var);
   }
 
-  // The input as each design reads it, and its position in the search.
+  // The input as each design reads it, and its position in the request.
   std::array<BoolExpr*, 2> input(const std::string& name) {
     const SignalKey signal = key(name);
     std::array<BoolExpr*, 2> result{};
@@ -45,7 +47,7 @@ class StartStateTests : public ::testing::Test {
       models_[design].environmentInputs.push_back(signal);
       result[design] = variable(design, signal);
     }
-    search_.inputs.push_back({signal, signal});
+    request_.inputs.push_back({signal, signal});
     return result;
   }
 
@@ -62,16 +64,16 @@ class StartStateTests : public ::testing::Test {
     const SignalKey signal = key(name);
     models_[0].observedOutputExprByKey.emplace(signal, output0);
     models_[1].observedOutputExprByKey.emplace(signal, output1);
-    search_.outputs.push_back({signal, signal});
+    request_.outputs.push_back({signal, signal});
   }
 
-  StartStates find() {
-    search_.models = {&models_[0], &models_[1]};
-    return findStartStates(search_);
+  StartState find() {
+    request_.models = {&models_[0], &models_[1]};
+    return findStartState(request_);
   }
 
   std::array<SequentialDesignModel, 2> models_;
-  StartStateSearch search_;
+  StartStateRequest request_;
   size_t nextVar_ = 2;
   std::unordered_map<std::string, size_t> ids_;
 };
@@ -83,7 +85,7 @@ BoolExpr* mux(BoolExpr* select, BoolExpr* ifTrue, BoolExpr* ifFalse) {
 
 // Issue 377: `r <= r ^ d` in one design and `r <= r ^ ~d` in the other. The
 // designs differ, and no input ever gives `r` a known value.
-TEST_F(StartStateTests, FindsNoneForARegisterThatOnlyDependsOnItself) {
+TEST_F(StartStateTests, LeavesOutARegisterThatOnlyDependsOnItself) {
   const auto data = input("d");
   std::array<BoolExpr*, 2> r{};
   for (size_t design = 0; design < 2; ++design) {
@@ -92,43 +94,26 @@ TEST_F(StartStateTests, FindsNoneForARegisterThatOnlyDependsOnItself) {
     });
   }
   addOutput("y", r[0], r[1]);
-  const auto result = find();
-  EXPECT_THAT(result.found, IsEmpty());
-  EXPECT_THAT(result.notFound, ElementsAre(0u));
+  const auto start = find();
+  EXPECT_THAT(start.compared, IsEmpty());
+  EXPECT_THAT(start.notCompared, ElementsAre(0u));
+  EXPECT_THAT(start.unknownState[1], ElementsAre(key("r")));
 }
 
-// `y = en ? d : r` is known in every step with `en` set, and `r` never is: one
-// known value of an output says nothing about the steps it is unknown in.
-TEST_F(StartStateTests, FindsNoneForAnOutputThatIsKnownInSomeStepsOnly) {
-  const auto data = input("d");
-  const auto enable = input("en");
-  std::array<BoolExpr*, 2> y{};
-  for (size_t design = 0; design < 2; ++design) {
-    y[design] = mux(enable[design], data[design],
-                    addRegister(design, "r", [&](BoolExpr* old) {
-                      return BoolExpr::Xor(old, data[design]);
-                    }));
-  }
-  addOutput("y", y[0], y[1]);
-  EXPECT_THAT(find().notFound, ElementsAre(0u));
-}
-
-// A register starts at its declared start value: with these values alone an
-// output is compared from the start, each design from its own.
-TEST_F(StartStateTests, ADeclaredStartValueStartsARegisterUp) {
+// A register starts at its declared start value, each design from its own, and
+// the comparison starts at time 0.
+TEST_F(StartStateTests, ADeclaredStartValueIsWhereARegisterStarts) {
   std::array<BoolExpr*, 2> r{};
   for (size_t design = 0; design < 2; ++design) {
     r[design] = addRegister(design, "r", [](BoolExpr* old) { return BoolExpr::Not(old); });
     models_[design].initialStateValueByKey.emplace(key("r"), design == 1);
   }
   addOutput("y", r[0], r[1]);
-  const auto result = find();
-  EXPECT_THAT(result.notFound, IsEmpty());
-  ASSERT_EQ(result.found.size(), 1u);
-  EXPECT_THAT(result.found[0].inputs, IsEmpty());
-  EXPECT_FALSE(result.found[0].state[0].at(key("r")));
-  EXPECT_TRUE(result.found[0].state[1].at(key("r")));
-  EXPECT_THAT(result.unknownAfterReset, ElementsAre(false));
+  const auto start = find();
+  EXPECT_THAT(start.compared, ElementsAre(0u));
+  EXPECT_THAT(start.resetTrace, IsEmpty());
+  EXPECT_FALSE(start.state[0].at(key("r")));
+  EXPECT_TRUE(start.state[1].at(key("r")));
 }
 
 // A start value in one design says nothing about the register of the other.
@@ -139,145 +124,237 @@ TEST_F(StartStateTests, AStartValueOfOneDesignIsNotTakenForTheOther) {
   }
   models_[0].initialStateValueByKey.emplace(key("r"), false);
   addOutput("y", r[0], r[1]);
-  EXPECT_THAT(find().notFound, ElementsAre(0u));
+  const auto start = find();
+  EXPECT_THAT(start.notCompared, ElementsAre(0u));
+  EXPECT_THAT(start.unknownState[0], IsEmpty());
+  EXPECT_THAT(start.unknownState[1], ElementsAre(key("r")));
 }
 
-// `a` has a start value and `b` needs an input: `a` is compared from the start
-// all the same, not only from where the sequence for `b` ends.
-TEST_F(StartStateTests, AStartValueCountsFromTheStartNextToOtherOutputs) {
-  const auto data = input("d");
-  std::array<BoolExpr*, 2> declared{};
-  std::array<BoolExpr*, 2> loaded{};
-  for (size_t design = 0; design < 2; ++design) {
-    declared[design] = addRegister(design, "declared", [&](BoolExpr*) { return data[design]; });
-    loaded[design] = addRegister(design, "loaded", [&](BoolExpr*) { return data[design]; });
-    models_[design].initialStateValueByKey.emplace(key("declared"), false);
-  }
-  addOutput("a", declared[0], declared[1]);
-  addOutput("b", loaded[0], loaded[1]);
-  const auto result = find();
-  ASSERT_EQ(result.found.size(), 2u);
-  EXPECT_THAT(result.found[0].outputs, ElementsAre(0u));
-  EXPECT_THAT(result.found[0].inputs, IsEmpty());
-  EXPECT_THAT(result.found[1].outputs, ElementsAre(1u));
-  EXPECT_EQ(result.found[1].inputs.size(), 1u);
-}
-
-// One output each: a register that is loaded, one that keeps its value, and
-// the input itself. The answer is per output.
+// One output each: a register that an input loads, one with a start value, one
+// that reads the first, and the input itself. A register that gets its value
+// later on is unknown at the start: what the designs do until then is not
+// known, so nothing is claimed about the outputs behind it.
 TEST_F(StartStateTests, TellsTheOutputsApart) {
   const auto data = input("d");
-  const auto enable = input("en");
   std::array<BoolExpr*, 2> loaded{};
-  std::array<BoolExpr*, 2> held{};
+  std::array<BoolExpr*, 2> declared{};
+  std::array<BoolExpr*, 2> behind{};
   for (size_t design = 0; design < 2; ++design) {
-    loaded[design] = addRegister(design, "loaded", [&](BoolExpr* old) {
-      return mux(enable[design], data[design], old);
-    });
-    held[design] = addRegister(design, "held", [](BoolExpr* old) { return old; });
+    loaded[design] = addRegister(design, "loaded", [&](BoolExpr*) { return data[design]; });
+    declared[design] = addRegister(design, "declared", [&](BoolExpr*) { return data[design]; });
+    behind[design] = addRegister(design, "behind", [&](BoolExpr*) { return loaded[design]; });
+    models_[design].initialStateValueByKey.emplace(key("declared"), true);
+    models_[design].initialStateValueByKey.emplace(key("behind"), true);
   }
   addOutput("a", loaded[0], loaded[1]);
-  addOutput("b", held[0], held[1]);
-  addOutput("c", data[0], data[1]);
-  const auto result = find();
-  EXPECT_THAT(result.notFound, ElementsAre(1u));
-  ASSERT_EQ(result.found.size(), 1u);
-  EXPECT_THAT(result.found[0].outputs, ElementsAre(0u, 2u));
-  EXPECT_THAT(result.unknownAfterReset, ElementsAre(true, true, false));
+  addOutput("b", declared[0], declared[1]);
+  addOutput("c", behind[0], behind[1]);
+  addOutput("e", data[0], data[1]);
+  const auto start = find();
+  EXPECT_THAT(start.compared, ElementsAre(1u, 3u));
+  EXPECT_THAT(start.notCompared, ElementsAre(0u, 2u));
+  EXPECT_EQ(start.state[0].size(), 1u);
 }
 
-// One design can be started up and the other cannot.
+// The state is known in one design and not in the other.
 TEST_F(StartStateTests, NeedsBothDesigns) {
-  const auto data = input("d");
-  addOutput("y", addRegister(0, "r", [&](BoolExpr*) { return data[0]; }),
+  const auto reset = input("rst");
+  addOutput("y",
+            addRegister(0, "r", [&](BoolExpr* old) {
+              return BoolExpr::And(BoolExpr::Not(reset[0]), old);
+            }),
             addRegister(1, "r", [](BoolExpr* old) { return old; }));
-  EXPECT_THAT(find().notFound, ElementsAre(0u));
+  request_.resetInputs = {{0, true}};
+  request_.resetCycles = 1;
+  EXPECT_THAT(find().notCompared, ElementsAre(0u));
 }
 
-// The values of the state are those that the sequence gives when it is run
-// again, each register from either value.
-TEST_F(StartStateTests, TheStateIsWhereTheSequenceEnds) {
-  const auto data = input("d");
-  const auto enable = input("en");
-  std::array<std::array<BoolExpr*, 3>, 2> chain{};
-  for (size_t design = 0; design < 2; ++design) {
-    BoolExpr* value = data[design];
-    for (size_t i = 0; i < 3; ++i) {
-      value = chain[design][i] =
-          addRegister(design, "r" + std::to_string(i),
-                      [&](BoolExpr* old) { return mux(enable[design], value, old); });
-    }
-  }
-  addOutput("y", chain[0][2], chain[1][2]);
-  const auto result = find();
-  ASSERT_EQ(result.found.size(), 1u);
-  const auto& found = result.found[0];
-  EXPECT_GE(found.inputs.size(), 3u);
-  for (size_t design = 0; design < 2; ++design) {
-    const auto& model = models_[design];
-    ASSERT_EQ(found.state[design].size(), 3u);
-    for (const bool start : {false, true}) {
-      std::unordered_map<SignalKey, bool, SignalKeyHash> state;
-      for (const auto& bit : model.stateBits) {
-        state.emplace(bit, start);
-      }
-      for (const auto& step : found.inputs) {
-        std::unordered_map<size_t, bool> values;
-        for (size_t i = 0; i < step.size(); ++i) {
-          values.emplace(model.inputVarByKey.at(search_.inputs[i][design]), step[i]);
-        }
-        for (const auto& [bit, value] : state) {
-          values.emplace(model.inputVarByKey.at(bit), value);
-        }
-        for (auto& [bit, value] : state) {
-          value = model.nextStateExprByStateKey.at(bit)->evaluate(values);
-        }
-      }
-      EXPECT_EQ(state, found.state[design]) << "design " << design << " from " << start;
-    }
-  }
-}
-
-// The declared reset comes first in the sequence and is then released.
-TEST_F(StartStateTests, TheDeclaredResetComesFirst) {
+// The state is the one that the declared reset ends in.
+TEST_F(StartStateTests, TheDeclaredResetGivesTheState) {
   const auto reset = input("rst_n");
   std::array<BoolExpr*, 2> r{};
   for (size_t design = 0; design < 2; ++design) {
     r[design] = addRegister(design, "r", [&](BoolExpr* old) {
-      return BoolExpr::And(reset[design], BoolExpr::Not(old));
+      return BoolExpr::Or(BoolExpr::Not(reset[design]), BoolExpr::Not(old));
     });
   }
   addOutput("y", r[0], r[1]);
-  search_.resetInputs = {{0, false}};
-  search_.resetCycles = 2;
-  const auto result = find();
-  ASSERT_EQ(result.found.size(), 1u);
+  request_.resetInputs = {{0, false}};
+  request_.resetCycles = 2;
+  const auto start = find();
+  EXPECT_THAT(start.compared, ElementsAre(0u));
+  EXPECT_TRUE(start.state[0].at(key("r")));
+  EXPECT_TRUE(start.state[1].at(key("r")));
   // The step before the first edge of the reset and two for each cycle.
-  ASSERT_EQ(result.found[0].inputs.size(), 5u);
-  for (const auto& step : result.found[0].inputs) {
+  ASSERT_EQ(start.resetTrace.size(), 5u);
+  for (const auto& step : start.resetTrace) {
     EXPECT_FALSE(step[0]);
   }
-  EXPECT_THAT(result.unknownAfterReset, ElementsAre(false));
 }
 
-// The search ends at its limit of steps: a chain of five registers takes five.
-TEST_F(StartStateTests, SearchesAsLongAsTheLimitSays) {
-  const auto data = input("d");
-  std::array<BoolExpr*, 2> last{};
-  for (size_t design = 0; design < 2; ++design) {
-    BoolExpr* value = data[design];
-    for (size_t i = 0; i < 5; ++i) {
-      BoolExpr* before = value;
-      value = addRegister(design, "r" + std::to_string(i),
-                          [&](BoolExpr*) { return before; });
+// `armed` can only be set, by `arm`, and the reset does not clear it. The other
+// inputs are unknown during the reset, so `armed` stays unknown, with or
+// without a start value: no input can bring back the value it had before.
+TEST_F(StartStateTests, EveryOtherInputIsUnknownDuringTheReset) {
+  const auto reset = input("rst");
+  const auto arm = input("arm");
+  for (const bool declared : {false, true}) {
+    for (size_t design = 0; design < 2; ++design) {
+      models_[design] = {};
+      for (size_t i = 0; i < 2; ++i) {
+        const SignalKey signal = request_.inputs[i][design];
+        models_[design].environmentInputs.push_back(signal);
+        models_[design].inputVarByKey.emplace(signal, (i == 0 ? reset : arm)[design]->getId());
+      }
     }
-    last[design] = value;
+    request_.outputs = {};
+    std::array<BoolExpr*, 2> armed{};
+    std::array<BoolExpr*, 2> cleared{};
+    for (size_t design = 0; design < 2; ++design) {
+      armed[design] = addRegister(design, "armed", [&](BoolExpr* old) {
+        return BoolExpr::Or(old, arm[design]);
+      });
+      cleared[design] = addRegister(design, "cleared", [&](BoolExpr*) {
+        return mux(reset[design], BoolExpr::createFalse(), arm[design]);
+      });
+      if (declared) {
+        models_[design].initialStateValueByKey.emplace(key("armed"), false);
+      }
+    }
+    addOutput("y", BoolExpr::And(armed[0], cleared[0]), BoolExpr::And(armed[1], cleared[1]));
+    addOutput("z", cleared[0], cleared[1]);
+    request_.resetInputs = {{0, true}};
+    request_.resetCycles = 3;
+    const auto start = find();
+    EXPECT_THAT(start.compared, ElementsAre(1u));
+    EXPECT_THAT(start.notCompared, ElementsAre(0u));
   }
-  addOutput("y", last[0], last[1]);
-  search_.steps = 4;
-  EXPECT_THAT(find().notFound, ElementsAre(0u));
-  search_.steps = 8;
-  EXPECT_EQ(find().found.size(), 1u);
+}
+
+// With a declared reset every register starts unknown, also one with a start
+// value.
+TEST_F(StartStateTests, ADeclaredResetTakesThePlaceOfStartValues) {
+  input("rst");
+  std::array<BoolExpr*, 2> r{};
+  for (size_t design = 0; design < 2; ++design) {
+    r[design] = addRegister(design, "r", [](BoolExpr* old) { return old; });
+    models_[design].initialStateValueByKey.emplace(key("r"), true);
+  }
+  addOutput("y", r[0], r[1]);
+  EXPECT_THAT(find().compared, ElementsAre(0u));
+  request_.resetInputs = {{0, true}};
+  request_.resetCycles = 1;
+  EXPECT_THAT(find().notCompared, ElementsAre(0u));
+}
+
+// The clocks run during the reset, and `clock` is low at its end. The value of
+// `en`, which a clock pin reads too, is open there. Without a reset the values
+// of both are open at the start.
+TEST_F(StartStateTests, TheClocksRunDuringTheReset) {
+  const auto clock = input("clock");
+  const auto enable = input("en");
+  const auto reset = input("rst");
+  std::array<BoolExpr*, 2> r{};
+  for (size_t design = 0; design < 2; ++design) {
+    auto& model = models_[design];
+    model.displayNameByKey = {{key("clock"), "clock"}, {key("en"), "en"}, {key("rst"), "rst"}};
+    model.clockCarrierVarIDs = {clock[design]->getId()};
+    addInputLevels(model, {"clock", "en"});
+    const auto level = [&](const std::string& name) {
+      return BoolExpr::Var(
+          model.inputVarByKey.at(SequentialDesignModel::clockLevelStateKey(key(name))));
+    };
+    nextVar_ = std::max({nextVar_, level("clock")->getId() + 1, level("en")->getId() + 1});
+    r[design] = addRegister(design, "r", [&](BoolExpr* old) {
+      BoolExpr* rises = BoolExpr::And(BoolExpr::Not(level("clock")), clock[design]);
+      return mux(rises, mux(reset[design], BoolExpr::createFalse(), enable[design]), old);
+    });
+  }
+  addOutput("y", r[0], r[1]);
+  auto start = find();
+  EXPECT_THAT(start.notCompared, ElementsAre(0u));
+  EXPECT_THAT(start.openLevels[0], ElementsAre(key("clock"), key("en")));
+  EXPECT_THAT(start.unknownState[0], ElementsAre(key("r")));
+
+  request_.resetInputs = {{2, true}};
+  request_.resetCycles = 1;
+  start = find();
+  EXPECT_THAT(start.compared, ElementsAre(0u));
+  EXPECT_FALSE(start.state[0].at(key("r")));
+  EXPECT_THAT(start.openLevels[0], ElementsAre(key("en")));
+  EXPECT_THAT(start.resetTrace,
+              ElementsAre(ElementsAre(false, false, true), ElementsAre(true, false, true),
+                          ElementsAre(false, false, true)));
+}
+
+// Any input at the clock pin of a register runs during the reset, such as the
+// output of a block that is set as a boundary, and an inverted one as well. An
+// input that a clock pin reads through a gate stays unknown.
+TEST_F(StartStateTests, AnInputAtAClockPinRunsDuringTheReset) {
+  const auto plain = input("block_clk");
+  const auto inverted = input("other_clk");
+  const auto gate = input("en");
+  input("rst");
+  for (size_t design = 0; design < 2; ++design) {
+    auto& model = models_[design];
+    model.displayNameByKey = {{key("block_clk"), "block_clk"},
+                              {key("other_clk"), "other_clk"},
+                              {key("en"), "en"},
+                              {key("rst"), "rst"}};
+    addInputLevels(model, {"block_clk", "other_clk", "en"});
+    model.pinsByStateKey[key("a")].clock = plain[design];
+    model.pinsByStateKey[key("b")].clock = BoolExpr::Not(inverted[design]);
+    model.pinsByStateKey[key("c")].clock = BoolExpr::And(plain[design], gate[design]);
+  }
+  request_.resetInputs = {{3, true}};
+  request_.resetCycles = 1;
+  const auto start = find();
+  using Step = std::vector<bool>;
+  EXPECT_THAT(start.resetTrace, ElementsAre(Step{false, false, false, true},
+                                            Step{true, true, false, true},
+                                            Step{false, false, false, true}));
+  for (size_t design = 0; design < 2; ++design) {
+    EXPECT_THAT(start.openLevels[design], ElementsAre(key("en")));
+  }
+}
+
+// `latch` is open while `clock` is low and follows `en`, which the reset leaves
+// unknown. It is open at the end of the reset, so it shows `en` and nothing
+// that it held before. `closed` is open while `clock` is high and holds an
+// unknown value there.
+TEST_F(StartStateTests, AnOpenLatchShowsItsData) {
+  const auto clock = input("clock");
+  const auto enable = input("en");
+  input("rst");
+  std::array<std::array<BoolExpr*, 2>, 2> shown{};
+  for (size_t design = 0; design < 2; ++design) {
+    auto& model = models_[design];
+    model.displayNameByKey = {{key("clock"), "clock"}, {key("en"), "en"}, {key("rst"), "rst"}};
+    model.clockCarrierVarIDs = {clock[design]->getId()};
+    addInputLevels(model, {"clock", "en"});
+    const auto level = [&](const std::string& name) {
+      return BoolExpr::Var(
+          model.inputVarByKey.at(SequentialDesignModel::clockLevelStateKey(key(name))));
+    };
+    nextVar_ = std::max({nextVar_, level("clock")->getId() + 1, level("en")->getId() + 1});
+    for (const bool openWhileHigh : {false, true}) {
+      const std::string name = openWhileHigh ? "closed" : "latch";
+      BoolExpr* open = openWhileHigh ? level("clock") : BoolExpr::Not(level("clock"));
+      addRegister(design, name, [&](BoolExpr* held) {
+        return shown[openWhileHigh][design] = mux(open, level("en"), held);
+      });
+      model.shownStateExprByStateKey.emplace(key(name), shown[openWhileHigh][design]);
+    }
+  }
+  addOutput("y", shown[0][0], shown[0][1]);
+  addOutput("z", shown[1][0], shown[1][1]);
+  EXPECT_THAT(find().notCompared, ElementsAre(0u, 1u));
+  request_.resetInputs = {{2, true}};
+  request_.resetCycles = 2;
+  const auto start = find();
+  EXPECT_THAT(start.compared, ElementsAre(0u));
+  EXPECT_THAT(start.notCompared, ElementsAre(1u));
+  EXPECT_THAT(start.unknownState[0], ElementsAre(key("closed")));
 }
 
 }  // namespace

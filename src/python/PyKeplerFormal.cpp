@@ -210,7 +210,6 @@ PyObject *resultToDictionary(const KEPLER_FORMAL::RunResult &result) {
       !set("total_outputs", PyLong_FromSize_t(result.totalOutputs)) ||
       !set("proven_outputs", PyLong_FromSize_t(result.provenOutputs)) ||
       !set("unproven_outputs", stringList(result.unprovenOutputs)) ||
-      !set("outputs_can_be_x", stringList(result.outputsThatCanBeUnknown)) ||
       !set("skipped_observed_outputs",
            stringList(result.skippedObservedOutputs))) {
     return nullptr;

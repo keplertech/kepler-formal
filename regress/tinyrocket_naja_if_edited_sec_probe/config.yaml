@@ -2,6 +2,12 @@
 # SPDX-License-Identifier: Apache-2.0
 
 format: naja_if
+# Reset as in the testbench of https://github.com/chipsalliance/rocket-chip
+sec_reset:
+  cycles: 10
+  ports:
+    - name: reset
+      active_value: 1
 input_paths:
   - ./examples/tinyrocket/tinyrocket_sec_probe_naja.if
   - ./examples/tinyrocket/tinyrocket_sec_probe_naja_edited.if
