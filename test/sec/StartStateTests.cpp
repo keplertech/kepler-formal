@@ -113,18 +113,54 @@ TEST_F(StartStateTests, FindsNoneForAnOutputThatIsKnownInSomeStepsOnly) {
   EXPECT_THAT(find().notFound, ElementsAre(0u));
 }
 
-// Every register starts unknown, also one with a declared start value: that
-// value decides only which outputs the reset report names.
-TEST_F(StartStateTests, ADeclaredStartValueDoesNotStartARegisterUp) {
+// A register starts at its declared start value: with these values alone an
+// output is compared from the start, each design from its own.
+TEST_F(StartStateTests, ADeclaredStartValueStartsARegisterUp) {
   std::array<BoolExpr*, 2> r{};
   for (size_t design = 0; design < 2; ++design) {
     r[design] = addRegister(design, "r", [](BoolExpr* old) { return BoolExpr::Not(old); });
-    models_[design].initialStateValueByKey.emplace(key("r"), false);
+    models_[design].initialStateValueByKey.emplace(key("r"), design == 1);
   }
   addOutput("y", r[0], r[1]);
   const auto result = find();
-  EXPECT_THAT(result.notFound, ElementsAre(0u));
+  EXPECT_THAT(result.notFound, IsEmpty());
+  ASSERT_EQ(result.found.size(), 1u);
+  EXPECT_THAT(result.found[0].inputs, IsEmpty());
+  EXPECT_FALSE(result.found[0].state[0].at(key("r")));
+  EXPECT_TRUE(result.found[0].state[1].at(key("r")));
   EXPECT_THAT(result.unknownAfterReset, ElementsAre(false));
+}
+
+// A start value in one design says nothing about the register of the other.
+TEST_F(StartStateTests, AStartValueOfOneDesignIsNotTakenForTheOther) {
+  std::array<BoolExpr*, 2> r{};
+  for (size_t design = 0; design < 2; ++design) {
+    r[design] = addRegister(design, "r", [](BoolExpr* old) { return BoolExpr::Not(old); });
+  }
+  models_[0].initialStateValueByKey.emplace(key("r"), false);
+  addOutput("y", r[0], r[1]);
+  EXPECT_THAT(find().notFound, ElementsAre(0u));
+}
+
+// `a` has a start value and `b` needs an input: `a` is compared from the start
+// all the same, not only from where the sequence for `b` ends.
+TEST_F(StartStateTests, AStartValueCountsFromTheStartNextToOtherOutputs) {
+  const auto data = input("d");
+  std::array<BoolExpr*, 2> declared{};
+  std::array<BoolExpr*, 2> loaded{};
+  for (size_t design = 0; design < 2; ++design) {
+    declared[design] = addRegister(design, "declared", [&](BoolExpr*) { return data[design]; });
+    loaded[design] = addRegister(design, "loaded", [&](BoolExpr*) { return data[design]; });
+    models_[design].initialStateValueByKey.emplace(key("declared"), false);
+  }
+  addOutput("a", declared[0], declared[1]);
+  addOutput("b", loaded[0], loaded[1]);
+  const auto result = find();
+  ASSERT_EQ(result.found.size(), 2u);
+  EXPECT_THAT(result.found[0].outputs, ElementsAre(0u));
+  EXPECT_THAT(result.found[0].inputs, IsEmpty());
+  EXPECT_THAT(result.found[1].outputs, ElementsAre(1u));
+  EXPECT_EQ(result.found[1].inputs.size(), 1u);
 }
 
 // One output each: a register that is loaded, one that keeps its value, and

@@ -77,8 +77,8 @@ equal, whenever `en` is set, and hides the same difference in the other steps.
 
 SEC therefore compares in two stages ([KGHK06], section III):
 
-1. **Start-up.** Every register of both designs starts unknown. SEC looks for
-   one input sequence that gives every register behind an output a known value,
+1. **Start-up.** A register starts at its declared start value, and unknown
+   without one. SEC looks for one input sequence that gives every register behind an output a known value,
    in both designs. The registers behind an output are those it reads, those
    that these read, and so on. An output without such a sequence does not go to
    the second stage and is not proved.
@@ -91,9 +91,16 @@ No register is taken to power up alike in the two designs. Each output is a
 circuit of its own ([KGHK06], section II; [KH03], section 2), so one output
 without a start-up does not hold up the others.
 
-**Declared start values are not used.** A register with `logic r = 1'b0;` starts
-unknown like any other, because the method starts from the unknown state. A
-design that only its start values bring into a known state is not proved.
+**Declared start values.** A register with `logic r = 1'b0;` starts at 0:
+registers have initial values that define what they do at time 0, and the
+designs are compared with respect to these ([BMPKJ06], section II). When the
+start values make every register behind an output known, the output needs no
+start-up and is compared from time 0, with the clocks at either level. With a
+declared reset the reset runs first, and the comparison starts after it.
+
+The proof then holds for a power-up at these values. An FPGA loads them; most
+chips do not, and a netlist usually declares none, so its registers start
+unknown.
 
 **How the sequence is searched for** is ours. It decides only whether one is
 found, never whether two outputs are equal:
@@ -118,10 +125,11 @@ and different as soon as it is 1.
 
 ## What the log says
 
-Every run states how long the start-up was:
+A run states how long the start-up was, unless all outputs are compared from
+time 0:
 
 ```text
-SEC compares the outputs from the end of an input sequence that gives every register behind them a known value, 5 steps at most. Nothing before that is compared, and the start values that the registers declare are not used.
+SEC compares the outputs from the end of an input sequence that gives every register behind them a known value, 5 steps at most. Nothing before that is compared.
 ```
 
 The result is `partially proved` when some outputs have no start-up, or
@@ -129,7 +137,7 @@ The result is `partially proved` when some outputs have no start-up, or
 
 ```text
 SEC: 1 of 1 outputs not proved: no input sequence was found that gives them and every register behind them a known value in both designs, so a difference may hide behind X: y[0].
-SEC: Declare a reset that reaches their registers to compare them. The start value that a register declares does not count, and an x literal or a net without a driver never gets a known value.
+SEC: Declare a reset that reaches their registers to compare them. An x literal or a net without a driver never gets a known value.
 ```
 
 A proved output can still show X before its start-up. SEC names it when the
@@ -172,6 +180,9 @@ exist as an aligned top-level input in both designs.
 ## References
 
 - [B11] A. R. Bradley, "SAT-Based Model Checking without Unrolling", VMCAI 2011.
+- [BMPKJ06] J. Baumgartner, H. Mony, V. Paruthi, R. Kanzelman, G. Janssen,
+  "Scalable Sequential Equivalence Checking across Arbitrary Design
+  Transformations", ICCD 2006.
 - [EMB11] N. Een, A. Mishchenko, R. Brayton, "Efficient Implementation of
   Property Directed Reachability", FMCAD 2011.
 - [KGHK06] D. Kaiss, S. Goldenberg, Z. Hanna, Z. Khasidashvili, "Seqver: A

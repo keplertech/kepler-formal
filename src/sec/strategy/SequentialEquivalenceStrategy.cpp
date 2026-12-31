@@ -3686,9 +3686,8 @@ std::vector<std::string> SequentialEquivalenceResult::unknownOutputLines() const
   }
   if (!lines.empty()) {
     lines.emplace_back(
-        "Declare a reset that reaches their registers to compare them. The start "
-        "value that a register declares does not count, and an x literal or a net "
-        "without a driver never gets a known value.");
+        "Declare a reset that reaches their registers to compare them. An x "
+        "literal or a net without a driver never gets a known value.");
   }
   return lines;
 }
@@ -3718,6 +3717,15 @@ SequentialDesignModel startedModel(
     return true;
   });
   return started;
+}
+
+// `model` as the proof from `start` reads it: at time 0 the clocks can be at
+// either level.
+SequentialDesignModel modelFrom(const StartState& start, SequentialDesignModel model) {
+  if (start.inputs.empty()) {
+    startAtAnyLevel(model);
+  }
+  return model;
 }
 
 // The inputs of a trace by step. An input that the trace does not name is
@@ -3765,7 +3773,8 @@ KInductionResult::CounterexampleWitness designTrace(
   for (size_t i = 0; i < inputs.keys0.size(); ++i) {
     if (levels.contains(inputs.keys0[i])) {
       for (size_t step = steps.size(); step-- > 0;) {
-        steps[step][i] = step != 0 && steps[step - 1][i];
+        // At time 0 the value before the step is the value itself.
+        steps[step][i] = step != 0 ? steps[step - 1][i] : startUp.empty() && steps[0][i];
       }
     }
   }
@@ -3819,7 +3828,8 @@ void addPart(SequentialEquivalenceResult& result, SequentialEquivalenceResult pa
 // The comparison has two stages (Kaiss, Goldenberg, Hanna and Khasidashvili,
 // "Seqver: A Sequential Equivalence Verifier for Hardware Designs", ICCD 2006,
 // section III). The first looks for an input sequence that gives every
-// register behind an output a known value in both designs (StartState.h). An
+// register behind an output a known value in both designs, with no steps when
+// the declared start values do (StartState.h). An
 // output without one does not proceed to the second stage: nothing is claimed
 // about it. The second proves the outputs equal in every step from the state
 // the sequence ends in, with all inputs free, clocks and resets as well. A
@@ -3911,8 +3921,9 @@ SequentialEquivalenceResult SequentialEquivalenceStrategy::runExtractedModels(
       stage.exportOptions_.path = path.string();
     }
     SequentialEquivalenceResult part =
-        stage.compareFromInitialStates(startedModel(model0, start.state[0]),
-                                       startedModel(model1, start.state[1]), maxK);
+        stage.compareFromInitialStates(modelFrom(start, startedModel(model0, start.state[0])),
+                                       modelFrom(start, startedModel(model1, start.state[1])),
+                                       maxK);
     if (part.status == SequentialEquivalenceStatus::Different) {
       if (part.witness.has_value()) {
         KInductionResult::CounterexampleWitness proofTrace = *part.witness;
@@ -3921,8 +3932,10 @@ SequentialEquivalenceResult SequentialEquivalenceStrategy::runExtractedModels(
             {KInductionStatus::Different, part.bound, part.witness}, model0, model1, top0_, top1_);
         if (waveform_) {
           proofTrace.resetInputTrace = inputFrames(start.inputs, aligned.inputs.names);
+          const SequentialDesignModel shown0 = modelFrom(start, model0);
+          const SequentialDesignModel shown1 = modelFrom(start, model1);
           ComparisonWaveformRequest request;
-          request.designs = {{{&model0, top0_}, {&model1, top1_}}};
+          request.designs = {{{&shown0, top0_}, {&shown1, top1_}}};
           request.comparedOutputs = aligned.outputs.names;
           part.waveform = buildComparisonVcd(request, proofTrace, &part.testbench);
         }

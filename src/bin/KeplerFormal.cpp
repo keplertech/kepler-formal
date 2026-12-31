@@ -3053,8 +3053,7 @@ static int KeplerFormalMainImpl(
           SPDLOG_INFO(
               "SEC compares the outputs from the end of an input sequence that "
               "gives every register behind them a known value, {} steps at "
-              "most. Nothing before that is compared, and the start values "
-              "that the registers declare are not used.",
+              "most. Nothing before that is compared.",
               result.startUpSteps);
         }
         for (const auto& line : result.unknownOutputLines()) {

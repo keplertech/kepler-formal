@@ -127,13 +127,22 @@ class Circuit {
     }
   }
 
-  // Per gate, the runs in which a state bit behind it is unknown, behind it
-  // directly or through other state bits.
+  // Per gate, the runs in which a state bit behind it is unknown.
   const std::vector<uint64_t>& unknownBehind() {
+    std::vector<uint64_t> unknown;
+    for (const Rails& value : values_) {
+      unknown.push_back(value.one & value.zero);
+    }
+    return behind(unknown);
+  }
+
+  // Per gate, the runs that `marks` gives for a state bit behind it, behind it
+  // directly or through other state bits.
+  const std::vector<uint64_t>& behind(const std::vector<uint64_t>& marks) {
     behind_.assign(gates_.size(), 0);
     std::vector<uint32_t> stack;
     for (size_t i = 0; i < state_.size(); ++i) {
-      if ((behind_[state_[i]] = values_[i].one & values_[i].zero) != 0) {
+      if ((behind_[state_[i]] = marks[i]) != 0) {
         stack.push_back(state_[i]);
       }
     }
@@ -220,7 +229,7 @@ class Search {
   StartStates run(bool diagnostics) {
     StartStates result;
     result.unknownAfterReset = afterResetAlone(result);
-    startUnknown();
+    startValues();
     std::mt19937_64 random(1);
     // An input is 1 with a probability of 1/8, 1/2 or 7/8, one of them in each
     // run, so that a reset input that nobody declared rests in some runs.
@@ -312,19 +321,40 @@ class Search {
     }
   }
 
-  // Every register unknown. Before the first step all inputs are low.
-  void startUnknown() {
+  // Every register at its declared start value, or unknown without one. Before
+  // the first step the inputs that clock pins read are low (addInputLevels).
+  void startValues() {
+    for (size_t d = 0; d < 2; ++d) {
+      const auto& model = *search_.models[d];
+      for (size_t i = 0; i < model.stateBits.size(); ++i) {
+        const auto it = model.initialStateValueByKey.find(model.stateBits[i]);
+        circuits_[d].state()[i] = it == model.initialStateValueByKey.end() ? Rails{}
+                                  : it->second                             ? Rails{kAll, 0}
+                                                                           : Rails{0, kAll};
+      }
+    }
+  }
+
+  // Per output, whether a register behind it has a declared start value.
+  std::vector<bool> readsStartValue() {
+    std::vector<bool> result(search_.outputs.size());
     for (size_t d = 0; d < 2; ++d) {
       const auto& model = *search_.models[d];
       std::unordered_set<SignalKey, SignalKeyHash> levels;
       for (const auto& key : model.clockLevelInputs) {
         levels.insert(SequentialDesignModel::clockLevelStateKey(key));
       }
-      for (size_t i = 0; i < model.stateBits.size(); ++i) {
-        circuits_[d].state()[i] =
-            levels.contains(model.stateBits[i]) ? Rails{0, kAll} : Rails{};
+      std::vector<uint64_t> marks;
+      for (const auto& key : model.stateBits) {
+        marks.push_back(model.initialStateValueByKey.contains(key) && !levels.contains(key) ? 1
+                                                                                            : 0);
+      }
+      const auto& marked = circuits_[d].behind(marks);
+      for (size_t i = 0; i < result.size(); ++i) {
+        result[i] = result[i] || marked[outputs_[d][i]] != 0;
       }
     }
+    return result;
   }
 
   void drive(const std::vector<uint64_t>& word) {
@@ -359,16 +389,7 @@ class Search {
   // What the declared start values and the declared reset give alone, with
   // every other input but the clocks unknown.
   std::vector<bool> afterResetAlone(StartStates& result) {
-    startUnknown();
-    for (size_t d = 0; d < 2; ++d) {
-      const auto& model = *search_.models[d];
-      for (size_t i = 0; i < model.stateBits.size(); ++i) {
-        const auto it = model.initialStateValueByKey.find(model.stateBits[i]);
-        if (it != model.initialStateValueByKey.end()) {
-          circuits_[d].state()[i] = it->second ? Rails{kAll, 0} : Rails{0, kAll};
-        }
-      }
-    }
+    startValues();
     std::vector<Rails> values(search_.inputs.size());
     for (const auto& [input, active] : search_.resetInputs) {
       values[input] = active ? Rails{kAll, 0} : Rails{0, kAll};
@@ -399,48 +420,61 @@ class Search {
   }
 
   // Shares the outputs out to as few runs as a greedy choice needs, each cut
-  // off at the first look that has them all.
+  // off at the first look that has them all. What the declared start values, or
+  // the declared reset after them, make known is compared from there: no input
+  // needs to bring such a state back later.
   void collect(const std::vector<std::vector<uint64_t>>& trace,
                const std::vector<std::pair<size_t, std::vector<uint64_t>>>& looks,
                StartStates& result) {
+    const auto& first = looks.front().second;
     const auto& final = looks.back().second;
+    const auto fromStartValue = readsStartValue();
+    bool atOnce = false;
+    for (size_t i = 0; i < first.size(); ++i) {
+      atOnce = atOnce || (first[i] != 0 && fromStartValue[i]);
+    }
+    std::vector<size_t> early;
     std::vector<size_t> open;
     for (size_t i = 0; i < final.size(); ++i) {
-      (final[i] == 0 ? result.notFound : open).push_back(i);
+      (final[i] == 0 ? result.notFound : atOnce && first[i] != 0 ? early : open).push_back(i);
     }
     struct Chosen {
       size_t run = 0;
       size_t step = 0;
     };
     std::vector<Chosen> chosen;
-    while (open.size() != 0) {
-      size_t best = 0;
-      size_t bestCount = 0;
-      for (size_t run = 0; run < 64; ++run) {
-        const size_t count = std::count_if(open.begin(), open.end(),
-                                           [&](size_t i) { return (final[i] >> run) & 1; });
-        if (count > bestCount) {
-          best = run;
-          bestCount = count;
+    const auto choose = [&](std::vector<size_t>& outputs, const std::vector<uint64_t>& started) {
+      while (outputs.size() != 0) {
+        size_t best = 0;
+        size_t bestCount = 0;
+        for (size_t run = 0; run < 64; ++run) {
+          const size_t count = std::count_if(outputs.begin(), outputs.end(),
+                                             [&](size_t i) { return (started[i] >> run) & 1; });
+          if (count > bestCount) {
+            best = run;
+            bestCount = count;
+          }
         }
+        StartState found;
+        std::erase_if(outputs, [&](size_t i) {
+          if (((started[i] >> best) & 1) == 0) {
+            return false;
+          }
+          found.outputs.push_back(i);
+          return true;
+        });
+        const auto look = std::find_if(looks.begin(), looks.end(), [&](const auto& candidate) {
+          return std::all_of(found.outputs.begin(), found.outputs.end(),
+                             [&](size_t i) { return (candidate.second[i] >> best) & 1; });
+        });
+        chosen.push_back({best, look->first});
+        result.found.push_back(std::move(found));
       }
-      StartState found;
-      std::erase_if(open, [&](size_t i) {
-        if (((final[i] >> best) & 1) == 0) {
-          return false;
-        }
-        found.outputs.push_back(i);
-        return true;
-      });
-      const auto look = std::find_if(looks.begin(), looks.end(), [&](const auto& candidate) {
-        return std::all_of(found.outputs.begin(), found.outputs.end(),
-                           [&](size_t i) { return (candidate.second[i] >> best) & 1; });
-      });
-      chosen.push_back({best, look->first});
-      result.found.push_back(std::move(found));
-    }
+    };
+    choose(early, first);
+    choose(open, final);
     // The states: the chosen runs once more.
-    startUnknown();
+    startValues();
     for (size_t step = 0; step <= trace.size(); ++step) {
       for (size_t i = 0; i < chosen.size(); ++i) {
         if (chosen[i].step == step) {

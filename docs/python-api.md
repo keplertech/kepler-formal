@@ -445,12 +445,12 @@ set of covered-but-unproved outputs.
 ### Outputs that are X
 
 SEC compares an output from the end of an input sequence that gives every
-register behind it a known value in both designs. Without such a sequence the
+register behind it a known value in both designs, or from the start when the
+declared start values do. Without such a sequence the
 output is not proved, usually because no reset reaches its registers, or because
 an `x` literal or a net without a driver is behind it: `status` is then
-`PARTIALLY_PROVED`, or `INCONCLUSIVE` when no output is left. Declared start
-values do not count. A proved output that can be X at first is named in
-`outputs_can_be_x`. `reason` says both in words. See
+`PARTIALLY_PROVED`, or `INCONCLUSIVE` when no output is left. A proved output
+that can be X at first is named in `outputs_can_be_x`. `reason` says both in words. See
 [sec-reset-bootstrap.md](sec-reset-bootstrap.md) for the rule and its sources.
 
 ## Check properties

@@ -621,4 +621,37 @@ void addInputLevels(SequentialDesignModel& model, const std::vector<std::string>
   }
 }
 
+void startAtAnyLevel(SequentialDesignModel& model) {
+  const size_t begun = model.nextSyntheticVarID();
+  std::unordered_map<size_t, BoolExpr*> before;
+  std::vector<std::pair<SignalKey, BoolExpr*>> levels;
+  for (const auto& key : model.clockLevelInputs) {
+    const SignalKey levelKey = SequentialDesignModel::clockLevelStateKey(key);
+    if (const auto level = model.inputVarByKey.find(levelKey);
+        level != model.inputVarByKey.end()) {
+      BoolExpr* value = choose(BoolExpr::Var(begun), BoolExpr::Var(level->second),
+                               BoolExpr::Var(model.inputVarByKey.at(key)));
+      before.emplace(level->second, value);
+      levels.emplace_back(levelKey, value);
+    }
+  }
+  if (levels.size() == 0) {
+    return;
+  }
+  std::unordered_map<BoolExpr*, BoolExpr*> memo;
+  for (auto* formulas : {&model.nextStateExprByStateKey, &model.observedOutputExprByKey,
+                         &model.shownStateExprByStateKey}) {
+    for (auto& [_, expr] : *formulas) {
+      expr = substituteBoolExprVariableExpressions(expr, before, memo);
+    }
+  }
+  model.shownStateExprByStateKey.insert(levels.begin(), levels.end());
+  const SignalKey key = SequentialDesignModel::begunStateKey();
+  model.stateBits.push_back(key);
+  model.inputVarByKey.emplace(key, begun);
+  model.displayNameByKey.emplace(key, "#begun");
+  model.initialStateValueByKey.emplace(key, false);
+  model.nextStateExprByStateKey.emplace(key, BoolExpr::createTrue());
+}
+
 }  // namespace KEPLER_FORMAL::SEC

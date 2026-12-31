@@ -7527,4 +7527,6 @@ SignalKey SequentialDesignModel::clockLevelStateKey(const SignalKey& clock) {
   return key;
 }
 
+SignalKey SequentialDesignModel::begunStateKey() { return {{uint64_t{1} << 57}, {}}; }
+
 }  // namespace KEPLER_FORMAL::SEC

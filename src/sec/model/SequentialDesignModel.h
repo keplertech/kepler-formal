@@ -252,6 +252,8 @@ struct SequentialDesignModel {  // LCOV_EXCL_LINE
   // First variable ID that no formula of this model uses.
   size_t nextSyntheticVarID() const;
   static SignalKey clockLevelStateKey(const SignalKey& clock);
+  // The state bit of startAtAnyLevel() (ClockLevels.h): 0 in the first step.
+  static SignalKey begunStateKey();
 };
 
 }  // namespace KEPLER_FORMAL::SEC

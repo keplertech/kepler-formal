@@ -20,10 +20,15 @@ namespace KEPLER_FORMAL::SEC {
 // III). The second stage compares the designs from the state it ends in. An
 // output without such a sequence does not get to the second stage.
 //
-// Every register starts unknown, also one with a declared start value, and no
-// register is taken to power up alike in the two designs. Inputs are always 0
-// or 1, and unknown values follow the rules for "and", "or", "not" and the step
-// in time (Khasidashvili and Hanna, "SAT-based methods for sequential hardware
+// A register with a declared start value starts at it: registers have initial
+// values that define what they do at time 0, and the designs are compared with
+// respect to these (Baumgartner, Mony, Paruthi, Kanzelman and Janssen, "Scalable
+// Sequential Equivalence Checking across Arbitrary Design Transformations", ICCD
+// 2006, section II). Every other register starts unknown, and none is taken to
+// power up alike in the two designs. An output whose registers all have a known
+// value at the start has a sequence of no steps. Inputs are always 0 or 1, and
+// unknown values follow the rules for "and", "or", "not" and the step in time
+// (Khasidashvili and Hanna, "SAT-based methods for sequential hardware
 // equivalence verification without synchronization", ENTCS 89(4), 2003, section
 // 4). Every output is a circuit of its own (the same article, section 2; Kaiss
 // and others, section II).

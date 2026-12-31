@@ -940,6 +940,7 @@ std::string buildComparisonVcd(
     for (const auto& key : model.clockLevelInputs) {
       levelStates.insert(SequentialDesignModel::clockLevelStateKey(key));
     }
+    levelStates.insert(SequentialDesignModel::begunStateKey());
     side.first = signals.size();
     side.driven = top != nullptr;
     for (const auto& key : model.environmentInputs) {
@@ -956,8 +957,11 @@ std::string buildComparisonVcd(
       // An input that a clock pin reads: its value before the step.
       signal.clockLevel = levels.contains(key);
       if (signal.clockLevel) {
-        signal.value = BoolExpr::Var(
-            model.inputVarByKey.at(SequentialDesignModel::clockLevelStateKey(key)));
+        const SignalKey levelKey = SequentialDesignModel::clockLevelStateKey(key);
+        const auto shown = model.shownStateExprByStateKey.find(levelKey);
+        signal.value = shown == model.shownStateExprByStateKey.end()
+                           ? BoolExpr::Var(model.inputVarByKey.at(levelKey))
+                           : shown->second;
       }
       side.driven = side.driven &&
                     (signal.range.has_value() ||

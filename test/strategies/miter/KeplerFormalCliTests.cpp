@@ -7389,6 +7389,61 @@ TEST_F(KeplerFormalCliTests, ConfigSecReadsNoPadWhereTheDataMayBeReleasedOrTheCe
   EXPECT_TRUE(leavesOutOnlyThePort(unknownCell));
 }
 
+// A register with a declared start value starts at it, and the outputs are
+// compared from there, with the clock at either level.
+TEST_F(KeplerFormalCliTests, SecStartsARegisterAtItsDeclaredValue) {
+  struct Case {
+    std::string name;
+    std::string body0;
+    std::string body1;
+    int exitCode;
+  };
+  const std::string load = " always @(posedge clk) if (en) r <= d; assign y = r;";
+  const std::string plain = " logic s; always @(posedge clk) s <= d; assign z = s;";
+  const std::string counter =
+      " always @(posedge clk) c <= c + 3'd1; assign y = c[2]; assign z = d;";
+  const std::string later = "logic r = 0, q = 0; always @(posedge clk) r <= 1; assign y = q;"
+                            " assign z = d; always @(negedge clk) q <= ";
+  const std::vector<Case> cases = {
+      {"other start values", "logic r = 0; assign z = d;" + load,
+       "logic r = 1; assign z = d;" + load, kSecCounterexampleExitCode},
+      {"next to a register without one", "logic r = 0;" + load + plain,
+       "logic r = 1;" + load + plain, kSecCounterexampleExitCode},
+      {"equal start values", "logic r = 1;" + load + plain, "logic r = 1;" + load + plain, 0},
+      {"counters", "logic [2:0] c = 0;" + counter, "logic [2:0] c = 0;" + counter, 0},
+      {"counters from other values", "logic [2:0] c = 0;" + counter,
+       "logic [2:0] c = 2;" + counter, kSecCounterexampleExitCode},
+      {"a counter without a start value", "logic [2:0] c = 0;" + counter,
+       "logic [2:0] c;" + counter, kSecPartiallyProvedExitCode},
+      // Seen only when the clock is high at the start and falls first.
+      {"the first edge falls", later + "r;", later + "1;", kSecCounterexampleExitCode},
+  };
+  for (const std::string encoding : {"dual_rail_steady", "binary"}) {
+    for (const std::string engine : {"pdr", "k_induction", "imc"}) {
+      for (const auto& test : cases) {
+        SCOPED_TRACE(encoding + " " + engine + ": " + test.name);
+        const auto design = [](const std::string& body) {
+          return "module top(input clk, input en, input d, output y, output z);\n" + body +
+                 "\nendmodule\n";
+        };
+        const auto fixture = createDesignFixture("sv", design(test.body0), design(test.body1));
+        const auto cfgPath = writeTempConfig(
+            "format: systemverilog\n"
+            "verification: sec\n"
+            "sec_engine: " + engine + "\n"
+            "sec_encoding: " + encoding + "\n"
+            "max_k: 16\n"
+            "input_paths:\n"
+            "  - " + fixture.design0Path.string() + "\n"
+            "  - " + fixture.design1Path.string() + "\n"
+            "log_file: " + (fixture.tmpDir / "sec.log").string() + "\n");
+        EXPECT_EQ(runStructuredWithConfigFile(cfgPath).exitCode, test.exitCode);
+        std::filesystem::remove(cfgPath);
+      }
+    }
+  }
+}
+
 // Two designs that differ, where the difference sits in registers without a
 // reset or a start value. `y` is always X, so no engine sees the difference:
 // the result is not a proof. `w` is X on the first cycle only, and `n` is
@@ -7435,9 +7490,8 @@ TEST_F(KeplerFormalCliTests, SecDoesNotProveAnOutputThatNeverLeavesX) {
                 "1 of 1 outputs not proved: no input sequence was found that "
                 "gives them and every register behind them a known value in both "
                 "designs, so a difference may hide behind X: y[0]. Declare a "
-                "reset that reaches their registers to compare them. The start "
-                "value that a register declares does not count, and an x literal "
-                "or a net without a driver never gets a known value.");
+                "reset that reaches their registers to compare them. An x "
+                "literal or a net without a driver never gets a known value.");
 
       const auto mixed = run(among);
       EXPECT_EQ(mixed.exitCode, kSecPartiallyProvedExitCode);
