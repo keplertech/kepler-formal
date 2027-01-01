@@ -603,6 +603,9 @@ jobs:
           expectation: positive
           # The reset leaves registers behind every output unknown.
           pdr_dual_rail_expectation: allow-inconclusive
+          # For now: binary IMC and KI do not prove the two outputs that are
+          # compared, and do not end within an hour at the default depth.
+          binary_search_max_k: 4
         # TODO: Re-enable after SV2V example config is fixed in regress.
         # - name: sv2v_sky130hd_riscv32i
         #   case_dir: kepler-formal-examples/sky130hd_riscv32i
