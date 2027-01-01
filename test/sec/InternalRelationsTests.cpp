@@ -412,6 +412,32 @@ TEST_F(InternalRelationsTests, SameNamesAndMatchingStartupXCannotHideBinaryMisma
   }
 }
 
+TEST_F(InternalRelationsTests, PdrBuildsTheTraceToADifferenceUnlessToldNotTo) {
+  // A register that starts at 0 and takes the input against one that stays 0.
+  const SignalKey state{{1}, {1}}, d{{2}, {2}}, y{{3}, {3}};
+  const auto design = [&](bool loads) {
+    SequentialDesignModel model;
+    model.stateBits = {state};
+    model.environmentInputs = {d};
+    model.inputVarByKey = {{state, 2}, {d, 3}};
+    model.displayNameByKey = {{state, "q"}, {d, "d"}, {y, "y"}};
+    model.initialStateValueByKey = {{state, false}};
+    model.nextStateExprByStateKey[state] = loads ? BoolExpr::Var(3) : BoolExpr::createFalse();
+    model.allObservedOutputs = model.observedOutputs = {y};
+    model.observedOutputExprByKey[y] = BoolExpr::Var(2);
+    return model;
+  };
+  for (const bool trace : {true, false}) {
+    SequentialEquivalenceStrategy strategy(nullptr, nullptr, Config::SolverType::KISSAT,
+                                           SecEngine::Pdr, SecEncoding::Binary);
+    strategy.setPdrTrace(trace);
+    const auto result = strategy.compareFromInitialStates(design(true), design(false), 5);
+    EXPECT_EQ(result.status, SequentialEquivalenceStatus::Different) << result.reason;
+    EXPECT_EQ(result.bound, 1u);
+    EXPECT_EQ(result.witness.has_value(), trace);
+  }
+}
+
 TEST_F(InternalRelationsTests, PdrProvesGuessedRegisterPairsTogetherWithTheOutputs) {
   // No reset, no boot value, and no register has the same name in both
   // designs. `mode` is loaded from outside; the data register takes one of

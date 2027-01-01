@@ -196,6 +196,9 @@ class SequentialEquivalenceStrategy {
   // Gives a PDR run at most `queries` predecessor queries: a run that uses
   // them up ends inconclusive. 0 sets no limit.
   void setPdrQueryLimit(size_t queries) { pdrQueryLimit_ = queries; }
+  // Whether a PDR run that finds a difference also builds the trace to it, a
+  // search of its own without a limit.
+  void setPdrTrace(bool enabled) { pdrTrace_ = enabled; }
   // Compares the outputs only at the rising edges of the top input `clock`, and
   // not in every step. Empty for every step.
   void setComparedClock(std::string clock) { comparedClock_ = std::move(clock); }
@@ -226,6 +229,7 @@ class SequentialEquivalenceStrategy {
   // The names of the only outputs to compare; empty for all of them.
   std::unordered_set<std::string> comparedOutputs_;
   size_t pdrQueryLimit_ = 0;
+  bool pdrTrace_ = true;
   std::string comparedClock_;
 };
 

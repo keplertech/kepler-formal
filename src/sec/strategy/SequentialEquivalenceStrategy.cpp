@@ -2941,7 +2941,8 @@ SequentialEquivalenceResult runPdrSecEngine(
     const OutputCoverageSelection& outputCoverage,
     // LCOV_DISABLED_START
     const std::vector<ExtractedBoundaryReportEntry>& extractedBoundaryReports,
-    size_t queryLimit) {
+    size_t queryLimit,
+    bool buildTrace) {
 // LCOV_DISABLED_STOP
   const std::vector<size_t> dualRailEngineOutputIndices =
       // LCOV_DISABLED_START
@@ -3127,18 +3128,18 @@ SequentialEquivalenceResult runPdrSecEngine(
         break;
       case PDRStatus::Different: {
         // This is the last depth that is asked, so no later one is searched.
-        auto witness = SEC::findBaseCounterexampleAtFrontier(
-            exactBatchProblem, solverType, pdrResult.bound, pdrResult.bound);
         KInductionResult witnessResult{
             KInductionStatus::Different,
             pdrResult.bound,
-            std::move(witness)};
+            buildTrace ? SEC::findBaseCounterexampleAtFrontier(
+                             exactBatchProblem, solverType, pdrResult.bound, pdrResult.bound)
+                       : std::nullopt};
         const std::string reason =
             witnessResult.witness.has_value()
                 ? formatCounterexampleWitness(
                       witnessResult, model0, model1, top0, top1)
-                : "Exact PDR found a defined-value counterexample at k = " +  // LCOV_EXCL_LINE
-                      std::to_string(pdrResult.bound);  // LCOV_EXCL_LINE
+                : "Exact PDR found a defined-value counterexample at k = " +
+                      std::to_string(pdrResult.bound);
         return makeSecResult(
             SequentialEquivalenceStatus::Different,
             pdrResult.bound,
@@ -3467,7 +3468,8 @@ SequentialEquivalenceResult runSelectedSecEngine(
     naja::NL::SNLDesign* top1,
     const OutputCoverageSelection& outputCoverage,
     const std::vector<ExtractedBoundaryReportEntry>& extractedBoundaryReports,
-    size_t pdrQueryLimit) {
+    size_t pdrQueryLimit,
+    bool pdrTrace) {
   switch (secEngine) {
     case SecEngine::Pdr:
       return runPdrSecEngine(
@@ -3480,7 +3482,8 @@ SequentialEquivalenceResult runSelectedSecEngine(
           top1,
           outputCoverage,
           extractedBoundaryReports,
-          pdrQueryLimit);
+          pdrQueryLimit,
+          pdrTrace);
     case SecEngine::KInduction:
       return runKInductionSecEngine(
           proofProblem,
@@ -3529,7 +3532,8 @@ SequentialEquivalenceResult runSelectedSecEngine(
           top1,
           outputCoverage,
           extractedBoundaryReports,
-          pdrQueryLimit);
+          pdrQueryLimit,
+          pdrTrace);
       // LCOV_EXCL_STOP
   }
 }
@@ -4078,6 +4082,8 @@ SequentialEquivalenceResult SequentialEquivalenceStrategy::runExtractedModels(
       options.binaryRelationRound = false;
       strategy.setInternalRelationOptions(options);
       strategy.setPdrQueryLimit(kUnknownQueries);
+      // Only the verdict is used.
+      strategy.setPdrTrace(false);
       const auto verdict =
           strategy.compareFromInitialStates(check.candidate, check.reference, maxK);
       if (verdict.status != SequentialEquivalenceStatus::Equivalent) {
@@ -4384,7 +4390,8 @@ SequentialEquivalenceResult SequentialEquivalenceStrategy::compareFromInitialSta
       top1_,
       aligned.outputCoverage,
       extractedBoundaryReports,
-      pdrQueryLimit_));
+      pdrQueryLimit_,
+      pdrTrace_));
 }
 
 }  // namespace KEPLER_FORMAL::SEC
