@@ -14,6 +14,7 @@ from kepler_formal import (
     DesignFormat,
     PropertyCheckOptions,
     PropertyStatus,
+    VerificationMode,
     VerificationOptions,
     VerificationStatus,
     check_properties,
@@ -236,6 +237,152 @@ class LoadDesignTest(unittest.TestCase):
         self.assertEqual(DIFFERENT, self._status(swapped, other))
         self.assertEqual(EQUIVALENT, self._status(listed, other))
 
+    def test_an_output_without_a_known_start_is_not_proved(self):
+        # The designs differ in `r`, which has no reset and no start value, so
+        # `y` is always X. The register behind `w` starts at 0.
+        def load(name, value):
+            source = self._file(
+                name,
+                "module top(input clk, input d, output y, output w);\n"
+                "  reg r;\n"
+                "  reg loaded = 0;\n"
+                "  always @(posedge clk) begin\n"
+                f"    r <= r ^ {value};\n"
+                "    loaded <= d;\n"
+                "  end\n"
+                "  assign y = r;\n"
+                "  assign w = loaded;\n"
+                "endmodule\n",
+            )
+            return load_design(source, format="systemverilog")
+
+        result = verify_designs(
+            load("one.sv", "d"),
+            load("two.sv", "~d"),
+            options=VerificationOptions(
+                mode=VerificationMode.SEC, max_k=2, log_file=self.root / "sec.log"
+            ),
+        )
+
+        self.assertEqual(VerificationStatus.PARTIALLY_PROVED, result.status)
+        self.assertEqual(("y[0]",), result.unproven_outputs)
+        self.assertIn("1 of 2 outputs not proved", result.reason)
+        log = (self.root / "sec.log").read_text(encoding="utf-8")
+        self.assertIn("SEC: 1 of 2 outputs not proved", log)
+
+    def test_the_search_after_the_reset_takes_a_query_limit(self):
+        # Nothing resets `data`, so `q` is not proved. The designs differ
+        # fifteen cycles after the reset.
+        def load(name, shown):
+            source = self._file(
+                name,
+                "module top(input clk, input rst, input d, output q);\n"
+                "  reg data;\n"
+                "  reg [3:0] count;\n"
+                "  always @(posedge clk) begin\n"
+                "    data <= d;\n"
+                "    count <= rst ? 4'd0 : count + 4'd1;\n"
+                "  end\n"
+                f"  assign q = {shown};\n"
+                "endmodule\n",
+            )
+            return load_design(source, format="systemverilog")
+
+        plain = load("plain.sv", "data")
+        late = load("late.sv", "data ^ (&count)")
+        for limit, status in (
+            (None, VerificationStatus.DIFFERENT),
+            (0, VerificationStatus.DIFFERENT),
+            (1, VerificationStatus.INCONCLUSIVE),
+        ):
+            with self.subTest(limit=limit):
+                result = verify_designs(
+                    plain,
+                    late,
+                    options=VerificationOptions(
+                        mode=VerificationMode.SEC,
+                        max_k=64,
+                        sec_reset_cycles=1,
+                        sec_reset_ports=[("rst", True)],
+                        sec_reset_search_query_limit=limit,
+                        log_file=self.root / "limit.log",
+                    ),
+                )
+                self.assertEqual(status, result.status)
+
+    def test_the_memory_bit_limit_is_an_option(self):
+        designs = [
+            load_design(
+                self._file(
+                    name,
+                    "module top(input wire clk, input wire rst, input wire we,\n"
+                    "           input wire [1:0] a, input wire [1:0] d,\n"
+                    "           output wire [1:0] q);\n"
+                    "  logic [1:0] m [0:3];\n"
+                    "  always_ff @(posedge clk)\n"
+                    "    if (rst) for (int i = 0; i < 4; i++) m[i] <= 2'd0;\n"
+                    f"    else if (we) m[a] <= {data};\n"
+                    "  assign q = m[a];\n"
+                    "endmodule\n",
+                ),
+                format="systemverilog",
+            )
+            for name, data in (("plain.sv", "d"), ("twice.sv", "~(~d)"))
+        ]
+        for limit, status, skipped in (
+            (None, VerificationStatus.EQUIVALENT, 0),
+            (0, VerificationStatus.EQUIVALENT, 0),
+            (8, VerificationStatus.EQUIVALENT, 0),
+            (7, VerificationStatus.UNSUPPORTED, 2),
+        ):
+            with self.subTest(limit=limit):
+                result = verify_designs(
+                    *designs,
+                    options=VerificationOptions(
+                        mode=VerificationMode.SEC,
+                        sec_reset_cycles=1,
+                        sec_reset_ports=[("rst", True)],
+                        sec_memory_bit_limit=limit,
+                        log_file=self.root / "memory.log",
+                    ),
+                )
+                self.assertEqual(status, result.status)
+                self.assertEqual(skipped, len(result.skipped_observed_outputs))
+                for output in result.skipped_observed_outputs:
+                    self.assertIn("8 bits is over the limit of 7 bits", output)
+
+    def test_the_outputs_can_be_compared_at_the_rising_edge_alone(self):
+        ports = "module top(input wire clk, input wire d, output wire y);\n"
+        register = "  logic p = 1'b0;\n  always_ff @(posedge clk) p <= d;\n"
+        plain = load_design(
+            self._file("plain.sv", ports + register + "  assign y = p;\nendmodule\n"),
+            format="systemverilog",
+        )
+        half = load_design(
+            self._file(
+                "half.sv",
+                ports + register + "  logic q = 1'b0;\n"
+                "  always_ff @(negedge clk) q <= p;\n  assign y = q;\nendmodule\n",
+            ),
+            format="systemverilog",
+        )
+        for clock, status in (
+            (None, VerificationStatus.DIFFERENT),
+            ("clk", VerificationStatus.EQUIVALENT),
+            ("d", VerificationStatus.UNSUPPORTED),
+        ):
+            with self.subTest(clock=clock):
+                result = verify_designs(
+                    plain,
+                    half,
+                    options=VerificationOptions(
+                        mode=VerificationMode.SEC,
+                        sec_compare_at_rising_edge=clock,
+                        log_file=self.root / "edge.log",
+                    ),
+                )
+                self.assertEqual(status, result.status)
+
     def test_other_keywords_reach_the_loader(self):
         report = self.root / "named_report.log"
         load_design(
@@ -244,6 +391,43 @@ class LoadDesignTest(unittest.TestCase):
         self.assertTrue(report.is_file())
         with self.assertRaises(TypeError):
             load_design(self._file("wire.v", WIRE), not_an_option=True)
+
+    def test_a_named_reset_clock_has_to_be_a_clock(self):
+        ports = (
+            "module top(input wire clk, input wire test, input wire rst,\n"
+            "           output logic y);\n"
+        )
+        sources = [
+            self._file(
+                "gated.sv",
+                ports + "  logic r;\n"
+                "  always_ff @(posedge clk) if (test & rst) r <= 1'b0;\n"
+                "  assign y = r;\nendmodule\n",
+            ),
+            self._file("zero.sv", ports + "  assign y = 1'b0;\nendmodule\n"),
+        ]
+        for clocks in (["clk"], ["clk", "test"]):
+            with self.subTest(clocks=clocks):
+                result = verify_designs(
+                    load_design(sources[0]),
+                    load_design(sources[1]),
+                    options=VerificationOptions(
+                        mode=VerificationMode.SEC,
+                        max_k=2,
+                        sec_reset_cycles=1,
+                        sec_reset_ports=[("rst", True)],
+                        sec_reset_clocks=clocks,
+                        log_file=self.root / "clocks.log",
+                    ),
+                )
+                is_rejected = result.status == VerificationStatus.UNSUPPORTED
+                self.assertEqual("test" in clocks, is_rejected)
+                if is_rejected:
+                    self.assertIn(
+                        "reset clock `test` is not a clock of either design. "
+                        "Clocks found: clk[0].",
+                        result.reason,
+                    )
 
     def test_properties_are_kept_on_request(self):
         source = self._file(

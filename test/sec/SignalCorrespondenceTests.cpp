@@ -127,6 +127,23 @@ TEST_F(SignalCorrespondenceTests, ProvesRegistersAndOutputsThatOnlyHoldTogether)
   }
 }
 
+TEST_F(SignalCorrespondenceTests, TakesNoDataReadFromAMemory) {
+  // `m` as a register that holds data read from a memory, and then as a bit of a
+  // memory, which the multiplexer before the output of design 2 reads.
+  auto read = shadowBit(/*staleCopy=*/false, /*resetPort=*/false);
+  read.memoryReadData = {2, 3};
+  auto cells = shadowBit(/*staleCopy=*/false, /*resetPort=*/false);
+  cells.memoryCells = {2, 3};
+  for (const auto& problem : {read, cells}) {
+    for (const auto scope : {kRegisters, kAllSignals}) {
+      const auto result = proveSignalCorrespondence(problem, scope, Config::SolverType::KISSAT);
+      ASSERT_TRUE(result.completed);
+      EXPECT_THAT(result.provedOutputs, testing::ElementsAre(false));
+      EXPECT_THAT(result.stateEqualities, IsEmpty());
+    }
+  }
+}
+
 TEST_F(SignalCorrespondenceTests, KeepsDifferentDesignsUnproved) {
   const auto problem = shadowBit(/*staleCopy=*/true, /*resetPort=*/false);
   for (const auto scope : {kRegisters, kAllSignals}) {
@@ -311,6 +328,11 @@ TEST_F(SignalCorrespondenceTests, GuessesRegistersThatNeverShowOppositeKnownValu
   EXPECT_THAT(withoutRefutedRegisterPairs(problem, pairs, 2, Config::SolverType::KISSAT, small),
               IsEmpty());
 
+  // Data read from a memory is not guessed to be equal to anything.
+  problem.memoryReadData = {6, 7};
+  EXPECT_THAT(guessCompatibleRegisters(problem), UnorderedElementsAre(wrong));
+  problem.memoryReadData.clear();
+
   // A pair that is already certified equal is not guessed again.
   problem.sameFrameStateEqualityPairs0 = {{2, 7}, {3, 6}};
   EXPECT_THAT(guessCompatibleRegisters(problem), UnorderedElementsAre(wrong));
@@ -318,50 +340,6 @@ TEST_F(SignalCorrespondenceTests, GuessesRegistersThatNeverShowOppositeKnownValu
   // "Known" has a meaning on the rails only.
   problem.usesDualRailStateEncoding = false;
   EXPECT_THAT(guessCompatibleRegisters(problem), IsEmpty());
-}
-
-TEST_F(SignalCorrespondenceTests, TellsWhichOutputsASimulationSawKnownInBothDesigns) {
-  // No register has a start value. Per design one register is written with
-  // `in` while `load` is set and is the first output; another keeps its value
-  // for ever and is the second output. The first shows a known value in both
-  // designs once it is written, the second never does.
-  //   rails 2, 3 and 4, 5: design 1   6, 7 and 8, 9: design 2
-  //   12: load   13: in
-  KInductionProblem problem;
-  problem.usesDualRailStateEncoding = true;
-  problem.state0Symbols = {2, 3, 4, 5};
-  problem.state1Symbols = {6, 7, 8, 9};
-  problem.dualRailStatePairs = {{2, 3}, {4, 5}, {6, 7}, {8, 9}};
-  problem.inputSymbols = {12, 13};
-  BoolExpr* in = BoolExpr::Var(13);
-  const auto loaded = [](size_t rail, BoolExpr* value) {
-    return std::pair{rail, mux(BoolExpr::Var(12), value, BoolExpr::Var(rail))};
-  };
-  const auto held = [](size_t rail) { return std::pair{rail, BoolExpr::Var(rail)}; };
-  problem.transitions0 = {loaded(2, in), loaded(3, BoolExpr::Not(in)), held(4), held(5)};
-  problem.transitions1 = {loaded(6, in), loaded(7, BoolExpr::Not(in)), held(8), held(9)};
-  for (size_t rail = 2; rail < 10; ++rail) {
-    problem.allSymbols.push_back(rail);
-    problem.initialStateAssignments.emplace_back(rail, true);
-  }
-  problem.allSymbols.insert(problem.allSymbols.end(), problem.inputSymbols.begin(),
-                            problem.inputSymbols.end());
-  problem.dualRailObservedOutputs0 = {{BoolExpr::Var(2), BoolExpr::Var(3)},
-                                      {BoolExpr::Var(4), BoolExpr::Var(5)}};
-  problem.dualRailObservedOutputs1 = {{BoolExpr::Var(6), BoolExpr::Var(7)},
-                                      {BoolExpr::Var(8), BoolExpr::Var(9)}};
-  // The engines' obligations; this pass reads the rail cones above.
-  problem.observedOutputExprs0 = {BoolExpr::createTrue(), BoolExpr::createTrue()};
-  problem.observedOutputExprs1 = {BoolExpr::createTrue(), BoolExpr::createTrue()};
-
-  EXPECT_THAT(outputsSeenKnownInBothDesigns(problem), testing::ElementsAre(true, false));
-
-  // Over a limit, and without rails, no output counts as seen.
-  SignalCorrespondenceLimits small;
-  small.nodes = 4;
-  EXPECT_THAT(outputsSeenKnownInBothDesigns(problem, small), testing::ElementsAre(false, false));
-  problem.usesDualRailStateEncoding = false;
-  EXPECT_THAT(outputsSeenKnownInBothDesigns(problem), testing::ElementsAre(false, false));
 }
 
 TEST_F(SignalCorrespondenceTests, GivesUpOnAProblemWithoutUsableCones) {

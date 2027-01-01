@@ -78,32 +78,6 @@ void writeBoundaryTermsReport(
 // LCOV_EXCL_STOP
 
 // LCOV_EXCL_START
-void writeResetUnanchoredSkippedOutputsReport(
-// LCOV_EXCL_STOP
-    const std::filesystem::path& reportPath,
-    const std::vector<std::string>& skippedOutputs) {
-  // LCOV_EXCL_START
-  if (skippedOutputs.empty()) {
-    return;
-    // LCOV_EXCL_STOP
-  }
-
-  // LCOV_EXCL_START
-  std::ofstream report(reportPath, std::ios::trunc);
-  report << "# SEC reset-unanchored skipped observed outputs\n";
-  report << "# These top outputs were removed from the proof surface because\n";
-  report << "# their cones depend on internal state without an inductive\n";
-  report << "# cross-design anchor. SEC does not assume internal flop equality\n";
-  report << "# by name; only top-level interface signals are name-aligned.\n\n";
-  for (const auto& skippedOutput : skippedOutputs) {
-    report << "- " << skippedOutput << "\n";
-    // LCOV_EXCL_STOP
-  }
-// LCOV_EXCL_START
-}
-// LCOV_EXCL_STOP
-
-// LCOV_EXCL_START
 void writeMultiClockDomainSkippedOutputsReport(
 // LCOV_EXCL_STOP
     const std::filesystem::path& reportPath,
@@ -146,6 +120,12 @@ void writeOpaqueCellSkippedOutputsReport(
   }
 }
 
+std::string secComparedClockLine(const std::string& clock) {
+  return "SEC compared the outputs only at the rising edges of `" + clock +
+         "`, with the values just before the edge. It says nothing about the time between two "
+         "edges.";
+}
+
 std::vector<std::string> secIncompleteResetWarnings(
     const KEPLER_FORMAL::SEC::SequentialEquivalenceResetReport& report) {
   if (!report.leavesUnknownState()) {
@@ -179,18 +159,20 @@ std::vector<std::string> secIncompleteResetWarnings(
     fact << ".";
   }
   std::vector<std::string> warnings{fact.str()};
-  if (report.binaryPasses) {
-    warnings.emplace_back(
-        "SEC binary passes are on: they start matched unknown registers of the "
-        "two designs from the same value. Set binary_relation_round to false "
-        "(--binary-relation-round false) to switch them off.");
-  }
-  if (report.stateSignalPass) {
-    warnings.emplace_back(
-        "SEC state signal correspondence is on: it proves outputs from one "
-        "start state, which it chooses among those the unknown registers "
-        "allow. Set signal_correspondence to false (--signal-correspondence "
-        "false) to switch it off.");
+  if (report.resetCycles != 0 && report.runningClocks.empty()) {
+    std::ostringstream clocks;
+    clocks << "SEC ran no clock in the declared reset. ";
+    if (report.clocks.empty()) {
+      clocks << "No input is itself the clock of a register.";
+    } else {
+      clocks << "The registers have several";
+      for (size_t i = 0; i < report.clocks.size(); ++i) {
+        clocks << (i == 0 ? ": " : ", ") << report.clocks[i];
+      }
+      clocks << ".";
+    }
+    clocks << " Name the clocks that run in it (sec_reset.clocks, --sec-reset-clock).";
+    warnings.push_back(clocks.str());
   }
   return warnings;
 }

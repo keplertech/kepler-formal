@@ -4,6 +4,12 @@
 format: verilog
 verification: sec
 sec_engine: pdr
+# The design clears its register in one cycle of its reset
+sec_reset:
+  cycles: 1
+  ports:
+    - name: rst
+      active_value: 1
 sec_encoding: dual_rail_steady
 input_paths:
   - xilinx_register_slice_mapped.v

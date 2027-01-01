@@ -47,6 +47,11 @@ verification: sec
 sec_engine: pdr
 sec_encoding: dual_rail_steady
 max_k: 4
+sec_reset:
+  cycles: 1
+  ports:
+    - name: reset
+      active_value: 1
 sv_design1_top: top
 sv_design2_top: top
 input_paths:

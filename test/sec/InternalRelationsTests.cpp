@@ -5,6 +5,7 @@
 #include <array>
 #include <cstdlib>
 #include <gtest/gtest.h>
+#include <random>
 #include <sstream>
 #include <unordered_set>
 
@@ -322,6 +323,19 @@ TEST_F(InternalRelationsTests, PropagationReachesRegistersBehindProvedOnes) {
             (std::vector<std::pair<size_t, size_t>>{{2, 4}, {3, 5}}));
 }
 
+TEST_F(InternalRelationsTests, DataReadFromAMemoryIsInNoProposedPair) {
+  // Stage 1 of design0 holds data read from a memory: neither its name nor its
+  // transition makes a pair with stage 1 of design1.
+  for (const bool sameNetNames : {false, true}) {
+    auto t = twoStagePipelines(sameNetNames);
+    t.problem.memoryReadData = {3};
+    learnInternalStateRelations(t.model0, t.model1, t.problem, {}, Config::SolverType::KISSAT,
+                                false);
+    EXPECT_EQ(t.problem.sameFrameStateEqualityPairs0,
+              (std::vector<std::pair<size_t, size_t>>{{2, 4}}));
+  }
+}
+
 TEST_F(InternalRelationsTests, OutputNetNamesProposeWhatRehashingCannotSee) {
   // Stage 1 of design 1 computes the same function with a different shape, so
   // it never hashes equal to its counterpart. The shared output net name
@@ -387,7 +401,8 @@ TEST_F(InternalRelationsTests, SameNamesAndMatchingStartupXCannotHideBinaryMisma
           SequentialEquivalenceStrategy strategy(nullptr, nullptr, Config::SolverType::KISSAT, engine);
           strategy.setInternalRelationOptions({learn, allowX});
           EXPECT_EQ(strategy.runExtractedModels(zero, diverging, 2).status,
-                    SequentialEquivalenceStatus::Different);
+                    initialized ? SequentialEquivalenceStatus::Different
+                                : SequentialEquivalenceStatus::Inconclusive);
           if (initialized) {
             EXPECT_EQ(strategy.runExtractedModels(zero, zero, 2).status,
                       SequentialEquivalenceStatus::Equivalent);
@@ -395,6 +410,32 @@ TEST_F(InternalRelationsTests, SameNamesAndMatchingStartupXCannotHideBinaryMisma
         }
       }
     }
+  }
+}
+
+TEST_F(InternalRelationsTests, PdrBuildsTheTraceToADifferenceUnlessToldNotTo) {
+  // A register that starts at 0 and takes the input against one that stays 0.
+  const SignalKey state{{1}, {1}}, d{{2}, {2}}, y{{3}, {3}};
+  const auto design = [&](bool loads) {
+    SequentialDesignModel model;
+    model.stateBits = {state};
+    model.environmentInputs = {d};
+    model.inputVarByKey = {{state, 2}, {d, 3}};
+    model.displayNameByKey = {{state, "q"}, {d, "d"}, {y, "y"}};
+    model.initialStateValueByKey = {{state, false}};
+    model.nextStateExprByStateKey[state] = loads ? BoolExpr::Var(3) : BoolExpr::createFalse();
+    model.allObservedOutputs = model.observedOutputs = {y};
+    model.observedOutputExprByKey[y] = BoolExpr::Var(2);
+    return model;
+  };
+  for (const bool trace : {true, false}) {
+    SequentialEquivalenceStrategy strategy(nullptr, nullptr, Config::SolverType::KISSAT,
+                                           SecEngine::Pdr, SecEncoding::Binary);
+    strategy.setPdrTrace(trace);
+    const auto result = strategy.compareFromInitialStates(design(true), design(false), 5);
+    EXPECT_EQ(result.status, SequentialEquivalenceStatus::Different) << result.reason;
+    EXPECT_EQ(result.bound, 1u);
+    EXPECT_EQ(result.witness.has_value(), trace);
   }
 }
 
@@ -451,7 +492,7 @@ TEST_F(InternalRelationsTests, PdrProvesGuessedRegisterPairsTogetherWithTheOutpu
     setenv("KEPLER_SEC_DIAG", "1", 1);
     testing::internal::CaptureStdout();
     testing::internal::CaptureStderr();
-    const auto status = strategy.runExtractedModels(design(false, false),
+    const auto status = strategy.compareFromInitialStates(design(false, false),
                                                     design(true, broken), 10).status;
     log = testing::internal::GetCapturedStdout() + testing::internal::GetCapturedStderr();
     unsetenv("KEPLER_SEC_DIAG");
@@ -481,8 +522,8 @@ TEST_F(InternalRelationsTests, RegisterRulesCloseOutputsOverDifferentStateEncodi
   // round and `clear` returns to waiting. Design 1 keeps the state in two
   // bits, design 2 in three, one per state, and both call the register
   // `phase`. In the ready state a data register takes an input; design 2 holds
-  // its complement in a flop named after it. Nothing is reset or initialized,
-  // so every register starts unknown.
+  // its complement in a flop named after it. Both start in the waiting state
+  // with the data register at 0.
   const SignalKey ready{{1}, {1}}, held{{2}, {2}}, data{{3}, {3}};
   const std::array<SignalKey, 3> phase{SignalKey{{4}, {4}}, SignalKey{{5}, {5}},
                                        SignalKey{{6}, {6}}};
@@ -533,6 +574,10 @@ TEST_F(InternalRelationsTests, RegisterRulesCloseOutputsOverDifferentStateEncodi
     }
     model.nextStateExprByStateKey[data] =
         BoolExpr::Or(both(isReady, in), both(BoolExpr::Not(isReady), q));
+    model.initialStateValueByKey = {{data, oneHot}, {phase[0], oneHot}, {phase[1], false}};
+    if (oneHot) {
+      model.initialStateValueByKey.emplace(phase[2], false);
+    }
     model.allObservedOutputs = model.observedOutputs = {ready, held};
     model.displayNameByKey[ready] = "ready";
     model.displayNameByKey[held] = "held";
@@ -852,11 +897,12 @@ TEST_F(InternalRelationsTests, InverseStoringFlopPairsByNameAndItsNeighbourByFun
   }
 }
 
-TEST_F(InternalRelationsTests, OutputReadingAnUnknownValueIsProvedOverKnownPairs) {
+TEST_F(InternalRelationsTests, OutputReadingAnUnknownValueIsLeftToTheEngine) {
   // design0 drives y from q when c is set and from an unknown value
   // otherwise; design1 has a 0 for the unknown value. The two are not one
   // function in 0/1, and never differ where both are known. q of design1 is
-  // a mux by a register that is never defined, so the pair holds in 0/1 only.
+  // a mux by a register that is never defined, so the pair holds in 0/1 only,
+  // and that closes no output that is not one function in 0/1.
   const SignalKey q{{1}, {1}};
   const SignalKey y{{2}, {2}};
   const SignalKey other{{3}, {3}};
@@ -898,11 +944,10 @@ TEST_F(InternalRelationsTests, OutputReadingAnUnknownValueIsProvedOverKnownPairs
         BoolExpr::Or(clear, BoolExpr::Var(inverted ? 14 : 15)));
     learnInternalStateRelations(model0, model1, problem, {true, true, true},
                                 Config::SolverType::KISSAT, false);
-    // The pair is equal in 0/1 only, and the output is closed unless design1
-    // shows the complement of q.
+    // The pair is equal in 0/1 only, and the output stays open.
     const auto& pairs = problem.sameFrameStateEqualityPairs0;
     EXPECT_TRUE(std::find(pairs.begin(), pairs.end(), std::make_pair(10ul, 14ul)) == pairs.end());
-    EXPECT_EQ(problem.property == BoolExpr::createTrue(), !inverted) << "inverted=" << inverted;
+    EXPECT_NE(problem.property, BoolExpr::createTrue()) << "inverted=" << inverted;
   }
 }
 
@@ -962,6 +1007,40 @@ TEST_F(InternalRelationsTests, TheTwoOutputsOfAFlopAreNamedForStateSignalCorresp
   const std::string summary = testing::internal::GetCapturedStdout();
   EXPECT_NE(summary.find("registers_keeping_one=2 discharged_outputs=1/1"), std::string::npos) << summary;
   EXPECT_EQ(problem.property, BoolExpr::createTrue());
+}
+
+TEST_F(InternalRelationsTests, DataReadFromAMemoryIsNotPairedByName) {
+  // q loads the input and r loads q; the output is r. All names are alike. As
+  // data read from a memory, r is in no pass that assumes signals to be equal,
+  // and the output is left to the engine.
+  const SignalKey q{{1}, {1}};
+  const SignalKey r{{2}, {2}};
+  const SignalKey y{{3}, {3}};
+  const SignalKey in{{4}, {4}};
+  SequentialDesignModel model;
+  model.stateBits = {q, r};
+  model.inputVarByKey = {{q, 2}, {r, 3}, {in, 4}};
+  model.environmentInputs = {in};
+  model.displayNameByKey = {{q, "q"}, {r, "r"}, {in, "in"}, {y, "y"}};
+  model.nextStateExprByStateKey = {{q, BoolExpr::Var(4)}, {r, BoolExpr::Var(2)}};
+  model.allObservedOutputs = model.observedOutputs = {y};
+  model.observedOutputExprByKey[y] = BoolExpr::Var(3);
+  for (const bool readsMemory : {false, true}) {
+    // Rails 10..13 for q and r of design0, 14..17 for those of design1.
+    auto problem = lazyDualRailProblem({&model, &model}, {4});
+    setGuardedOutput(problem, BoolExpr::Var(12), BoolExpr::Var(13), BoolExpr::Var(16),
+                     BoolExpr::Var(17));
+    problem.dualRailObservedOutputs0 = {{BoolExpr::Var(12), BoolExpr::Var(13)}};
+    problem.dualRailObservedOutputs1 = {{BoolExpr::Var(16), BoolExpr::Var(17)}};
+    if (readsMemory) {
+      problem.memoryReadData = {12, 13, 16, 17};
+    }
+    learnInternalStateRelations(model, model, problem, {}, Config::SolverType::KISSAT, false);
+    EXPECT_EQ(problem.property == BoolExpr::createTrue(), !readsMemory);
+    for (const auto& [lhs, rhs] : problem.sameFrameStateEqualityPairs0) {
+      EXPECT_FALSE(problem.memoryReadData.contains(lhs) || problem.memoryReadData.contains(rhs));
+    }
+  }
 }
 
 TEST_F(InternalRelationsTests, RegistersPairedByNameComeBeforeStateSignalCorrespondence) {
@@ -1105,53 +1184,39 @@ TEST_F(InternalRelationsTests, BinaryRetryWithoutLazyTransitionsProvesNothing) {
                   .empty());
 }
 
-// The most significant bit of the product of two `a.size()`-bit operands,
-// as an array multiplier of AND, XOR and OR nodes.
-BoolExpr* productMsb(const std::vector<BoolExpr*>& a,
-                     const std::vector<BoolExpr*>& b) {
-  const size_t n = a.size();
-  std::vector<BoolExpr*> acc(2 * n, BoolExpr::createFalse());
-  for (size_t i = 0; i < n; ++i) {
-    BoolExpr* carry = BoolExpr::createFalse();
-    for (size_t j = 0; j < n; ++j) {
-      BoolExpr* partial = BoolExpr::And(a[j], b[i]);
-      BoolExpr* half = BoolExpr::Xor(acc[i + j], partial);
-      BoolExpr* sum = BoolExpr::Xor(half, carry);
-      carry = BoolExpr::Or(BoolExpr::And(acc[i + j], partial),
-                           BoolExpr::And(carry, half));
-      acc[i + j] = sum;
-    }
-    for (size_t k = i + n; k < 2 * n; ++k) {
-      BoolExpr* sum = BoolExpr::Xor(acc[k], carry);
-      carry = BoolExpr::And(acc[k], carry);
-      acc[k] = sum;
-    }
-  }
-  return acc[2 * n - 1];
-}
-
 TEST_F(InternalRelationsTests, UndecidedPartitionGivesUpEachPairUnderItsOwnBudget) {
-  // Two registers holding the top bit of a*b and of b*a: equal, but the
-  // commutativity of a 14-bit multiplier is far beyond the partition's
-  // conflict budget, so the pair is retried alone and then given up.
-  constexpr size_t kWidth = 14;
+  // Two registers load `in`, one of them inverted for a word that has a chosen
+  // parity over each of 128 random groups of five of its 128 bits. The budget of the
+  // partition does not find that word, so the pair is retried alone and given up.
+  constexpr size_t kBits = 128;
   KInductionProblem problem;
   problem.state0Symbols = {2};
   problem.state1Symbols = {3};
-  problem.allSymbols = {2, 3};
-  std::vector<BoolExpr*> a;
-  std::vector<BoolExpr*> b;
-  for (size_t bit = 0; bit < kWidth; ++bit) {
-    for (auto* operand : {&a, &b}) {
-      const size_t symbol = problem.allSymbols.size() + 10;
-      problem.inputSymbols.push_back(symbol);
-      problem.allSymbols.push_back(symbol);
-      operand->push_back(BoolExpr::Var(symbol));
+  problem.allSymbols = {2, 3, 4};
+  problem.inputSymbols = {4};
+  std::mt19937 random(1);
+  std::vector<BoolExpr*> bits;
+  std::vector<bool> word;
+  for (size_t bit = 0; bit < kBits; ++bit) {
+    problem.inputSymbols.push_back(10 + bit);
+    problem.allSymbols.push_back(10 + bit);
+    bits.push_back(BoolExpr::Var(10 + bit));
+    word.push_back(random() % 2 != 0);
+  }
+  BoolExpr* hit = BoolExpr::createTrue();
+  for (size_t row = 0; row < kBits; ++row) {
+    BoolExpr* parity = BoolExpr::createFalse();
+    bool value = false;
+    for (size_t i = 0; i < 5; ++i) {
+      const size_t at = random() % kBits;
+      parity = BoolExpr::Xor(parity, bits[at]);
+      value = value != word[at];
     }
+    hit = BoolExpr::And(hit, value ? parity : BoolExpr::Not(parity));
   }
   problem.initialStateAssignments = {{2, false}, {3, false}};
-  problem.transitions0 = {{2, productMsb(a, b)}};
-  problem.transitions1 = {{3, productMsb(b, a)}};
+  problem.transitions0 = {{2, BoolExpr::Var(4)}};
+  problem.transitions1 = {{3, BoolExpr::Xor(BoolExpr::Var(4), hit)}};
 
   setenv("KEPLER_SEC_DIAG", "1", 1);
   testing::internal::CaptureStdout();
@@ -1162,8 +1227,7 @@ TEST_F(InternalRelationsTests, UndecidedPartitionGivesUpEachPairUnderItsOwnBudge
 
   EXPECT_TRUE(proved.empty());
   EXPECT_NE(diag.find("status=unknown"), std::string::npos) << diag;
-  EXPECT_NE(diag.find("SEC diag: internal relation given up"), std::string::npos)
-      << diag;
+  EXPECT_NE(diag.find("SEC diag: internal relation given up (unknown)"), std::string::npos) << diag;
 }
 
 TEST_F(InternalRelationsTests, RefutedRelationsAreReportedWithDiagnostics) {
@@ -1382,7 +1446,7 @@ TEST_F(InternalRelationsTests, ExactImcUsesCertifiedRelationsToCloseTheInduction
         strategy.setInternalRelationOptions({learn, allowX});
         // The one-step frontier is not closed, and output equality alone is
         // not inductive. The two jointly certified register equalities close it.
-        const auto result = strategy.runExtractedModels(model, model, 0);
+        const auto result = strategy.compareFromInitialStates(model, model, 0);
         EXPECT_EQ(result.status, learn ? SequentialEquivalenceStatus::Equivalent
                                        : SequentialEquivalenceStatus::Inconclusive);
       }
@@ -1462,7 +1526,7 @@ TEST_F(InternalRelationsTests, ExactImcReachableFrontierStillClosesWithLearningE
     strategy.setInternalRelationOptions({learn, false});
     // Only the unrelated helper matches by name. The public ring equality
     // still needs the exact reachable frontier to cover its four-state cycle.
-    const auto result = strategy.runExtractedModels(model0, model1, 3);
+    const auto result = strategy.compareFromInitialStates(model0, model1, 3);
     EXPECT_EQ(result.status, SequentialEquivalenceStatus::Equivalent);
     EXPECT_EQ(result.bound, 3u);
   }
@@ -1477,7 +1541,7 @@ TEST_F(InternalRelationsTests, ExactImcRetainsCounterexamplesWithValidLearnedRel
       SequentialEquivalenceStrategy strategy(nullptr, nullptr, Config::SolverType::KISSAT,
                                              SecEngine::Imc, SecEncoding::Binary);
       strategy.setInternalRelationOptions({learn, allowX});
-      EXPECT_EQ(strategy.runExtractedModels(model0, model1, 0).status,
+      EXPECT_EQ(strategy.compareFromInitialStates(model0, model1, 0).status,
                 SequentialEquivalenceStatus::Different);
     }
   }

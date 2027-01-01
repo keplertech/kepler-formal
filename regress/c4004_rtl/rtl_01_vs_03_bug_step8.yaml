@@ -13,6 +13,7 @@ sec_reset:
     - name: rst
       active_value: 1
 signal_correspondence_step: 8
+sec_compare_at_rising_edge: clk
 log_level: info
 
 # Inspect with naja-schematic --diagnosis after an expect-different run: the

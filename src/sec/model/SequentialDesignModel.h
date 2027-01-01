@@ -41,6 +41,19 @@ struct GatedClock {  // LCOV_EXCL_LINE
   BoolExpr* data = nullptr;
 };
 
+// What the pins of a register or latch read, clocks included, as the design
+// has them: the clock or the latch enable, the value that its storage takes,
+// and the asynchronous clear and preset, null without one. `complemented`:
+// the state bit shows the inverse of the storage.
+struct StatePins {  // LCOV_EXCL_LINE
+  BoolExpr* clock = nullptr;
+  BoolExpr* data = nullptr;
+  BoolExpr* clear = nullptr;
+  BoolExpr* preset = nullptr;
+  bool complemented = false;
+  bool isLatch = false;
+};
+
 // A register or latch that the reader of the source marks as changing at
 // another moment of a time step than the registers of the design (IEEE
 // 1800-2017, 4.4.2). For a register: where an edge of the clock input counts,
@@ -116,6 +129,10 @@ struct SequentialDesignModel {  // LCOV_EXCL_LINE
   // step. The formula replaces the read-data variable everywhere and the
   // variable leaves the state.
   std::unordered_map<SignalKey, BoolExpr*, SignalKeyHash> memoryReadExprByKey;
+  // With `clockLevels`, the state bits that are bits of a memory with a write
+  // port, and those that hold the data of a clocked read of one.
+  std::unordered_set<SignalKey, SignalKeyHash> memoryCells;
+  std::unordered_set<SignalKey, SignalKeyHash> memoryReadRegisters;
   std::unordered_map<SignalKey, bool, SignalKeyHash> initialStateValueByKey;
   // Variables proven during extraction to be pure routed clock carriers.
   // Downstream SEC matching can classify them with the top clock without
@@ -165,6 +182,14 @@ struct SequentialDesignModel {  // LCOV_EXCL_LINE
   // variable. The other formulas of the model have what the latch shows at the
   // clock edge in place of it, so the variable may have no state bit.
   std::unordered_map<size_t, AsyncStateControl> latchByVar;
+  // With `clockLevels`, the pins of every register and latch.
+  std::unordered_map<SignalKey, StatePins, SignalKeyHash> pinsByStateKey;
+  // With `clockLevels`, what a register or latch shows in a step where that is
+  // not its state bit alone: its clear or preset acts, or its latch is open.
+  std::unordered_map<SignalKey, BoolExpr*, SignalKeyHash> shownStateExprByStateKey;
+  // With `clockLevels`, the variables of the inputs after the step, by input
+  // variable, until addInputLevels() (ClockLevels.h).
+  std::unordered_map<size_t, size_t> inputVarAfterStep;
   // The registers and latches that change after those of the design. The
   // formulas read a latch by its variable.
   std::unordered_map<SignalKey, RegionUpdate, SignalKeyHash>
@@ -173,31 +198,9 @@ struct SequentialDesignModel {  // LCOV_EXCL_LINE
   // with their writes in the order of the write ports.
   std::unordered_map<SignalKey, std::vector<ClockedWrite>, SignalKeyHash>
       writesByMemoryCell;
-  // Clock inputs read as the edge of their domain in each step, sorted. Empty
-  // when every step is an edge of all clocks. See docs/sec-clock-handling.md.
-  std::vector<SignalKey> clockEdgeInputs;
-  // Those of them with state on the falling edge, sorted: the input is the
-  // level of the clock in the step, and the state bit clockLevelStateKey()
-  // holds the level of the step before, the clock's level before the first
-  // step as its initial value.
+  // The inputs that addInputLevels() gave a state bit for their value before
+  // the step, clockLevelStateKey().
   std::vector<SignalKey> clockLevelInputs;
-  // With clock edges as inputs, the other inputs that a state reads without
-  // an edge of its clock, through an asynchronous control or the gate of its
-  // clock. Sorted.
-  std::vector<SignalKey> inputsReadBetweenClockEdges;
-  // Steps of this model in one clock cycle: 2 with the clock on a schedule
-  // (withClockSchedule), otherwise 1.
-  size_t stepsPerClockCycle = 1;
-  // With the clock on a schedule, the outputs as the design drives them in
-  // every step. observedOutputExprByKey has them as they are compared: at
-  // the rising edge of the clock, and low in the other steps.
-  std::unordered_map<SignalKey, BoolExpr*, SignalKeyHash> drivenOutputExprByKey;
-  // The flip-flops and memory cells that load on the falling edge of their
-  // clock. Filled with clockEdgesAsInputs.
-  std::vector<SignalKey> fallingEdgeStateKeys;
-  // With clock edges as inputs, the model where every step is an edge of all
-  // clocks, for a comparison with a design whose clocks differ.
-  std::shared_ptr<const SequentialDesignModel> withoutClockEdges;
   // Whether a latch of the design is part of the model. What reads a latch
   // sees it by clock phase, so a value at the falling edge is not derived
   // from the step values of such a model.
@@ -212,9 +215,9 @@ struct SequentialDesignModel {  // LCOV_EXCL_LINE
 
   // Extract the model from the given top design. Opaque per-output cones are
   // skipped; globally unsupported structures are recorded in unsupportedReasons.
-  // clockEdgesAsInputs lets a cone that reads two clock domains be modeled
-  // with the edges of each clock as inputs instead of skipped, and gives a
-  // clock with state on its falling edge a step for each of its edges.
+  // With `clockLevels` a step is a moment in which top inputs may change,
+  // clocks included, instead of a clock cycle (ClockLevels.h). Memories are
+  // then left out.
   // With `clockEdgesApart`, the next value of every register reads the
   // values of the current step, whatever its clock edge, and a register that
   // reads another clock domain is kept: the caller then decides in which
@@ -227,7 +230,7 @@ struct SequentialDesignModel {  // LCOV_EXCL_LINE
   static SequentialDesignModel extract(naja::NL::SNLDesign* top,
                                        const BoundaryPairs& pairs = {},
                                        size_t side = 0,
-                                       bool clockEdgesAsInputs = false,
+                                       bool clockLevels = false,
                                        bool clockEdgesApart = false,
                                        const std::vector<std::string>&
                                            clockInputs = {},
@@ -253,14 +256,16 @@ struct SequentialDesignModel {  // LCOV_EXCL_LINE
   // First variable ID that no formula of this model uses.
   size_t nextSyntheticVarID() const;
   static SignalKey clockLevelStateKey(const SignalKey& clock);
-  // This model without the state of fallingEdgeStateKeys and what reads it,
-  // for a comparison in which every step is an edge of all clocks.
-  SequentialDesignModel withoutFallingEdgeState() const;
-  // This model with its one clock on a schedule: an edge in each step, rising
-  // and falling in turn, and the outputs compared at the rising edge. For a
-  // model whose clock input carries a level (clockLevelInputs); the level
-  // before the first step stays its start case.
-  SequentialDesignModel withClockSchedule() const;
+  // Whether the state bit stands for an `x` literal, a net without a driver or a
+  // read outside its vector: it has no register, and its name is a number.
+  static bool isUnknownConstant(const SignalKey& key);
+  // Whether it stands for what a memory gives outside its rows, or for an x in
+  // the word that its reset loads: each design has its own.
+  static bool isUnknownOfMemory(const SignalKey& key);
+  // Whether it stands for what a memory gives outside its rows.
+  static bool isUnknownOutsideRows(const SignalKey& key);
+  // The state bit of startAtAnyLevel() (ClockLevels.h): 0 in the first step.
+  static SignalKey begunStateKey();
 };
 
 }  // namespace KEPLER_FORMAL::SEC

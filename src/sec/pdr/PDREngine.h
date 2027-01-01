@@ -30,6 +30,8 @@ struct PDRResult {
   // Inconclusive because every frame up to the cap was built: no bad state
   // is reachable within `bound` steps.
   bool frameLimit = false;
+  // Inconclusive because the run used up its predecessor queries.
+  bool queryLimit = false;
 };
 
 struct PDRQueryLimits {

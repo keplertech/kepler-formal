@@ -128,6 +128,7 @@ class BorrowedRunState {
         ignoreUnconnectedPorts_(Config::getIgnoreUnconnectedPorts()),
         latchAbstraction_(Config::getSecLatchAbstraction()),
         dataLatchModel_(Config::getSecDataLatchModel()),
+        memoryBitLimit_(Config::getSecMemoryBitLimit()),
         defaultLogger_(spdlog::default_logger()),
         borrowedLogger_(spdlog::get("kepler_formal_borrowed_logger")),
         miterLogger_(spdlog::get("miter_logger")),
@@ -142,6 +143,7 @@ class BorrowedRunState {
     Config::setIgnoreUnconnectedPorts(ignoreUnconnectedPorts_);
     Config::setSecLatchAbstraction(latchAbstraction_);
     Config::setSecDataLatchModel(dataLatchModel_);
+    Config::setSecMemoryBitLimit(memoryBitLimit_);
     restoreLogger("miter_logger", miterLogger_);
     restoreLogger("miter_logger_fallback", fallbackLogger_);
     // set_default_logger also registers its logger by name. Restoring only
@@ -166,6 +168,7 @@ class BorrowedRunState {
   bool ignoreUnconnectedPorts_;
   bool latchAbstraction_;
   bool dataLatchModel_;
+  size_t memoryBitLimit_;
   std::shared_ptr<spdlog::logger> defaultLogger_;
   std::shared_ptr<spdlog::logger> borrowedLogger_;
   std::shared_ptr<spdlog::logger> miterLogger_;
@@ -174,7 +177,7 @@ class BorrowedRunState {
 };
 
 void validateResetSpec(const SEC::SecResetSpec& reset) {
-  if (reset.cycles == 0 && reset.ports.empty()) {
+  if (reset.cycles == 0 && reset.ports.empty() && reset.clocks.empty()) {
     return;
   }
   if (reset.cycles == 0) {
@@ -190,6 +193,14 @@ void validateResetSpec(const SEC::SecResetSpec& reset) {
     }
     if (!names.insert(port.name).second) {
       throw std::invalid_argument("duplicate reset port `" + port.name + "`");
+    }
+  }
+  for (const auto& clock : reset.clocks) {
+    if (clock.empty()) {
+      throw std::invalid_argument("reset clock name must not be empty");
+    }
+    if (!names.insert(clock).second) {
+      throw std::invalid_argument("duplicate reset clock `" + clock + "`");
     }
   }
 }
@@ -320,7 +331,7 @@ void writeCounterexampleFiles(
 void assignSecResult(const SEC::SequentialEquivalenceResult& proof,
                      RunResult& result) {
   result.bound = proof.bound;
-  result.reason = proof.reason;
+  result.reason = proof.fullReason();
   result.coveredOutputs = proof.coveredOutputs;
   result.totalOutputs = proof.totalOutputs;
   result.skippedObservedOutputs = proof.skippedObservedOutputs;
@@ -333,6 +344,9 @@ void assignSecResult(const SEC::SequentialEquivalenceResult& proof,
              proof.status == SEC::SequentialEquivalenceStatus::PartiallyProved) {
     result.provenOutputs = proof.coveredOutputs;
   }
+  result.unprovenOutputs.insert(result.unprovenOutputs.end(),
+                                proof.outputsNotCompared.begin(),
+                                proof.outputsNotCompared.end());
   switch (proof.status) {
     case SEC::SequentialEquivalenceStatus::Exported:
       result.status = RunStatus::Exported;
@@ -401,6 +415,7 @@ int verifyBorrowedDesigns(naja::NL::SNLDesign* design0,
     Config::setIgnoreUnconnectedPorts(options.ignoreUnconnectedPorts);
     Config::setSecLatchAbstraction(options.latchAbstraction);
     Config::setSecDataLatchModel(options.dataLatchModel);
+    Config::setSecMemoryBitLimit(options.memoryBitLimit);
     configureLogger(options.mode == BorrowedVerificationMode::SEC
                         ? options.logFile
                         : std::string(),
@@ -414,6 +429,7 @@ int verifyBorrowedDesigns(naja::NL::SNLDesign* design0,
           design0, design1, options.solver, options.secEngine, options.secEncoding,
           options.secReset, options.btor2Export);
       strategy.setInternalRelationOptions(options.internalRelationOptions);
+      strategy.setComparedClock(options.comparedClock);
       strategy.setWaveform(true);
       strategy.setBoundaryPairs(options.setAsBoundary);
       strategy.setCompleteCounterexample(counterexampleFiles);
@@ -464,13 +480,20 @@ int verifyBorrowedDesigns(naja::NL::SNLDesign* design0,
       for (const auto& warning : secIncompleteResetWarnings(proof.resetReport)) {
         SPDLOG_WARN("{}", warning);
       }
+      if (!options.comparedClock.empty() && result.status != RunStatus::Unsupported) {
+        SPDLOG_INFO("{}", secComparedClockLine(options.comparedClock));
+      }
+      for (const auto& line : proof.combinationalProofLines()) {
+        SPDLOG_INFO("SEC: {}", line);
+      }
+      for (const auto& line : proof.unknownOutputLines()) {
+        SPDLOG_WARN("SEC: {}", line);
+      }
       if (result.status == RunStatus::Exported) {
         SPDLOG_INFO("SEC BTOR2 exported to {}; proof not run", options.btor2Export.path);
       }
       if (options.reportSkippedOutputs) {
         writeBoundaryTermsReport("boundary_terms.txt", proof.extractedBoundaryReports);
-        writeResetUnanchoredSkippedOutputsReport(
-            "skipped_reset_unanchored_pos.txt", proof.resetUnanchoredSkippedOutputs);
         writeMultiClockDomainSkippedOutputsReport(
             "skipped_multi_clock_domain_pos.txt", proof.multiClockDomainSkippedOutputs);
         writeOpaqueCellSkippedOutputsReport(
@@ -479,8 +502,8 @@ int verifyBorrowedDesigns(naja::NL::SNLDesign* design0,
       SPDLOG_INFO("Borrowed SEC result: {} at k = {} ({}/{} outputs covered)",
                   runStatusName(result.status), result.bound,
                   result.coveredOutputs, result.totalOutputs);
-      if (!result.reason.empty()) {
-        SPDLOG_INFO("{}", result.reason);
+      if (!proof.reason.empty()) {
+        SPDLOG_INFO("{}", proof.reason);
       }
     } else {
       MiterStrategy strategy(design0, design1, options.logFile);

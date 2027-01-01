@@ -2,8 +2,10 @@
 # SPDX-License-Identifier: Apache-2.0
 
 add_executable(secStrategyTests
+    CombinationalCheckTests.cpp
     InternalRelationsTests.cpp
     SignalCorrespondenceTests.cpp
+    StartStateTests.cpp
     StateSignalCorrespondenceTests.cpp
     SequentialEquivalenceStrategyTests.cpp
     Btor2ExportStrategyTests.cpp)

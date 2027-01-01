@@ -234,6 +234,13 @@ struct KInductionProblem {
   // al., "Scalable and Scalably-Verifiable Sequential Synthesis", ICCAD 2008,
   // section 3.1).
   std::unordered_set<size_t> complementStoringRegisters;
+  // State symbols that are bits of a memory with a write port, and state symbols
+  // that hold data read from one: the register of a clocked read, the unknown
+  // value outside the rows, and a register that loads logic over the bits. Read
+  // data is compared and never assumed equal: no pass takes such a register, or
+  // a gate over the bits, into a group of signals that it assumes to be equal.
+  std::unordered_set<size_t> memoryCells;
+  std::unordered_set<size_t> memoryReadData;
   // Only independently certified learned relations, for exact IMC queries.
   // Null when learning is disabled or no candidate was proved.
   // With learning enabled, allow_x_equality_in_internal_relations=false still
@@ -321,16 +328,6 @@ struct KInductionProblem {
   bool hasCompleteBootstrapStateAssignments() const {
     const size_t stateCount = effectiveTotalStateCount();
     return stateCount != 0 && bootstrapStateAssignments.size() >= stateCount;
-  }
-
-  bool usesResetBootstrapObservationFrontier() const {
-    // Binary SEC cannot compare resetless internal state across designs unless
-    // that relation was proved. Dual rail already carries unknown startup state
-    // on value/known rails, so forcing it onto this frontier can turn an
-    // over-approximate startup state into a false counterexample.
-    return !usesDualRailStateEncoding && hasSequentialState() &&
-           hasResetBootstrap() && resetBootstrapCycles != 0 &&
-           property != nullptr && !hasCompleteBootstrapStateAssignments();
   }
 
   bool canReportSteadyFrontierMismatchAsCounterexample() const { // LCOV_EXCL_LINE

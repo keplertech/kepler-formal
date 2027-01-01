@@ -224,26 +224,18 @@ void exportSecBtor2(const KInductionProblem& problem,
         nodeForState(rails.mayBeOne), nodeForState(rails.mayBeZero)));
   }
 
-  // These rules mirror findBaseCounterexampleImpl, including the distinction
-  // between a reset prefix and an observation-only uninitialized frontier.
+  // These rules mirror findBaseCounterexampleImpl, including the reset prefix.
   // Export the concrete obligation, not engine-specific inductive hypotheses.
   const size_t resetFrames = ((!problem.hasCompleteInitialState() ||
       problem.usesDualRailStateEncoding) && problem.hasResetBootstrap())
       ? problem.resetBootstrapCycles : 0;
-  const bool resetObservation = resetFrames != 0 &&
-      problem.usesResetBootstrapObservationFrontier();
-  const bool initialObservation = resetFrames == 0 && problem.hasSequentialState() &&
-      !problem.hasCompleteInitialState();
   if (resetFrames == std::numeric_limits<size_t>::max()) {
     throw std::runtime_error("BTOR2 export reset cycle count is too large");
   }
-  const size_t firstBadFrame = resetFrames != 0
-      ? resetFrames + (resetObservation ? 1 : 0) : (initialObservation ? 1 : 0);
   writer.comment("reset_prefix_frames=" + std::to_string(resetFrames) +
-                 " first_bad_frame=" + std::to_string(firstBadFrame));
+                 " first_bad_frame=" + std::to_string(resetFrames));
   // A bootstrap assignment is a fact at one frontier, not an invariant.
-  ExportTimeline timeline(writer, resetFrames != 0
-      ? std::max(firstBadFrame, resetFrames + 1) : firstBadFrame);
+  ExportTimeline timeline(writer, resetFrames != 0 ? resetFrames + 1 : 0);
 
   const bool initialize = resetFrames != 0 ? problem.usesDualRailStateEncoding
       : problem.hasSequentialState() && problem.hasExplicitInitialState();
@@ -263,10 +255,6 @@ void exportSecBtor2(const KInductionProblem& problem,
       constrainWhen(writer, timeline.firstFrame(), writer.expression(problem.initialCondition));
     }
   }
-  const auto property = writer.expression(problem.property);
-  if (initialObservation) {
-    constrainWhen(writer, timeline.firstFrame(), property);
-  }
   if (resetFrames != 0) {
     const auto active = timeline.before(resetFrames);
     for (const auto& [symbol, asserted] : problem.resetBootstrapInputs) {
@@ -277,9 +265,6 @@ void exportSecBtor2(const KInductionProblem& problem,
           asserted ? active : writer.logicalNot(active)));
     }
     const auto frontier = timeline.at(resetFrames);
-    if (resetObservation) {
-      constrainWhen(writer, frontier, property);
-    }
     if (!problem.usesDualRailStateEncoding) {
       for (const auto& [symbol, value] : problem.bootstrapStateAssignments) {
         const auto node = nodeForState(symbol);
@@ -288,8 +273,8 @@ void exportSecBtor2(const KInductionProblem& problem,
     }
   }
   auto bad = writer.expression(problem.bad);
-  if (firstBadFrame != 0) {
-    bad = writer.logicalAnd(writer.logicalNot(timeline.before(firstBadFrame)), bad);
+  if (resetFrames != 0) {
+    bad = writer.logicalAnd(writer.logicalNot(timeline.before(resetFrames)), bad);
   }
   writer.bad(bad, "equivalence_mismatch");
 }

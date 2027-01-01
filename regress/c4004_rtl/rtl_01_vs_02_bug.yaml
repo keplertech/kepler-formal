@@ -11,4 +11,5 @@ sec_reset:
   ports:
     - name: rst
       active_value: 1
+sec_compare_at_rising_edge: clk
 log_level: info

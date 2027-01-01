@@ -228,7 +228,7 @@ Enum fields accept either the exported enum member or its exact string value.
 | --- | --- | --- |
 | `mode` | `VerificationMode.LEC` | `lec` or `sec` |
 | `solver` | `Solver.KISSAT` | `kissat`, `cadical`, or `glucose` |
-| `max_k` | native default (32 for SEC) | Non-negative SEC bound |
+| `max_k` | native default (32 for SEC) | Non-negative SEC bound, in clock cycles |
 | `sec_engine` | native default (`pdr`) | `pdr`, `k_induction`, or `imc` |
 | `sec_encoding` | native default (`dual_rail_steady`) | `dual_rail_steady` or `binary` |
 | `learn_internal_relations` | `True` | Learn proved internal register equalities for SEC |
@@ -237,8 +237,12 @@ Enum fields accept either the exported enum member or its exact string value.
 | `signal_correspondence` | `True` | Try outputs the register relations leave open by signal correspondence; state signal correspondence runs first |
 | `latch_abstraction` | `True` | Phase-abstract clock-driven latches; `False` keeps every latch output opaque |
 | `data_latch_model` | `True` | Model data-enabled latches as step-transparent state; `False` leaves them opaque |
-| `sec_reset_cycles` | `None` | Hold the listed reset ports asserted for this many SEC cycles |
+| `sec_reset_cycles` | `None` | Hold the listed reset ports asserted for this many clock cycles at the start |
 | `sec_reset_ports` | `()` | `(name, active_value)` pairs naming top-level reset inputs and their asserted value: `("rst_n", False)` for an active-low reset, `("rst", True)` for an active-high one |
+| `sec_reset_clocks` | `()` | Names of the clocks that run during the reset, when the designs have more than one |
+| `sec_reset_search_query_limit` | native default (20000) | Count of solver queries that the search for a difference after the reset gets for each output that is not proved; 0 sets no limit |
+| `sec_memory_bit_limit` | native default (1024) | Largest memory with a write port, in bits, that SEC models; 0 sets no limit |
+| `sec_compare_at_rising_edge` | `None` | Name of a clock: outputs are compared only at its rising edges, not in every step |
 | `btor2_export_path` | `None` | Write the prepared SEC obligation as BTOR2 to this path before solving |
 | `btor2_dump_only` | `False` | Stop after the BTOR2 export; the result status is `EXPORTED` |
 | `allow_boundary_mismatch` | `False` | Permit supported extracted-boundary mismatches |
@@ -259,8 +263,8 @@ Enum fields accept either the exported enum member or its exact string value.
 `mode` is LEC. Internal relation and latch model options may be changed only
 in SEC mode, and reset bootstrap and BTOR2 export are rejected for LEC.
 `allow_boundary_mismatch` is supported only for LEC.
-`signal_correspondence_step` and `output_dir` are SEC-only, and the two CNF
-exports are LEC-only. In SEC `export_schematic_trace` needs `output_dir`.
+`signal_correspondence_step`, `sec_memory_bit_limit`, `sec_compare_at_rising_edge`
+and `output_dir` are SEC-only, and the two CNF exports are LEC-only. In SEC `export_schematic_trace` needs `output_dir`.
 `log_file`, `btor2_export_path` and the other paths are expanded and resolved
 relative to the current working directory.
 
@@ -281,7 +285,7 @@ only when its option is given.
 - `cnf_export_path` and `po_cnf_export_path` write the CNF of a LEC run.
   Their folders are created; a path that cannot be created is an `ERROR`.
 
-A SEC difference is also returned as data, with no option: the cycle in
+A SEC difference is also returned as data, with no option: the step in
 `bound`, the differing outputs in `mismatches`, the trace as VCD text in
 `waveform` and the replay testbench in `testbench`.
 
@@ -305,7 +309,9 @@ if result.status is VerificationStatus.DIFFERENT:
 `sec_reset_cycles` and `sec_reset_ports` are given together and match the
 CLI's `--sec-reset-cycles` and `--sec-reset-port`; see
 [SEC reset bootstrap](sec-reset-bootstrap.md). The cycle count must be
-positive, and port names must be non-empty and unique.
+positive, and port names must be non-empty and unique. `sec_reset_clocks`
+matches `--sec-reset-clock`, and `sec_reset_search_query_limit` matches
+`--sec-reset-search-query-limit`.
 
 `btor2_export_path` matches `--dump-btor2`. With `btor2_dump_only=True` the
 call returns `VerificationStatus.EXPORTED` with `exit_code` 6 and no proof
@@ -407,12 +413,12 @@ mode: 0 equivalent, 1 partially proved, 2 inconclusive, 3 different, 4 error,
 | `input_format` | `naja_design` for live-design verification |
 | `verification` | Selected `lec` or `sec` mode |
 | `log_file` | The actual log path selected by the engine, or `None` if no log was created |
-| `bound` | The SEC bound associated with the result; zero for LEC or when unavailable |
+| `bound` | The step of the difference, or the bound of the proof, in steps; a clock cycle is at least two steps. Zero for LEC or when unavailable |
 | `reason` | Engine detail or an operational error explanation, when available |
 | `covered_outputs` | Outputs included in the comparison |
 | `total_outputs` | Existing outputs, compared or not |
 | `proven_outputs` | Outputs reported proved by the SEC engine; for LEC without a difference, the outputs compared |
-| `unproven_outputs` | Names of not-yet-proved outputs when the engine reports per-output proof progress |
+| `unproven_outputs` | Names of not-yet-proved outputs when the engine reports per-output proof progress, and of the SEC outputs that are not proved because they can be unknown |
 | `skipped_observed_outputs` | Observed-output names excluded because of extraction or coverage limitations |
 | `mismatches` | `OutputMismatch(output, design1, design2)` for every output that differs in the counterexample; LEC fills it only when a counterexample file is asked for |
 | `waveform` | The trace of a SEC difference as VCD text, or `None` |
@@ -440,6 +446,16 @@ engine may not provide corresponding names, so an empty `unproven_outputs`
 tuple does not by itself mean that every output was proved. Check `status`
 first. `skipped_observed_outputs` belongs to extraction coverage, not to the
 set of covered-but-unproved outputs.
+
+### Outputs that are X
+
+SEC compares an output from the declared start values of its registers, or from
+the end of a declared reset. An output with a register behind it that has no
+known value there is not proved: no start value is declared for the register, no
+reset reaches it, or an `x` literal or a net without a driver is behind it.
+`status` is then `PARTIALLY_PROVED`, or `INCONCLUSIVE` when no output is left,
+and `reason` says it in words. See
+[sec-reset-bootstrap.md](sec-reset-bootstrap.md) for the rule and its sources.
 
 ## Check properties
 

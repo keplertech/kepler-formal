@@ -546,8 +546,9 @@ bool parseBorrowedOptions(PyObject *object,
       "set_as_boundary", "report_skipped_outputs", "log_file", "log_level",
       "learn_internal_relations", "allow_x_equality_in_internal_relations",
       "binary_relation_round", "signal_correspondence", "latch_abstraction",
-      "data_latch_model",
-      "sec_reset_cycles", "sec_reset_ports", "btor2_export_path",
+      "data_latch_model", "sec_memory_bit_limit", "sec_compare_at_rising_edge",
+      "sec_reset_cycles", "sec_reset_ports", "sec_reset_clocks",
+      "sec_reset_search_query_limit", "btor2_export_path",
       "btor2_dump_only", "signal_correspondence_step",
       "ignore_unconnected_ports", "cnf_export_path", "po_cnf_export_path",
       "cex_report", "export_schematic_trace", "output_dir",
@@ -581,8 +582,14 @@ bool parseBorrowedOptions(PyObject *object,
                          options.internalRelationOptions.signalCorrespondence) ||
       !dictionaryBoolean(object, "latch_abstraction", options.latchAbstraction) ||
       !dictionaryBoolean(object, "data_latch_model", options.dataLatchModel) ||
+      !dictionarySize(object, "sec_memory_bit_limit", options.memoryBitLimit) ||
+      !dictionaryString(object, "sec_compare_at_rising_edge", options.comparedClock,
+                        true) ||
       !dictionarySize(object, "sec_reset_cycles", options.secReset.cycles) ||
       !dictionaryResetPorts(object, "sec_reset_ports", options.secReset) ||
+      !dictionaryStrings(object, "sec_reset_clocks", options.secReset.clocks) ||
+      !dictionarySize(object, "sec_reset_search_query_limit",
+                      options.secReset.searchQueryLimit) ||
       !dictionaryString(object, "btor2_export_path", options.btor2Export.path,
                         true) ||
       !dictionaryBoolean(object, "btor2_dump_only",
@@ -607,7 +614,8 @@ bool parseBorrowedOptions(PyObject *object,
   }
 
   const bool resetRequested =
-      options.secReset.cycles != 0 || !options.secReset.ports.empty();
+      options.secReset.cycles != 0 || !options.secReset.ports.empty() ||
+      !options.secReset.clocks.empty();
   const bool exportRequested =
       options.btor2Export.enabled() || options.btor2Export.dumpOnly;
   if (mode == "lec") {
@@ -624,6 +632,16 @@ bool parseBorrowedOptions(PyObject *object,
     if (!options.latchAbstraction || !options.dataLatchModel) {
       PyErr_SetString(PyExc_ValueError,
                       "Latch model options are only supported for SEC");
+      return false;
+    }
+    if (options.memoryBitLimit != KEPLER_FORMAL::Config::kDefaultSecMemoryBitLimit) {
+      PyErr_SetString(PyExc_ValueError,
+                      "sec_memory_bit_limit is only supported for SEC");
+      return false;
+    }
+    if (!options.comparedClock.empty()) {
+      PyErr_SetString(PyExc_ValueError,
+                      "sec_compare_at_rising_edge is only supported for SEC");
       return false;
     }
     if (resetRequested) {

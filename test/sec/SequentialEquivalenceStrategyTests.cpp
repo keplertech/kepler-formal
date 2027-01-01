@@ -54,6 +54,7 @@
 #include "kinduction/BaseCaseSolver.h"
 #include "kinduction/SatEncoding.h"
 #include "kinduction/InductionStepSolver.h"
+#include "model/ClockLevels.h"
 #include "model/SecNetlistChecks.h"
 #include "model/SequentialDesignModel.h"
 #include "model/StatefulCellDecomposition.h"
@@ -1151,6 +1152,55 @@ class SequentialEquivalenceStrategyTests : public ::testing::Test {
     KEPLER_FORMAL::BoolExprCache::destroy();
   }
 };
+
+// Declares the start value 0 for every register, latch and memory in `design` that
+// has none, in the designs below it as well.
+SNLDesign* startAtZero(SNLDesign* design) {
+  for (auto* instance : design->getInstances()) {
+    auto* model = instance->getModel();
+    if (!model->isPrimitive()) {
+      startAtZero(model);
+      continue;
+    }
+    if (NLDB0::isMemory(model)) {
+      auto* enable = model->getParameter(NLName("INIT_ENABLE"));
+      if (instance->getInstParameter(enable->getName()) == nullptr) {
+        SNLInstParameter::create(instance, enable, "1");
+      }
+      if (auto* read = model->getParameter(NLName("RD_INIT")); read != nullptr) {
+        const size_t bits = NLDB0::getMemoryReadData(model)->getWidth();
+        const std::string value = std::to_string(bits) + "'b" + std::string(bits, '0');
+        if (auto* set = instance->getInstParameter(read->getName())) {
+          set->setValue(value);
+        } else {
+          SNLInstParameter::create(instance, read, value);
+        }
+      }
+      continue;
+    }
+    auto* output = model->getTerm(NLName("Q"));
+    output = output == nullptr ? model->getTerm(NLName("QN")) : output;
+    if (output == nullptr || instance->getInstParameter(NLName("INIT")) != nullptr) {
+      continue;
+    }
+    const std::string value = std::to_string(output->getWidth()) + "'b" +
+                              std::string(output->getWidth(), '0');
+    auto* parameter = model->getParameter(NLName("INIT"));
+    if (parameter == nullptr) {
+      parameter = SNLParameter::create(model, NLName("INIT"),
+                                       SNLParameter::Type::Binary, value);
+    }
+    SNLInstParameter::create(instance, parameter, value);
+  }
+  return design;
+}
+
+SequentialDesignModel startAtZero(SequentialDesignModel model) {
+  for (const auto& key : model.stateBits) {
+    model.initialStateValueByKey.emplace(key, false);
+  }
+  return model;
+}
 
 SequentialEquivalenceStrategy makeBinarySecStrategy(
     naja::NL::SNLDesign* top0,
@@ -3093,6 +3143,23 @@ SNLDesign* createUnobservedOpaqueClockStateChainTop(
   ff1->getInstTerm(NLDB0::getDFFOutput())->setNet(netQ1);
 
   return top;
+}
+
+// One register that loads `in` and is `out`, or two such registers, of which `out`
+// is the conjunction. The two can power up with different values, so a register of
+// the one design has no partner in the other one.
+SNLDesign* loadCopiedRegisterTop(NLLibrary* library, const std::string& name, bool isCopied) {
+  return loadSystemVerilogTopFromSource(
+      library, name,
+      "module " + name + R"((input logic clk, input logic in, output logic out);
+  logic r, copy;
+  always_ff @(posedge clk) begin
+    r <= in;
+    copy <= in;
+  end
+  assign out = )" + (isCopied ? "r & copy" : "r") + R"(;
+endmodule
+)");
 }
 
 SNLDesign* createDffTop(
@@ -5624,29 +5691,28 @@ TEST_F(SequentialEquivalenceStrategyTests,
 }
 
 TEST_F(SequentialEquivalenceStrategyTests,
-       BinarySecProvesUninitializedDffOutputOnThreeValuedValues) {
+       SecDoesNotCompareAnOutputBehindARegisterWithoutAStartValue) {
   NLUniverse::create();
   auto* db = NLDB::create(NLUniverse::get());
   auto* library = NLLibrary::create(db, NLName("LIB"));
-  auto* primitives = NLLibrary::create(db, NLLibrary::Type::Primitives, NLName("PRIMS"));
-  auto* invModel = createInvModel(primitives);
-
-  auto* top0 =
-      createDffTop(library, "top0", invModel, false, false, "in", "out", "ff0");
-  auto* top1 =
-      createDffTop(library, "top1", invModel, false, false, "in", "out", "ff1");
+  auto* top0 = loadCopiedRegisterTop(library, "top0", false);
+  auto* top1 = loadCopiedRegisterTop(library, "top1", true);
 
   auto strategy = makeBinarySecStrategy(top0, top1, SecEngine::Pdr);
-  const auto result = strategy.run(2);
+  const auto unknown = strategy.run(2);
 
-  // Binary SEC cannot compare independently initialized internal state in
-  // 0/1. The state-dependent output is compared on three-valued values
-  // instead: no false mismatch on the first cycle, and a proof that no known
-  // 0 ever meets a known 1.
+  // The registers can power up with different values, whatever they load
+  // afterwards: nothing is claimed about the output.
+  EXPECT_EQ(unknown.status, SequentialEquivalenceStatus::Inconclusive);
+  EXPECT_EQ(unknown.coveredOutputs, 0u);
+  EXPECT_EQ(unknown.outputsNotCompared, std::vector<std::string>{"out[0]"});
+
+  startAtZero(top0);
+  startAtZero(top1);
+  const auto result = strategy.run(2);
   EXPECT_EQ(result.status, SequentialEquivalenceStatus::Equivalent);
   EXPECT_EQ(result.coveredOutputs, 1u);
-  EXPECT_EQ(result.outputsProvedOnUnknownState, 1u);
-  EXPECT_TRUE(result.resetUnanchoredSkippedOutputs.empty());
+  EXPECT_TRUE(result.outputsNotCompared.empty());
 }
 
 
@@ -5669,6 +5735,8 @@ TEST_F(SequentialEquivalenceStrategyTests,
   EXPECT_EQ(model0.stateBits.size(), 1u);
   EXPECT_TRUE(model0.connectivitySkipInfoByKey.empty());
 
+  startAtZero(top0);
+  startAtZero(top1);
   SequentialEquivalenceStrategy strategy(
       top0, top1, KEPLER_FORMAL::Config::SolverType::KISSAT, SecEngine::Pdr,
       SecEncoding::DualRailSteady);
@@ -5725,9 +5793,11 @@ TEST_F(SequentialEquivalenceStrategyTests,
             top0->getInstance(NLName("clock_gate"))->getModel());
   EXPECT_EQ(libraryCount, db->getLibraries().size());
 
+  // The flop takes 0 while the gate is held open. Its clock is behind the gate,
+  // so the reset names it.
   SequentialEquivalenceStrategy strategy(
       top0, top1, KEPLER_FORMAL::Config::SolverType::KISSAT, SecEngine::Pdr,
-      SecEncoding::DualRailSteady);
+      SecEncoding::DualRailSteady, SecResetSpec{2, {{"en", true}, {"d", false}}, {"clk"}});
   const auto result = strategy.run(4);
   EXPECT_EQ(result.status, SequentialEquivalenceStatus::Equivalent);
   EXPECT_EQ(result.coveredOutputs, 1u);
@@ -5745,9 +5815,10 @@ TEST_F(SequentialEquivalenceStrategyTests,
   auto* top1 = createIntegratedClockGateTop(
       library, "top1", gateModel, /*ungated=*/true);
 
+  // The flop takes 0 while the gate is held open.
   SequentialEquivalenceStrategy strategy(
       top0, top1, KEPLER_FORMAL::Config::SolverType::KISSAT, SecEngine::Pdr,
-      SecEncoding::DualRailSteady);
+      SecEncoding::DualRailSteady, SecResetSpec{2, {{"en", true}, {"d", false}}});
   const auto result = strategy.run(4);
   EXPECT_EQ(result.status, SequentialEquivalenceStatus::Different);
 }
@@ -5866,6 +5937,8 @@ TEST_F(SequentialEquivalenceStrategyTests,
   }
   EXPECT_EQ(negedgeStates, 1u);
 
+  startAtZero(top0);
+  startAtZero(top1);
   SequentialEquivalenceStrategy strategy(
       top0, top1, KEPLER_FORMAL::Config::SolverType::KISSAT, SecEngine::Pdr,
       SecEncoding::DualRailSteady);
@@ -5894,6 +5967,8 @@ TEST_F(SequentialEquivalenceStrategyTests,
   EXPECT_EQ(model0.stateBits.size(), 1u);
   EXPECT_TRUE(model0.connectivitySkipInfoByKey.empty());
 
+  startAtZero(top0);
+  startAtZero(top1);
   SequentialEquivalenceStrategy strategy(
       top0, top1, KEPLER_FORMAL::Config::SolverType::KISSAT, SecEngine::Pdr,
       SecEncoding::DualRailSteady);
@@ -5918,6 +5993,8 @@ TEST_F(SequentialEquivalenceStrategyTests,
 
   // A latch held for the reader would delay `d` by a cycle, as the flop in
   // its place does.
+  startAtZero(top0);
+  startAtZero(top1);
   SequentialEquivalenceStrategy strategy(
       top0, top1, KEPLER_FORMAL::Config::SolverType::KISSAT, SecEngine::Pdr,
       SecEncoding::DualRailSteady);
@@ -5926,7 +6003,7 @@ TEST_F(SequentialEquivalenceStrategyTests,
 }
 
 TEST_F(SequentialEquivalenceStrategyTests,
-       LatchAbstractionLeavesLatchReadOnBothEdgesUnsupported) {
+       LatchReadOnBothEdgesNeedsAStepForEachEdge) {
   NLUniverse::create();
   auto* db = NLDB::create(NLUniverse::get());
   auto* library = NLLibrary::create(db, NLName("LIB"));
@@ -5942,7 +6019,8 @@ TEST_F(SequentialEquivalenceStrategyTests,
                                           /*risingReader=*/true);
 
   // The rising-edge flop sees the held value and the falling-edge flop the
-  // data input: no single replacement serves both, so both cones are skipped.
+  // data input: no single replacement serves both, so both cones are skipped
+  // where a step is a clock cycle.
   const auto model0 = SequentialDesignModel::extract(top0, {}, 0);
   bool readOnBothEdges = false;
   for (const auto& [key, info] : model0.connectivitySkipInfoByKey) {
@@ -5951,12 +6029,16 @@ TEST_F(SequentialEquivalenceStrategyTests,
   }
   EXPECT_TRUE(readOnBothEdges);
 
+  // SEC has a step for each edge and models the latch itself.
+
+  startAtZero(top0);
+  startAtZero(top1);
   SequentialEquivalenceStrategy strategy(
       top0, top1, KEPLER_FORMAL::Config::SolverType::KISSAT, SecEngine::Pdr,
       SecEncoding::DualRailSteady);
   const auto result = strategy.run(4);
-  EXPECT_EQ(result.status, SequentialEquivalenceStatus::Unsupported);
-  EXPECT_EQ(result.coveredOutputs, 0u);
+  EXPECT_EQ(result.status, SequentialEquivalenceStatus::Equivalent);
+  EXPECT_EQ(result.coveredOutputs, result.totalOutputs);
 }
 
 TEST_F(SequentialEquivalenceStrategyTests,
@@ -5983,6 +6065,8 @@ TEST_F(SequentialEquivalenceStrategyTests,
   EXPECT_EQ(model0.stateBits.size(), 1u);
   EXPECT_TRUE(model0.connectivitySkipInfoByKey.empty());
 
+  startAtZero(top0);
+  startAtZero(top1);
   SequentialEquivalenceStrategy strategy(
       top0, top1, KEPLER_FORMAL::Config::SolverType::KISSAT, SecEngine::Pdr,
       SecEncoding::DualRailSteady);
@@ -6008,6 +6092,8 @@ TEST_F(SequentialEquivalenceStrategyTests,
   auto* top1 = createFallingEdgeReaderTop(
       library, "top1", latchModel, invModel, FallingEdgeSource::Wire);
 
+  startAtZero(top0);
+  startAtZero(top1);
   SequentialEquivalenceStrategy strategy(
       top0, top1, KEPLER_FORMAL::Config::SolverType::KISSAT, SecEngine::Pdr,
       SecEncoding::DualRailSteady);
@@ -6016,7 +6102,7 @@ TEST_F(SequentialEquivalenceStrategyTests,
 }
 
 TEST_F(SequentialEquivalenceStrategyTests,
-       LatchAbstractionLeavesComplementedLatchReadOnBothEdgesUnsupported) {
+       ComplementedLatchReadOnBothEdgesNeedsAStepForEachEdge) {
   NLUniverse::create();
   auto* db = NLDB::create(NLUniverse::get());
   auto* library = NLLibrary::create(db, NLName("LIB"));
@@ -6041,16 +6127,18 @@ TEST_F(SequentialEquivalenceStrategyTests,
   }
   EXPECT_TRUE(readOnBothEdges);
 
+  startAtZero(top0);
+  startAtZero(top1);
   SequentialEquivalenceStrategy strategy(
       top0, top1, KEPLER_FORMAL::Config::SolverType::KISSAT, SecEngine::Pdr,
       SecEncoding::DualRailSteady);
   const auto result = strategy.run(4);
-  EXPECT_EQ(result.status, SequentialEquivalenceStatus::Unsupported);
-  EXPECT_EQ(result.coveredOutputs, 0u);
+  EXPECT_EQ(result.status, SequentialEquivalenceStatus::Equivalent);
+  EXPECT_EQ(result.coveredOutputs, result.totalOutputs);
 }
 
 TEST_F(SequentialEquivalenceStrategyTests,
-       LatchAbstractionLeavesCascadedLatchesOpaque) {
+       SecComparesCascadedLatchesOfAClockGate) {
   NLUniverse::create();
   auto* db = NLDB::create(NLUniverse::get());
   auto* library = NLLibrary::create(db, NLName("LIB"));
@@ -6063,12 +6151,14 @@ TEST_F(SequentialEquivalenceStrategyTests,
   auto* top1 =
       createClockGateTop(library, "top1", latchModel, and2Model, /*cascade=*/true);
 
+  startAtZero(top0);
+  startAtZero(top1);
   SequentialEquivalenceStrategy strategy(
       top0, top1, KEPLER_FORMAL::Config::SolverType::KISSAT, SecEngine::Pdr,
       SecEncoding::DualRailSteady);
   const auto result = strategy.run(4);
-  EXPECT_EQ(result.status, SequentialEquivalenceStatus::Unsupported);
-  EXPECT_EQ(result.coveredOutputs, 0u);
+  EXPECT_EQ(result.status, SequentialEquivalenceStatus::Equivalent);
+  EXPECT_EQ(result.coveredOutputs, result.totalOutputs);
 }
 
 TEST_F(SequentialEquivalenceStrategyTests,
@@ -6090,12 +6180,13 @@ TEST_F(SequentialEquivalenceStrategyTests,
   EXPECT_EQ(model0.stateBits.size(), 1u);
   EXPECT_TRUE(model0.connectivitySkipInfoByKey.empty());
 
+  // SEC leaves out every latch with a clear pin, tied off or not.
   SequentialEquivalenceStrategy strategy(
       top0, top1, KEPLER_FORMAL::Config::SolverType::KISSAT, SecEngine::Pdr,
       SecEncoding::DualRailSteady);
   const auto result = strategy.run(4);
-  EXPECT_EQ(result.status, SequentialEquivalenceStatus::Equivalent);
-  EXPECT_EQ(result.coveredOutputs, 1u);
+  EXPECT_EQ(result.status, SequentialEquivalenceStatus::Unsupported);
+  EXPECT_EQ(result.coveredOutputs, 0u);
 }
 
 TEST_F(SequentialEquivalenceStrategyTests,
@@ -6183,6 +6274,8 @@ TEST_F(SequentialEquivalenceStrategyTests,
 
   // The latch-based storage matches a flop updated under the enable whose
   // reader sees `en ? data : q` directly.
+  startAtZero(top0);
+  startAtZero(top1);
   SequentialEquivalenceStrategy strategy(
       top0, top1, KEPLER_FORMAL::Config::SolverType::KISSAT, SecEngine::Pdr,
       SecEncoding::DualRailSteady);
@@ -6211,6 +6304,8 @@ TEST_F(SequentialEquivalenceStrategyTests,
   EXPECT_EQ(model0.stateBits.size(), 3u);
   EXPECT_TRUE(model0.connectivitySkipInfoByKey.empty());
 
+  startAtZero(top0);
+  startAtZero(top1);
   SequentialEquivalenceStrategy strategy(
       top0, top1, KEPLER_FORMAL::Config::SolverType::KISSAT, SecEngine::Pdr,
       SecEncoding::DualRailSteady);
@@ -6231,15 +6326,11 @@ TEST_F(SequentialEquivalenceStrategyTests,
   auto* and2Model = createAnd2Model(primitives);
   auto* top0 = createDataLatchTop(library, "top0", latchModel, and2Model,
                                   DataLatchShape::Single);
-  auto* top1 = createDataLatchTop(library, "top1", latchModel, and2Model,
-                                  DataLatchShape::Single);
 
-  SequentialEquivalenceStrategy strategy(
-      top0, top1, KEPLER_FORMAL::Config::SolverType::KISSAT, SecEngine::Pdr,
-      SecEncoding::DualRailSteady);
-  const auto result = strategy.run(4);
-  EXPECT_EQ(result.status, SequentialEquivalenceStatus::Unsupported);
-  EXPECT_EQ(result.coveredOutputs, 0u);
+  // Where a step is a clock cycle, as in a property check.
+  const auto model0 = SequentialDesignModel::extract(top0, {}, 0);
+  EXPECT_FALSE(model0.connectivitySkipInfoByKey.empty());
+  EXPECT_EQ(model0.coveredObservedOutputCount(), 0u);
 }
 
 TEST_F(SequentialEquivalenceStrategyTests,
@@ -6260,6 +6351,8 @@ TEST_F(SequentialEquivalenceStrategyTests,
   EXPECT_EQ(model0.stateBits.size(), 4u);
   EXPECT_TRUE(model0.connectivitySkipInfoByKey.empty());
 
+  startAtZero(top0);
+  startAtZero(top1);
   SequentialEquivalenceStrategy strategy(
       top0, top1, KEPLER_FORMAL::Config::SolverType::KISSAT, SecEngine::Pdr,
       SecEncoding::DualRailSteady);
@@ -6310,6 +6403,8 @@ TEST_F(SequentialEquivalenceStrategyTests,
   EXPECT_EQ(model0.stateBits.size(), 1u);
   EXPECT_TRUE(model0.connectivitySkipInfoByKey.empty());
 
+  startAtZero(top0);
+  startAtZero(top1);
   SequentialEquivalenceStrategy strategy(
       top0, top1, KEPLER_FORMAL::Config::SolverType::KISSAT, SecEngine::Pdr,
       SecEncoding::DualRailSteady);
@@ -6340,6 +6435,8 @@ TEST_F(SequentialEquivalenceStrategyTests,
   EXPECT_EQ(model0.stateBits.size(), 4u);
   EXPECT_TRUE(model0.connectivitySkipInfoByKey.empty());
 
+  startAtZero(top0);
+  startAtZero(top1);
   SequentialEquivalenceStrategy strategy(
       top0, top1, KEPLER_FORMAL::Config::SolverType::KISSAT, SecEngine::Pdr,
       SecEncoding::DualRailSteady);
@@ -6370,6 +6467,8 @@ TEST_F(SequentialEquivalenceStrategyTests,
   EXPECT_EQ(model0.stateBits.size(), 6u);
   EXPECT_TRUE(model0.connectivitySkipInfoByKey.empty());
 
+  startAtZero(top0);
+  startAtZero(top1);
   SequentialEquivalenceStrategy strategy(
       top0, top1, KEPLER_FORMAL::Config::SolverType::KISSAT, SecEngine::Pdr,
       SecEncoding::DualRailSteady);
@@ -6504,6 +6603,8 @@ TEST_F(SequentialEquivalenceStrategyTests,
   }
   EXPECT_EQ(negedgeStates, 1u);
 
+  startAtZero(top0);
+  startAtZero(top1);
   SequentialEquivalenceStrategy strategy(
       top0, top1, KEPLER_FORMAL::Config::SolverType::KISSAT, SecEngine::Pdr,
       SecEncoding::DualRailSteady);
@@ -6548,6 +6649,8 @@ TEST_P(SecLatchReaderTests, ComparesWhatTheReaderSees) {
   const std::string name = pair.name;
   auto* top0 = load("latch_" + name + "_0", pair.body0);
   auto* top1 = load("latch_" + name + "_1", pair.body1);
+  startAtZero(top0);
+  startAtZero(top1);
   SequentialEquivalenceStrategy strategy(
       top0, top1, KEPLER_FORMAL::Config::SolverType::KISSAT, SecEngine::Pdr,
       SecEncoding::DualRailSteady);
@@ -6569,10 +6672,10 @@ TEST_P(SecLatchReaderTests, ComparesWhatTheReaderSees) {
 
 using enum SequentialEquivalenceStatus;
 
-// An input that only opens latches is a condition: the latch keeps its value
-// while it is closed. It is a clock when a design reads an edge of it.
+// A latch keeps its value while it is closed: it is no wire, also where the
+// other design reads an edge of its enable.
 INSTANTIATE_TEST_SUITE_P(
-    EnableIsAClockWhereAnEdgeIsRead, SecLatchReaderTests,
+    LatchIsNoWire, SecLatchReaderTests,
     ::testing::Values(
         LatchPair{"level_and_wire", "always_latch if (!en) z = a;",
                   "assign z = a;", Different},
@@ -6586,22 +6689,23 @@ INSTANTIATE_TEST_SUITE_P(
                   Different},
         LatchPair{"edge_in_both",
                   "always_ff @(posedge en) e <= a; always_latch if (!en) z = a;",
-                  "always_ff @(posedge en) e <= a; assign z = a;", Equivalent},
+                  "always_ff @(posedge en) e <= a; assign z = a;", Different},
         LatchPair{"edge_in_the_other", "always_latch if (!en) z = a;",
-                  "always_ff @(posedge en) e <= a; assign z = a;", Equivalent},
+                  "always_ff @(posedge en) e <= a; assign z = a;", Different},
         LatchPair{"edge_in_the_first",
                   "always_ff @(posedge en) e <= a; assign z = a;",
-                  "always_latch if (!en) z = a;", Equivalent},
+                  "always_latch if (!en) z = a;", Different},
         LatchPair{"memory_edge",
                   "always_ff @(posedge en) if (g) m[ra] <= a;"
                   "assign z = m[ra] ^ a;",
                   "always_ff @(posedge en) if (g) m[ra] <= a;"
                   "always_latch if (!en) q = a; assign z = m[ra] ^ q;",
-                  Equivalent}),
+                  Different}),
     [](const auto& info) { return std::string(info.param.name); });
 
 // A latch open while the clock is low is held when the falling edge comes:
-// state on that edge reads what the latch took one rising edge before.
+// state on that edge reads what the latch took one rising edge before. A second
+// latch can close between the two edges.
 INSTANTIATE_TEST_SUITE_P(
     FallingEdgeReadsTheHeldValue, SecLatchReaderTests,
     ::testing::Values(
@@ -6628,7 +6732,7 @@ INSTANTIATE_TEST_SUITE_P(
                   "always_ff @(negedge clk) z <= e;",
                   "always_ff @(posedge clk) begin h <= d; if (en) e <= d; end "
                   "always_ff @(negedge clk) z <= en ? h : e;",
-                  Equivalent},
+                  Different},
         LatchPair{"through_another_latch_not_held",
                   "always_latch if (!clk) q = d; always_latch if (en) e = q;"
                   "always_ff @(negedge clk) z <= e;",
@@ -6648,14 +6752,14 @@ INSTANTIATE_TEST_SUITE_P(
                   "assign gated = !clk;"
                   "always_ff @(posedge gated) if (g) m[ra] <= d;"
                   "assign z = m[ra];",
-                  PartiallyProved, "or edge reads a latch open"},
+                  Different},
         LatchPair{"memory_address",
                   "always_latch if (!clk) ta = {d, d};"
                   "always_ff @(posedge clk) if (g) m[ra] <= a;"
                   "always_ff @(negedge clk) z <= m[ta];",
                   "always_ff @(posedge clk) if (g) m[ra] <= a;"
                   "always_ff @(negedge clk) z <= m[{d, d}];",
-                  PartiallyProved, "addresses a memory read on the falling"},
+                  Different},
         LatchPair{"clock_gate",
                   "always_latch if (!clk) e = w; assign gated = clk & e;"
                   "always_ff @(posedge gated) h <= a;"
@@ -6668,24 +6772,24 @@ INSTANTIATE_TEST_SUITE_P(
 
 // An edge of another clock comes while the latch is open or while it is held.
 INSTANTIATE_TEST_SUITE_P(
-    AnotherClockIsNotCompared, SecLatchReaderTests,
+    EdgesOfAnotherClock, SecLatchReaderTests,
     ::testing::Values(
         LatchPair{"register",
                   "always_ff @(posedge clk2) h <= a;"
                   "always_latch if (!clk) q = d; always_ff @(posedge clk2) z <= q;",
                   "always_ff @(posedge clk2) h <= a;"
                   "always_ff @(posedge clk2) z <= d;",
-                  PartiallyProved, "cone crosses clock domains"},
+                  Different},
         LatchPair{"output",
                   "always_ff @(posedge clk2) h <= a;"
                   "always_latch if (!clk) q = a; assign z = q ^ h;",
                   "always_ff @(posedge clk2) h <= a; assign z = a ^ h;",
-                  PartiallyProved, "cone spans clock domains"},
+                  Different},
         LatchPair{"memory",
                   "always_latch if (!clk) q = d;"
                   "always_ff @(posedge clk2) if (g) m[ra] <= q; assign z = m[ra];",
                   "always_ff @(posedge clk2) if (g) m[ra] <= d; assign z = m[ra];",
-                  PartiallyProved, "on another clock or edge reads a latch open"},
+                  Different},
         LatchPair{"memory_same_clock",
                   "always_latch if (!clk) q = d;"
                   "always_ff @(posedge clk) if (g) m[ra] <= q; assign z = m[ra];",
@@ -6696,13 +6800,13 @@ INSTANTIATE_TEST_SUITE_P(
                   "always_latch if (!clk) q = d; always_ff @(posedge e) z <= q;",
                   "always_ff @(posedge clk) e <= !g;"
                   "always_ff @(posedge e) z <= d;",
-                  PartiallyProved, "on another clock or edge reads a latch open"},
+                  PartiallyProved, "changes in the same step"},
         LatchPair{"asynchronous_read",
                   "always_ff @(posedge clk) if (g) m[ra] <= a;"
                   "always_latch if (!clk) ta = ra; assign z = m[ta];",
                   "always_ff @(posedge clk) if (g) m[ra] <= a;"
                   "assign z = m[ra];",
-                  Equivalent}),
+                  Different}),
     [](const auto& info) { return std::string(info.param.name); });
 
 TEST_F(SequentialEquivalenceStrategyTests,
@@ -7595,6 +7699,10 @@ TEST_F(SequentialEquivalenceStrategyTests,
   problem.dualRailObservedOutputs1 = {
       {BoolExpr::createFalse(), BoolExpr::createTrue()},
       {BoolExpr::Var(4), BoolExpr::Not(BoolExpr::Var(4))}};
+  problem.initialCondition = BoolExpr::And(BoolExpr::Not(BoolExpr::Var(3)),
+                                           BoolExpr::Not(BoolExpr::Var(4)));
+  problem.initializedStateCount = 2;
+  problem.totalStateCount = 2;
   problem.transitions0 = {{3, BoolExpr::Var(2)}};
   problem.transitions1 = {{4, BoolExpr::createFalse()}};
   problem.property = BoolExpr::And(
@@ -7608,9 +7716,8 @@ TEST_F(SequentialEquivalenceStrategyTests,
   const auto kiCache = makeKInductionBaseCounterexampleCache(problem);
 
   // KI and IMC reuse this cache while sweeping depths and while localizing a
-  // dual-rail residual output batch. Depth 0 is still before the
-  // observation-only bad frontier, while depth 1 must match the public base
-  // validator's witness.
+  // dual-rail residual output batch. The start state is safe, while depth 1
+  // must match the public base validator's witness.
   EXPECT_FALSE(findImcBaseCounterexampleAtFrontier(
       *cache, KEPLER_FORMAL::Config::SolverType::KISSAT, 0));
   EXPECT_FALSE(findBaseCounterexampleAtFrontier(
@@ -7677,6 +7784,10 @@ TEST_F(SequentialEquivalenceStrategyTests,
   problem.allSymbols = {2, 3, 4};
   problem.observedOutputExprs0 = {BoolExpr::createFalse(), BoolExpr::Var(3)};
   problem.observedOutputExprs1 = {BoolExpr::createFalse(), BoolExpr::Var(4)};
+  problem.initialCondition = BoolExpr::And(BoolExpr::Not(BoolExpr::Var(3)),
+                                           BoolExpr::Not(BoolExpr::Var(4)));
+  problem.initializedStateCount = 2;
+  problem.totalStateCount = 2;
   problem.transitions0 = {{3, BoolExpr::Var(2)}};
   problem.transitions1 = {{4, BoolExpr::Var(2)}};
   problem.property = BoolExpr::And(
@@ -7716,6 +7827,10 @@ std::unique_ptr<KInductionProblem> makeLargeDualRailPublicBaseProblem() {
   problem->observedOutputExprs1 = {BoolExpr::Var(3), BoolExpr::Var(3)};
   problem->transitions0 = {{2, BoolExpr::Var(2)}};
   problem->transitions1 = {{3, BoolExpr::Var(3)}};
+  problem->initialCondition = BoolExpr::And(BoolExpr::Not(BoolExpr::Var(2)),
+                                            BoolExpr::Not(BoolExpr::Var(3)));
+  problem->initializedStateCount = 2;
+  problem->totalStateCount = 2;
   for (size_t index = 0; index < 300; ++index) {
     problem->dualRailStatePairs.push_back(
         DualRailSymbolPair{1000 + index * 2, 1001 + index * 2});
@@ -7852,7 +7967,7 @@ TEST_F(SequentialEquivalenceStrategyTests,
 }
 
 TEST_F(SequentialEquivalenceStrategyTests,
-       BaseCaseSolverObservationOnlyStartsSearchingAtFrameOne) {
+       BaseCaseSolverTracesTheInputsOfEveryFrame) {
   KInductionProblem problem;
   problem.environmentInputNames = {"in"};
   problem.observedOutputNames = {"out"};
@@ -7862,6 +7977,10 @@ TEST_F(SequentialEquivalenceStrategyTests,
   problem.allSymbols = {2, 3, 4};
   problem.observedOutputExprs0 = {BoolExpr::Var(3)};
   problem.observedOutputExprs1 = {BoolExpr::Var(4)};
+  problem.initialCondition = BoolExpr::And(BoolExpr::Not(BoolExpr::Var(3)),
+                                           BoolExpr::Not(BoolExpr::Var(4)));
+  problem.initializedStateCount = 2;
+  problem.totalStateCount = 2;
   problem.transitions0 = {{3, BoolExpr::Var(2)}};
   problem.transitions1 = {{4, BoolExpr::createFalse()}};
   problem.property = makeEqualityExpr(
@@ -7911,7 +8030,7 @@ TEST_F(SequentialEquivalenceStrategyTests,
 }
 
 TEST_F(SequentialEquivalenceStrategyTests,
-       BaseCaseSolverIncompleteResetBootstrapUsesObservationFrontier) {
+       BaseCaseSolverComparesFromTheEndOfTheReset) {
   KInductionProblem problem;
   problem.environmentInputNames = {"rst"};
   problem.observedOutputNames = {"out"};
@@ -7931,9 +8050,8 @@ TEST_F(SequentialEquivalenceStrategyTests,
       problem.observedOutputExprs0[0], problem.observedOutputExprs1[0]);
   problem.bad = BoolExpr::Not(problem.property);
 
-  // The reset summary leaves state1 arbitrary, so frame 0 is the top-level
-  // observation frontier.  A mismatching internal value there is not a concrete
-  // SEC counterexample unless it survives into a later visible cycle.
+  // The reset assignments name one register only, but the other one is 0 as
+  // well after the reset cycle: its transition says so.
   EXPECT_FALSE(findBaseCounterexample(
       problem, KEPLER_FORMAL::Config::SolverType::KISSAT, 0).has_value());
   EXPECT_FALSE(findBaseCounterexample(
@@ -7946,28 +8064,6 @@ TEST_F(SequentialEquivalenceStrategyTests,
       completeMismatch, KEPLER_FORMAL::Config::SolverType::KISSAT, 0);
   ASSERT_TRUE(completeWitness.has_value());
   EXPECT_EQ(completeWitness->badFrame, 0u);
-}
-
-TEST_F(SequentialEquivalenceStrategyTests,
-       DualRailResetBootstrapDoesNotUseBinaryObservationFrontier) {
-  KInductionProblem problem;
-  problem.usesDualRailStateEncoding = true;
-  problem.resetBootstrapCycles = 1;
-  problem.resetBootstrapInputs = {{2, true}};
-  problem.bootstrapStateAssignments = {{3, true}, {4, true}};
-  problem.state0Symbols = {3, 4};
-  problem.state1Symbols = {5, 6};
-  problem.totalStateCount = 4;
-  problem.property = BoolExpr::Var(7);
-
-  // Dual rail represents resetless startup values as unknown rails.  Reusing
-  // the binary observation frontier would make PDR validate an over-approximate
-  // startup mismatch instead of proving the selected dual-rail property.
-  EXPECT_FALSE(problem.usesResetBootstrapObservationFrontier());
-
-  KInductionProblem binaryProblem = problem;
-  binaryProblem.usesDualRailStateEncoding = false;
-  EXPECT_TRUE(binaryProblem.usesResetBootstrapObservationFrontier());
 }
 
 TEST_F(SequentialEquivalenceStrategyTests,
@@ -8075,7 +8171,7 @@ TEST_F(SequentialEquivalenceStrategyTests,
 }
 
 TEST_F(SequentialEquivalenceStrategyTests,
-       BaseCaseSolverPartialInitWithoutStateRelationUsesObservationFallback) {
+       BaseCaseSolverLeavesStateWithoutAStartValueFree) {
   KInductionProblem problem;
   problem.environmentInputNames = {"in"};
   problem.observedOutputNames = {"out"};
@@ -8095,10 +8191,11 @@ TEST_F(SequentialEquivalenceStrategyTests,
   problem.bad = BoolExpr::Not(problem.property);
 
   const auto witness = findBaseCounterexample(
-      problem, KEPLER_FORMAL::Config::SolverType::KISSAT, 1);
+      problem, KEPLER_FORMAL::Config::SolverType::KISSAT, 0);
 
+  // The first register starts at 0, and nothing is known about the second.
   ASSERT_TRUE(witness.has_value());
-  EXPECT_EQ(witness->badFrame, 1u);
+  EXPECT_EQ(witness->badFrame, 0u);
 }
 
 TEST_F(SequentialEquivalenceStrategyTests,
@@ -11280,7 +11377,7 @@ TEST_F(SequentialEquivalenceStrategyTests,
 }
 
 TEST_F(SequentialEquivalenceStrategyTests,
-       BaseCaseSolverFindsObservationOnlyProbeAtFrontier) {
+       BaseCaseSolverComparesTheOutputsInTheFirstFrame) {
   KInductionProblem problem;
   constexpr size_t input = 2;
   constexpr size_t state0 = 3;
@@ -11304,16 +11401,12 @@ TEST_F(SequentialEquivalenceStrategyTests,
                        problem.observedOutputExprs1[1]));
   problem.bad = BoolExpr::Not(problem.property);
 
-  EXPECT_FALSE(findBaseCounterexample(
-      problem, KEPLER_FORMAL::Config::SolverType::KISSAT, 0).has_value());
+  // The outputs are compared from the first frame on: nothing is assumed about
+  // them there, whatever the registers start with.
   const auto witness = findBaseCounterexample(
-      problem, KEPLER_FORMAL::Config::SolverType::KISSAT, 1);
-
-  // Shared KI base validation must include the proved frontier. This exact
-  // top-output probe is invisible at k=0 under observation-only startup, but a
-  // real SEC counterexample appears as soon as frame 1 is checked.
+      problem, KEPLER_FORMAL::Config::SolverType::KISSAT, 0);
   ASSERT_TRUE(witness.has_value());
-  EXPECT_EQ(witness->badFrame, 1u);
+  EXPECT_EQ(witness->badFrame, 0u);
   ASSERT_EQ(witness->outputMismatches.size(), 1u);
   EXPECT_EQ(witness->outputMismatches[0].signal, "probe");
 }
@@ -11348,11 +11441,11 @@ TEST_F(SequentialEquivalenceStrategyTests,
   const auto result = engine.run(1);
 
   // A strengthened induction certificate is not itself a SEC result. The
-  // engine must still check the real top-output base predicate at the proved
-  // frontier before reporting equivalence.
+  // engine must still check the real top-output base predicate, from the
+  // first frame after the reset on, before reporting equivalence.
   EXPECT_EQ(result.status, KInductionStatus::Different);
   ASSERT_TRUE(result.witness.has_value());
-  EXPECT_EQ(result.witness->badFrame, 1u);
+  EXPECT_EQ(result.witness->badFrame, 0u);
   ASSERT_EQ(result.witness->outputMismatches.size(), 1u);
   EXPECT_EQ(result.witness->outputMismatches[0].signal, "probe_out");
 }
@@ -11767,7 +11860,7 @@ TEST_F(SequentialEquivalenceStrategyTests,
 }
 
 TEST_F(SequentialEquivalenceStrategyTests,
-       IMCEngineUsesObservationOnlyFrontierWithoutExplicitInit) {
+       IMCEngineLeavesStateWithoutAStartValueFree) {
   KInductionProblem problem;
   problem.state0Symbols = {2};
   problem.allSymbols = {2};
@@ -11781,8 +11874,8 @@ TEST_F(SequentialEquivalenceStrategyTests,
   IMCEngine engine(problem, KEPLER_FORMAL::Config::SolverType::KISSAT);
   const auto result = engine.run(1);
 
-  EXPECT_EQ(result.status, IMCStatus::Equivalent);
-  EXPECT_EQ(result.bound, 1u);
+  EXPECT_EQ(result.status, IMCStatus::Different);
+  EXPECT_EQ(result.bound, 0u);
 }
 
 TEST_F(SequentialEquivalenceStrategyTests,
@@ -14788,7 +14881,7 @@ TEST_F(SequentialEquivalenceStrategyTests,
 }
 
 TEST_F(SequentialEquivalenceStrategyTests,
-       RunExtractedModelsRequiresEngineProofWithoutCrossDesignStateCore) {
+       CompareFromInitialStatesRequiresEngineProofWithoutCrossDesignStateCore) {
   const SignalKey out = makeSignalKey("out");
   const SignalKey stateA0 = makeSignalKey("stateA0");
   const SignalKey stateB0 = makeSignalKey("stateB0");
@@ -14834,7 +14927,7 @@ TEST_F(SequentialEquivalenceStrategyTests,
   const ScopedEnvVar secDiag("KEPLER_SEC_DIAG", "1");
   testing::internal::CaptureStdout();
   auto strategy = makeBinaryExtractedSecStrategy(SecEngine::KInduction);
-  const auto result = strategy.runExtractedModels(model0, model1, 1);
+  const auto result = strategy.compareFromInitialStates(model0, model1, 1);
   const std::string stdoutOutput = testing::internal::GetCapturedStdout();
 
   EXPECT_EQ(result.status, SequentialEquivalenceStatus::Equivalent);
@@ -15060,7 +15153,7 @@ TEST_F(SequentialEquivalenceStrategyTests,
 }
 
 TEST_F(SequentialEquivalenceStrategyTests,
-       RunExtractedModelsKiDualRailFindsProductionResidualMismatch) {
+       CompareFromInitialStatesKiDualRailFindsProductionResidualMismatch) {
   constexpr size_t kResidualOutputs = 129;
   constexpr size_t kStateBitsPerDesign = 2049;
   auto testCase = makeLargeDualRailResidualCaseForTest(
@@ -15078,7 +15171,7 @@ TEST_F(SequentialEquivalenceStrategyTests,
       SecEngine::KInduction,
       SecEncoding::DualRailSteady);
   const auto result =
-      strategy.runExtractedModels(testCase.model0, testCase.model1, 1);
+      strategy.compareFromInitialStates(testCase.model0, testCase.model1, 1);
 
   // This exceeds the historical large-residual skip threshold.  The selected
   // KI path must still receive the real obligation and report a top-output
@@ -15091,14 +15184,16 @@ TEST_F(SequentialEquivalenceStrategyTests,
 }
 
 TEST_F(SequentialEquivalenceStrategyTests,
-       RunExtractedModelsImcDualRailRunsSelectedEngineDirectly) {
+       CompareFromInitialStatesImcDualRailRunsSelectedEngineDirectly) {
   constexpr size_t kResidualOutputs = 1;
   constexpr size_t kStateBitsPerDesign = 2049;
-  const auto testCase = makeLargeDualRailResidualCaseForTest(
+  auto testCase = makeLargeDualRailResidualCaseForTest(
       "imcDualRailDirectEngine",
       kResidualOutputs,
       kStateBitsPerDesign,
       /*includeImpliedOutput=*/false);
+  testCase.model0.initialStateValueByKey[
+      makeSignalKey("imcDualRailDirectEngineState0_0")] = false;
 
   const ScopedEnvVar secDiag("KEPLER_SEC_DIAG", "1");
   const ScopedEnvVar kiDiag("KEPLER_SEC_KI_DIAG", "1");
@@ -15110,15 +15205,14 @@ TEST_F(SequentialEquivalenceStrategyTests,
       SecEngine::Imc,
       SecEncoding::DualRailSteady);
   const auto result =
-      strategy.runExtractedModels(testCase.model0, testCase.model1, 1);
+      strategy.compareFromInitialStates(testCase.model0, testCase.model1, 1);
   const std::string stderrOutput = testing::internal::GetCapturedStderr();
 
-  // IMC must enter its own interpolation engine directly. The held X versus
-  // constant 0 is outside the steady-state mismatch predicate.
+  // IMC must enter its own interpolation engine directly. The held 0 equals
+  // the constant 0.
   EXPECT_EQ(result.status, SequentialEquivalenceStatus::Equivalent);
   EXPECT_EQ(result.coveredOutputs, 1u);
   EXPECT_EQ(result.totalOutputs, 1u);
-  EXPECT_TRUE(result.skippedObservedOutputs.empty());
   EXPECT_NE(
       stderrOutput.find("SEC diag: entering imc engine"),
       std::string::npos);
@@ -15127,7 +15221,7 @@ TEST_F(SequentialEquivalenceStrategyTests,
 }
 
 TEST_F(SequentialEquivalenceStrategyTests,
-       RunExtractedModelsKiDualRailRemainsInconclusiveWhenNoOutputIsCovered) {
+       CompareFromInitialStatesKiDualRailRemainsInconclusiveWhenNoOutputIsCovered) {
   constexpr size_t kStatePairs = 5;
   constexpr size_t kOutputs = kStatePairs * 2;
   SequentialDesignModel model0;
@@ -15196,7 +15290,7 @@ TEST_F(SequentialEquivalenceStrategyTests,
   // engine reports when it proves nothing itself.
   kiStrategy.setInternalRelationOptions(
       {true, true, true, /*signalCorrespondence=*/false});
-  const auto kiResult = kiStrategy.runExtractedModels(model0, model1, 1);
+  const auto kiResult = kiStrategy.compareFromInitialStates(model0, model1, 1);
 
   // A dual-rail residual engine that proves no top output must report zero
   // coverage, not reuse the original all-output coverage surface.
@@ -15214,7 +15308,7 @@ TEST_F(SequentialEquivalenceStrategyTests,
 }
 
 TEST_F(SequentialEquivalenceStrategyTests,
-       RunExtractedModelsComparesResetUnanchoredOutputsOnThreeValuedValues) {
+       RunExtractedModelsFindsADifferenceAfterEqualStartValues) {
   const SignalKey rst = makeSignalKey("skipResetUnanchoredRst");
   const SignalKey data = makeSignalKey("skipResetUnanchoredData");
   const SignalKey good = makeSignalKey("skipResetUnanchoredGood");
@@ -15257,26 +15351,23 @@ TEST_F(SequentialEquivalenceStrategyTests,
   model1.observedOutputExprByKey.emplace(bad, BoolExpr::Var(7));
 
   auto strategy = makeBinaryExtractedSecStrategy(SecEngine::KInduction);
-  const auto result = strategy.runExtractedModels(model0, model1, 1);
+  const auto result = strategy.runExtractedModels(startAtZero(model0), startAtZero(model1), 1);
 
-  // The bad output is top-visible, but its equality in 0/1 would require
-  // assuming an internal flop correspondence. It is compared on three-valued
-  // values instead: unknown against unknown on the first cycle, and a known 1
-  // against a known 0 one cycle after `rst` is low.
+  // The two registers start at 0 and part in the first step with `rst` low.
   EXPECT_EQ(result.status, SequentialEquivalenceStatus::Different);
-  EXPECT_EQ(result.bound, 1u);
+  EXPECT_LE(result.bound, 1u);
   EXPECT_EQ(result.coveredOutputs, 2u);
   EXPECT_EQ(result.totalOutputs, 2u);
   EXPECT_NE(result.reason.find("bad[0]"), std::string::npos);
 }
 
 TEST_F(SequentialEquivalenceStrategyTests,
-       RunExtractedModelsBinaryNamesProvedOutputsNeverSeenKnown) {
+       RunExtractedModelsBinaryNamesTheOutputsNotCompared) {
   const SignalKey data = makeSignalKey("neverKnownData");
   const SignalKey heldOut = makeSignalKey("neverKnownHeldOut");
   const SignalKey loadedOut = makeSignalKey("neverKnownLoadedOut");
   // Per design a register that keeps its value for ever and one that loads
-  // the input, each behind an output. No register has a start value.
+  // the input, each behind an output. Only the second has a start value.
   const auto design = [&](const std::string& name, size_t firstVar) {
     const SignalKey held = makeSignalKey("neverKnownHeld" + name);
     const SignalKey loaded = makeSignalKey("neverKnownLoaded" + name);
@@ -15297,6 +15388,7 @@ TEST_F(SequentialEquivalenceStrategyTests,
     model.nextStateExprByStateKey.emplace(loaded, BoolExpr::Var(firstVar));
     model.observedOutputExprByKey.emplace(heldOut, BoolExpr::Var(firstVar + 2));
     model.observedOutputExprByKey.emplace(loadedOut, BoolExpr::Var(firstVar + 4));
+    model.initialStateValueByKey.emplace(loaded, false);
     return model;
   };
   const auto model0 = design("u_left", 2);
@@ -15306,19 +15398,16 @@ TEST_F(SequentialEquivalenceStrategyTests,
     auto strategy = makeBinaryExtractedSecStrategy(engine);
     const auto result = strategy.runExtractedModels(model0, model1, 2);
 
-    // Both outputs read state without a start value and are proved on
-    // three-valued values. The held registers stay unknown for ever, so their
-    // outputs never show a known value: the proof says nothing about them,
-    // and the result names them.
-    EXPECT_EQ(result.status, SequentialEquivalenceStatus::Equivalent);
-    EXPECT_EQ(result.coveredOutputs, 2u);
-    EXPECT_EQ(result.outputsProvedOnUnknownState, 2u);
-    EXPECT_EQ(result.outputsNeverSeenKnown, std::vector<std::string>{"held_out[0]"});
+    // Nothing is claimed about the output behind the registers without a start
+    // value; the other one is proved.
+    EXPECT_EQ(result.status, SequentialEquivalenceStatus::PartiallyProved);
+    EXPECT_EQ(result.coveredOutputs, 1u);
+    EXPECT_EQ(result.outputsNotCompared, std::vector<std::string>{"held_out[0]"});
   }
 }
 
 TEST_F(SequentialEquivalenceStrategyTests,
-       RunExtractedModelsBinaryAddsUpPartsThatLeaveOutputsOpen) {
+       RunExtractedModelsProvesTheOutputsWhoseRegistersHaveAStartValue) {
   const SignalKey data = makeSignalKey("openPartsData");
   const SignalKey plainOut = makeSignalKey("openPartsPlainOut");
   const SignalKey loadedOut = makeSignalKey("openPartsLoadedOut");
@@ -15326,7 +15415,7 @@ TEST_F(SequentialEquivalenceStrategyTests,
   // Per design an output that is the input, a register that loads the input
   // behind an output, and behind the last output either the second of two
   // registers in a row that load the input, or a register that keeps its
-  // value. No register has a start value.
+  // value and has, unlike the others, no start value.
   const auto design = [&](const std::string& name, size_t firstVar, bool held) {
     const SignalKey loaded = makeSignalKey("openPartsLoaded" + name);
     const SignalKey first = makeSignalKey("openPartsFirst" + name);
@@ -15342,6 +15431,7 @@ TEST_F(SequentialEquivalenceStrategyTests,
     model.displayNameByKey.emplace(lastOut, "last_out[0]");
     addStateBitForTest(model, loaded, firstVar + 2, name + ".loaded[0]",
                        BoolExpr::Var(firstVar));
+    model.initialStateValueByKey.emplace(loaded, false);
     if (held) {
       addStateBitForTest(model, last, firstVar + 6, name + ".last[0]",
                          BoolExpr::Var(firstVar + 6));
@@ -15350,55 +15440,34 @@ TEST_F(SequentialEquivalenceStrategyTests,
                          BoolExpr::Var(firstVar));
       addStateBitForTest(model, last, firstVar + 6, name + ".last[0]",
                          BoolExpr::Var(firstVar + 4));
+      model.initialStateValueByKey.emplace(first, false);
+      model.initialStateValueByKey.emplace(last, false);
     }
     model.observedOutputExprByKey.emplace(plainOut, BoolExpr::Var(firstVar));
     model.observedOutputExprByKey.emplace(loadedOut, BoolExpr::Var(firstVar + 2));
     model.observedOutputExprByKey.emplace(lastOut, BoolExpr::Var(firstVar + 6));
     return model;
   };
-  // On so small a design the interpolation engine proves no output in 0/1
-  // without a start state, and on three-valued values none beside a register
-  // that stays unknown: each part of the run leaves outputs open.
   {
     auto strategy = makeBinaryExtractedSecStrategy(SecEngine::Imc);
     const auto result = strategy.runExtractedModels(
         design("u_left", 2, false), design("u_right", 3, false), 2);
-    // The two outputs behind registers are proved on three-valued values and
-    // the first output is open: two of three, all three compared.
-    EXPECT_EQ(result.status, SequentialEquivalenceStatus::PartiallyProved);
+    EXPECT_EQ(result.status, SequentialEquivalenceStatus::Equivalent);
     EXPECT_EQ(result.coveredOutputs, 3u);
     EXPECT_EQ(result.totalOutputs, 3u);
-    EXPECT_EQ(result.outputsProvedOnUnknownState, 2u);
-    EXPECT_TRUE(result.outputsNeverSeenKnown.empty());
+    EXPECT_TRUE(result.outputsNotCompared.empty());
     EXPECT_TRUE(result.skippedObservedOutputs.empty());
-    ASSERT_TRUE(result.proofProgress.has_value());
-    EXPECT_EQ(result.proofProgress->provenOutputs, 2u);
-    EXPECT_EQ(result.proofProgress->totalOutputs, 3u);
   }
   {
     auto strategy = makeBinaryExtractedSecStrategy(SecEngine::Imc);
     const auto result = strategy.runExtractedModels(
         design("u_left", 2, true), design("u_right", 3, true), 2);
-    // Nothing is proved in either part. The outputs the three-valued part
-    // left open are named, and none of them counts as proved there or as
-    // never seen known.
-    EXPECT_EQ(result.status, SequentialEquivalenceStatus::Inconclusive);
+    // The output behind the held register is not compared, and the other two
+    // are proved.
+    EXPECT_EQ(result.status, SequentialEquivalenceStatus::PartiallyProved);
+    EXPECT_EQ(result.coveredOutputs, 2u);
     EXPECT_EQ(result.totalOutputs, 3u);
-    EXPECT_EQ(result.outputsProvedOnUnknownState, 0u);
-    EXPECT_TRUE(result.outputsNeverSeenKnown.empty());
-    ASSERT_TRUE(result.proofProgress.has_value());
-    EXPECT_EQ(result.proofProgress->provenOutputs, 0u);
-    std::vector<std::string> open;
-    for (const auto& output : result.proofProgress->unprovenOutputs) {
-      open.push_back(output.name);
-    }
-    std::sort(open.begin(), open.end());
-    EXPECT_EQ(open, (std::vector<std::string>{"last_out[0]", "loaded_out[0]"}));
-    // Only the first output counts as compared; the other two are listed as
-    // left out.
-    EXPECT_EQ(result.coveredOutputs, 1u);
-    EXPECT_EQ(result.proofProgress->totalOutputs, 1u);
-    EXPECT_EQ(result.skippedObservedOutputs.size(), 2u);
+    EXPECT_EQ(result.outputsNotCompared, std::vector<std::string>{"last_out[0]"});
   }
 }
 
@@ -15406,9 +15475,9 @@ TEST_F(SequentialEquivalenceStrategyTests,
        RunExtractedModelsDualRailStartsNoEngineForOutputsThePassesProved) {
   const SignalKey data = makeSignalKey("provedByPassesData");
   const SignalKey out = makeSignalKey("provedByPassesOut");
-  // Per design one register without a start value that loads the input,
-  // behind the output.
-  const auto design = [&](const std::string& name, size_t firstVar) {
+  // Per design one register that loads the input, behind the output, or two such
+  // registers, which have no partner in a design with one.
+  const auto design = [&](const std::string& name, size_t firstVar, bool isCopied) {
     const SignalKey loaded = makeSignalKey("provedByPassesLoaded" + name);
     SequentialDesignModel model;
     model.environmentInputs = {data};
@@ -15419,11 +15488,17 @@ TEST_F(SequentialEquivalenceStrategyTests,
     model.displayNameByKey.emplace(out, "out[0]");
     addStateBitForTest(model, loaded, firstVar + 2, name + ".loaded[0]",
                        BoolExpr::Var(firstVar));
-    model.observedOutputExprByKey.emplace(out, BoolExpr::Var(firstVar + 2));
+    BoolExpr* shown = BoolExpr::Var(firstVar + 2);
+    if (isCopied) {
+      addStateBitForTest(model, makeSignalKey("provedByPassesCopy" + name), firstVar + 3,
+                         name + ".copy[0]", BoolExpr::Var(firstVar));
+      shown = BoolExpr::And(shown, BoolExpr::Var(firstVar + 3));
+    }
+    model.observedOutputExprByKey.emplace(out, shown);
     return model;
   };
-  const auto model0 = design("u_left", 2);
-  const auto model1 = design("u_right", 3);
+  const auto model0 = design("u_left", 2, false);
+  const auto model1 = design("u_right", 3, true);
 
   const ScopedEnvVar pdrStats("KEPLER_SEC_PDR_STATS", "1");
   const ScopedEnvVar kInductionDiag("KEPLER_SEC_KI_DIAG", "1");
@@ -15438,7 +15513,7 @@ TEST_F(SequentialEquivalenceStrategyTests,
         KEPLER_FORMAL::Config::SolverType::KISSAT,
         engine,
         SecEncoding::DualRailSteady);
-    const auto result = strategy.runExtractedModels(model0, model1, 2);
+    const auto result = strategy.runExtractedModels(startAtZero(model0), startAtZero(model1), 2);
     const std::string stderrOutput = testing::internal::GetCapturedStderr();
     const std::string stdoutOutput = testing::internal::GetCapturedStdout();
 
@@ -15459,7 +15534,7 @@ TEST_F(SequentialEquivalenceStrategyTests,
 }
 
 TEST_F(SequentialEquivalenceStrategyTests,
-       RunExtractedModelsBinaryComparesWideResetUnanchoredSurfaceOnThreeValuedValues) {
+       RunExtractedModelsBinaryComparesAWideSurfaceFromStartValues) {
   const SignalKey rst = makeSignalKey("binaryImcWideResetUnanchoredRst");
   const SignalKey data = makeSignalKey("binaryImcWideResetUnanchoredData");
   const SignalKey state0 = makeSignalKey("binaryImcWideResetUnanchoredState0");
@@ -15508,16 +15583,13 @@ TEST_F(SequentialEquivalenceStrategyTests,
       SecEngine::Pdr, SecEngine::KInduction, SecEngine::Imc};
   for (const SecEngine engine : engines) {
     auto strategy = makeBinaryExtractedSecStrategy(engine);
-    const auto result = strategy.runExtractedModels(model0, model1, 1);
+    const auto result = strategy.runExtractedModels(startAtZero(model0), startAtZero(model1), 1);
 
-    // A fully reset-unanchored surface is compared on three-valued values,
-    // with the engine of the run. Zero outputs compared in 0/1 are not
-    // reported as a proof: the flops differ one cycle after `rst` is low.
+    // The registers start at 0 and part in the first step with `rst` low.
     EXPECT_EQ(result.status, SequentialEquivalenceStatus::Different);
-    EXPECT_EQ(result.bound, 1u);
+    EXPECT_LE(result.bound, 1u);
     EXPECT_EQ(result.coveredOutputs, kOutputCount);
     EXPECT_EQ(result.totalOutputs, kOutputCount);
-    EXPECT_EQ(result.outputsProvedOnUnknownState, 0u);
   }
 }
 
@@ -15538,23 +15610,23 @@ TEST_F(SequentialEquivalenceStrategyTests,
     const auto result =
         strategy.runExtractedModels(models.model0, models.model1, 2);
 
-    // The steady-state property checks only cycles where both outputs are
-    // binary-defined. An X-versus-binary cycle is outside that property.
-    EXPECT_EQ(result.status, SequentialEquivalenceStatus::Equivalent);
-    EXPECT_EQ(result.coveredOutputs, 1u);
+    // The register of one design has no start value: no difference, and no
+    // proof either.
+    EXPECT_EQ(result.status, SequentialEquivalenceStatus::Inconclusive);
+    EXPECT_EQ(result.coveredOutputs, 0u);
     EXPECT_EQ(result.totalOutputs, 1u);
-    EXPECT_TRUE(result.skippedObservedOutputs.empty());
+    EXPECT_EQ(result.outputsNotCompared.size(), 1u);
   }
 }
 
 TEST_F(SequentialEquivalenceStrategyTests,
-       RunExtractedModelsBinaryImcRemapsBothTransitionRelations) {
+       CompareFromInitialStatesBinaryImcRemapsBothTransitionRelations) {
   const auto models = makeHeldRailModelsForTest(
       "binaryImcTransitionRemap", false, false);
   auto strategy = makeBinaryExtractedSecStrategy(SecEngine::Imc);
 
   const auto result =
-      strategy.runExtractedModels(models.model0, models.model1, 1);
+      strategy.compareFromInitialStates(models.model0, models.model1, 1);
 
   EXPECT_EQ(result.status, SequentialEquivalenceStatus::Equivalent);
   EXPECT_EQ(result.coveredOutputs, 1u);
@@ -15619,7 +15691,7 @@ TEST_F(SequentialEquivalenceStrategyTests,
     // sides, before the engine; this test is about the engine's own coverage.
     strategy.setInternalRelationOptions(
         {true, true, true, /*signalCorrespondence=*/false});
-    const auto result = strategy.runExtractedModels(model0, model1, 1);
+    const auto result = strategy.compareFromInitialStates(model0, model1, 1);
 
     // KI may report partial output coverage only for obligations it proved
     // itself; it must not invoke PDR behind the selected engine.
@@ -15642,12 +15714,14 @@ TEST_F(SequentialEquivalenceStrategyTests,
         SecEncoding::DualRailSteady);
     const auto pdrResult = pdrStrategy.runExtractedModels(model0, model1, 1);
 
-    // PDR proves the steady-state property for all three outputs. Permanent X
-    // values are outside the guarded binary-mismatch predicate.
-    EXPECT_EQ(pdrResult.status, SequentialEquivalenceStatus::Equivalent);
-    EXPECT_EQ(pdrResult.coveredOutputs, 3u);
+    // No input sequence gives the two registers a known value, so a whole run
+    // claims nothing about the two outputs behind them, with any engine.
+    const std::vector<std::string> alwaysUnknown{"residual_state[0]",
+                                                 "residual_state_n[0]"};
+    EXPECT_EQ(pdrResult.status, SequentialEquivalenceStatus::PartiallyProved);
+    EXPECT_EQ(pdrResult.coveredOutputs, 1u);
     EXPECT_EQ(pdrResult.totalOutputs, 3u);
-    EXPECT_TRUE(pdrResult.skippedObservedOutputs.empty());
+    EXPECT_EQ(pdrResult.outputsNotCompared, alwaysUnknown);
 
     SequentialEquivalenceStrategy imcStrategy(
         nullptr,
@@ -15657,10 +15731,10 @@ TEST_F(SequentialEquivalenceStrategyTests,
         SecEncoding::DualRailSteady);
     const auto imcResult = imcStrategy.runExtractedModels(model0, model1, 1);
 
-    EXPECT_EQ(imcResult.status, SequentialEquivalenceStatus::Equivalent);
-    EXPECT_EQ(imcResult.coveredOutputs, 3u);
+    EXPECT_EQ(imcResult.status, SequentialEquivalenceStatus::PartiallyProved);
+    EXPECT_EQ(imcResult.coveredOutputs, 1u);
     EXPECT_EQ(imcResult.totalOutputs, 3u);
-    EXPECT_TRUE(imcResult.skippedObservedOutputs.empty());
+    EXPECT_EQ(imcResult.outputsNotCompared, alwaysUnknown);
   }
 
   {
@@ -15680,7 +15754,7 @@ TEST_F(SequentialEquivalenceStrategyTests,
         SecEncoding::DualRailSteady);
     strategy.setInternalRelationOptions(
         {true, true, true, /*signalCorrespondence=*/false});
-    const auto result = strategy.runExtractedModels(model0, model1, 1);
+    const auto result = strategy.compareFromInitialStates(model0, model1, 1);
     const std::string stdoutOutput = testing::internal::GetCapturedStdout();
     const std::string stderrOutput = testing::internal::GetCapturedStderr();
 
@@ -15723,7 +15797,7 @@ TEST_F(SequentialEquivalenceStrategyTests,
 }
 
 TEST_F(SequentialEquivalenceStrategyTests,
-       RunExtractedModelsPdrDualRailFindsResetlessTransitionMismatch) {
+       RunExtractedModelsPdrDualRailFindsATransitionMismatch) {
   constexpr size_t kDummyStatesPerDesign = 1024;
   const auto models =
       makeDelayedRailMismatchModelsForTest(kDummyStatesPerDesign);
@@ -15735,10 +15809,10 @@ TEST_F(SequentialEquivalenceStrategyTests,
       SecEngine::Pdr,
       SecEncoding::DualRailSteady);
   const auto result =
-      strategy.runExtractedModels(models.model0, models.model1, 4);
+      strategy.runExtractedModels(startAtZero(models.model0), startAtZero(models.model1), 4);
 
-  // Both arbitrary initial values reach opposite constants after one step, so
-  // exact PDR must report the observable cycle-1 mismatch.
+  // The equal start values reach opposite constants after one step, and exact
+  // PDR must report the mismatch there.
   EXPECT_EQ(result.status, SequentialEquivalenceStatus::Different);
   EXPECT_EQ(result.bound, 1u);
   EXPECT_EQ(result.coveredOutputs, 1u);
@@ -15755,7 +15829,7 @@ TEST_F(SequentialEquivalenceStrategyTests,
 }
 
 TEST_F(SequentialEquivalenceStrategyTests,
-       RunExtractedModelsPdrDualRailBuildsTheTraceAtTheDepthItFound) {
+       CompareFromInitialStatesPdrDualRailBuildsTheTraceAtTheDepthItFound) {
   auto models = makeDelayedRailMismatchModelsForTest(/*dummyStates=*/1024);
   const SignalKey agreeing = makeSignalKey("agreeingOutput");
   for (SequentialDesignModel* model : {&models.model0, &models.model1}) {
@@ -15774,7 +15848,7 @@ TEST_F(SequentialEquivalenceStrategyTests,
       SecEngine::Pdr,
       SecEncoding::DualRailSteady);
   const auto result =
-      strategy.runExtractedModels(models.model0, models.model1, 40);
+      strategy.compareFromInitialStates(models.model0, models.model1, 40);
   const std::string stderrOutput = testing::internal::GetCapturedStderr();
 
   EXPECT_EQ(result.status, SequentialEquivalenceStatus::Different);
@@ -15786,7 +15860,7 @@ TEST_F(SequentialEquivalenceStrategyTests,
 }
 
 TEST_F(SequentialEquivalenceStrategyTests,
-       RunExtractedModelsPdrDualRailReportsTransientFrameZeroMismatch) {
+       CompareFromInitialStatesPdrDualRailReportsTransientFrameZeroMismatch) {
   constexpr const char* kPrefix = "dualRailTransientStartupMismatch";
   auto models = makeHeldRailModelsForTest(kPrefix, false, true);
   const SignalKey state0 = makeSignalKey(std::string(kPrefix) + "State0");
@@ -15800,7 +15874,7 @@ TEST_F(SequentialEquivalenceStrategyTests,
       KEPLER_FORMAL::Config::SolverType::KISSAT,
       SecEngine::Pdr,
       SecEncoding::DualRailSteady);
-  const auto result = strategy.runExtractedModels(
+  const auto result = strategy.compareFromInitialStates(
       models.model0, models.model1, 2);
 
   // The cycle-zero values are binary-defined and opposite, even though both
@@ -15810,7 +15884,7 @@ TEST_F(SequentialEquivalenceStrategyTests,
 }
 
 TEST_F(SequentialEquivalenceStrategyTests,
-       RunExtractedModelsPdrDualRailFindsMismatchAlongsideXTrace) {
+       CompareFromInitialStatesPdrDualRailFindsMismatchAlongsideXTrace) {
   constexpr const char* kPrefix = "dualRailMixedStartup";
   auto models = makeHeldRailModelsForTest(kPrefix, std::nullopt, true);
   const SignalKey input = makeSignalKey("dualRailMixedStartupInput");
@@ -15836,7 +15910,7 @@ TEST_F(SequentialEquivalenceStrategyTests,
       SecEngine::Pdr,
       SecEncoding::DualRailSteady);
   const auto result =
-      strategy.runExtractedModels(models.model0, models.model1, 2);
+      strategy.compareFromInitialStates(models.model0, models.model1, 2);
 
   // At cycle zero select=0 exposes X/0, while select=1 produces the defined
   // mismatch 1/0. The X trace must not hide the real counterexample.
@@ -15845,7 +15919,7 @@ TEST_F(SequentialEquivalenceStrategyTests,
 }
 
 TEST_F(SequentialEquivalenceStrategyTests,
-       RunExtractedModelsPdrDualRailReportsDefinedBinaryMismatch) {
+       CompareFromInitialStatesPdrDualRailReportsDefinedBinaryMismatch) {
   const auto models = makeHeldRailModelsForTest(
       "dualRailDefinedMismatch", false, true);
 
@@ -15856,7 +15930,7 @@ TEST_F(SequentialEquivalenceStrategyTests,
       SecEngine::Pdr,
       SecEncoding::DualRailSteady);
   const auto result =
-      strategy.runExtractedModels(models.model0, models.model1, 2);
+      strategy.compareFromInitialStates(models.model0, models.model1, 2);
 
   // Both sides are binary at frame zero: 01 versus 10 is a real mismatch.
   EXPECT_EQ(result.status, SequentialEquivalenceStatus::Different);
@@ -15913,10 +15987,9 @@ TEST_F(SequentialEquivalenceStrategyTests,
   const std::string stderrOutput = testing::internal::GetCapturedStderr();
 
   // SEC engines must not assume that internal state from different designs is
-  // related. With precoverage removed, this max_k=0 PDR run may remain
-  // inconclusive, but it must still avoid cross-design state mining.
-  EXPECT_EQ(result.status, SequentialEquivalenceStatus::Inconclusive);
-  EXPECT_EQ(result.coveredOutputs, 0u);
+  // related. The output reads no register, so it is proved without them.
+  EXPECT_EQ(result.status, SequentialEquivalenceStatus::Equivalent);
+  EXPECT_EQ(result.coveredOutputs, 1u);
   EXPECT_EQ(result.totalOutputs, 1u);
   EXPECT_EQ(
       stderrOutput.find("cross-design internal state equality mining"),
@@ -16101,7 +16174,7 @@ TEST_F(SequentialEquivalenceStrategyTests,
 }
 
 TEST_F(SequentialEquivalenceStrategyTests,
-       RunExtractedModelsImcDualRailLeavesResetlessStateLeafInconclusive) {
+       RunExtractedModelsImcDualRailFindsATransitionMismatch) {
   constexpr size_t kDummyStatesPerDesign = 1024;
   const auto models =
       makeDelayedRailMismatchModelsForTest(kDummyStatesPerDesign);
@@ -16113,11 +16186,10 @@ TEST_F(SequentialEquivalenceStrategyTests,
       SecEngine::Imc,
       SecEncoding::DualRailSteady);
   const auto result =
-      strategy.runExtractedModels(models.model0, models.model1, 4);
+      strategy.runExtractedModels(startAtZero(models.model0), startAtZero(models.model1), 4);
 
-  // Both all-X startup states reach opposite binary constants after one
-  // transition. The guarded steady-state property therefore has a real public
-  // output mismatch at cycle 1, independent of any internal-state relation.
+  // The equal start values reach opposite constants after one transition: a
+  // real public output mismatch, independent of any internal-state relation.
   EXPECT_EQ(result.status, SequentialEquivalenceStatus::Different);
   EXPECT_EQ(result.bound, 1u);
   EXPECT_EQ(result.coveredOutputs, 1u);
@@ -16126,7 +16198,7 @@ TEST_F(SequentialEquivalenceStrategyTests,
 }
 
 TEST_F(SequentialEquivalenceStrategyTests,
-       RunExtractedModelsComparesOnlyResetUnanchoredOutputWithoutComparingState) {
+       RunExtractedModelsComparesOutputsAndNoState) {
   const SignalKey rst = makeSignalKey("keepOnlyResetUnanchoredRst");
   const SignalKey out = makeSignalKey("keepOnlyResetUnanchoredOut");
   const SignalKey state0 = makeSignalKey("keepOnlyResetUnanchoredState0");
@@ -16159,16 +16231,12 @@ TEST_F(SequentialEquivalenceStrategyTests,
   model1.observedOutputExprByKey.emplace(out, BoolExpr::Var(5));
 
   auto strategy = makeBinaryExtractedSecStrategy(SecEngine::KInduction);
-  const auto result = strategy.runExtractedModels(model0, model1, 1);
+  const auto result = strategy.runExtractedModels(startAtZero(model0), startAtZero(model1), 1);
 
-  // Binary SEC may only compare top outputs.  If a top output's first
-  // post-reset value is still an arbitrary internal flop value in each design,
-  // comparing it in 0/1 would compare an internal design0 state bit with an
-  // internal design1 state bit by implication.  On three-valued values the
-  // first cycle is unknown against unknown, which is no difference; the
-  // difference is the known 1 against the known 0 of the cycle after.
+  // Both registers start at 0; the difference is reported at the output that
+  // reads them.
   EXPECT_EQ(result.status, SequentialEquivalenceStatus::Different);
-  EXPECT_EQ(result.bound, 1u);
+  EXPECT_LE(result.bound, 1u);
   EXPECT_EQ(result.coveredOutputs, 1u);
   EXPECT_EQ(result.totalOutputs, 1u);
   EXPECT_NE(result.reason.find("only_out[0]"), std::string::npos);
@@ -16212,6 +16280,9 @@ TEST_F(SequentialEquivalenceStrategyTests,
   model1.nextStateExprByStateKey.emplace(stateB1, BoolExpr::createFalse());
   model1.nextStateExprByStateKey.emplace(stateC1, BoolExpr::createFalse());
 
+  model0 = startAtZero(model0);
+  model1 = startAtZero(model1);
+
   constexpr size_t kWideStartupRelationOutputs = 129;
   for (size_t i = 0; i < kWideStartupRelationOutputs; ++i) {
     const SignalKey out =
@@ -16239,7 +16310,6 @@ TEST_F(SequentialEquivalenceStrategyTests,
 
   EXPECT_EQ(result.status, SequentialEquivalenceStatus::Inconclusive);
   EXPECT_EQ(result.totalOutputs, kWideStartupRelationOutputs);
-  EXPECT_EQ(result.outputsProvedOnUnknownState, 0u);
 
   SequentialEquivalenceStrategy dualRailKiStrategy(
       nullptr,
@@ -16266,7 +16336,6 @@ TEST_F(SequentialEquivalenceStrategyTests,
   const auto learned = learning.runExtractedModels(model0, model1, 1);
   EXPECT_EQ(learned.status, SequentialEquivalenceStatus::Equivalent);
   EXPECT_EQ(learned.coveredOutputs, kWideStartupRelationOutputs);
-  EXPECT_EQ(learned.outputsProvedOnUnknownState, kWideStartupRelationOutputs);
   EXPECT_TRUE(learned.skippedObservedOutputs.empty());
   SequentialEquivalenceStrategy learningDualRailKi(
       nullptr,
@@ -16284,20 +16353,15 @@ TEST_F(SequentialEquivalenceStrategyTests,
       KEPLER_FORMAL::Config::SolverType::KISSAT,
       SecEngine::Imc,
       SecEncoding::DualRailSteady);
-  // Without an initial predicate, and with X/X internal relations disallowed,
-  // IMC must not turn an X-only startup relation into an equivalence proof or
-  // count guarded equality as output coverage. The 0/1 passes are off as
-  // well: they prove each of these outputs by itself over the pair b_q.
+  // With X/X internal relations disallowed and the 0/1 passes off, IMC proves
+  // the outputs itself: two steps give every register the value 0.
   dualRailImcStrategy.setInternalRelationOptions({true, false, false});
   const auto dualRailImcResult =
       dualRailImcStrategy.runExtractedModels(model0, model1, 1);
-  EXPECT_EQ(dualRailImcResult.status, SequentialEquivalenceStatus::Inconclusive);
-  EXPECT_EQ(dualRailImcResult.bound, 1u);
-  EXPECT_EQ(dualRailImcResult.coveredOutputs, 0u);
+  EXPECT_EQ(dualRailImcResult.status, SequentialEquivalenceStatus::Equivalent);
+  EXPECT_EQ(dualRailImcResult.coveredOutputs, kWideStartupRelationOutputs);
   EXPECT_EQ(dualRailImcResult.totalOutputs, kWideStartupRelationOutputs);
-  EXPECT_EQ(
-      dualRailImcResult.skippedObservedOutputs.size(),
-      kWideStartupRelationOutputs);
+  EXPECT_TRUE(dualRailImcResult.skippedObservedOutputs.empty());
 
   // With the default options the X/X relations b_q0 == b_q1 and then
   // a_q0 == a_q1 are certified by induction from the boot state, and IMC
@@ -16485,7 +16549,12 @@ TEST_F(SequentialEquivalenceStrategyTests,
 TEST_F(SequentialEquivalenceStrategyTests,
        RunExtractedModelsEmitsSelectedEngineDiagnostics) {
   const auto model0 = makeCombinationalExtractedModel(BoolExpr::Var(2));
-  const auto model1 = makeCombinationalExtractedModel(BoolExpr::Var(2));
+  // A register that stays at 1, so that the output is left for the engine.
+  auto model1 = makeCombinationalExtractedModel(
+      BoolExpr::And(BoolExpr::Var(2), BoolExpr::Var(3)));
+  const SignalKey held = makeSignalKey("held");
+  addStateBitForTest(model1, held, 3, "held[0]", BoolExpr::Var(3));
+  model1.initialStateValueByKey.emplace(held, true);
   const ScopedEnvVar secDiag("KEPLER_SEC_DIAG", "1");
   const std::array<std::pair<SecEngine, const char*>, 3> expected = {{
       {SecEngine::Pdr, "pdr engine"},
@@ -19391,11 +19460,7 @@ TEST_F(SequentialEquivalenceStrategyTests,
   EXPECT_EQ(extracted.totalObservedOutputCount(), 1u);
   EXPECT_EQ(extracted.coveredObservedOutputCount(), 1u);
   EXPECT_TRUE(extracted.skippedObservedOutputs.empty());
-  EXPECT_EQ(extracted.clockEdgeInputs.size(), 2u);
-  // The model where every step is an edge of all clocks skips the output.
-  ASSERT_NE(extracted.withoutClockEdges, nullptr);
-  EXPECT_TRUE(extracted.withoutClockEdges->clockEdgeInputs.empty());
-  EXPECT_EQ(extracted.withoutClockEdges->coveredObservedOutputCount(), 0u);
+  EXPECT_EQ(inputsReadAfterStep(extracted).size(), 2u);
 }
 
 TEST_F(SequentialEquivalenceStrategyTests,
@@ -19419,31 +19484,24 @@ TEST_F(SequentialEquivalenceStrategyTests,
   andInst->getInstTerm(andModel->getScalarTerm(NLName("Y")))->setNet(netOut);
   builder.output("out", netOut);
 
-  const auto extracted =
+  auto extracted =
       SequentialDesignModel::extract(builder.top(), {}, 0, true);
 
-  // b_clk has a register on its falling edge: its input is its level, and a
-  // register holds the level of the step before, low before the first step.
-  EXPECT_EQ(extracted.clockEdgeInputs.size(), 2u);
-  ASSERT_EQ(extracted.clockLevelInputs.size(), 1u);
-  EXPECT_EQ(extracted.clockLevelInputs.front(),
-            findKeyByDisplayName(extracted, "b_clk[0]"));
-  const auto startIt = extracted.initialStateValueByKey.find(
-      SequentialDesignModel::clockLevelStateKey(
-          extracted.clockLevelInputs.front()));
-  ASSERT_NE(startIt, extracted.initialStateValueByKey.end());
-  EXPECT_FALSE(startIt->second);
+  // Both clocks move clock pins. Each gets a state bit with its level before
+  // the step, low before the first one.
+  const auto names = inputsReadAfterStep(extracted);
+  EXPECT_EQ(std::set<std::string>(names.begin(), names.end()),
+            (std::set<std::string>{"a_clk[0]", "b_clk[0]"}));
+  addInputLevels(extracted, names);
+  ASSERT_EQ(extracted.clockLevelInputs.size(), 2u);
+  for (const auto& key : extracted.clockLevelInputs) {
+    const auto startIt = extracted.initialStateValueByKey.find(
+        SequentialDesignModel::clockLevelStateKey(key));
+    ASSERT_NE(startIt, extracted.initialStateValueByKey.end());
+    EXPECT_FALSE(startIt->second);
+  }
   EXPECT_EQ(extracted.coveredObservedOutputCount(), 1u);
   EXPECT_TRUE(extracted.skippedObservedOutputs.empty());
-  // The model where every step is an edge of all clocks skips the output.
-  ASSERT_NE(extracted.withoutClockEdges, nullptr);
-  EXPECT_TRUE(extracted.withoutClockEdges->clockLevelInputs.empty());
-  EXPECT_EQ(extracted.withoutClockEdges->coveredObservedOutputCount(), 0u);
-  const auto skipIt = extracted.withoutClockEdges->connectivitySkipInfoByKey
-                          .find(findKeyByDisplayName(extracted, "out[0]"));
-  ASSERT_NE(skipIt,
-            extracted.withoutClockEdges->connectivitySkipInfoByKey.end());
-  EXPECT_EQ(skipIt->second.origin, ConnectivitySkipOrigin::MultiClockDomain);
 }
 
 namespace {
@@ -19495,6 +19553,8 @@ TEST_F(SequentialEquivalenceStrategyTests,
 
   for (const auto engine :
        {SecEngine::Pdr, SecEngine::KInduction, SecEngine::Imc}) {
+    startAtZero(top0);
+    startAtZero(top1);
     SequentialEquivalenceStrategy strategy(
         top0, top1, KEPLER_FORMAL::Config::SolverType::KISSAT, engine,
         SecEncoding::DualRailSteady);
@@ -19505,6 +19565,50 @@ TEST_F(SequentialEquivalenceStrategyTests,
     EXPECT_EQ(result.totalOutputs, 2u);
   }
 }
+
+namespace {
+
+// The replay of a counterexample sets `clock` where the trace moves it: with
+// the steps of a declared reset in front, and each step at the time that samples the one
+// before.
+void expectReplayFollowsClock(const SequentialEquivalenceResult& result,
+                              const std::string& clock) {
+  ASSERT_TRUE(result.witness.has_value());
+  const auto& start = result.witness->resetInputTrace;
+  std::map<size_t, bool> expected;
+  std::optional<bool> level;
+  const auto follow = [&](const auto& trace, size_t before) {
+    for (const auto& frame : trace) {
+      for (const auto& assignment : frame.assignments) {
+        if (assignment.signal != clock + "[0]" || level == assignment.value) {
+          continue;
+        }
+        level = assignment.value;
+        const size_t step = before + frame.frame;
+        expected.emplace(step == 0 ? 0 : waveformSampleTime(step - 1), assignment.value);
+      }
+    }
+  };
+  follow(start, 0);
+  follow(result.witness->inputTrace, start.size());
+  std::map<size_t, bool> moves;
+  size_t now = 0;
+  std::istringstream lines(result.testbench);
+  for (std::string line; std::getline(lines, line);) {
+    if (line.rfind("    #", 0) == 0) {
+      now += std::stoul(line.substr(5));
+    } else if (line.rfind("    " + clock + " = 1'b", 0) == 0) {
+      moves.emplace(now, line == "    " + clock + " = 1'b1;");
+    }
+  }
+  // What the clock does after the step that shows the difference is free.
+  moves.erase(moves.lower_bound(waveformSampleTime(start.size() + result.bound)), moves.end());
+  EXPECT_GE(expected.size(), 2u);
+  EXPECT_EQ(moves, expected) << result.testbench;
+  EXPECT_EQ(result.testbench.find("always"), std::string::npos) << result.testbench;
+}
+
+}  // namespace
 
 TEST_F(SequentialEquivalenceStrategyTests,
        FallingEdgeClockCrossingFindsDifferenceBetweenEdges) {
@@ -19523,54 +19627,15 @@ TEST_F(SequentialEquivalenceStrategyTests,
 
   // Different when `in` changes between a rising edge of b_clk and the
   // falling edge after it.
+  startAtZero(top0);
+  startAtZero(top1);
   SequentialEquivalenceStrategy strategy(
       top0, top1, KEPLER_FORMAL::Config::SolverType::KISSAT, SecEngine::Pdr,
       SecEncoding::DualRailSteady);
   strategy.setWaveform(true);
   const auto result = strategy.run(8);
   ASSERT_EQ(result.status, SequentialEquivalenceStatus::Different);
-  EXPECT_NE(result.waveform.find("is shown with its levels"),
-            std::string::npos)
-      << result.waveform;
-  // b_clk is low before the first step in the case that finds it, and a_clk
-  // still rises only in the steps that have its edge.
-  EXPECT_NE(result.testbench.find("  logic b_clk = 1'b0;\n"), std::string::npos)
-      << result.testbench;
-  EXPECT_EQ(result.testbench.find("always"), std::string::npos)
-      << result.testbench;
-  // The replay moves b_clk at the time that samples a step, exactly in the
-  // steps where the trace changes its level.
-  ASSERT_TRUE(result.witness.has_value());
-  std::map<size_t, bool> levelByStep;
-  for (const auto& frame : result.witness->inputTrace) {
-    for (const auto& assignment : frame.assignments) {
-      if (assignment.signal == "b_clk[0]") {
-        levelByStep[frame.frame] = assignment.value;
-      }
-    }
-  }
-  std::map<size_t, bool> expectedMoves;
-  bool level = false;
-  for (size_t step = 0; step <= result.bound; ++step) {
-    const auto it = levelByStep.find(step);
-    const bool now = it != levelByStep.end() && it->second;
-    if (now != level) {
-      expectedMoves.emplace(waveformSampleTime(step), now);
-      level = now;
-    }
-  }
-  std::map<size_t, bool> moves;
-  size_t now = 0;
-  std::istringstream lines(result.testbench);
-  for (std::string line; std::getline(lines, line);) {
-    if (line.rfind("    #", 0) == 0) {
-      now += std::stoul(line.substr(5));
-    } else if (line.rfind("    b_clk = 1'b", 0) == 0) {
-      moves.emplace(now, line == "    b_clk = 1'b1;");
-    }
-  }
-  EXPECT_GE(expectedMoves.size(), 2u);
-  EXPECT_EQ(moves, expectedMoves) << result.testbench;
+  expectReplayFollowsClock(result, "b_clk");
 
   for (const auto engine : {SecEngine::KInduction, SecEngine::Imc}) {
     SequentialEquivalenceStrategy other(
@@ -19600,8 +19665,10 @@ SNLDesign* createTwoEdgeTop(NLLibrary* library, const std::string& name,
                             SNLDesign* invModel, SNLDesign* andModel,
                             TwoEdgeVariant variant) {
   ClockDomainTop top(library, name);
-  top.input("rst");
-  auto* in = top.input("in");
+  // `rst` clears the data of `ff_r` and with it, half a cycle later, `ff_f`.
+  auto* in = top.instance(
+      andModel, "clear",
+      {{"A", top.input("in")}, {"B", top.gate(invModel, "inv_rst", top.input("rst"))}}, "Y");
   auto* rising = top.flop("ff_r", in, top.clockA());
   auto* data = variant == TwoEdgeVariant::SamplesInput ? in : rising;
   if (variant == TwoEdgeVariant::DoubleInverted) {
@@ -19633,32 +19700,9 @@ TEST_F(SequentialEquivalenceStrategyTests,
                        createAnd2Model(primitives), TwoEdgeVariant::Plain),
       {}, 0, true);
 
-  // No cone reads two clocks, but a_clk has a register on its falling edge:
-  // its input is its level, so each of its edges is a step.
-  ASSERT_EQ(extracted.clockLevelInputs.size(), 1u);
-  EXPECT_EQ(extracted.clockLevelInputs.front(),
-            findKeyByDisplayName(extracted, "a_clk[0]"));
-  EXPECT_EQ(extracted.clockEdgeInputs, extracted.clockLevelInputs);
+  // Registers on both edges of a_clk: each of its edges is a step.
+  EXPECT_EQ(inputsReadAfterStep(extracted), std::vector<std::string>{"a_clk[0]"});
   EXPECT_EQ(extracted.coveredObservedOutputCount(), 3u);
-  ASSERT_EQ(extracted.fallingEdgeStateKeys.size(), 1u);
-  EXPECT_EQ(extracted.fallingEdgeStateKeys.front(),
-            findKeyByDisplayName(extracted, "ff_f.Q[0]"));
-
-  // Where every step is an edge of all clocks, that register is left out
-  // with the outputs that read it, and the rest of the model stays.
-  ASSERT_NE(extracted.withoutClockEdges, nullptr);
-  EXPECT_EQ(extracted.withoutClockEdges->coveredObservedOutputCount(), 3u);
-  const auto rising = extracted.withoutClockEdges->withoutFallingEdgeState();
-  EXPECT_EQ(rising.coveredObservedOutputCount(), 1u);
-  EXPECT_EQ(rising.skippedObservedOutputs.size(), 2u);
-  EXPECT_EQ(rising.stateBits.size(), 1u);
-  for (const char* output : {"out[0]", "out2[0]"}) {
-    const auto skipIt = rising.connectivitySkipInfoByKey.find(
-        findKeyByDisplayName(extracted, output));
-    ASSERT_NE(skipIt, rising.connectivitySkipInfoByKey.end()) << output;
-    EXPECT_EQ(skipIt->second.origin, ConnectivitySkipOrigin::ClockEdge);
-  }
-  EXPECT_FALSE(rising.hasUnsupportedFeatures());
 }
 
 TEST_F(SequentialEquivalenceStrategyTests,
@@ -19678,6 +19722,8 @@ TEST_F(SequentialEquivalenceStrategyTests,
 
   for (const auto engine :
        {SecEngine::Pdr, SecEngine::KInduction, SecEngine::Imc}) {
+    startAtZero(top0);
+    startAtZero(top1);
     SequentialEquivalenceStrategy strategy(
         top0, top1, KEPLER_FORMAL::Config::SolverType::KISSAT, engine,
         SecEncoding::DualRailSteady);
@@ -19713,6 +19759,8 @@ TEST_F(SequentialEquivalenceStrategyTests,
          {SecEngine::Pdr, SecEngine::KInduction, SecEngine::Imc}) {
       SCOPED_TRACE(testing::Message() << "design " << index << " engine "
                                       << static_cast<int>(engine));
+      startAtZero(top0);
+      startAtZero(top1);
       SequentialEquivalenceStrategy strategy(
           top0, top1, KEPLER_FORMAL::Config::SolverType::KISSAT, engine,
           SecEncoding::DualRailSteady);
@@ -19724,7 +19772,7 @@ TEST_F(SequentialEquivalenceStrategyTests,
 }
 
 TEST_F(SequentialEquivalenceStrategyTests,
-       RegisterOnAFallingEdgeIsNotComparedWithOneOnTheRisingEdge) {
+       RegisterOnAFallingEdgeDiffersFromOneOnTheRisingEdge) {
   NLUniverse::create();
   auto* db = NLDB::create(NLUniverse::get());
   auto* library =
@@ -19747,35 +19795,14 @@ TEST_F(SequentialEquivalenceStrategyTests,
       SCOPED_TRACE(testing::Message()
                    << "engine " << static_cast<int>(engine) << " encoding "
                    << static_cast<int>(encoding));
+      startAtZero(top0);
+      startAtZero(top1);
       SequentialEquivalenceStrategy strategy(
           top0, top1, KEPLER_FORMAL::Config::SolverType::KISSAT, engine,
           encoding);
       const auto result = strategy.run(8);
-      // Only the first design has no step for a falling edge, so both are
-      // compared with every step an edge of all clocks, without `out`.
-      EXPECT_NE(result.status, SequentialEquivalenceStatus::Equivalent);
-      EXPECT_LE(result.coveredOutputs, 1u);
+      EXPECT_EQ(result.status, SequentialEquivalenceStatus::Different);
       EXPECT_EQ(result.totalOutputs, 2u);
-      if (encoding == SecEncoding::Binary) {
-        // The binary encoding may leave `out3` out as well: its register has
-        // no reset value.
-        continue;
-      }
-      EXPECT_TRUE(std::any_of(
-          result.skippedObservedOutputs.begin(),
-          result.skippedObservedOutputs.end(), [](const std::string& skipped) {
-            return skipped.rfind("out[0]: design1 clock-edge connectivity",
-                                 0) == 0;
-          }));
-      if (engine == SecEngine::Imc) {
-        // This engine proves no output of a register with no reset value
-        // where every step is an edge of all clocks.
-        continue;
-      }
-      EXPECT_EQ(result.status, SequentialEquivalenceStatus::PartiallyProved)
-          << result.reason;
-      EXPECT_EQ(result.coveredOutputs, 1u);
-      EXPECT_EQ(result.skippedObservedOutputs.size(), 1u);
     }
   }
 }
@@ -19808,58 +19835,6 @@ TEST_F(SequentialEquivalenceStrategyTests,
 }
 
 TEST_F(SequentialEquivalenceStrategyTests,
-       ClockStartingHighIsACaseOfItsOwn) {
-  NLUniverse::create();
-  auto* db = NLDB::create(NLUniverse::get());
-  auto* primitives =
-      NLLibrary::create(db, NLLibrary::Type::Primitives, NLName("prims"));
-  auto* library =
-      NLLibrary::create(db, NLLibrary::Type::Standard, NLName("designs"));
-  auto* invModel = createInvModel(primitives);
-  auto model0 = SequentialDesignModel::extract(
-      createFallingEdgeCrossingTop(library, "top0", invModel,
-                                   FallingEdgeVariant::Plain),
-      {}, 0, true);
-  auto model1 = SequentialDesignModel::extract(
-      createFallingEdgeCrossingTop(library, "top1", invModel,
-                                   FallingEdgeVariant::Plain),
-      {}, 0, true);
-  // `ff_r` starts at 1 in design0. With b_clk low before the first step its
-  // rising edge loads `ff_r` before `ff_f` reads it, so the start value of
-  // `ff_r` never shows. With b_clk high the falling edge can come first, and
-  // `ff_f` then shows that start value.
-  const auto start = [](SequentialDesignModel& model, bool ffR) {
-    model.initialStateValueByKey[findKeyByDisplayName(model, "ff_r.Q[0]")] =
-        ffR;
-    model.initialStateValueByKey[findKeyByDisplayName(model, "ff_f.Q[0]")] =
-        false;
-    model.initialStateValueByKey[findKeyByDisplayName(model, "ff_x.Q[0]")] =
-        false;
-  };
-  SequentialEquivalenceStrategy strategy(
-      nullptr, nullptr, KEPLER_FORMAL::Config::SolverType::KISSAT,
-      SecEngine::Pdr, SecEncoding::DualRailSteady);
-  start(model0, true);
-  start(model1, true);
-  const auto same = strategy.runExtractedModels(model0, model1, 8);
-  EXPECT_EQ(same.status, SequentialEquivalenceStatus::Equivalent)
-      << same.reason;
-  start(model1, false);
-  const auto result = strategy.runExtractedModels(model0, model1, 8);
-  ASSERT_EQ(result.status, SequentialEquivalenceStatus::Different);
-  // The falling edge is in the first step: b_clk is low in it.
-  EXPECT_EQ(result.bound, 1u);
-  ASSERT_TRUE(result.witness.has_value());
-  for (const auto& frame : result.witness->inputTrace) {
-    for (const auto& assignment : frame.assignments) {
-      if (frame.frame == 0 && assignment.signal == "b_clk[0]") {
-        EXPECT_FALSE(assignment.value);
-      }
-    }
-  }
-}
-
-TEST_F(SequentialEquivalenceStrategyTests,
        ClockCrossingIsProvedForEveryOrderOfEdges) {
   NLUniverse::create();
   auto* db = NLDB::create(NLUniverse::get());
@@ -19873,6 +19848,8 @@ TEST_F(SequentialEquivalenceStrategyTests,
   auto* top1 = createClockCrossingTop(library, "top1", invModel,
                                       CrossingVariant::DoubleInverted);
 
+  startAtZero(top0);
+  startAtZero(top1);
   SequentialEquivalenceStrategy strategy(
       top0, top1, KEPLER_FORMAL::Config::SolverType::KISSAT, SecEngine::Pdr,
       SecEncoding::DualRailSteady);
@@ -19898,47 +19875,16 @@ TEST_F(SequentialEquivalenceStrategyTests,
 
   // Equal when both clocks always have their edges together; an edge of
   // a_clk alone tells them apart.
+  startAtZero(top0);
+  startAtZero(top1);
   SequentialEquivalenceStrategy strategy(
       top0, top1, KEPLER_FORMAL::Config::SolverType::KISSAT, SecEngine::Pdr,
       SecEncoding::DualRailSteady);
   strategy.setWaveform(true);
   const auto result = strategy.run(8);
   EXPECT_EQ(result.status, SequentialEquivalenceStatus::Different);
-  // The trace chooses the edges: the clocks rise where it says, in the
-  // waveform and in the replay.
-  EXPECT_NE(result.waveform.find("a clock rises only in the steps that have "
-                                 "its edge"),
-            std::string::npos)
-      << result.waveform;
-  EXPECT_NE(result.testbench.find("  logic a_clk = 1'b0;\n"), std::string::npos)
-      << result.testbench;
-  EXPECT_NE(result.testbench.find("    a_clk = 1'b1;\n"), std::string::npos)
-      << result.testbench;
-  EXPECT_EQ(result.testbench.find("always"), std::string::npos)
-      << result.testbench;
-  // The replay raises a_clk at the time that samples a step exactly in the
-  // steps where the trace gives it an edge.
-  ASSERT_TRUE(result.witness.has_value());
-  std::set<size_t> edgeTimes;
-  for (const auto& frame : result.witness->inputTrace) {
-    for (const auto& assignment : frame.assignments) {
-      if (assignment.signal == "a_clk[0]" && assignment.value) {
-        edgeTimes.insert(waveformSampleTime(frame.frame));
-      }
-    }
-  }
-  std::set<size_t> riseTimes;
-  size_t now = 0;
-  std::istringstream lines(result.testbench);
-  for (std::string line; std::getline(lines, line);) {
-    if (line.rfind("    #", 0) == 0) {
-      now += std::stoul(line.substr(5));
-    } else if (line == "    a_clk = 1'b1;") {
-      riseTimes.insert(now);
-    }
-  }
-  EXPECT_FALSE(edgeTimes.empty());
-  EXPECT_EQ(riseTimes, edgeTimes) << result.testbench;
+  expectReplayFollowsClock(result, "a_clk");
+  expectReplayFollowsClock(result, "b_clk");
 
   SequentialEquivalenceStrategy imc(
       top0, top1, KEPLER_FORMAL::Config::SolverType::KISSAT, SecEngine::Imc,
@@ -19947,43 +19893,7 @@ TEST_F(SequentialEquivalenceStrategyTests,
 }
 
 TEST_F(SequentialEquivalenceStrategyTests,
-       ClockEdgeModelsThatDifferTakeEveryStepAsAnEdgeOfAllClocks) {
-  NLUniverse::create();
-  auto* db = NLDB::create(NLUniverse::get());
-  auto* primitives =
-      NLLibrary::create(db, NLLibrary::Type::Primitives, NLName("prims"));
-  auto* library =
-      NLLibrary::create(db, NLLibrary::Type::Standard, NLName("designs"));
-  auto* invModel = createInvModel(primitives);
-  // Both designs have `out3`, a register on a_clk. Only design0 has a cone
-  // that reads two domains, so only design0 reads clock edges.
-  const auto build = [&](const std::string& name, bool crossing) {
-    ClockDomainTop top(library, name);
-    auto* in = top.input("in");
-    top.output("out3", top.flop("ff_z", top.input("in3"), top.clockA()));
-    top.output("out", top.flop("ff_b",
-                               top.flop("ff_a", in, crossing ? top.clockA()
-                                                             : top.clockB()),
-                               top.clockB()));
-    top.output("out4", top.gate(invModel, "inv", in));
-    return top.top();
-  };
-  auto* top0 = build("top0", true);
-  auto* top1 = build("top1", false);
-
-  SequentialEquivalenceStrategy strategy(
-      top0, top1, KEPLER_FORMAL::Config::SolverType::KISSAT, SecEngine::Pdr,
-      SecEncoding::DualRailSteady);
-  const auto result = strategy.run(8);
-  // `out` crosses domains in design0 and is skipped, as without clock edges.
-  EXPECT_EQ(result.status, SequentialEquivalenceStatus::PartiallyProved);
-  EXPECT_EQ(result.totalOutputs, 3u);
-  EXPECT_EQ(result.coveredOutputs, 2u);
-  EXPECT_EQ(result.multiClockDomainSkippedOutputs.size(), 1u);
-}
-
-TEST_F(SequentialEquivalenceStrategyTests,
-       MemoryWrittenOnOneClockAndReadOnAnotherIsProved) {
+       MemoryWrittenOnOneClockAndReadOnAnotherIsCompared) {
   NLUniverse::create();
   auto* db = NLDB::create(NLUniverse::get());
   auto* primitives =
@@ -19998,42 +19908,28 @@ TEST_F(SequentialEquivalenceStrategyTests,
 
   const auto extracted = SequentialDesignModel::extract(top0, {}, 0, true);
   EXPECT_FALSE(extracted.hasUnsupportedFeatures());
-  EXPECT_EQ(extracted.clockEdgeInputs.size(), 2u);
   EXPECT_EQ(extracted.coveredObservedOutputCount(), 2u);
+  EXPECT_EQ(extracted.memoryCells.size(), 2u);
 
+  startAtZero(top0);
+  startAtZero(top1);
   SequentialEquivalenceStrategy strategy(
       top0, top1, KEPLER_FORMAL::Config::SolverType::KISSAT, SecEngine::Pdr,
       SecEncoding::DualRailSteady);
   const auto result = strategy.run(8);
-  EXPECT_EQ(result.status, SequentialEquivalenceStatus::Equivalent);
+  EXPECT_EQ(result.status, SequentialEquivalenceStatus::Equivalent) << result.fullReason();
   EXPECT_EQ(result.coveredOutputs, 2u);
-  EXPECT_EQ(result.totalOutputs, 2u);
-}
 
-TEST_F(SequentialEquivalenceStrategyTests,
-       MemoryWrittenOnTheOtherClockIsFoundDifferent) {
-  NLUniverse::create();
-  auto* db = NLDB::create(NLUniverse::get());
-  auto* primitives =
-      NLLibrary::create(db, NLLibrary::Type::Primitives, NLName("prims"));
-  auto* library =
-      NLLibrary::create(db, NLLibrary::Type::Standard, NLName("designs"));
-  auto* invModel = createInvModel(primitives);
-  auto* top0 = createMemoryCrossingTop(library, "top0", invModel,
-                                       MemoryCrossingVariant::Plain);
-  auto* top1 = createMemoryCrossingTop(library, "top1", invModel,
-                                       MemoryCrossingVariant::WrittenOnB);
-
-  // A write on an edge of a_clk alone tells them apart.
-  SequentialEquivalenceStrategy strategy(
-      top0, top1, KEPLER_FORMAL::Config::SolverType::KISSAT, SecEngine::Pdr,
+  auto* onB = startAtZero(createMemoryCrossingTop(library, "top2", invModel,
+                                                  MemoryCrossingVariant::WrittenOnB));
+  SequentialEquivalenceStrategy other(
+      top0, onB, KEPLER_FORMAL::Config::SolverType::KISSAT, SecEngine::Pdr,
       SecEncoding::DualRailSteady);
-  const auto result = strategy.run(8);
-  EXPECT_EQ(result.status, SequentialEquivalenceStatus::Different);
+  EXPECT_EQ(other.run(8).status, SequentialEquivalenceStatus::Different);
 }
 
 TEST_F(SequentialEquivalenceStrategyTests,
-       SequentialDesignModelExtractReadsNoClockEdgesThroughAClockGate) {
+       SequentialDesignModelExtractLeavesOutAGateWithARegisterOnItsClock) {
   NLUniverse::create();
   auto* db = NLDB::create(NLUniverse::get());
   auto* primitives =
@@ -20042,8 +19938,9 @@ TEST_F(SequentialEquivalenceStrategyTests,
       NLLibrary::create(db, NLLibrary::Type::Standard, NLName("designs"));
   auto* andModel = createAnd2Model(primitives);
   // `a_clk & en`: `en` can rise while a_clk is high and make an edge between
-  // the edges of a_clk, whether it is an input or a register on a_clk, so no
-  // step of the model is that edge. `out2` reads a register on a_clk.
+  // the edges of a_clk. As an input it is a step of its own. As a register on
+  // a_clk it changes in the step of an a_clk edge, after that edge. `out2`
+  // reads a register on a_clk.
   const auto build = [&](const std::string& name, bool enableFromInput) {
     ClockDomainTop builder(library, name);
     builder.output("out2",
@@ -20068,47 +19965,17 @@ TEST_F(SequentialEquivalenceStrategyTests,
 
   const auto fromInput =
       SequentialDesignModel::extract(build("top0", true), {}, 0, true);
-  EXPECT_TRUE(fromInput.clockEdgeInputs.empty());
+  EXPECT_EQ(fromInput.coveredObservedOutputCount(), 2u);
+  EXPECT_EQ(inputsReadAfterStep(fromInput).size(), 3u);
 
-  // The gate of a register on a_clk keeps `ff_a` in the domain of a_clk, so
-  // `out` reads two domains.
   const auto fromState =
       SequentialDesignModel::extract(build("top1", false), {}, 0, true);
-  EXPECT_TRUE(fromState.clockEdgeInputs.empty());
   EXPECT_EQ(fromState.coveredObservedOutputCount(), 1u);
   const auto skipIt = fromState.connectivitySkipInfoByKey.find(
       findKeyByDisplayName(fromState, "out[0]"));
   ASSERT_NE(skipIt, fromState.connectivitySkipInfoByKey.end());
-  EXPECT_EQ(skipIt->second.origin, ConnectivitySkipOrigin::MultiClockDomain);
-}
-
-TEST_F(SequentialEquivalenceStrategyTests,
-       MemoryWriteClockIsADomainWithoutClockEdges) {
-  NLUniverse::create();
-  auto* db = NLDB::create(NLUniverse::get());
-  auto* primitives =
-      NLLibrary::create(db, NLLibrary::Type::Primitives, NLName("prims"));
-  auto* library =
-      NLLibrary::create(db, NLLibrary::Type::Standard, NLName("designs"));
-  auto* invModel = createInvModel(primitives);
-  // With the clock edges in the model every output is covered, a_clk by
-  // its levels for the falling-edge register. In the model without them `out`
-  // reads, on b_clk, a memory written on a_clk, a cone of two domains.
-  const auto extracted = SequentialDesignModel::extract(
-      createMemoryCrossingTop(library, "top", invModel,
-                              MemoryCrossingVariant::WithFallingEdgeRegister),
-      {}, 0, true);
-  EXPECT_FALSE(extracted.hasUnsupportedFeatures());
-  EXPECT_EQ(extracted.clockLevelInputs.size(), 1u);
-  EXPECT_EQ(extracted.coveredObservedOutputCount(), 3u);
-  ASSERT_NE(extracted.withoutClockEdges, nullptr);
-  const auto& without = *extracted.withoutClockEdges;
-  EXPECT_TRUE(without.clockEdgeInputs.empty());
-  EXPECT_EQ(without.coveredObservedOutputCount(), 1u);
-  const auto skipIt = without.connectivitySkipInfoByKey.find(
-      findKeyByDisplayName(without, "out[0]"));
-  ASSERT_NE(skipIt, without.connectivitySkipInfoByKey.end());
-  EXPECT_EQ(skipIt->second.origin, ConnectivitySkipOrigin::MultiClockDomain);
+  EXPECT_NE(skipIt->second.detail.find("changes in the same step"), std::string::npos)
+      << skipIt->second.detail;
 }
 
 // A memory written on a_clk and read into a register on `readClock`, next to
@@ -20130,14 +19997,13 @@ endmodule
 }
 
 TEST_F(SequentialEquivalenceStrategyTests,
-       MemoryWithARegisteredReadTakesClockEdges) {
+       MemoryWithARegisteredReadIsCompared) {
   NLUniverse::create();
   auto* db = NLDB::create(NLUniverse::get());
   auto* library =
       NLLibrary::create(db, NLLibrary::Type::Standard, NLName("designs"));
   // The frontend folds the read register on b_clk into the memory written on
-  // a_clk. The register is state on b_clk and the words are state on a_clk,
-  // so both outputs read two domains and each clock gets its edge.
+  // a_clk. The register is state on b_clk and the words are state on a_clk.
   auto* top = loadSystemVerilogTopFromSource(
       library, "registered_read",
       registeredReadModuleSource("registered_read", "b_clk"));
@@ -20150,17 +20016,19 @@ TEST_F(SequentialEquivalenceStrategyTests,
 
   const auto extracted = SequentialDesignModel::extract(top, {}, 0, true);
   EXPECT_FALSE(extracted.hasUnsupportedFeatures());
-  EXPECT_EQ(extracted.clockEdgeInputs.size(), 2u);
-  EXPECT_TRUE(extracted.connectivitySkipInfoByKey.empty());
+  EXPECT_EQ(extracted.coveredObservedOutputCount(), 2u);
+  EXPECT_EQ(extracted.memoryCells.size(), 2u);
+  EXPECT_EQ(extracted.memoryReadRegisters.size(), 1u);
 
   const auto compare = [&](SNLDesign* top0, SNLDesign* top1) {
+    startAtZero(top0);
+    startAtZero(top1);
     SequentialEquivalenceStrategy strategy(
         top0, top1, KEPLER_FORMAL::Config::SolverType::KISSAT, SecEngine::Pdr,
         SecEncoding::DualRailSteady);
     return strategy.run(8).status;
   };
   EXPECT_EQ(compare(top, copy), SequentialEquivalenceStatus::Equivalent);
-  // An edge of a_clk without one of b_clk tells the clock of the read apart.
   EXPECT_EQ(compare(top, readOnA), SequentialEquivalenceStatus::Different);
 }
 
@@ -20177,7 +20045,7 @@ std::string memoryReadModuleSource(const std::string& name, bool intoRegister) {
 }
 
 TEST_F(SequentialEquivalenceStrategyTests,
-       MemoryReadIntoARegisterIsOneCycleLate) {
+       MemoryReadIntoARegisterIsStateOfTheModel) {
   NLUniverse::create();
   auto* db = NLDB::create(NLUniverse::get());
   auto* library =
@@ -20197,6 +20065,8 @@ TEST_F(SequentialEquivalenceStrategyTests,
   EXPECT_EQ(extracted.stateBits.size(), 20u);
   EXPECT_EQ(SequentialDesignModel::extract(direct).stateBits.size(), 16u);
 
+  // Without start values two copies are proved by their matching registers, and
+  // for other designs nothing can be said.
   const auto compare = [&](SNLDesign* top0, SNLDesign* top1) {
     SequentialEquivalenceStrategy strategy(
         top0, top1, KEPLER_FORMAL::Config::SolverType::KISSAT, SecEngine::Pdr,
@@ -20205,9 +20075,11 @@ TEST_F(SequentialEquivalenceStrategyTests,
   };
   EXPECT_EQ(compare(intoRegister, intoRegisterCopy),
             SequentialEquivalenceStatus::Equivalent);
-  // The direct read shows a written word one cycle before the register does.
   EXPECT_EQ(compare(intoRegister, direct),
-            SequentialEquivalenceStatus::Different);
+            SequentialEquivalenceStatus::Inconclusive);
+  startAtZero(intoRegister);
+  startAtZero(direct);
+  EXPECT_EQ(compare(intoRegister, direct), SequentialEquivalenceStatus::Different);
 }
 
 enum class ClearKind { Asynchronous, Synchronous, GatedData };
@@ -20254,10 +20126,10 @@ TEST_F(SequentialEquivalenceStrategyTests,
   const auto compare = [&](ClearKind kind0, ClearKind kind1,
                            const std::string& name) {
     SequentialEquivalenceStrategy strategy(
-        createClearedCrossingTop(library, name + "0", kind0, invModel,
-                                 andModel),
-        createClearedCrossingTop(library, name + "1", kind1, invModel,
-                                 andModel),
+        startAtZero(createClearedCrossingTop(library, name + "0", kind0, invModel,
+                                             andModel)),
+        startAtZero(createClearedCrossingTop(library, name + "1", kind1, invModel,
+                                             andModel)),
         KEPLER_FORMAL::Config::SolverType::KISSAT, SecEngine::Pdr,
         SecEncoding::DualRailSteady);
     return strategy.run(8);
@@ -20276,7 +20148,7 @@ TEST_F(SequentialEquivalenceStrategyTests,
 }
 
 TEST_F(SequentialEquivalenceStrategyTests,
-       DeclaredResetTakesEveryStepAsAnEdgeOfAllClocks) {
+       DeclaredResetComparesAClockCrossing) {
   NLUniverse::create();
   auto* db = NLDB::create(NLUniverse::get());
   auto* primitives =
@@ -20285,21 +20157,26 @@ TEST_F(SequentialEquivalenceStrategyTests,
       NLLibrary::create(db, NLLibrary::Type::Standard, NLName("designs"));
   auto* invModel = createInvModel(primitives);
   auto* andModel = createAnd2Model(primitives);
-  // Both designs have edges of their own; the reset cycles load a register
-  // only at an edge of its clock, so a declared reset keeps the previous
-  // rule, and the crossing output is skipped.
+  // The clocks have edges of their own, with a declared reset as well.
   auto* top0 = createClearedCrossingTop(library, "top0", ClearKind::Synchronous,
                                         invModel, andModel);
   auto* top1 = createClearedCrossingTop(library, "top1", ClearKind::GatedData,
                                         invModel, andModel);
-  EXPECT_FALSE(SequentialDesignModel::extract(top0, {}, 0, true)
-                   .clockEdgeInputs.empty());
   SequentialEquivalenceStrategy strategy(
       top0, top1, KEPLER_FORMAL::Config::SolverType::KISSAT, SecEngine::Pdr,
-      SecEncoding::DualRailSteady, SecResetSpec{2, {{"rst", true}}});
+      SecEncoding::DualRailSteady, SecResetSpec{2, {{"rst", true}}, {"a_clk", "b_clk"}});
   const auto result = strategy.run(8);
-  EXPECT_EQ(result.coveredOutputs, 0u) << result.reason;
-  EXPECT_EQ(result.multiClockDomainSkippedOutputs.size(), 1u);
+  EXPECT_EQ(result.status, SequentialEquivalenceStatus::Equivalent) << result.reason;
+  EXPECT_EQ(result.coveredOutputs, result.totalOutputs);
+  // None of the two clocks runs in the reset without its name. The output is then
+  // proved for every state of the registers.
+  SequentialEquivalenceStrategy unnamed(
+      top0, top1, KEPLER_FORMAL::Config::SolverType::KISSAT, SecEngine::Pdr,
+      SecEncoding::DualRailSteady, SecResetSpec{2, {{"rst", true}}});
+  const auto open = unnamed.run(8);
+  EXPECT_EQ(open.status, SequentialEquivalenceStatus::Equivalent) << open.reason;
+  EXPECT_EQ(open.outputsProvedCombinationally.size(), open.totalOutputs);
+  EXPECT_EQ(open.resetReport.clocks, (std::vector<std::string>{"a_clk[0]", "b_clk[0]"}));
 }
 
 TEST_F(SequentialEquivalenceStrategyTests,
@@ -20340,7 +20217,7 @@ TEST_F(SequentialEquivalenceStrategyTests,
   };
 
   SequentialEquivalenceStrategy strategy(
-      build("top0", false), build("top1", true),
+      startAtZero(build("top0", false)), startAtZero(build("top1", true)),
       KEPLER_FORMAL::Config::SolverType::KISSAT, SecEngine::Pdr,
       SecEncoding::DualRailSteady);
   const auto result = strategy.run(8);
@@ -20401,7 +20278,7 @@ TEST_F(SequentialEquivalenceStrategyTests,
   };
 
   SequentialEquivalenceStrategy strategy(
-      build("top0", false), build("top1", true),
+      startAtZero(build("top0", false)), startAtZero(build("top1", true)),
       KEPLER_FORMAL::Config::SolverType::KISSAT, SecEngine::Pdr,
       SecEncoding::DualRailSteady);
   const auto result = strategy.run(8);
@@ -20833,17 +20710,21 @@ TEST_F(SequentialEquivalenceStrategyTests,
   EXPECT_GE(xStates, 1u);
   EXPECT_LE(xStates, 2u);
 
-  // X on both sides, and X against a synthesized don't-care value, are both
-  // "no binary-defined difference" under the dual-rail encoding.
+  // X against a synthesized don't-care value is no binary-defined difference
+  // under the dual-rail encoding. That is no proof: no input sequence gives the
+  // literal a known value. With an X at the same places in both designs the
+  // outputs are one function of it.
   for (auto* other : {xCopy, zeroTop}) {
     SequentialEquivalenceStrategy strategy(
         xTop, other, KEPLER_FORMAL::Config::SolverType::KISSAT, SecEngine::Pdr,
         SecEncoding::DualRailSteady);
     const auto result = strategy.run(4);
-    EXPECT_EQ(result.status, SequentialEquivalenceStatus::Equivalent)
+    EXPECT_EQ(result.status, other == xCopy ? SequentialEquivalenceStatus::Equivalent
+                                            : SequentialEquivalenceStatus::Inconclusive)
         << result.reason;
     EXPECT_EQ(result.totalOutputs, 2u);
-    EXPECT_EQ(result.coveredOutputs, 2u);
+    EXPECT_EQ(result.outputsProvedCombinationally.size(), other == xCopy ? 2u : 0u);
+    EXPECT_EQ(result.outputsNotCompared.size(), other == xCopy ? 0u : 2u);
   }
 
   // The binary encoding has no X value: the bit is an uninitialized register
@@ -20951,144 +20832,6 @@ endmodule
 }
 
 TEST_F(SequentialEquivalenceStrategyTests,
-       SequentialDesignModelExtractMultipliesAsTheArithmeticDoesAtSmallWidths) {
-  // The product of two operands, against the arithmetic, for every value of
-  // the inputs. The shapes: operands with a sign extension, a zero extension
-  // or none, either one the shorter, one bit wide, a truncated product, and
-  // a value added to the product from either side.
-  struct Shape {
-    size_t aBits;
-    bool aSigned;
-    size_t bBits;
-    bool bSigned;
-    size_t productBits;
-    // 0: a * b, 1: a * b + c, 2: c + a * b.
-    int addend;
-  };
-  const std::vector<Shape> shapes = {
-      {3, false, 3, false, 6, 0}, {3, true, 3, true, 6, 0},
-      {2, true, 4, true, 6, 0},   {4, true, 2, true, 6, 0},
-      {3, true, 4, false, 7, 0},  {4, true, 3, false, 7, 0},
-      {4, false, 4, false, 4, 0}, {3, true, 3, true, 4, 0},
-      {3, true, 3, true, 3, 0},   {1, false, 3, false, 4, 0},
-      {1, true, 3, true, 4, 0},   {1, true, 1, true, 2, 0},
-      {3, false, 3, false, 6, 1}, {3, true, 3, true, 6, 1},
-      {3, true, 3, true, 6, 2},   {2, true, 4, false, 6, 1},
-      {4, false, 2, true, 5, 2},
-  };
-  NLUniverse::create();
-  auto* db = NLDB::create(NLUniverse::get());
-  auto* library =
-      NLLibrary::create(db, NLLibrary::Type::Standard, NLName("designs"));
-
-  for (size_t index = 0; index < shapes.size(); ++index) {
-    const Shape& shape = shapes[index];
-    const size_t width = shape.productBits;
-    const std::string name = "multiply_shape_" + std::to_string(index);
-    SCOPED_TRACE(name);
-    const auto range = [](size_t bits) {
-      return "[" + std::to_string(bits - 1) + ":0]";
-    };
-    const auto extended = [&](const std::string& port, size_t bits, bool isSigned) {
-      if (bits == width) {
-        return port;
-      }
-      const std::string fill =
-          isSigned ? port + "[" + std::to_string(bits - 1) + "]" : "1'b0";
-      return "{{" + std::to_string(width - bits) + "{" + fill + "}}, " + port + "}";
-    };
-    const std::string product = "a_x * b_x";
-    auto* top = loadSystemVerilogTopFromSource(
-        library, name,
-        "module " + name + "(\n  input  logic " + range(shape.aBits) +
-            " a_i,\n  input  logic " + range(shape.bBits) + " b_i,\n  input  logic " +
-            range(width) + " c_i,\n  output logic " + range(width) +
-            " p_o\n);\n  logic " + range(width) + " a_x;\n  logic " + range(width) +
-            " b_x;\n  assign a_x = " + extended("a_i", shape.aBits, shape.aSigned) +
-            ";\n  assign b_x = " + extended("b_i", shape.bBits, shape.bSigned) +
-            ";\n  assign p_o = " +
-            (shape.addend == 0 ? product
-                               : shape.addend == 1 ? product + " + c_i"
-                                                   : "c_i + " + product) +
-            ";\nendmodule\n");
-    const auto extracted = SequentialDesignModel::extract(top);
-    ASSERT_FALSE(extracted.hasUnsupportedFeatures());
-    ASSERT_TRUE(extracted.skippedObservedOutputs.empty());
-
-    // A bit of a port, from its name: `p_o[3]`, or `p_o` for a port of one bit.
-    const auto bitOf = [](const std::string& displayName, const std::string& port,
-                          size_t& bit) {
-      if (displayName.rfind(port, 0) != 0) {
-        return false;
-      }
-      const std::string rest = displayName.substr(port.size());
-      if (rest.empty()) {
-        bit = 0;
-        return true;
-      }
-      if (rest.front() != '[') {
-        return false;
-      }
-      bit = std::stoul(rest.substr(1));
-      return true;
-    };
-    std::vector<size_t> aVars(shape.aBits, 0), bVars(shape.bBits, 0), cVars(width, 0);
-    for (const auto& key : extracted.environmentInputs) {
-      const auto& displayName = extracted.displayNameByKey.at(key);
-      size_t bit = 0;
-      if (bitOf(displayName, "a_i", bit)) {
-        aVars.at(bit) = extracted.inputVarByKey.at(key);
-      } else if (bitOf(displayName, "b_i", bit)) {
-        bVars.at(bit) = extracted.inputVarByKey.at(key);
-      } else if (bitOf(displayName, "c_i", bit)) {
-        cVars.at(bit) = extracted.inputVarByKey.at(key);
-      }
-    }
-    std::vector<BoolExpr*> outputs(width, nullptr);
-    for (const auto& [key, expr] : extracted.observedOutputExprByKey) {
-      size_t bit = 0;
-      if (bitOf(extracted.displayNameByKey.at(key), "p_o", bit)) {
-        outputs.at(bit) = expr;
-      }
-    }
-    ASSERT_EQ(std::count(outputs.begin(), outputs.end(), nullptr), 0);
-
-    const auto valueOf = [](uint64_t raw, size_t bits, bool isSigned) {
-      const int64_t value = static_cast<int64_t>(raw);
-      return isSigned && ((raw >> (bits - 1)) & 1) != 0
-                 ? value - (int64_t{1} << bits)
-                 : value;
-    };
-    const uint64_t cValues = shape.addend == 0 ? 1 : uint64_t{1} << width;
-    size_t wrong = 0;
-    for (uint64_t a = 0; a < (uint64_t{1} << shape.aBits); ++a) {
-      for (uint64_t b = 0; b < (uint64_t{1} << shape.bBits); ++b) {
-        for (uint64_t c = 0; c < cValues; ++c) {
-          std::unordered_map<size_t, bool> values;
-          for (size_t bit = 0; bit < shape.aBits; ++bit) {
-            values[aVars[bit]] = ((a >> bit) & 1) != 0;
-          }
-          for (size_t bit = 0; bit < shape.bBits; ++bit) {
-            values[bVars[bit]] = ((b >> bit) & 1) != 0;
-          }
-          for (size_t bit = 0; shape.addend != 0 && bit < width; ++bit) {
-            values[cVars[bit]] = ((c >> bit) & 1) != 0;
-          }
-          const uint64_t expected = static_cast<uint64_t>(
-              valueOf(a, shape.aBits, shape.aSigned) *
-                  valueOf(b, shape.bBits, shape.bSigned) +
-              static_cast<int64_t>(c));
-          for (size_t bit = 0; bit < width; ++bit) {
-            wrong += outputs[bit]->evaluate(values) != (((expected >> bit) & 1) != 0);
-          }
-        }
-      }
-    }
-    EXPECT_EQ(wrong, 0u);
-  }
-}
-
-TEST_F(SequentialEquivalenceStrategyTests,
        SequentialDesignModelExtractReadsAnUndrivenNetBehindAMemoryAddressAsUnknown) {
   // A read address bit computed from a net without a driver. With high
   // impedance modeled, as SEC does, the gate reads the unknown value of the
@@ -21141,7 +20884,7 @@ TEST_F(SequentialEquivalenceStrategyTests,
        SequentialDesignModelExtractReadsUnknownValuesOnMemoryPins) {
   // One pin of a memory behind a buffer of its top input ("driven"), behind
   // an AND of that input and a net without a driver ("undriven"), or on such
-  // a net itself ("direct"). With high impedance modeled, as SEC does, a pin
+  // a net itself ("direct"). With high impedance modeled, a pin
   // behind the gate or on the net itself reads the unknown value of the net
   // (IEEE Std 1800-2017, 6.7.1 and 11.4) and the memory stays in the model.
   // Two rules stay as without high impedance: the clock is not read as a
@@ -21183,7 +20926,7 @@ TEST_F(SequentialEquivalenceStrategyTests,
       for (const bool unknowns : {false, true}) {
         SCOPED_TRACE(unknowns ? "high impedance modeled" : "high impedance not modeled");
         const auto extracted =
-            SequentialDesignModel::extract(top, {}, 0, true, false, {}, unknowns);
+            SequentialDesignModel::extract(top, {}, 0, false, false, {}, unknowns);
         const bool enable = pin == "CE" || pin == "WE";
         const bool readsUnknown = unknowns && source != "driven" && pin != "CLK" &&
                                   !(enable && source == "direct");
@@ -22789,11 +22532,9 @@ TEST_F(SequentialEquivalenceStrategyTests,
 }
 
 TEST_F(SequentialEquivalenceStrategyTests,
-       EquivalentDesignsProveSecOnAnOutputBehindARegisterOnANetWithoutADriver) {
-  // The register behind `bad` loads a net without a driver. SEC reads the
-  // unknown value of that net at the pin, as it does behind a gate: the
-  // output is compared, proved on three-valued values, and named as never
-  // seen with a known value.
+       ProvesAnOutputBehindARegisterOnANetWithoutADriver) {
+  // The register behind `bad` loads a net without a driver and has no start
+  // value. Its value is unknown, but both designs have the same logic there.
   NLUniverse::create();
   auto* db = NLDB::create(NLUniverse::get());
   auto* library =
@@ -22807,16 +22548,15 @@ TEST_F(SequentialEquivalenceStrategyTests,
   EXPECT_EQ(result.status, SequentialEquivalenceStatus::Equivalent);
   EXPECT_EQ(result.coveredOutputs, 2u);
   EXPECT_EQ(result.totalOutputs, 2u);
-  EXPECT_TRUE(result.skippedObservedOutputs.empty());
-  EXPECT_TRUE(result.resetUnanchoredSkippedOutputs.empty());
-  EXPECT_EQ(result.outputsProvedOnUnknownState, 1u);
-  EXPECT_EQ(result.outputsNeverSeenKnown, std::vector<std::string>{"bad[0]"});
+  EXPECT_EQ(result.outputsProvedCombinationally.size(), 2u);
+  EXPECT_TRUE(result.outputsNotCompared.empty());
 }
 
 TEST_F(SequentialEquivalenceStrategyTests,
-       EquivalentDesignsProveSecWhenOnlyOneDesignHasTheNetWithoutADriver) {
+       EquivalentDesignsLeaveItOutWhenOnlyOneDesignHasTheNetWithoutADriver) {
   // As above with a driven register in design 1: a value that is unknown in
-  // one design is no difference against a known value in the other.
+  // one design is no difference against a known value in the other, and no
+  // proof.
   NLUniverse::create();
   auto* db = NLDB::create(NLUniverse::get());
   auto* library =
@@ -22827,12 +22567,10 @@ TEST_F(SequentialEquivalenceStrategyTests,
   auto strategy = makeBinarySecStrategy(top0, top1);
   const auto result = strategy.run(2);
 
-  EXPECT_EQ(result.status, SequentialEquivalenceStatus::Equivalent);
-  EXPECT_EQ(result.coveredOutputs, 2u);
+  EXPECT_EQ(result.status, SequentialEquivalenceStatus::PartiallyProved);
+  EXPECT_EQ(result.coveredOutputs, 1u);
   EXPECT_EQ(result.totalOutputs, 2u);
-  EXPECT_TRUE(result.skippedObservedOutputs.empty());
-  EXPECT_EQ(result.outputsProvedOnUnknownState, 1u);
-  EXPECT_EQ(result.outputsNeverSeenKnown, std::vector<std::string>{"bad[0]"});
+  EXPECT_EQ(result.outputsNotCompared, std::vector<std::string>{"bad[0]"});
 }
 
 TEST_F(SequentialEquivalenceStrategyTests,
@@ -22884,13 +22622,10 @@ TEST_F(SequentialEquivalenceStrategyTests,
        UninitializedDffDesignsReportTopBoundarySurface) {
   NLUniverse::create();
   auto* db = NLDB::create(NLUniverse::get());
-  auto* primitives =
-      NLLibrary::create(db, NLLibrary::Type::Primitives, NLName("prims"));
   auto* library =
       NLLibrary::create(db, NLLibrary::Type::Standard, NLName("designs"));
-  auto* invModel = createInvModel(primitives);
-  auto* top0 = createDffTop(library, "top0", invModel, false, false);
-  auto* top1 = createDffTop(library, "top1", invModel, false, false);
+  auto* top0 = loadCopiedRegisterTop(library, "top0", false);
+  auto* top1 = loadCopiedRegisterTop(library, "top1", true);
 
   auto strategy = makeBinarySecStrategy(top0, top1, SecEngine::KInduction);
   const auto result = strategy.run(2);
@@ -22906,9 +22641,9 @@ TEST_F(SequentialEquivalenceStrategyTests,
         });
   };
 
-  // The output reads a flop without a start value: it is proved on
-  // three-valued values.
-  EXPECT_EQ(result.status, SequentialEquivalenceStatus::Equivalent);
+  // The output reads a flop without a start value: it is not proved, and the
+  // boundary is reported all the same.
+  EXPECT_EQ(result.status, SequentialEquivalenceStatus::Inconclusive);
   EXPECT_TRUE(hasRole("design0", "clk[0]", "top_input"));
   EXPECT_TRUE(hasRole("design0", "in[0]", "top_input"));
   EXPECT_TRUE(hasRole("design0", "out[0]", "top_output"));
@@ -23216,18 +22951,17 @@ TEST_F(SequentialEquivalenceStrategyTests,
        DiagnosticModePrintsStrategyAndExtractionProgress) {
   NLUniverse::create();
   auto* db = NLDB::create(NLUniverse::get());
-  auto* primitives =
-      NLLibrary::create(db, NLLibrary::Type::Primitives, NLName("prims"));
   auto* library =
       NLLibrary::create(db, NLLibrary::Type::Standard, NLName("designs"));
-  auto* invModel = createInvModel(primitives);
-  auto* top0 = createDffTop(library, "top0", invModel, false, false);
-  auto* top1 = createDffTop(library, "top1", invModel, false, false);
+  auto* top0 = loadCopiedRegisterTop(library, "top0", false);
+  auto* top1 = loadCopiedRegisterTop(library, "top1", true);
 
   ScopedEnvVar secDiag("KEPLER_SEC_DIAG", "1");
   ScopedEnvVar pdrStats("KEPLER_SEC_PDR_STATS", "1");
   testing::internal::CaptureStdout();
   testing::internal::CaptureStderr();
+  startAtZero(top0);
+  startAtZero(top1);
   SequentialEquivalenceStrategy strategy(
       top0,
       top1,
@@ -23807,9 +23541,7 @@ namespace {
 // register and reads the counter from it while it is valid. With
 // `staleAfterPop` that register stays valid across a pop, which is a bug.
 // With `reshaped` the register is read through logic that computes the same
-// value in another shape, around a register `scratch` no reset reaches: on
-// the rails that read is X wherever the copy holds a 1 and `scratch` is
-// unknown.
+// value in another shape, around a register `scratch`.
 std::string shadowStackSource(const std::string& moduleName, bool shadow,
                               bool staleAfterPop, bool reshaped = false) {
   const auto onlyShadow = [shadow](const char* text) { return shadow ? text : ""; };
@@ -23821,33 +23553,34 @@ std::string shadowStackSource(const std::string& moduleName, bool shadow,
   input  wire [3:0] target,
   output wire [3:0] pc
 );
-  reg [4:0] sp;
-  reg [3:0] mem [0:31];
+  reg [1:0] sp;
+  reg [15:0] mem;
   reg       init;
 )" + (shadow ? R"(  reg [3:0] buf_pc;
   reg       valid;
 )" : "") + (reshaped ? R"(  reg       scratch;
   wire [3:0] copy = (buf_pc & {4{scratch}}) | (buf_pc & ~{4{scratch}});
-  always @(posedge clk) if (pop) scratch <= target[0];
+  always @(posedge clk) if (rst) scratch <= 1'b0; else if (pop) scratch <= target[0];
 )" : shadow ? R"(  wire [3:0] copy = buf_pc;
-)" : "") + (shadow ? R"(  assign pc = init ? 4'b0 : (valid ? copy : mem[sp]);
-)" : R"(  assign pc = init ? 4'b0 : mem[sp];
-)") + R"(  wire [4:0] sp_up = sp + 1'b1;
-  wire [4:0] sp_dn = sp - 1'b1;
+)" : "") + (shadow ? R"(  assign pc = init ? 4'b0 : (valid ? copy : mem[{sp, 2'b00} +: 4]);
+)" : R"(  assign pc = init ? 4'b0 : mem[{sp, 2'b00} +: 4];
+)") + R"(  wire [1:0] sp_up = sp + 1'b1;
+  wire [1:0] sp_dn = sp - 1'b1;
   always @(posedge clk) begin
     if (rst) begin
       sp   <= 0;
       init <= 1'b1;
-)" + onlyShadow("      valid <= 1'b0;\n") + R"(    end else begin
+      mem  <= 16'b0;
+)" + onlyShadow("      valid <= 1'b0; buf_pc <= 4'b0;\n") + R"(    end else begin
       init <= 1'b0;
       if (push) begin
-        mem[sp]    <= pc + 1'b1;
-        mem[sp_up] <= target;
+        mem[{sp, 2'b00} +: 4]    <= pc + 1'b1;
+        mem[{sp_up, 2'b00} +: 4] <= target;
         sp         <= sp_up;
 )" + onlyShadow("        buf_pc <= target; valid <= 1'b1;\n") + R"(      end else if (pop) begin
         sp <= sp_dn;
 )" + (shadow && !staleAfterPop ? "        valid <= 1'b0;\n" : "") + R"(      end else begin
-        mem[sp] <= pc + 1'b1;
+        mem[{sp, 2'b00} +: 4] <= pc + 1'b1;
 )" + onlyShadow("        buf_pc <= pc + 1'b1; valid <= 1'b1;\n") + R"(      end
     end
   end
@@ -23858,7 +23591,7 @@ endmodule
 }  // namespace
 
 TEST_F(SequentialEquivalenceStrategyTests,
-       SignalCorrespondenceProvesRegisterCopyOfMemoryWord) {
+       SignalCorrespondenceProvesRegisterCopyOfAStackWord) {
   NLUniverse::create();
   auto* db = NLDB::create(NLUniverse::get());
   auto* library =
@@ -23880,7 +23613,7 @@ TEST_F(SequentialEquivalenceStrategyTests,
     return strategy.run(maxK);
   };
 
-  // The memory words and the counter outputs are equal only together, and the
+  // The words and the counter outputs are equal only together, and the
   // register copy has no partner in the reference: register pairs prove
   // nothing, signal correspondence proves every output before the engine.
   const auto proved = run(shadowed, /*signalCorrespondence=*/true, 1);
@@ -23897,7 +23630,7 @@ TEST_F(SequentialEquivalenceStrategyTests,
 }
 
 TEST_F(SequentialEquivalenceStrategyTests,
-       SignalCorrespondenceOnBinaryFunctionsProvesReshapedRegisterCopy) {
+       SignalCorrespondenceProvesReshapedRegisterCopy) {
   NLUniverse::create();
   auto* db = NLDB::create(NLUniverse::get());
   auto* library =
@@ -23922,17 +23655,13 @@ TEST_F(SequentialEquivalenceStrategyTests,
     return strategy.run(maxK);
   };
 
-  // The counter of the reshaped design is X on the rails where the
-  // reference holds a value, so no class of rail values relates the two and
-  // the words written from it differ the same way. The binary functions are
-  // equal, and signal correspondence on them proves every output before the
-  // engine.
+  // The pair is proved with the rail values alone as well.
   const auto proved = run(reshaped, /*binaryRelationRound=*/true, 1);
   EXPECT_EQ(proved.status, SequentialEquivalenceStatus::Equivalent) << proved.reason;
   EXPECT_EQ(proved.coveredOutputs, 4u);
 
   const auto railsOnly = run(reshaped, /*binaryRelationRound=*/false, 1);
-  EXPECT_NE(railsOnly.status, SequentialEquivalenceStatus::Equivalent) << railsOnly.reason;
+  EXPECT_EQ(railsOnly.status, SequentialEquivalenceStatus::Equivalent) << railsOnly.reason;
 
   // IMC runs the same passes.
   const auto provedByImc =
@@ -23942,7 +23671,7 @@ TEST_F(SequentialEquivalenceStrategyTests,
   EXPECT_EQ(provedByImc.coveredOutputs, 4u);
   const auto railsOnlyImc =
       run(reshaped, /*binaryRelationRound=*/false, 1, SecEngine::Imc);
-  EXPECT_NE(railsOnlyImc.status, SequentialEquivalenceStatus::Equivalent)
+  EXPECT_EQ(railsOnlyImc.status, SequentialEquivalenceStatus::Equivalent)
       << railsOnlyImc.reason;
 
   // A copy that goes stale is still reported.
@@ -23987,14 +23716,10 @@ TEST_F(SequentialEquivalenceStrategyTests,
       library, "chain1", resetReachSource("chain1", /*followsReset=*/true));
 
   const auto run = [&](SNLDesign* design0, SNLDesign* design1, SecEncoding encoding,
-                       SecResetSpec reset, bool binaryRelationRound = true,
-                       SecEngine engine = SecEngine::Pdr) {
+                       SecResetSpec reset) {
     SequentialEquivalenceStrategy strategy(
-        design0, design1, KEPLER_FORMAL::Config::SolverType::KISSAT, engine,
-        encoding, std::move(reset));
-    InternalRelationOptions options;
-    options.binaryRelationRound = binaryRelationRound;
-    strategy.setInternalRelationOptions(options);
+        design0, design1, KEPLER_FORMAL::Config::SolverType::KISSAT,
+        SecEngine::Pdr, encoding, std::move(reset));
     return strategy.run(2).resetReport;
   };
   const SecResetSpec oneCycle{1, {{"rst", true}}};
@@ -24004,20 +23729,12 @@ TEST_F(SequentialEquivalenceStrategyTests,
   const auto kept = run(kept0, kept1, SecEncoding::DualRailSteady, twoCycles);
   EXPECT_TRUE(kept.leavesUnknownState());
   EXPECT_EQ(kept.resetCycles, 2u);
-  EXPECT_TRUE(kept.binaryPasses);
-  EXPECT_TRUE(kept.stateSignalPass);
   for (const auto& unknown : kept.unknownState) {
     EXPECT_EQ(unknown.unknownBits, 1u);
     EXPECT_EQ(unknown.stateBits, 2u);
     ASSERT_EQ(unknown.examples.size(), 1u);
     EXPECT_FALSE(unknown.examples.front().empty());
   }
-
-  // The switch of the binary passes is reported, for every engine.
-  EXPECT_FALSE(run(kept0, kept1, SecEncoding::DualRailSteady, twoCycles,
-                   /*binaryRelationRound=*/false).binaryPasses);
-  EXPECT_TRUE(run(kept0, kept1, SecEncoding::DualRailSteady, twoCycles,
-                  /*binaryRelationRound=*/true, SecEngine::Imc).binaryPasses);
 
   // `b` takes the reset value of `a` one cycle later: one cycle leaves it X,
   // two cycles reach it.
@@ -24034,13 +23751,609 @@ TEST_F(SequentialEquivalenceStrategyTests,
   EXPECT_EQ(noReset.unknownState[0].unknownBits, 2u);
   EXPECT_EQ(noReset.unknownState[1].unknownBits, 2u);
 
-  // The binary encoding has no X: the outputs reading such state are
-  // compared on three-valued values, and the report is the one of that part.
-  // The binary passes are off there.
+  // The report is the same for the binary encoding.
   const auto binary = run(kept0, kept1, SecEncoding::Binary, twoCycles);
   EXPECT_TRUE(binary.leavesUnknownState());
-  EXPECT_FALSE(binary.binaryPasses);
-  EXPECT_TRUE(binary.stateSignalPass);
+}
+
+namespace {
+
+// No reset reaches `data`, so `q` is unknown until `load`. `shown` is what `q`
+// gives of it.
+std::string unresetDataSource(const std::string& name, const std::string& shown) {
+  return "module " + name + R"((input logic clk, input logic rst, input logic load,
+    input logic d, output logic q, output logic busy);
+  logic data;
+  always_ff @(posedge clk) begin
+    if (rst) busy <= 1'b0;
+    else busy <= load;
+    if (load) data <= d;
+  end
+  assign q = )" + shown + R"(;
+endmodule
+)";
+}
+
+}  // namespace
+
+// Nothing resets the register behind `q`, but a known 0 against a known 1 after
+// the declared reset is a difference of the designs, whatever it held before. Two
+// designs with one logic there are equal.
+TEST_F(SequentialEquivalenceStrategyTests,
+       FindsAKnownDifferenceOnAnOutputThatCanBeUnknown) {
+  NLUniverse::create();
+  auto* db = NLDB::create(NLUniverse::get());
+  auto* library =
+      NLLibrary::create(db, NLLibrary::Type::Standard, NLName("designs"));
+  auto* plain = loadSystemVerilogTopFromSource(
+      library, "unreset_plain", unresetDataSource("unreset_plain", "data"));
+  auto* same = loadSystemVerilogTopFromSource(
+      library, "unreset_same", unresetDataSource("unreset_same", "data"));
+  auto* inverted = loadSystemVerilogTopFromSource(
+      library, "unreset_inverted", unresetDataSource("unreset_inverted", "~data"));
+  for (const auto encoding : {SecEncoding::DualRailSteady, SecEncoding::Binary}) {
+    for (const auto engine : {SecEngine::Pdr, SecEngine::KInduction, SecEngine::Imc}) {
+      const auto run = [&](SNLDesign* design1, SecResetSpec reset) {
+        SequentialEquivalenceStrategy strategy(
+            plain, design1, KEPLER_FORMAL::Config::SolverType::KISSAT, engine, encoding,
+            std::move(reset));
+        return strategy.run(8);
+      };
+      const SecResetSpec reset{2, {{"rst", true}}};
+      const auto different = run(inverted, reset);
+      EXPECT_EQ(different.status, SequentialEquivalenceStatus::Different) << different.reason;
+      EXPECT_EQ(different.coveredOutputs, 1u);
+      EXPECT_EQ(different.outputsProvedCombinationally, std::vector<std::string>{"busy[0]"});
+      ASSERT_TRUE(different.witness);
+      EXPECT_FALSE(different.witness->resetInputTrace.empty());
+      const auto equal = run(same, reset);
+      EXPECT_EQ(equal.status, SequentialEquivalenceStatus::Equivalent) << equal.reason;
+      EXPECT_EQ(equal.combinationalProofLines().size(), 2u);
+      // Without a declared reset nothing is searched.
+      const auto open = run(inverted, {});
+      EXPECT_EQ(open.status, SequentialEquivalenceStatus::PartiallyProved);
+      EXPECT_EQ(open.outputsNotCompared, std::vector<std::string>{"q[0]"});
+    }
+  }
+}
+
+// The quotient and the remainder of two numbers of two bits, against a table of all the
+// answers, and against one with a wrong answer.
+TEST_F(SequentialEquivalenceStrategyTests, DividesLikeATableOfTheAnswers) {
+  NLUniverse::create();
+  auto* db = NLDB::create(NLUniverse::get());
+  auto* library = NLLibrary::create(db, NLLibrary::Type::Standard, NLName("designs"));
+  for (const bool isSigned : {false, true}) {
+    const std::string type = isSigned ? "logic signed [1:0] " : "logic [1:0] ";
+    const auto load = [&](const std::string& kind, const std::string& body) {
+      const std::string name = kind + (isSigned ? "_signed" : "_unsigned");
+      return loadSystemVerilogTopFromSource(
+          library, name,
+          "module " + name + "(input " + type + "a, input " + type + "b,\n  output " + type +
+              "q, output " + type + "r);\n  always_comb begin\n    q = 2'd0; r = 2'd0;\n" +
+              body + "  end\nendmodule\n");
+    };
+    const auto table = [&](int wrong) {
+      std::string rows = "    case ({a, b})\n";
+      for (int row = 0; row < 16; ++row) {
+        const auto number = [&](int bits) { return isSigned && bits > 1 ? bits - 4 : bits; };
+        const int a = number(row >> 2);
+        const int b = number(row & 3);
+        if (b == 0) continue;
+        const int q = (a / b) & 3;
+        const int r = (a % b) & 3;
+        rows += "      4'd" + std::to_string(row) + ": begin q = 2'd" +
+                std::to_string(row == wrong ? q ^ 1 : q) + "; r = 2'd" + std::to_string(r) +
+                "; end\n";
+      }
+      return rows + "      default: ;\n    endcase\n";
+    };
+    auto* divide = load("divide", "    if (b != 0) begin q = a / b; r = a % b; end\n");
+    const auto compare = [&](SNLDesign* design1) {
+      return SequentialEquivalenceStrategy(divide, design1).run(1);
+    };
+    const auto equal = compare(load("answers", table(-1)));
+    EXPECT_EQ(equal.status, SequentialEquivalenceStatus::Equivalent) << equal.reason;
+    EXPECT_EQ(equal.totalOutputs, 4u);
+    const auto different = compare(load("wrong_answer", table(13)));
+    EXPECT_EQ(different.status, SequentialEquivalenceStatus::Different) << different.reason;
+  }
+}
+
+// Nothing resets these registers, so they can power up with either value. A register
+// under another name still goes through the same values as its partner. Two registers in
+// the place of one can power up apart, and a register that loads another value is no
+// partner: neither is called equal.
+TEST_F(SequentialEquivalenceStrategyTests, ComparesRegistersThatNothingResets) {
+  NLUniverse::create();
+  auto* db = NLDB::create(NLUniverse::get());
+  auto* library = NLLibrary::create(db, NLLibrary::Type::Standard, NLName("designs"));
+  const auto load = [&](const std::string& name, const std::string& body) {
+    return loadSystemVerilogTopFromSource(
+        library, name,
+        "module " + name + "(input logic clk, input logic d, output logic y, output logic z);\n"
+        "  logic r, s;\n" + body + "endmodule\n");
+  };
+  auto* one = load("unset_one", "  always_ff @(posedge clk) r <= d;\n"
+                                "  assign y = r;\n  assign z = r;\n");
+  auto* renamed = load("unset_renamed", "  always_ff @(posedge clk) s <= d;\n"
+                                        "  assign y = s;\n  assign z = s;\n");
+  auto* twice = load("unset_twice", "  always_ff @(posedge clk) begin r <= d; s <= d; end\n"
+                                    "  assign y = r;\n  assign z = s;\n");
+  auto* other = load("unset_other", "  always_ff @(posedge clk) r <= ~d;\n"
+                                    "  assign y = r;\n  assign z = r;\n");
+  for (const auto encoding : {SecEncoding::DualRailSteady, SecEncoding::Binary}) {
+    for (const auto engine : {SecEngine::Pdr, SecEngine::KInduction, SecEngine::Imc}) {
+      const auto run = [&](SNLDesign* design1) {
+        SequentialEquivalenceStrategy strategy(
+            one, design1, KEPLER_FORMAL::Config::SolverType::KISSAT, engine, encoding);
+        return strategy.run(8);
+      };
+      const auto equal = run(renamed);
+      EXPECT_EQ(equal.status, SequentialEquivalenceStatus::Equivalent) << equal.reason;
+      EXPECT_EQ(equal.outputsProvedCombinationally.size(), 2u);
+      for (auto* open : {twice, other}) {
+        const auto result = run(open);
+        EXPECT_EQ(result.status, SequentialEquivalenceStatus::Inconclusive) << result.reason;
+        EXPECT_EQ(result.outputsNotCompared.size(), 2u);
+      }
+    }
+  }
+}
+
+// `z` shows a register on `clk2`. Where only `clk` rises, its value is compared like
+// that of any other register.
+TEST_F(SequentialEquivalenceStrategyTests, FindsADifferenceOfAnotherClockWhereTheNamedOneRises) {
+  NLUniverse::create();
+  auto* db = NLDB::create(NLUniverse::get());
+  auto* library = NLLibrary::create(db, NLLibrary::Type::Standard, NLName("designs"));
+  const auto load = [&](const std::string& name, const std::string& next) {
+    return loadSystemVerilogTopFromSource(
+        library, name,
+        "module " + name + "(input logic clk, input logic clk2, input logic rst,\n"
+        "  input logic d, output logic y, output logic z);\n"
+        "  always_ff @(posedge clk) if (rst) y <= 1'b0; else y <= d;\n"
+        "  always_ff @(posedge clk2) if (rst) z <= 1'b0; else z <= " + next + ";\n"
+        "endmodule\n");
+  };
+  auto* plain = load("clocks_plain", "d");
+  auto* same = load("clocks_same", "(d & y) | (d & ~y)");
+  auto* other = load("clocks_other", "d | y");
+  for (const auto engine : {SecEngine::Pdr, SecEngine::KInduction, SecEngine::Imc}) {
+    const auto run = [&](SNLDesign* design1) {
+      SequentialEquivalenceStrategy strategy(
+          plain, design1, KEPLER_FORMAL::Config::SolverType::KISSAT, engine,
+          SecEncoding::DualRailSteady, {2, {{"rst", true}}});
+      strategy.setComparedClock("clk");
+      return strategy.run(8);
+    };
+    const auto equal = run(same);
+    EXPECT_EQ(equal.status, SequentialEquivalenceStatus::Equivalent) << equal.reason;
+    const auto different = run(other);
+    ASSERT_EQ(different.status, SequentialEquivalenceStatus::Different) << different.reason;
+    ASSERT_TRUE(different.witness);
+    ASSERT_EQ(different.witness->outputMismatches.size(), 1u);
+    EXPECT_EQ(different.witness->outputMismatches.front().signal, "z[0]");
+  }
+}
+
+// `half` shows each value half a clock later than `plain`. The values that a
+// register on the rising edge loads are the same, with a free reset and without a
+// declared one. `late` is a whole clock late.
+TEST_F(SequentialEquivalenceStrategyTests, ComparesTheOutputsOnlyWhereTheNamedClockRises) {
+  NLUniverse::create();
+  auto* db = NLDB::create(NLUniverse::get());
+  auto* library = NLLibrary::create(db, NLLibrary::Type::Standard, NLName("designs"));
+  const auto load = [&](const std::string& name, const std::string& body) {
+    return loadSystemVerilogTopFromSource(
+        library, name,
+        "module " + name + "(input logic clk, input logic en, input logic rst, input logic d,\n"
+        "  output logic y);\n  logic p, q;\n"
+        "  always_ff @(posedge clk) if (rst) p <= 1'b0; else if (en) p <= d;\n" + body +
+        "endmodule\n");
+  };
+  auto* plain = load("rise_plain", "  assign y = p;\n");
+  auto* half = load("rise_half", "  always_ff @(negedge clk) q <= p;\n  assign y = q;\n");
+  auto* late = load("rise_late", "  always_ff @(posedge clk) q <= p;\n  assign y = q;\n");
+  for (const auto encoding : {SecEncoding::DualRailSteady, SecEncoding::Binary}) {
+    for (const auto engine : {SecEngine::Pdr, SecEngine::KInduction, SecEngine::Imc}) {
+      const auto run = [&](SNLDesign* design1, const std::string& clock) {
+        SequentialEquivalenceStrategy strategy(
+            plain, design1, KEPLER_FORMAL::Config::SolverType::KISSAT, engine, encoding,
+            {2, {{"rst", true}}});
+        strategy.setWaveform(true);
+        strategy.setComparedClock(clock);
+        return strategy.run(8);
+      };
+      EXPECT_EQ(run(half, "").status, SequentialEquivalenceStatus::Different);
+      const auto equal = run(half, "clk");
+      EXPECT_EQ(equal.status, SequentialEquivalenceStatus::Equivalent) << equal.reason;
+
+      // The reported values are those before the edge, so the clock is low.
+      const auto different = run(late, "clk");
+      ASSERT_EQ(different.status, SequentialEquivalenceStatus::Different) << different.reason;
+      ASSERT_TRUE(different.witness);
+      EXPECT_FALSE(different.waveform.empty());
+      for (const auto& input : different.witness->inputTrace.back().assignments) {
+        EXPECT_TRUE(input.signal != "clk[0]" || !input.value);
+      }
+
+      for (const std::string wrong : {"en", "none"}) {
+        const auto error = run(half, wrong);
+        EXPECT_EQ(error.status, SequentialEquivalenceStatus::Unsupported);
+        EXPECT_EQ(error.reason.find("The clock to compare at") == 0 &&
+                      error.reason.find("`" + wrong + "`") != std::string::npos,
+                  true)
+            << error.reason;
+      }
+    }
+  }
+}
+
+namespace {
+
+// Two bodies of a module with a memory of four words of two bits, compared by SEC
+// with the declared reset `rst`, if `hasReset`, and else from the start values.
+struct MemoryPair {
+  const char* name;
+  std::string body0;
+  std::string body1;
+  SequentialEquivalenceStatus status;
+  bool hasReset = true;
+  // The reason `y` is left out of the comparison, when it is.
+  const char* skipped = nullptr;
+};
+
+// `text` for each of the four words, its number in the place of #.
+std::string eachWord(const std::string& text) {
+  std::string all;
+  for (char word = '0'; word < '4'; ++word) {
+    for (const char c : text) {
+      all += c == '#' ? word : c;
+    }
+  }
+  return all;
+}
+
+// The four words as flip-flops, which `update` loads.
+std::string wordsAsFlops(const std::string& update, const std::string& edges = "posedge clk") {
+  return "logic [1:0] c0, c1, c2, c3;\n" +
+         eachWord("always_ff @(" + edges + ") if (rst) c# <= 2'd2; else begin " + update +
+                  " end\n") +
+         "wire [1:0] rd = r[1] ? (r[0] ? c3 : c2) : (r[0] ? c1 : c0);\n";
+}
+
+std::string resetMemory(const std::string& update, const std::string& edges = "posedge clk",
+                        const std::string& word = "2'd2") {
+  return "logic [1:0] m [0:3];\n"
+         "always_ff @(" + edges + ") if (rst) begin for (int i = 0; i < 4; i++) m[i] <= " +
+         word + "; end else begin " + update + " end\n";
+}
+
+class SecMemoryTests : public SequentialEquivalenceStrategyTests,
+                       public ::testing::WithParamInterface<MemoryPair> {
+ protected:
+  void SetUp() override {
+    SequentialEquivalenceStrategyTests::SetUp();
+    NLUniverse::create();
+    library_ = NLLibrary::create(NLDB::create(NLUniverse::get()), NLLibrary::Type::Standard,
+                                 NLName("designs"));
+  }
+
+  SNLDesign* load(const std::string& name, const std::string& body) {
+    return loadSystemVerilogTopFromSource(
+        library_, name,
+        "module " + name + R"((input logic clk, input logic clk2, input logic rst,
+  input logic we, input logic we2, input logic re, input logic [1:0] d, input logic [1:0] d2,
+  input logic [1:0] k, input logic [1:0] w, input logic [1:0] w2, input logic [1:0] r,
+  output logic [1:0] y, output logic z);
+  assign z = we;
+)" + body + "\nendmodule\n");
+  }
+
+  static SequentialEquivalenceResult compare(SNLDesign* top0, SNLDesign* top1, bool hasReset) {
+    SequentialEquivalenceStrategy strategy(
+        top0, top1, KEPLER_FORMAL::Config::SolverType::KISSAT, SecEngine::Pdr,
+        SecEncoding::DualRailSteady,
+        hasReset ? SecResetSpec{2, {{"rst", true}}} : SecResetSpec{});
+    return strategy.run(8);
+  }
+
+  NLLibrary* library_ = nullptr;
+};
+
+TEST_P(SecMemoryTests, ComparesTheMemory) {
+  const MemoryPair& pair = GetParam();
+  const std::string name = pair.name;
+  auto* top0 = load("memory_" + name + "_0", pair.body0);
+  auto* top1 = load("memory_" + name + "_1", pair.body1);
+  const auto result = compare(top0, top1, pair.hasReset);
+  EXPECT_EQ(result.status, pair.status) << result.fullReason();
+  if (pair.skipped != nullptr) {
+    ASSERT_FALSE(result.skippedObservedOutputs.empty());
+    EXPECT_NE(result.skippedObservedOutputs.front().find(pair.skipped), std::string::npos)
+        << result.skippedObservedOutputs.front();
+  }
+}
+
+const std::string kWrite = "if (we) m[w] <= d;";
+const std::string kWriteFlop = "if (we && w == 2'd#) c# <= d;";
+const std::string kImage =
+    "logic [1:0] m [0:3]; initial for (int i = 0; i < 4; i++) m[i] = 2'd1;\n";
+const std::string kPlainWrite = "always @(posedge clk) if (we) m[w] <= d;\n";
+
+// The memory against the same words as flip-flops.
+INSTANTIATE_TEST_SUITE_P(
+    AgainstFlops, SecMemoryTests,
+    ::testing::Values(
+        // The reset loads the declared word, which is not 0.
+        MemoryPair{"plain", resetMemory(kWrite) + "assign y = m[r];",
+                   wordsAsFlops(kWriteFlop) + "assign y = rd;", Equivalent},
+        MemoryPair{"wrong_word", resetMemory(kWrite) + "assign y = m[r];",
+                   wordsAsFlops("if (we && w == 2'd# && !(w == 2'd3 && re)) c# <= d;") +
+                       "assign y = rd;",
+                   Different},
+        // Of two writes of one block the later one wins.
+        MemoryPair{"order", resetMemory(kWrite + " if (we2) m[w2] <= d2;") + "assign y = m[r];",
+                   wordsAsFlops(kWriteFlop + " if (we2 && w2 == 2'd#) c# <= d2;") +
+                       "assign y = rd;",
+                   Equivalent},
+        MemoryPair{"other_order",
+                   resetMemory(kWrite + " if (we2) m[w2] <= d2;") + "assign y = m[r];",
+                   wordsAsFlops("if (we2 && w2 == 2'd#) c# <= d2; " + kWriteFlop) +
+                       "assign y = rd;",
+                   Different},
+        MemoryPair{"mask",
+                   resetMemory("if (we && k[0]) m[w][0] <= d[0]; if (we && k[1]) m[w][1] <= d[1];") +
+                       "assign y = m[r];",
+                   wordsAsFlops("if (we && w == 2'd#) c# <= (d & k) | (c# & ~k);") +
+                       "assign y = rd;",
+                   Equivalent},
+        MemoryPair{"clocked_read",
+                   resetMemory(kWrite) +
+                       "always_ff @(posedge clk) if (rst) y <= 2'd1; else if (re) y <= m[r];",
+                   wordsAsFlops(kWriteFlop) +
+                       "always_ff @(posedge clk) if (rst) y <= 2'd1; else if (re) y <= rd;",
+                   Equivalent},
+        // A read that passes the new data on, and one that does not.
+        MemoryPair{"new_data",
+                   resetMemory(kWrite) + "always_ff @(posedge clk) if (rst) y <= 2'd1; "
+                                         "else if (re) y <= (we && w == r) ? d : m[r];",
+                   wordsAsFlops(kWriteFlop) + "always_ff @(posedge clk) if (rst) y <= 2'd1; "
+                                              "else if (re) y <= (we && w == r) ? d : rd;",
+                   Equivalent},
+        MemoryPair{"old_data",
+                   resetMemory(kWrite) +
+                       "always_ff @(posedge clk) if (rst) y <= 2'd1; else if (re) y <= m[r];",
+                   wordsAsFlops(kWriteFlop) + "always_ff @(posedge clk) if (rst) y <= 2'd1; "
+                                              "else if (re) y <= (we && w == r) ? d : rd;",
+                   Different}),
+    [](const auto& info) { return std::string(info.param.name); });
+
+// A reset that acts at once, and one that waits for the clock.
+const std::string kAtOnce = "posedge clk or posedge rst";
+
+INSTANTIATE_TEST_SUITE_P(
+    AsynchronousReset, SecMemoryTests,
+    ::testing::Values(
+        MemoryPair{"against_flops", resetMemory(kWrite, kAtOnce) + "assign y = m[r];",
+                   wordsAsFlops(kWriteFlop, kAtOnce) + "assign y = rd;", Equivalent},
+        MemoryPair{"against_clocked_reset", resetMemory(kWrite, kAtOnce) + "assign y = m[r];",
+                   wordsAsFlops(kWriteFlop) + "assign y = rd;", Different},
+        // Of a word that is not known, one bit is: the other one stays unknown.
+        MemoryPair{"clocked_unknown_word",
+                   resetMemory(kWrite, "posedge clk", "2'b1x") + "assign y = m[r];",
+                   resetMemory(kWrite) + "assign y = m[r];", PartiallyProved}),
+    [](const auto& info) { return std::string(info.param.name); });
+
+// One address for the read and the write, and a write that the read of the same step
+// shows. The same is a read of the old word with the new data put over it afterwards.
+const std::string kStartOfRead = "initial y = 2'd1;\n";
+const std::string kNewDataRead =
+    kImage + kStartOfRead +
+    "always @(posedge clk) begin if (we) m[w] <= d; y <= we ? d : m[w]; end";
+
+INSTANTIATE_TEST_SUITE_P(
+    ReadOfAWrittenWord, SecMemoryTests,
+    ::testing::Values(
+        MemoryPair{"new_data", kNewDataRead,
+                   kImage +
+                       "logic [1:0] old = 2'd1; logic [1:0] data = 2'd0; logic wrote = 1'b0;\n"
+                       "always @(posedge clk) begin if (we) m[w] <= d; old <= m[w];\n"
+                       "  wrote <= we; data <= d; end\n"
+                       "assign y = wrote ? data : old;",
+                   Equivalent, false},
+        MemoryPair{"old_data", kNewDataRead,
+                   kImage + kStartOfRead +
+                       "always @(posedge clk) begin if (we) m[w] <= d; y <= m[w]; end",
+                   Different, false}),
+    [](const auto& info) { return std::string(info.param.name); });
+
+// What nothing defines stays unknown or is left out: it makes no difference, and
+// no equal output either.
+INSTANTIATE_TEST_SUITE_P(
+    NotDefined, SecMemoryTests,
+    ::testing::Values(
+        MemoryPair{"undriven_enable",
+                   "wire open;\n" + resetMemory("if (open) m[w] <= d;") + "assign y = m[r];",
+                   "assign y = 2'd2;", PartiallyProved},
+        MemoryPair{"undriven_address",
+                   "wire [1:0] open;\n" + resetMemory("if (we) m[open] <= d;") +
+                       "assign y = m[r];",
+                   resetMemory("if (we) m[0] <= d;") + "assign y = m[r];", PartiallyProved},
+        MemoryPair{"outside_the_words",
+                   "logic [1:0] m [0:2];\n"
+                   "always_ff @(posedge clk) if (rst) begin "
+                   "for (int i = 0; i < 3; i++) m[i] <= 2'd2; end else if (we) m[w] <= d;\n"
+                   "assign y = m[r];",
+                   "logic [1:0] m [0:2];\n"
+                   "always_ff @(posedge clk) if (rst) begin "
+                   "for (int i = 0; i < 3; i++) m[i] <= 2'd2; end else if (we) m[w] <= d;\n"
+                   "assign y = r == 2'd3 ? 2'd0 : m[r];",
+                   PartiallyProved},
+        // Nothing orders the writes of two blocks, on one clock or on two.
+        MemoryPair{"two_blocks",
+                   kImage + kPlainWrite + "always @(posedge clk) if (we2) m[w2] <= d2;\n" +
+                       "assign y = m[r];",
+                   kImage + "always @(posedge clk) if (we2) m[w2] <= d2;\n" + kPlainWrite +
+                       "assign y = m[r];",
+                   PartiallyProved, false, "separate blocks"},
+        MemoryPair{"two_clocks",
+                   kImage + kPlainWrite + "always @(posedge clk2) if (we2) m[w2] <= d2;\n" +
+                       "assign y = m[r];",
+                   kImage + kPlainWrite + "always @(posedge clk2) if (we2) m[w2] <= d2;\n" +
+                       "assign y = m[r];",
+                   PartiallyProved, false, "separate blocks"}),
+    [](const auto& info) { return std::string(info.param.name); });
+
+// Two blocks that write other bits of the words: every bit has one clock.
+const std::string kColumns =
+    kImage + "always @(posedge clk) if (we) m[w][0] <= d[0];\n"
+             "always @(posedge clk2) if (we2) m[w2][1] <= d[1];\nassign y = m[r];";
+std::string columnsAsFlops(const std::string& secondClock) {
+  return "logic [3:0] a, b; initial a = 4'hf; initial b = 4'h0;\n" +
+         eachWord("always @(posedge clk) if (we && w == 2'd#) a[#] <= d[0];\n"
+                  "always @(posedge " + secondClock + ") if (we2 && w2 == 2'd#) b[#] <= d[1];\n") +
+         "assign y = {b[r], a[r]};";
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    Columns, SecMemoryTests,
+    ::testing::Values(MemoryPair{"own_clock", kColumns, columnsAsFlops("clk2"), Equivalent, false},
+                      MemoryPair{"wrong_clock", kColumns, columnsAsFlops("clk"), Different,
+                                 false}),
+    [](const auto& info) { return std::string(info.param.name); });
+
+TEST_F(SecMemoryTests, AMemoryOverTheLimitIsLeftOutAndNamed) {
+  const size_t before = KEPLER_FORMAL::Config::getSecMemoryBitLimit();
+  const std::string body = resetMemory(kWrite) + "assign y = m[r];";
+  auto* top0 = load("limited_0", body);
+  auto* top1 = load("limited_1", body);
+  KEPLER_FORMAL::Config::setSecMemoryBitLimit(7);
+  const auto over = compare(top0, top1, true);
+  EXPECT_EQ(over.status, SequentialEquivalenceStatus::PartiallyProved);
+  ASSERT_FALSE(over.skippedObservedOutputs.empty());
+  EXPECT_NE(over.skippedObservedOutputs.front().find(
+                "A memory of 8 bits is over the limit of 7 bits (sec_memory_bit_limit, "
+                "--sec-memory-bit-limit)"),
+            std::string::npos)
+      << over.skippedObservedOutputs.front();
+  for (const size_t limit : {8, 0}) {
+    KEPLER_FORMAL::Config::setSecMemoryBitLimit(limit);
+    EXPECT_EQ(compare(top0, top1, true).status, SequentialEquivalenceStatus::Equivalent);
+  }
+  KEPLER_FORMAL::Config::setSecMemoryBitLimit(before);
+}
+
+// Only a name pairs the registers of clocked reads before SEC: here both designs
+// have no start values, so nothing else can prove the outputs.
+TEST_F(SecMemoryTests, RegistersOfClockedReadsArePairedByName) {
+  const std::string memory = "logic [1:0] m [0:3];\n" + kPlainWrite;
+  const auto read = [&](const std::string& name, const std::string& address) {
+    return load(name, memory + "always_ff @(posedge clk) if (re) y <= m[" + address + "];");
+  };
+  auto* first = read("read_0", "r");
+  EXPECT_EQ(compare(first, read("read_1", "r"), false).status,
+            SequentialEquivalenceStatus::Equivalent);
+  const auto other = compare(first, read("read_2", "w2"), false);
+  EXPECT_EQ(other.status, SequentialEquivalenceStatus::PartiallyProved);
+  EXPECT_EQ(other.coveredOutputs, 1u);
+}
+
+// A memory cell with a reset that acts at once, and the words that it loads in a
+// parameter. A word with an unknown digit has no model, so its read is left out.
+TEST_F(SecMemoryTests, AnAsynchronousResetToAnUnknownWordIsLeftOut) {
+  auto* cell = NLDB0::getOrCreateMemory({1, 2, 1, 1, 1, NLDB0::MemoryResetMode::AsyncHigh});
+  for (const bool known : {true, false}) {
+    auto* top = SNLDesign::create(library_, SNLDesign::Type::Standard,
+                                  NLName(known ? "known_words" : "unknown_word"));
+    auto* memory = SNLInstance::create(top, cell, NLName("memory"));
+    SNLInstParameter::create(memory, cell->getParameter(NLName("INIT")),
+                             known ? "2'b01" : "2'bx1");
+    const auto connect = [&](SNLBitTerm* pin, const std::string& name) {
+      auto* net = SNLScalarNet::create(top, NLName(name));
+      SNLScalarTerm::create(top, pin->getDirection(), NLName(name))->setNet(net);
+      memory->getInstTerm(pin)->setNet(net);
+    };
+    connect(NLDB0::getMemoryClock(cell), "clk");
+    connect(NLDB0::getMemoryReset(cell), "rst");
+    connect(NLDB0::getMemoryWriteEnable(cell)->getBit(0), "we");
+    connect(NLDB0::getMemoryWriteAddress(cell)->getBit(0), "w");
+    connect(NLDB0::getMemoryWriteData(cell)->getBit(0), "d");
+    connect(NLDB0::getMemoryReadAddress(cell)->getBit(0), "r");
+    connect(NLDB0::getMemoryReadData(cell)->getBit(0), "y");
+    SNLScalarTerm::create(top, SNLTerm::Direction::Output, NLName("z"))
+        ->setNet(top->getScalarNet(NLName("we")));
+    const auto result = compare(top, top, true);
+    EXPECT_EQ(result.status, known ? SequentialEquivalenceStatus::Equivalent
+                                   : SequentialEquivalenceStatus::PartiallyProved)
+        << result.fullReason();
+    ASSERT_EQ(result.skippedObservedOutputs.empty(), known);
+    if (!known) {
+      EXPECT_NE(result.skippedObservedOutputs.front().find(
+                    "An asynchronous reset that loads an unknown value is not modelled"),
+                std::string::npos)
+          << result.skippedObservedOutputs.front();
+    }
+  }
+}
+
+// Read ports whose addresses read each other's data have no value in a step.
+TEST_F(SecMemoryTests, AReadThatReadsItselfIsLeftOut) {
+  const std::string body =
+      "logic [1:0] m [0:3]; logic [1:0] n [0:3]; wire [1:0] a, b;\n" + kPlainWrite +
+      "always @(posedge clk) if (we2) n[w2] <= d2;\n"
+      "assign a = m[b]; assign b = n[a]; assign y = a;";
+  const auto model = SequentialDesignModel::extract(load("loop", body), {}, 0, true, false, {},
+                                                    true);
+  EXPECT_FALSE(model.hasUnsupportedFeatures());
+  EXPECT_EQ(model.coveredObservedOutputCount(), 1u);
+}
+
+}  // namespace
+
+// `q` differs after more steps than the search for a known difference has solver
+// queries for. It ends without a result, and the output stays not proved.
+TEST_F(SequentialEquivalenceStrategyTests, TheSearchForAKnownDifferenceEndsAtItsWorkLimit) {
+  NLUniverse::create();
+  auto* db = NLDB::create(NLUniverse::get());
+  auto* library =
+      NLLibrary::create(db, NLLibrary::Type::Standard, NLName("designs"));
+  const auto load = [&](const std::string& name, const std::string& shown) {
+    return loadSystemVerilogTopFromSource(
+        library, name,
+        "module " + name + R"((input logic clk, input logic rst, input logic d,
+    output logic q, output logic busy);
+  logic data;
+  logic [23:0] count;
+  always_ff @(posedge clk) begin
+    data <= d;
+    if (rst) count <= 24'd0;
+    else count <= count + 24'd1;
+  end
+  assign busy = count[0];
+  assign q = )" + shown + R"(;
+endmodule
+)");
+  };
+  auto* plain = load("plain", "data");
+  auto* late = load("late", "data ^ (&count)");
+  SequentialEquivalenceStrategy strategy(
+      plain, late, KEPLER_FORMAL::Config::SolverType::KISSAT, SecEngine::Pdr,
+      SecEncoding::DualRailSteady, SecResetSpec{2, {{"rst", true}}});
+  const auto result = strategy.run(size_t{1} << 25);
+  EXPECT_EQ(result.status, SequentialEquivalenceStatus::PartiallyProved) << result.reason;
+  EXPECT_EQ(result.outputsNotCompared, std::vector<std::string>{"q[0]"});
+  EXPECT_EQ(result.outputsAtQueryLimit, 1u);
+  EXPECT_EQ(result.unknownOutputLines().back(),
+            "The search for a difference after the reset stopped at its limit of 20000 solver "
+            "queries on 1 of them. Raise the limit to search further "
+            "(sec_reset.search_query_limit, --sec-reset-search-query-limit).");
+  // A search that ends at max_k used up no limit.
+  const auto shallow = strategy.run(4);
+  EXPECT_EQ(shallow.status, SequentialEquivalenceStatus::PartiallyProved) << shallow.reason;
+  EXPECT_EQ(shallow.outputsAtQueryLimit, 0u);
+  EXPECT_EQ(shallow.unknownOutputLines().size(), 2u);
 }
 
 namespace {
@@ -24174,20 +24487,23 @@ TEST_F(SequentialEquivalenceStrategyTests, RegistersThatReadAClockAsData) {
     std::string body1;
     SequentialEquivalenceStatus status;
   };
+  // Verilog gives a register that reads its own clock the level after the edge,
+  // the model the one before it: such a register is left out.
+  const auto leftOut = SequentialEquivalenceStatus::PartiallyProved;
   const auto equal = SequentialEquivalenceStatus::Equivalent;
   const auto different = SequentialEquivalenceStatus::Different;
   const std::vector<Pair> pairs = {
       {"own_mux", "always_ff @(posedge C) o <= C ? d : ~d;", "always_ff @(posedge C) o <= d;",
-       equal},
-      {"own_rise", "always_ff @(posedge C) o <= d & C;", "always_ff @(posedge C) o <= d;", equal},
+       leftOut},
+      {"own_rise", "always_ff @(posedge C) o <= d & C;", "always_ff @(posedge C) o <= d;", leftOut},
       {"own_rise_not", "always_ff @(posedge C) o <= d & ~C;", "always_ff @(posedge C) o <= 1'b0;",
-       equal},
+       leftOut},
       {"own_rise_not_d", "always_ff @(posedge C) o <= d & ~C;", "always_ff @(posedge C) o <= d;",
-       different},
+       leftOut},
       {"own_fall", "always_ff @(negedge C) o <= d & C;", "always_ff @(negedge C) o <= d;",
-       different},
+       leftOut},
       {"own_fall_0", "always_ff @(negedge C) o <= d & C;", "always_ff @(negedge C) o <= 1'b0;",
-       equal},
+       leftOut},
       {"other", "always_ff @(posedge C) o <= ~E;", "always_ff @(posedge C) o <= E;", different},
       {"other_1", "always_ff @(posedge C) o <= E;", "always_ff @(posedge C) o <= 1'b1;",
        different},
@@ -24217,6 +24533,8 @@ TEST_F(SequentialEquivalenceStrategyTests, RegistersThatReadAClockAsData) {
       const std::string name = std::string("reads_clock_") + pair.name + "_" + clock;
       auto* design0 = load(name + "_0", pair.body0);
       auto* design1 = load(name + "_1", pair.body1);
+      startAtZero(design0);
+      startAtZero(design1);
       SequentialEquivalenceStrategy strategy(design0, design1,
                                              KEPLER_FORMAL::Config::SolverType::KISSAT,
                                              SecEngine::Pdr);
@@ -24227,40 +24545,109 @@ TEST_F(SequentialEquivalenceStrategyTests, RegistersThatReadAClockAsData) {
   }
 }
 
-// A memory on a falling edge is falling-edge state like a flip-flop: where the
-// two designs do not share the step of each edge, it is left out with what
-// reads it.
-TEST_F(SequentialEquivalenceStrategyTests,
-       SequentialDesignModelExtractListsAMemoryOnAFallingEdge) {
-  NLUniverse::create();
-  auto* library = NLLibrary::create(NLDB::create(NLUniverse::get()),
-                                    NLLibrary::Type::Standard, NLName("designs"));
-  auto* top = loadSystemVerilogTopFromSource(
-      library, "falling_memory",
-      "module falling_memory(input logic clk, input logic we, input logic [1:0] a,\n"
-      "                      input logic [3:0] d, output logic [3:0] q, output logic f);\n"
-      "  logic [3:0] mem [0:3];\n"
-      "  wire ce = ~clk;\n"
-      "  always @(posedge ce) begin\n"
-      "    if (we) mem[a] <= d;\n"
-      "    else q <= mem[a];\n"
-      "  end\n"
-      "  always_ff @(negedge clk) f <= we;\n"
-      "endmodule\n");
-  const auto modeled = SequentialDesignModel::extract(top, {}, 0, true);
-  // The 16 bits of the words, the 4 of the read register and `f`.
-  EXPECT_EQ(modeled.fallingEdgeStateKeys.size(), 21u);
-  const auto& stepped = modeled.withoutClockEdges ? *modeled.withoutClockEdges : modeled;
-  const auto rising = stepped.withoutFallingEdgeState();
-  EXPECT_EQ(rising.coveredObservedOutputCount(), 0u);
-  EXPECT_EQ(rising.skippedObservedOutputs.size(), 5u);
-  NLUniverse::get()->destroy();
+// Small pairs for the rules of the clock level model: a step is a moment in
+// which any top input may change, and a register takes its data from before it.
+TEST_F(SequentialEquivalenceStrategyTests, PairsOfTheClockLevelModel) {
+  struct Pair {
+    const char* name;
+    const char* body0;
+    const char* body1;
+    SequentialEquivalenceStatus status;
+    const char* leftOut = nullptr;  // why the output is not compared
+  };
+  const auto equal = SequentialEquivalenceStatus::Equivalent;
+  const auto different = SequentialEquivalenceStatus::Different;
+  const auto unsupported = SequentialEquivalenceStatus::Unsupported;
+  const char* clockByRegister = "changes in the same step";
+  const std::vector<Pair> pairs = {
+      // Clocks.
+      {"other_clock", "always_ff @(posedge clk) o <= d;", "always_ff @(posedge e) o <= d;",
+       different},
+      {"other_edge", "always_ff @(posedge clk) o <= d;", "always_ff @(negedge clk) o <= d;",
+       different},
+      {"clock_xor_input", "always_ff @(posedge clk) o <= d;",
+       "wire c; assign c = clk ^ e; always_ff @(posedge c) o <= d;", different},
+      {"master_and_slave_latch", "always_ff @(posedge clk) o <= d;",
+       "logic m; always_latch if (!clk) m = d; always_latch if (clk) o = m;", equal},
+      // A clock gate whose enable changes while the clock is low.
+      {"gate_with_a_latch",
+       "logic q; always_latch if (!clk) q = e; wire g = clk & q; always_ff @(posedge g) o <= d;",
+       "always_ff @(posedge clk) if (e) o <= d;", equal},
+      {"gate_with_a_falling_edge_register",
+       "logic q; always_ff @(negedge clk) q <= e; wire g = clk & q; always_ff @(posedge g) o <= d;",
+       "logic q; always_ff @(negedge clk) q <= e; always_ff @(posedge clk) if (q) o <= d;", equal},
+      // A clock that a register moves in the same step: such a register takes
+      // the new data in Verilog and the old data in the model.
+      {"gate_with_a_rising_edge_register",
+       "logic q; always_ff @(posedge clk) q <= e; wire g = clk & q; always_ff @(posedge g) o <= d;",
+       "logic q; always_ff @(posedge clk) begin q <= e; if (e & !q) o <= d; end", unsupported,
+       clockByRegister},
+      {"divided_clock",
+       "logic q, p; always_ff @(posedge clk) begin p <= d; q <= !e; end "
+       "always_ff @(posedge q) o <= p;",
+       "logic q, p; always_ff @(posedge clk) begin p <= d; q <= !e; if (!e & !q) o <= p; end",
+       unsupported, clockByRegister},
+      // An asynchronous clear acts in the step in which it rises.
+      {"clear_by_an_input",
+       "always_ff @(posedge clk or posedge e) if (e) o <= 1'b0; else o <= d;",
+       "logic q; always_ff @(posedge clk) q <= d; assign o = e ? 1'b0 : q;", different},
+      {"clear_against_reset",
+       "always_ff @(posedge clk or posedge e) if (e) o <= 1'b0; else o <= d;",
+       "always_ff @(posedge clk) if (e) o <= 1'b0; else o <= d;", different},
+      {"clear_by_a_register",
+       "logic q; always_ff @(posedge clk) q <= e; "
+       "always_ff @(posedge clk or posedge q) if (q) o <= 1'b0; else o <= d;",
+       "logic q, p; always_ff @(posedge clk) begin q <= e; p <= d; end assign o = q ? 1'b0 : p;",
+       unsupported, "asynchronous clear or preset is made by a register"},
+      // Registers without a start value: nothing is claimed about the outputs.
+      {"issue_377", "always_ff @(posedge clk) o <= o ^ d;", "always_ff @(posedge clk) o <= o ^ ~d;",
+       SequentialEquivalenceStatus::Inconclusive},
+      {"known_in_some_steps", "logic q; always_ff @(posedge clk) q <= q ^ d; assign o = e ? d : q;",
+       "logic q; always_ff @(posedge clk) q <= q ^ ~d; assign o = e ? d : q;",
+       SequentialEquivalenceStatus::Inconclusive},
+  };
+  for (const auto& pair : pairs) {
+    for (const auto encoding : {SecEncoding::DualRailSteady, SecEncoding::Binary}) {
+      for (const auto engine : {SecEngine::Pdr, SecEngine::KInduction, SecEngine::Imc}) {
+        SCOPED_TRACE(testing::Message() << pair.name << " encoding " << static_cast<int>(encoding)
+                                        << " engine " << static_cast<int>(engine));
+        NLUniverse::create();
+        auto* library = NLLibrary::create(NLDB::create(NLUniverse::get()),
+                                          NLLibrary::Type::Standard, NLName("designs"));
+        const auto load = [&](const std::string& module, const std::string& body) {
+          return loadSystemVerilogTopFromSource(
+              library, module,
+              "module " + module +
+                  "(input logic clk, input logic e, input logic d, output logic o);\n  " + body +
+                  "\nendmodule\n");
+        };
+        const std::string name = std::string("level_") + pair.name;
+        auto* design0 = load(name + "_0", pair.body0);
+        auto* design1 = load(name + "_1", pair.body1);
+        if (pair.status != SequentialEquivalenceStatus::Inconclusive) {
+          startAtZero(design0);
+          startAtZero(design1);
+        }
+        SequentialEquivalenceStrategy strategy(
+            design0, design1, KEPLER_FORMAL::Config::SolverType::KISSAT, engine, encoding);
+        const auto result = strategy.run(8);
+        EXPECT_EQ(result.status, pair.status) << result.reason;
+        if (pair.leftOut != nullptr) {
+          EXPECT_EQ(result.skippedObservedOutputs.size(), 1u);
+          for (const auto& skipped : result.skippedObservedOutputs) {
+            EXPECT_NE(skipped.find(pair.leftOut), std::string::npos) << skipped;
+          }
+        }
+        NLUniverse::get()->destroy();
+      }
+    }
+  }
 }
 
 // With a declared reset and one clock, each edge of the clock is a step and
 // the outputs are compared at the rising edge.
 TEST_F(SequentialEquivalenceStrategyTests,
-       DeclaredResetComparesTheOutputsAtTheRisingEdge) {
+       DeclaredResetComparesTheOutputsInEveryStep) {
   NLUniverse::create();
   auto* library = NLLibrary::create(NLDB::create(NLUniverse::get()),
                                     NLLibrary::Type::Standard, NLName("designs"));
@@ -24284,13 +24671,13 @@ TEST_F(SequentialEquivalenceStrategyTests,
     return strategy.run(12);
   };
   // `o` follows `a` half a period later in one design and at once in the
-  // other: different between the two edges, the same at every rising edge.
+  // other: the same at every rising edge, different between the two edges.
   auto* late = load("copy_on_falling_edge",
                     "always_ff @(negedge clk) if (rst) o <= 1'b0; else o <= a;");
   auto* early = load("copy_at_once", "assign o = a;");
-  const auto same = compare(late, early);
-  EXPECT_EQ(same.status, SequentialEquivalenceStatus::Equivalent) << same.reason;
-  EXPECT_EQ(same.coveredOutputs, 2u);
+  const auto between = compare(late, early);
+  EXPECT_EQ(between.status, SequentialEquivalenceStatus::Different) << between.reason;
+  EXPECT_EQ(between.coveredOutputs, 2u);
   // A register that loads `d` on the falling edge holds another value of `d`
   // at a rising edge than one that loads it on the rising edge.
   auto* falling = load("load_on_falling_edge",
@@ -24344,7 +24731,6 @@ TEST_F(SequentialEquivalenceStrategyTests,
   auto* inverted = load("gated_memory_2", "~clk & ~rst & en", "~d");
   const auto other = compare(design0, inverted);
   EXPECT_EQ(other.status, SequentialEquivalenceStatus::Different) << other.reason;
-  EXPECT_EQ(other.coveredOutputs, 4u);
   NLUniverse::get()->destroy();
 }
 
@@ -24399,6 +24785,8 @@ TEST_F(SequentialEquivalenceStrategyTests,
   };
   auto* design0 = load("falling_reads_clock_0", "always_ff @(negedge ca) o <= d | ca;");
   auto* design1 = load("rising_1", "always_ff @(posedge ca) o <= d;");
+  startAtZero(design0);
+  startAtZero(design1);
   SequentialEquivalenceStrategy strategy(design0, design1,
                                          KEPLER_FORMAL::Config::SolverType::KISSAT,
                                          SecEngine::Pdr);

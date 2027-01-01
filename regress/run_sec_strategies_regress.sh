@@ -5,7 +5,7 @@
 set -euo pipefail
 
 if [[ $# -lt 4 ]]; then
-  echo "Usage: $0 <test-name> <case-dir> <kepler-formal-bin> <config-path> [expect-equivalent|expect-equivalent-or-partial|expect-different|expect-unsupported|expect-full-coverage|allow-inconclusive|allow-unset-state-inconclusive] [max-k=<n>] [compact] [engine=<name>] [sec-encoding=<name>]" >&2
+  echo "Usage: $0 <test-name> <case-dir> <kepler-formal-bin> <config-path> [expect-equivalent|expect-equivalent-or-partial|expect-different|expect-different-or-partial|expect-different-or-inconclusive|expect-unsupported|expect-full-coverage|allow-inconclusive|allow-unset-state-inconclusive] [max-k=<n>] [compact] [engine=<name>] [sec-encoding=<name>]" >&2
   exit 2
 fi
 
@@ -26,7 +26,7 @@ engines=(k_induction imc pdr)
 
 for option in "${@:5}"; do
   case "${option}" in
-    expect-equivalent|expect-equivalent-or-partial|expect-different|expect-unsupported|expect-full-coverage|allow-inconclusive|allow-unset-state-inconclusive)
+    expect-equivalent|expect-equivalent-or-partial|expect-different|expect-different-or-partial|expect-different-or-inconclusive|expect-unsupported|expect-full-coverage|allow-inconclusive|allow-unset-state-inconclusive)
       expectation="${option}"
       ;;
     compact)
@@ -344,10 +344,26 @@ run_engine() {
     wait "${tail_pid}" 2>/dev/null || true
     print_regress_memory_snapshot "after" "${engine}" "${kepler_status}"
     memory_snapshot_recorded=1
-    if [[ "${expectation}" == "expect-different" ]]; then
+    if [[ "${expectation}" == "expect-different" ||
+          "${expectation}" == "expect-different-or-partial" ||
+          "${expectation}" == "expect-different-or-inconclusive" ]]; then
       if [[ "${kepler_status}" -eq 3 ]] &&
           grep -q "SEC found a counterexample" "${stdout_log}"; then
         grep "SEC found a counterexample" "${stdout_log}"
+        return 0
+      fi
+      # The difference may sit behind an output that SEC reports as not
+      # proved. The pair must never be reported as equivalent.
+      if [[ "${expectation}" != "expect-different" ]] &&
+         [[ "${kepler_status}" -eq 1 ]] &&
+          grep -q "SEC partially proved equivalence" "${stdout_log}"; then
+        grep "SEC partially proved equivalence" "${stdout_log}"
+        return 0
+      fi
+      if [[ "${expectation}" == "expect-different-or-inconclusive" ]] &&
+         [[ "${kepler_status}" -eq 2 ]] &&
+          grep -q "SEC was inconclusive" "${stdout_log}"; then
+        grep "SEC was inconclusive" "${stdout_log}"
         return 0
       fi
       if [[ "${kepler_status}" -ne 0 ]]; then

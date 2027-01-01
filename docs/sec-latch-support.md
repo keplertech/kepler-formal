@@ -1,15 +1,22 @@
 # SEC Latch Support
 
-This document describes how Sequential Equivalence Checking (SEC) handles
-latches: which latches it can model, the form each one takes in the extracted
+When two designs are compared, a latch is modelled as it is: it shows its data
+while its enable is on and keeps its value otherwise, in every step, and a step
+is a moment in time ([sec-clock-handling.md](sec-clock-handling.md)). Chains of
+latches, latches read on both clock edges and latches that drive a clock need no
+rule of their own there. Left out are a latch with a clear or preset pin and a
+latch in a true loop.
+
+The rest of this document is about property checking, where a step is a whole
+clock cycle: which latches can be modelled, the form each one takes in the
 transition system, what stays opaque, and how that is reported. The short
 reference version lives in [sec-sequential-models.md](sec-sequential-models.md);
 the clock terms used below (domain, phase, carrier, clock event) are defined in
-[sec-clock-handling.md](sec-clock-handling.md).
+[sec-clock-handling.md](sec-clock-handling.md#property-checking).
 
 ## 1. Summary
 
-SEC does not simulate level-sensitive timing. Each latch is classified once,
+The model does not follow level-sensitive timing. Each latch is classified once,
 during extraction, into one of four forms, or left opaque:
 
 | Enable of the latch | Form in the transition system |
@@ -27,7 +34,8 @@ The first three forms are the *latch abstraction*; the fourth is the
 | `--latch-abstraction <bool>` | `latch_abstraction: <bool>` | `true` | Every latch output is opaque, the behavior before latch support. This also disables the data-enabled model, because latches never reach transition construction. |
 | `--data-latch-model <bool>` | `data_latch_model: <bool>` | `true` | Latches whose enable is not a clock phase are opaque; the abstraction still applies to the others. |
 
-The run log states both settings at startup
+In a comparison of two designs only `--latch-abstraction false` has an effect: it
+leaves every latch out. The run log states both settings at startup
 (`SEC latch abstraction: enabled` and `SEC data-enabled latch model: enabled`).
 
 ## 2. Input: the latch model

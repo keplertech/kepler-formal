@@ -20,6 +20,7 @@ namespace KEPLER_FORMAL::SEC {
 namespace {
 
 using ::testing::ElementsAre;
+using ::testing::ElementsAreArray;
 
 BoolExpr* var(size_t symbol) { return BoolExpr::Var(symbol); }
 BoolExpr* inv(BoolExpr* a) { return BoolExpr::Not(a); }
@@ -107,6 +108,17 @@ TEST_F(StateSignalCorrespondenceTests, ProvesTwoShapesOfOneMachineWithNoBootValu
     // No register has a boot value: the start state of the proof chooses all.
     EXPECT_EQ(result.chosenStartBits, 4u);
   }
+}
+
+TEST_F(StateSignalCorrespondenceTests, TakesNoDataReadFromAMemory) {
+  // The low bits hold data read from a memory: the relation has neither them nor
+  // what follows from them. As bits of the memory they take part like any register.
+  Pair read = counters(/*step2=*/false);
+  read.problem.memoryReadData = {10, 11, 20, 21};
+  EXPECT_THAT(read.prove().provedOutputs, ElementsAre(false, false));
+  Pair cells = counters(/*step2=*/false);
+  cells.problem.memoryCells = {10, 11, 20, 21};
+  EXPECT_THAT(cells.prove().provedOutputs, ElementsAre(true, true));
 }
 
 TEST_F(StateSignalCorrespondenceTests, LeavesOutputsOfDifferentMachinesOpen) {
@@ -337,23 +349,6 @@ TEST_F(StateSignalCorrespondenceTests, RegistersNoResetReachesStartEqual) {
   EXPECT_THAT(result.provedOutputs, ::testing::Each(true));
 }
 
-// The product of two numbers, row by row over the bits of the second.
-std::vector<BoolExpr*> productOf(const std::vector<BoolExpr*>& a, const std::vector<BoolExpr*>& b) {
-  std::vector<BoolExpr*> sum(a.size() + b.size(), BoolExpr::createFalse());
-  for (size_t j = 0; j < b.size(); ++j) {
-    BoolExpr* carry = BoolExpr::createFalse();
-    for (size_t i = 0; i < a.size(); ++i) {
-      BoolExpr* term = BoolExpr::And(a[i], b[j]);
-      BoolExpr* both = BoolExpr::Xor(sum[i + j], term);
-      BoolExpr* next = BoolExpr::Or(BoolExpr::And(sum[i + j], term), BoolExpr::And(carry, both));
-      sum[i + j] = BoolExpr::Xor(both, carry);
-      carry = next;
-    }
-    sum[j + a.size()] = carry;
-  }
-  return sum;
-}
-
 // Twenty inputs that are 1 and 0 in turn, from the symbol `first` on: random
 // values do not show it. With `fromLast` the same function is built from the
 // last input on.
@@ -411,33 +406,70 @@ TEST_F(StateSignalCorrespondenceTests, LogicThatStaysAtZeroIsPartOfTheRelation) 
   }
 }
 
-TEST_F(StateSignalCorrespondenceTests, LogicOfTheRelationIsProvedLikeARegister) {
-  // Design 1 registers two inputs, and in a third register their
-  // conjunction; the third register is also set when two input numbers of
-  // sixteen bits multiply to a given number, the product of two primes. Until
-  // then the conjunction of the first two registers has the value of the
-  // third: it is logic in the class of a register, and no register is in the
-  // class of another. No simulation shows the two factors, and with one
-  // conflict the pass over all signals does not find them. The next value of
-  // the logic is asked like that of a register: what stays undecided is asked
-  // again with more conflicts, and leaves its class when it is found to
-  // differ or stays undecided. So the output stays open.
-  //   10, 12: the two registers   14: the third   20: design 2, always 0
-  //   30, 32: inputs   300.., 400..: the two input numbers
-  constexpr size_t kBits = 16;
-  constexpr uint64_t kProduct = uint64_t{65521} * 65519;
+// 1 for a word that has a chosen parity over each of as many random groups of five
+// of its bits as it has bits. One word at least does, and few do: no simulation run
+// meets one. To find one of 96 bits a solver needs more than ten thousand conflicts.
+BoolExpr* hiddenWord(const std::vector<BoolExpr*>& bits, uint32_t seed) {
+  std::mt19937 random(seed);
+  std::vector<bool> word;
+  for (size_t bit = 0; bit < bits.size(); ++bit) word.push_back(random() % 2 != 0);
+  BoolExpr* hit = BoolExpr::createTrue();
+  for (size_t row = 0; row < bits.size(); ++row) {
+    BoolExpr* parity = BoolExpr::createFalse();
+    bool value = false;
+    for (size_t i = 0; i < 5; ++i) {
+      const size_t at = random() % bits.size();
+      parity = BoolExpr::Xor(parity, bits[at]);
+      value = value != word[at];
+    }
+    hit = BoolExpr::And(hit, value ? parity : inv(parity));
+  }
+  return hit;
+}
+
+// A word of `size` inputs from the symbol `first` on.
+std::vector<BoolExpr*> wordOfInputs(size_t size, size_t first) {
+  std::vector<BoolExpr*> bits;
+  for (size_t bit = 0; bit < size; ++bit) bits.push_back(var(first + 2 * bit));
+  return bits;
+}
+
+TEST_F(StateSignalCorrespondenceTests, ComparesRegistersBehindThousandsOfGates) {
+  // Forty registers load random logic of sixteen inputs, 80 gates each. The last one
+  // of design 2 loads the inverse for one value of an input: its output stays open.
+  //   1000.., 2000..: the registers of each design   300..: the inputs
+  constexpr size_t kRegisters = 40;
+  const auto inputs = wordOfInputs(16, 300);
+  std::mt19937 random(1);
   Pair pair;
   pair.problem.usesDualRailStateEncoding = true;
-  std::vector<BoolExpr*> first, second;
-  for (size_t bit = 0; bit < kBits; ++bit) {
-    first.push_back(var(300 + 2 * bit));
-    second.push_back(var(400 + 2 * bit));
+  std::vector<bool> expected(kRegisters, true);
+  expected.back() = false;
+  for (size_t i = 0; i < kRegisters; ++i) {
+    BoolExpr* logic = inputs[i % inputs.size()];
+    for (size_t step = 0; step < 40; ++step) {
+      logic = BoolExpr::And(logic, inputs[random() % inputs.size()]);
+      logic = BoolExpr::Xor(logic, inputs[random() % inputs.size()]);
+    }
+    pair.addRegister(1000 + 2 * i, false, logic);
+    pair.addRegister(2000 + 2 * i, true, expected[i] ? logic : BoolExpr::Xor(logic, inputs[0]));
+    pair.addOutput(var(1000 + 2 * i), var(2000 + 2 * i));
   }
-  const auto product = productOf(first, second);
-  BoolExpr* hit = BoolExpr::createTrue();
-  for (size_t bit = 0; bit < product.size(); ++bit) {
-    hit = BoolExpr::And(hit, ((kProduct >> bit) & 1) != 0 ? product[bit] : inv(product[bit]));
-  }
+  const auto result = pair.prove(Config::SolverType::KISSAT, {});
+  EXPECT_THAT(result.provedOutputs, ElementsAreArray(expected));
+}
+
+TEST_F(StateSignalCorrespondenceTests, LogicOfTheRelationIsProvedLikeARegister) {
+  // Design 1 registers two inputs, and in a third register their conjunction or
+  // a hidden word. Until that word comes, the conjunction of the first two
+  // registers has the value of the third: it is logic in the class of a register.
+  // With one conflict the pass over all signals does not find the word, so the
+  // logic is asked again, leaves its class, and the output stays open.
+  //   10, 12: the two registers   14: the third   20: design 2, always 0
+  //   30, 32: inputs   300..: the word
+  Pair pair;
+  pair.problem.usesDualRailStateEncoding = true;
+  BoolExpr* hit = hiddenWord(wordOfInputs(64, 300), 1);
   pair.addRegister(10, false, var(30));
   pair.addRegister(12, false, var(32));
   pair.addRegister(14, false, BoolExpr::Or(BoolExpr::And(var(30), var(32)), hit));
@@ -452,54 +484,33 @@ TEST_F(StateSignalCorrespondenceTests, LogicOfTheRelationIsProvedLikeARegister) 
 }
 
 TEST_F(StateSignalCorrespondenceTests, AnUndecidedQuestionOnTheWholeRelationIsNotAnEqualAnswer) {
-  // The registers `a` and `b` are never both 1: `b` loads an input only when
-  // the input of `a` is 0. The relation says so in one place only: logic
-  // over `a`, `b` and a register `t` that is `t` unless both are 1 is in the
-  // class of `t`. The register `s` loads what `l` loads, inverted when
+  // The registers `a` and `b` are never both 1. Only logic that is `t` unless both
+  // are 1 says so, by its place in the class of the register `t`. The register `s`
+  // loads what `l` loads, inverted when
   //   ((a and input) or first) and (b or second),
-  // where `first` and `second` say that two input numbers of 32 bits
-  // multiply to one of two given numbers with mixed bits, which a few
-  // hundred conflicts do not find. The two halves select in turn, so that
-  // no signal of the logic is the whole condition. The question on what `s`
-  // loads reads `a` and `b` but not `t`: it finds the state with both at 1,
-  // which is no state of the relation, and is asked again with the whole
-  // relation. There only the factors are left: the answer is "not decided",
-  // `s` leaves the class of `l`, and its output stays open. The logic of
-  // `t` is proved: a state in which `t` cannot follow its logic is no state
-  // of the relation.
+  // where `first` and `second` are hidden words. The question on what `s` loads
+  // finds the state with both at 1, which is no state of the relation, and is asked
+  // again with the whole relation. Only the words are left there: the answer is
+  // "not decided", `s` leaves the class of `l`, and its output stays open.
   //   10: a   12: b   14: t   16: l   18: s   110: t of design 2   112: l of
   //   design 2   30, 32: inputs of a and b   34: of t   36: of l and s
-  //   38: the input of the first way   300.., 400..: the two input numbers
-  constexpr size_t kBits = 32;
-  constexpr uint64_t kFirst = uint64_t{2654435761} * 3266489917;
-  constexpr uint64_t kSecond = uint64_t{2246822519} * 668265263;
+  //   38: the input of the first way   300..: the words
   Pair pair;
   pair.problem.usesDualRailStateEncoding = true;
-  std::vector<BoolExpr*> left, right;
-  for (size_t bit = 0; bit < kBits; ++bit) {
-    left.push_back(var(300 + 2 * bit));
-    right.push_back(var(400 + 2 * bit));
-  }
-  const auto product = productOf(left, right);
-  BoolExpr* first = BoolExpr::createTrue();
-  BoolExpr* second = BoolExpr::createTrue();
-  for (size_t bit = 0; bit < product.size(); ++bit) {
-    first = BoolExpr::And(first, ((kFirst >> bit) & 1) != 0 ? product[bit] : inv(product[bit]));
-    second = BoolExpr::And(second, ((kSecond >> bit) & 1) != 0 ? product[bit] : inv(product[bit]));
-  }
+  const auto word = wordOfInputs(64, 300);
+  BoolExpr* first = hiddenWord(word, 1);
+  BoolExpr* second = hiddenWord(word, 2);
   BoolExpr* selects = BoolExpr::Or(BoolExpr::And(var(10), var(38)), first);
   BoolExpr* inverted = BoolExpr::Xor(var(36), BoolExpr::Or(var(12), second));
   pair.addRegister(10, false, var(30));
   pair.addRegister(12, false, BoolExpr::And(var(32), inv(var(30))));
   pair.addRegister(14, false, var(34));
   pair.addRegister(16, false, var(36));
-  pair.addRegister(18, false, BoolExpr::Or(BoolExpr::And(selects, inverted), BoolExpr::And(inv(selects), var(36))));
+  pair.addRegister(18, false, mux(selects, inverted, var(36)));
   pair.addRegister(110, true, var(34));
   pair.addRegister(112, true, var(36));
   // `t` unless `a` and `b` are both 1, without their conjunction as a part.
-  pair.addOutput(BoolExpr::Or(BoolExpr::And(var(10), BoolExpr::Xor(var(12), var(14))),
-                              BoolExpr::And(inv(var(10)), var(14))),
-                 var(110));
+  pair.addOutput(mux(var(10), BoolExpr::Xor(var(12), var(14)), var(14)), var(110));
   pair.addOutput(var(16), var(112));
   pair.addOutput(var(18), var(112));
   StateSignalLimits limits;
@@ -531,6 +542,30 @@ TEST_F(StateSignalCorrespondenceTests, AsksAgainAfterARegisterOfTheLogicLeftItsC
   pair.addOutput(var(12), var(22));
   const auto result = pair.prove();
   EXPECT_THAT(result.provedOutputs, ElementsAre(false));
+}
+
+TEST_F(StateSignalCorrespondenceTests, EndsWithARoundThatKeepsNoAnswer) {
+  // The registers `a` of the two designs leave their class as in the test
+  // above, which takes a second round. Two more registers load one function of
+  // the inputs in two shapes: that question is the same in every round, so the
+  // second one keeps its answer, and one more round asks it again.
+  //   10, 20: a   24: q   12, 22: the other two   30, 32: data
+  //   40..78, 80..118, 120..158: rare inputs
+  Pair pair;
+  pair.problem.usesDualRailStateEncoding = true;
+  pair.addRegister(10, false, var(30));
+  pair.addRegister(12, false, BoolExpr::And(var(32), rareInputs(80, false)));
+  pair.addRegister(20, true, BoolExpr::Xor(var(30), BoolExpr::And(rareInputs(40, false), var(24))));
+  pair.addRegister(22, true, BoolExpr::And(var(32), BoolExpr::Or(rareInputs(80, true), inv(var(32)))));
+  pair.addRegister(24, true, BoolExpr::Or(var(24), rareInputs(120, false)));
+  pair.bootsAt(24, false);
+  pair.addOutput(var(10), var(20));
+  pair.addOutput(var(12), var(22));
+  const auto result = pair.prove();
+  EXPECT_TRUE(result.completed);
+  EXPECT_THAT(result.provedOutputs, ElementsAre(false, true));
+  EXPECT_EQ(result.fullRounds, 1u);
+  EXPECT_GE(result.rounds, 3u);
 }
 
 TEST_F(StateSignalCorrespondenceTests, AsksAgainAfterLogicLeftTheClassOfARegister) {
@@ -1430,59 +1465,43 @@ TEST_F(StateSignalCorrespondenceTests, LetsACounterBehindEnablesAndAClearCount) 
 }
 
 TEST_F(StateSignalCorrespondenceTests, AnUndecidedQuestionIsNotAnEqualAnswer) {
-  // Each design multiplies two registers of twelve bits row by row over the
-  // bits of the second, and keeps the low bit and a middle bit of the
-  // product. Design 1 multiplies once more, over the bits of the first, and
-  // keeps that middle bit too. It is equal to the other one, but with a
-  // handful of conflicts no solver finds that out, and the diagrams of a
-  // multiplier grow too large: the output that needs it stays open, the two
-  // of the same logic are proved. No step of a question, no window and no
-  // round may take "not decided" for "equal". The low bit of the first
-  // register is the AND of two inputs in design 1; design 2 keeps the two
-  // inputs in registers and takes the AND after them. So the relation ties
-  // that bit to logic, and a question that reads it is asked in steps.
-  //   10, 12: low and middle bit of design 1   14: its other middle bit
-  //   20, 22: low and middle bit of design 2
-  //   1000.., 1100..: the two registers of design 1   2000.., 2100..: of
-  //   design 2   2090: the second input of the low bit, kept by design 2
-  //   300.., 400..: their inputs   298: the second input of the low bit
-  constexpr size_t kBits = 12;
-  Pair pair;
-  pair.problem.usesDualRailStateEncoding = true;
-  std::array<std::vector<BoolExpr*>, 2> first, second;
-  for (const size_t design : {size_t{0}, size_t{1}}) {
+  // Each design stores a word and keeps two functions of it, the second one
+  // inverted for a hidden word. Design 1 keeps the second function once more,
+  // without that word. The two are not equal, but ten conflicts do not show it and
+  // the decision diagrams grow too large: the output that needs it stays open, the
+  // two of the same logic are proved. Design 2 stores the lowest bit as two
+  // inputs and takes their AND after the registers, so the relation ties that bit
+  // to logic, and a question that reads it is asked in steps.
+  //   10, 12: the two functions in design 1   14: the second without the word
+  //   20, 22: the two functions in design 2
+  //   1000.., 2000..: the word of each design   2200: the second input of its
+  //   lowest bit in design 2   300..: the inputs   298: that second input
+  constexpr size_t kBits = 96;
+  for (const auto solver : {Config::SolverType::KISSAT, Config::SolverType::CADICAL}) {
+    Pair pair;
+    pair.problem.usesDualRailStateEncoding = true;
+    std::array<std::vector<BoolExpr*>, 2> word{wordOfInputs(kBits, 1000), wordOfInputs(kBits, 2000)};
     for (size_t bit = 0; bit < kBits; ++bit) {
-      const size_t at = 1000 * (design + 1) + 2 * bit;
-      pair.addRegister(at + 100, design != 0, var(400 + 2 * bit));
-      second[design].push_back(var(at + 100));
-      if (bit != 0) {
-        pair.addRegister(at, design != 0, var(300 + 2 * bit));
-        first[design].push_back(var(at));
-      } else if (design == 0) {
-        pair.addRegister(at, false, BoolExpr::And(var(300), var(298)));
-        first[design].push_back(var(at));
-      } else {
-        pair.addRegister(at, true, var(300));
-        pair.addRegister(at + 90, true, var(298));
-        first[design].push_back(BoolExpr::And(var(at), var(at + 90)));
-      }
+      BoolExpr* in = var(300 + 2 * bit);
+      pair.addRegister(1000 + 2 * bit, false, bit == 0 ? BoolExpr::And(in, var(298)) : in);
+      pair.addRegister(2000 + 2 * bit, true, in);
     }
+    pair.addRegister(2200, true, var(298));
+    word[1][0] = BoolExpr::And(word[1][0], var(2200));
+    for (const size_t design : {size_t{0}, size_t{1}}) {
+      const auto& bits = word[design];
+      pair.addRegister(10 + 10 * design, design != 0, BoolExpr::And(bits[0], bits[1]));
+      pair.addRegister(12 + 10 * design, design != 0, BoolExpr::Xor(bits[1], hiddenWord(bits, 1)));
+    }
+    pair.addRegister(14, false, word[0][1]);
+    pair.addOutput(var(10), var(20));
+    pair.addOutput(var(12), var(22));
+    pair.addOutput(var(14), var(22));
+    StateSignalLimits limits;
+    limits.sweepConflicts = limits.checkConflicts = limits.outputConflicts = 10;
+    const auto result = pair.prove(solver, limits);
+    EXPECT_THAT(result.provedOutputs, ElementsAre(true, true, false));
   }
-  const auto rows = productOf(first[0], second[0]);
-  const auto columns = productOf(second[0], first[0]);
-  const auto other = productOf(first[1], second[1]);
-  pair.addRegister(10, false, rows[0]);
-  pair.addRegister(12, false, rows[kBits]);
-  pair.addRegister(14, false, columns[kBits]);
-  pair.addRegister(20, true, other[0]);
-  pair.addRegister(22, true, other[kBits]);
-  pair.addOutput(var(10), var(20));
-  pair.addOutput(var(12), var(22));
-  pair.addOutput(var(14), var(22));
-  StateSignalLimits limits;
-  limits.sweepConflicts = limits.checkConflicts = limits.outputConflicts = 10;
-  const auto result = pair.prove(Config::SolverType::KISSAT, limits);
-  EXPECT_THAT(result.provedOutputs, ElementsAre(true, true, false));
 }
 
 TEST_F(StateSignalCorrespondenceTests, RegistersThatDifferForOneValueOfTheInputsStayOpen) {
@@ -1574,58 +1593,6 @@ TEST_F(StateSignalCorrespondenceTests, ParityTreesThatDifferInOneStateStayOpen) 
   limits.sweepConflicts = limits.checkConflicts = limits.outputConflicts = 10;
   for (const auto solver : {Config::SolverType::KISSAT, Config::SolverType::CADICAL}) {
     Pair pair = parities(true);
-    const auto result = pair.prove(solver, limits);
-    EXPECT_THAT(result.provedOutputs, ElementsAre(false));
-  }
-}
-
-// Each design multiplies two registers of `kBits` bits and keeps the middle
-// bit of the product: design 1 row by row over the bits of the second
-// register, design 2 over the bits of the first. The two are equal.
-//   12: the middle bit of design 1   22: of design 2
-//   1000.., 1100..: the two registers of design 1   2000.., 2100..: of
-//   design 2   300.., 400..: their inputs
-Pair products(size_t kBits) {
-  Pair pair;
-  pair.problem.usesDualRailStateEncoding = true;
-  std::array<std::vector<BoolExpr*>, 2> first, second;
-  for (const size_t design : {size_t{0}, size_t{1}}) {
-    for (size_t bit = 0; bit < kBits; ++bit) {
-      const size_t at = 1000 * (design + 1) + 2 * bit;
-      pair.addRegister(at, design != 0, var(300 + 2 * bit));
-      pair.addRegister(at + 100, design != 0, var(400 + 2 * bit));
-      first[design].push_back(var(at));
-      second[design].push_back(var(at + 100));
-    }
-  }
-  pair.addRegister(12, false, productOf(first[0], second[0])[kBits]);
-  pair.addRegister(22, true, productOf(second[1], first[1])[kBits]);
-  pair.addOutput(var(12), var(22));
-  return pair;
-}
-
-TEST_F(StateSignalCorrespondenceTests, ProvesTwoShapesOfAProductOfSevenBits) {
-  // A solver with ten conflicts for a whole question does not find the two
-  // shapes equal; their decision diagrams, with the carries read through
-  // inverted signals, are the same one.
-  StateSignalLimits limits;
-  limits.sweepConflicts = limits.checkConflicts = limits.outputConflicts = 10;
-  for (const auto solver : {Config::SolverType::KISSAT, Config::SolverType::CADICAL}) {
-    Pair pair = products(7);
-    const auto result = pair.prove(solver, limits);
-    ASSERT_TRUE(result.completed);
-    EXPECT_THAT(result.provedOutputs, ElementsAre(true));
-  }
-}
-
-TEST_F(StateSignalCorrespondenceTests, AProductTooLargeForTheDiagramsStaysOpen) {
-  // With nine bits a solver does not find the two shapes equal in the
-  // conflicts of a question either, and the diagrams of the multiplier pass
-  // their limit of vertices, which is no answer: the output stays open.
-  StateSignalLimits limits;
-  limits.sweepConflicts = limits.checkConflicts = limits.outputConflicts = 10;
-  for (const auto solver : {Config::SolverType::KISSAT, Config::SolverType::CADICAL}) {
-    Pair pair = products(9);
     const auto result = pair.prove(solver, limits);
     EXPECT_THAT(result.provedOutputs, ElementsAre(false));
   }

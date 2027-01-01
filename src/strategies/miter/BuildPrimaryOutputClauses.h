@@ -108,6 +108,10 @@ class BuildPrimaryOutputClauses {  // LCOV_EXCL_LINE
   // `1'bz` literal or a net without a driver, is unknown like an X constant.
   void setModelHighImpedance(bool model) { modelHighImpedance_ = model; }
   bool modelsHighImpedance() const { return modelHighImpedance_; }
+  // Whether logic may read the net of a bidirectional port that the design may
+  // drive. Otherwise the outputs that depend on such a read are skipped.
+  void setReadsPads(bool reads) { readsPads_ = reads; }
+  bool readsPads() const { return readsPads_; }
   // (iso, variable) pairs assigned by build(); deterministic for one DNL.
   const std::vector<std::pair<naja::DNL::DNLID, size_t>>& getXConstantVars()
       const {
@@ -208,6 +212,7 @@ class BuildPrimaryOutputClauses {  // LCOV_EXCL_LINE
   bool stopAtOpaqueInternalOutputs_ = false;
   bool modelXConstants_ = false;
   bool modelHighImpedance_ = false;
+  bool readsPads_ = true;
   std::vector<std::pair<naja::DNL::DNLID, size_t>> xConstantVars_;
   std::vector<std::pair<naja::DNL::DNLID, size_t>> unknownReadVars_;
   std::optional<size_t> unknownReadVarBase_;

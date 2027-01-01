@@ -75,6 +75,28 @@ bash "${tmp_dir}/repo/regress/run_sec_strategies_regress.sh" \
   expect-different \
   engine=pdr
 
+# An edited copy may end with a difference or with outputs that are not proved,
+# and never with a proof.
+for verdict in different partial equivalent; do
+  case "${verdict}" in
+    partial) binary=fake-kepler-formal ;;
+    *) binary="fake-${verdict}-kepler-formal" ;;
+  esac
+  accepted=yes
+  bash "${tmp_dir}/repo/regress/run_sec_strategies_regress.sh" \
+    "edited-${verdict}" \
+    "${tmp_dir}/case" \
+    "${tmp_dir}/${binary}" \
+    config.yaml \
+    expect-different-or-partial \
+    engine=pdr || accepted=no
+  if [[ "${verdict}" == equivalent && "${accepted}" == yes ]] ||
+      [[ "${verdict}" != equivalent && "${accepted}" == no ]]; then
+    echo "Wrong answer for an edited copy that ends as ${verdict}" >&2
+    exit 1
+  fi
+done
+
 if bash "${tmp_dir}/repo/regress/run_sec_strategies_regress.sh" \
     inconclusive-positive \
     "${tmp_dir}/case" \

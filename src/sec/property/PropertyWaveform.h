@@ -44,13 +44,6 @@ struct WaveformSignal {
   // the edge that samples that step. A replay drives it before the other
   // inputs, so that an edge samples the inputs of the step it ends.
   bool clockLevel = false;
-  // A clock whose edges the trace chooses: it rises only in the steps where
-  // its formula is 1.
-  bool edge = false;
-  // Such a clock whose levels the trace chooses instead: at the sampling time
-  // of a step it takes the value of its formula in that step. Before the
-  // first one it has this level.
-  std::optional<bool> level;
 };
 
 // A port of the top design as a signal. A scalar port is reported as its bit
@@ -110,9 +103,6 @@ struct ComparisonWaveformRequest {
   std::array<Design, 2> designs;
   // The compared outputs, by the name a difference is reported under.
   std::vector<std::string> comparedOutputs;
-  // The reset ports and the value that holds each of them active. They are
-  // active through the reset steps of a trace and released after them.
-  std::vector<std::pair<std::string, bool>> resetPorts;
 };
 
 // Replays the counterexample of a comparison on the two designs, each from
@@ -120,8 +110,8 @@ struct ComparisonWaveformRequest {
 // returns the inputs, the registers and the outputs of the two as one value
 // change dump, under the scopes `design1` and `design2`. A register the
 // design gives no first value starts unknown, and values are computed by
-// three-valued simulation: an unknown value is written as `x`. The reset
-// steps of the trace come first. The text is empty when the last step of the
+// three-valued simulation: an unknown value is written as `x`. The steps that
+// give the registers known values come first. The text is empty when the last step of the
 // replay does not show the reported difference.
 //
 // `testbench`, when given, receives a SystemVerilog testbench that replays

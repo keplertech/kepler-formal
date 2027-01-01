@@ -37,8 +37,12 @@ constexpr Edge invertIf(Edge edge, bool invert) { return edge ^ (invert ? 1u : 0
 // Logic of two-input conjunctions and exclusive ors with one node per
 // function of two edges (Kuehlmann, Paruthi, Krohm and Ganai, "Robust Boolean
 // reasoning for equivalence checking and functional property verification",
-// IEEE TCAD 21(12), 2002). Operands have lower numbers than the gates that
-// read them; node 0 is the constant 0.
+// IEEE TCAD 21(12), 2002; with a second operator next to the conjunction:
+// Abdulla, Bjesse and Een, "Symbolic reachability analysis based on SAT
+// solvers", TACAS 2000, section 4, where conjunctions and equivalences have
+// one vertex per operator and operands, and the inverters are on the edges).
+// Operands have lower numbers than the gates that read them; node 0 is the
+// constant 0.
 class LogicGraph {
  public:
   LogicGraph() : gates_(1), table_(size_t{1} << 12, kNone) {}
@@ -151,12 +155,19 @@ struct Machine {
   // for the first, 2 for the second, 3 for both.
   std::vector<uint8_t> stateOnly;
   std::vector<uint8_t> designs;
+  // Per node, whether it is data read from a memory, which no class takes
+  // (KInductionProblem::memoryReadData).
+  std::vector<uint8_t> readData;
 
   uint32_t firstInput() const { return static_cast<uint32_t>(1 + registers.size()); }
   bool isRegister(uint32_t node) const { return node != 0 && node < firstInput(); }
 };
 
-// Reads the logic the open outputs depend on, through any number of cycles.
+// Reads the logic the open outputs depend on, through any number of cycles
+// (Biere, Clarke, Raimi and Zhu, "Verifying safety properties of a PowerPC
+// microprocessor using symbolic model checking without BDDs", CAV 1999,
+// section 4: a state variable outside the cone of influence of a property
+// does not affect it and can be removed).
 bool buildMachine(const KInductionProblem& problem, const StateSignalInput& input,
                   size_t nodeLimit, Machine& machine) {
   std::unordered_map<size_t, BoolExpr*> transitionOf;
@@ -214,7 +225,12 @@ bool buildMachine(const KInductionProblem& problem, const StateSignalInput& inpu
   // value whose next value is its own, and a register without a start value
   // that only stores the value of such a register, or its inverse. A
   // high-impedance value that logic reads, an X literal and a net without a
-  // driver are registers of the first kind. In the three-valued run a
+  // driver are registers of the first kind (Nopper and Scholl, "Symbolic
+  // model checking for incomplete designs with flexible modeling of
+  // unknowns", IEEE Transactions on Computers 62(6), 2013, definition 9: the
+  // output of a missing part is the unknown value in every state and under
+  // every input; theorem 4: a value that is known all the same holds for any
+  // sequential design in the place of that part). In the three-valued run a
   // register of the second kind is unknown at boot and, its next value being
   // unknown in every cycle, in every cycle after: the inverse of an unknown
   // value is unknown, and so is the OR of an unknown value with its product
@@ -457,15 +473,21 @@ bool buildMachine(const KInductionProblem& problem, const StateSignalInput& inpu
   const size_t nodes = machine.logic.size();
   machine.stateOnly.assign(nodes, 1);
   machine.designs.assign(nodes, 0);
+  machine.readData.assign(nodes, 0);
+  std::vector<uint8_t> readsMemory(nodes, 0);
   for (uint32_t node = 1; node < nodes; ++node) {
     if (machine.isRegister(node)) {
       machine.designs[node] = machine.registers[node - 1].second ? 2 : 1;
+      readsMemory[node] = problem.memoryCells.contains(machine.registers[node - 1].symbol);
+      machine.readData[node] = problem.memoryReadData.contains(machine.registers[node - 1].symbol);
     } else if (node < machine.firstGate) {
       machine.stateOnly[node] = 0;
     } else {
       const uint32_t a = nodeOf(machine.logic.left(node)), b = nodeOf(machine.logic.right(node));
       machine.stateOnly[node] = machine.stateOnly[a] & machine.stateOnly[b];
       machine.designs[node] = machine.designs[a] | machine.designs[b];
+      readsMemory[node] = readsMemory[a] | readsMemory[b];
+      machine.readData[node] = readsMemory[node];
     }
   }
   return true;
@@ -499,8 +521,10 @@ void encodeGate(SATSolverWrapper& solver, bool difference, int out, int a, int b
 // next-state functions with every other register and input free: every code
 // but the start one is a candidate for a code never held, and falls when a
 // step leads to it (Flanagan and Leino, "Houdini, an annotation assistant for
-// ESC/Java", 2000, section 3; van Eijk's thesis, 1997, section 6.3, for a
-// register taken on its own). The start code moves on while some held code
+// ESC/Java", 2000, section 3; van Eijk, "Formal methods for the verification
+// of digital circuits", PhD thesis, TU Eindhoven, 1997, section 6.3, for a
+// group of registers taken on its own, with all other registers as inputs).
+// The start code moves on while some held code
 // does not lead back to it. Narrow registers go first: unused codes are those
 // of a state register of a few bits, and the search ends at its work limit.
 size_t findHeldCodes(Machine& machine, Config::SolverType solverType, const StateSignalLimits& limits) {
@@ -665,7 +689,8 @@ size_t findHeldCodes(Machine& machine, Config::SolverType solverType, const Stat
 // solver", J. UCS 10(12), 2004, section 2.1). A step the solver finds for
 // one register is tried on all (Kuehlmann, "Dynamic transition relation
 // simplification for bounded property checking", ICCAD 2004, section 5.2:
-// an assignment that the solver finds joins the simulation vectors). A
+// the simulation vectors are random at first, and an assignment that the
+// solver finds joins them; section 6.2: over a step from a free state). A
 // register is asked again when one that it reads was found. The search ends
 // at its work limit.
 //
@@ -881,7 +906,10 @@ size_t findHeldOnes(Machine& machine, Config::SolverType solverType, const State
 // Signals that have the same value, or the opposite one, in every state they
 // were split by. All start in one class, with the polarity of the first state
 // (van Eijk, "Sequential equivalence checking based on structural
-// similarities", IEEE TCAD 19(7), 2000, equation 4); each word of values
+// similarities", IEEE TCAD 19(7), 2000, equation 4; Kuehlmann, "Dynamic
+// transition relation simplification for bounded property checking", ICCAD
+// 2004, section 5.2, algorithm 3: all vertices in one cluster, each with the
+// polarity of the first bit of its simulation vector); each word of values
 // splits the classes and is then dropped. Members stay in circuit order.
 class Partition {
  public:
@@ -1041,13 +1069,19 @@ class Prover {
       if (machine.stateOnly[node] != 0) laterNode_.push_back(node);
     }
     laterItem_.assign(nodes_, kNone);
+    // The gates that read registers only are members a second time, as they
+    // are one cycle later (Kuehlmann, "Dynamic transition relation
+    // simplification for bounded property checking", ICCAD 2004, sections 5.2
+    // and 6.3: the vertices of all time frames start in one cluster, and a
+    // vertex may be merged with one of another time frame).
     std::vector<uint32_t> items;
     for (uint32_t node = 0; node < nodes_; ++node) {
+      if (machine.readData[node] != 0) continue;
       if (node < machine.firstInput() || node >= machine.firstGate) items.push_back(node);
     }
     for (uint32_t i = 0; i < laterNode_.size(); ++i) {
       laterItem_[laterNode_[i]] = nodes_ + i;
-      items.push_back(nodes_ + i);
+      if (machine.readData[laterNode_[i]] == 0) items.push_back(nodes_ + i);
     }
     partition_ = std::make_unique<Partition>(items, nodes_ + laterNode_.size());
     state_.assign(machine.registers.size(), 0);
@@ -1065,6 +1099,7 @@ class Prover {
   bool prove();
   size_t chosenStartBits() const { return chosenStartBits_; }
   size_t rounds() const { return rounds_; }
+  size_t fullRounds() const { return fullRounds_; }
   bool provesOutput(size_t output);
 
  private:
@@ -1092,7 +1127,7 @@ class Prover {
   // The relation.
   std::vector<RelationClass> selectRelation() const;
   void findBase();
-  bool round();
+  bool round(bool reuse);
   enum class Start { Holds, Changed, Open };
   Start startHolds();
 
@@ -1177,6 +1212,10 @@ class Prover {
   std::vector<uint8_t> previousTied_;
   std::vector<uint32_t> provedEqualTo_, provedBefore_;
   std::vector<uint8_t> unchanged_;
+  // Whether this round took an answer of the round before, and the rounds run
+  // because the one before them had.
+  bool tookAnswer_ = false;
+  size_t fullRounds_ = 0;
   // Per leaf of the merged graph, the machine node it stands for, the class it
   // leads, and edges that have its value by the relation.
   std::vector<uint32_t> leafNode_;
@@ -1322,7 +1361,12 @@ bool Prover::simulate(size_t set, size_t frames) {
 // again; the last state of its first pattern is taken. All signals then
 // stand in one class, each with the value it has in this state. Any state is
 // allowed here: the relation is only looked for, and a start state that
-// satisfies it is asked for at the end.
+// satisfies it is asked for at the end (Kuehlmann, "Dynamic transition
+// relation simplification for bounded property checking", ICCAD 2004, section
+// 5.2, algorithm 3: the polarities come from a random simulation vector; van
+// Eijk, "Formal methods for the verification of digital circuits", PhD
+// thesis, TU Eindhoven, 1997, section 4.4.2: the refinement may start from
+// another relation than the one the initial values give).
 //
 // Why not 0 at boot (our observation): the two designs can then go through
 // cycles before the reset in which their states do not match, a one-hot
@@ -1445,9 +1489,11 @@ bool Prover::settleStart(size_t frames) {
 // is such a gate. They take part in every round: an equality that a round
 // does not assume can be broken by a state of that round, and a class only
 // ever splits. A gate of the constant's class with an operand in that class
-// is left out, as the operand says the same. Where one of the designs has no
-// register in a class, the first few of its gates stand for it as well,
-// whatever they read.
+// is left out, as the operand says the same (Lu and Cheng, "IChecker: an
+// efficient checker for inductive invariants", HLDVT 2006, section III.A: a
+// candidate that the constraints of the others already enforce gets none of
+// its own). Where one of the designs has no register in a class, the first
+// few of its gates stand for it as well, whatever they read.
 std::vector<RelationClass> Prover::selectRelation() const {
   std::vector<RelationClass> relation;
   for (const uint32_t leader : partition_->classes()) {
@@ -1622,7 +1668,9 @@ void Prover::buildLeaves() {
 // register with another first signal. A tie that is new can only take states
 // away. The values the registers of the logic can take together are then
 // among those of the round before (our reading: two groups share no
-// variable), and two signals that were equal on all of them still are.
+// variable), and two signals that were equal on all of them still are. This
+// saves time in the rounds on the way only: prove() ends with a round that
+// asks everything, so no proof rests on it.
 void Prover::markUnchanged() {
   const uint32_t registers = machine_.firstInput();
   const bool first = previousLeader_.size() != registers;
@@ -1742,7 +1790,15 @@ void Prover::markUnchanged() {
 // first signal of its class: it takes that signal's place once a query has
 // proved the two equal (Mishchenko, Chatterjee, Brayton and Een,
 // "Improvements to combinational equivalence checking", ICCAD 2006, section
-// 3.1).
+// 3.1). The two may be equal only under the relation the round assumes. The
+// place is therefore taken in the graph of this round only, where the
+// relation is assumed throughout (Lu and Cheng, "IChecker: an efficient
+// checker for inductive invariants", HLDVT 2006, section III.B, algorithm
+// III.4: a pair proved with all the constraints simplifies the model the next
+// pairs are asked on; Kuehlmann, "Dynamic transition relation simplification
+// for bounded property checking", ICCAD 2004, section 4.1, equation 8: logic
+// simplified under a condition is, together with that condition, the logic
+// itself).
 Edge Prover::place(uint32_t item, Edge edge) {
   target_.resize(merged_.size(), kNone);
   asked_.resize(merged_.size(), 0);
@@ -1754,6 +1810,7 @@ Edge Prover::place(uint32_t item, Edge edge) {
       partition_->leaderOf(before) == partition_->leaderOf(item)) {
     const Edge result = invertIf(image_[before], phase(before) != phase(item));
     provedEqualTo_[item] = before;
+    tookAnswer_ = true;
     if (result != edge) target_[nodeOf(edge)] = invertIf(result, isInverted(edge));
     return result;
   }
@@ -1820,6 +1877,15 @@ int Prover::literalOf(SATSolverWrapper& solver, Edge edge) {
   return isInverted(edge) ? -literal_[node] : literal_[node];
 }
 
+// Whether two edges are equal: a small window of the logic next to them
+// first, then a larger one, then all of it (Biere, Fazekas, Fleury and
+// Froleyks, "Clausal equivalence sweeping", FMCAD 2024, section III: sweeping
+// in the bounded environment of a variable, with the bound raised later and
+// the size limited; Baumgartner, Mony, Paruthi, Kanzelman and Janssen,
+// "Scalable sequential equivalence checking across arbitrary design
+// transformations", ICCD 2006, section IV.B: a cut near the target with
+// inputs in place of the gates behind it, refined where that is too coarse).
+// The sizes and the conflict limits are our choice.
 Prover::Answer Prover::ask(Edge a, Edge b, int64_t conflicts) {
   stamp_.resize(merged_.size(), 0);
   side_.resize(merged_.size(), 0);
@@ -2217,7 +2283,10 @@ bool Prover::learn(const std::vector<std::pair<uint32_t, bool>>& model) {
   // The last pass moved a class: the logic is read again, so that the check
   // below sees the state as it now stands.
   if (!settled) evaluateCone();
-  // Patterns that do not satisfy the relation are dropped.
+  // Patterns that do not satisfy the relation are dropped (Case, "On
+  // invariants to characterize the state space for sequential logic synthesis
+  // and formal verification", PhD thesis, UC Berkeley, 2009, section 2.5.2,
+  // algorithm 10: patterns that fail the inductive hypothesis are masked).
   uint64_t bad = 0;
   for (const auto& entry : relation_) {
     const uint64_t word = (entry.leader == 0 ? 0 : state_[entry.leader - 1]) ^
@@ -2238,7 +2307,11 @@ bool Prover::learn(const std::vector<std::pair<uint32_t, bool>>& model) {
   evaluate();
   advance();
   refineFrame();
-  // Up to 32 more cycles under random inputs, while they split a class. The
+  // Up to 32 more cycles under random inputs, while they split a class (Mony,
+  // Baumgartner, Mishchenko and Brayton, "Speculative reduction-based scalable
+  // redundancy identification", DATE 2009, section 4, second enhancement: the
+  // trace of an inductive step is extended by time steps with random inputs
+  // to split more classes; the number of cycles is our choice). The
   // first one splits by the state itself, which satisfies the relation, and
   // the second by the state after it, where a register shows its next value:
   // both are always run.
@@ -2252,13 +2325,16 @@ bool Prover::learn(const std::vector<std::pair<uint32_t, bool>>& model) {
 // One round: the relation is assumed for the current cycle and asked for the
 // next one (van Eijk, TCAD 2000, equation 5). All formulas are built anew, and
 // a register keeps its own leaf: what the relation says about its class is
-// added as constraints. True when every class holds, a fixed point.
-bool Prover::round() {
+// added as constraints. Answers of the round before stand with `reuse` only.
+// True when every class holds.
+bool Prover::round(bool reuse) {
   relation_ = selectRelation();
   ++rounds_;
   const size_t changesBefore = partition_->changes();
   buildLeaves();
   markUnchanged();
+  if (!reuse) provedBefore_.assign(nodes_, kNone);
+  tookAnswer_ = false;
   findBase();
   open_.clear();
   std::vector<uint32_t> classOfGate(nodes_, kNone);
@@ -2339,9 +2415,9 @@ bool Prover::round() {
 // have their values in it and the solver gives the others; the relation and
 // the codes are then evaluated on that one state (Moon, Bjesse and Pixley, "A
 // compositional approach to the combination of combinational and sequential
-// equivalence checking of circuit designs", DATE 2007, section 4: one pair of
-// states that respects the mapping is written down). What does not hold in
-// it leaves the relation, and the rounds go on.
+// equivalence checking of circuits without known reset states", DATE 2007,
+// section 4: one pair of states that respects the mapping is written down).
+// What does not hold in it leaves the relation, and the rounds go on.
 Prover::Start Prover::startHolds() {
   ++epoch_;
   stamp_.resize(merged_.size(), 0);
@@ -2425,10 +2501,21 @@ Prover::Start Prover::startHolds() {
   return Start::Holds;
 }
 
+// The relation is a fixed point when the whole of equation 5 of van Eijk (TCAD
+// 2000), applied to it once more, gives it back (his theorem 2). A round that
+// took answers of the round before does not show that, so the same relation is
+// asked again in full.
 bool Prover::prove() {
   chooseStart();
+  bool reuse = true;
   for (size_t round = 0; round < limits_.rounds; ++round) {
-    if (!this->round()) continue;
+    const bool holds = this->round(reuse);
+    reuse = !holds || !tookAnswer_;
+    if (!holds) continue;
+    if (!reuse) {
+      ++fullRounds_;
+      continue;
+    }
     const Start start = startHolds();
     if (start == Start::Holds) return true;
     if (start == Start::Open) return false;
@@ -2462,6 +2549,7 @@ StateSignalResult proveStateSignalCorrespondence(
   Prover prover(machine, solverType, limits);
   result.completed = prover.prove();
   result.rounds = prover.rounds();
+  result.fullRounds = prover.fullRounds();
   if (!result.completed) return result;
   result.chosenStartBits = prover.chosenStartBits();
   for (size_t i = 0; i < machine.outputs.size(); ++i) {

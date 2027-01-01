@@ -11,12 +11,15 @@ add_library(kepler_sec STATIC
     kinduction/KInductionEngine.cpp
     kinduction/OutputBatching.cpp
     model/SecNetlistChecks.cpp
+    model/ClockLevels.cpp
     model/SequentialDesignModel.cpp
     model/StatefulCellDecomposition.cpp
     pdr/PDREngine.cpp
+    proof/CombinationalCheck.cpp
     proof/DualRailEncoding.cpp
     proof/InternalRelations.cpp
     proof/SignalCorrespondence.cpp
+    proof/StartState.cpp
     proof/StateSignalCorrespondence.cpp
     proof/ProofEngineShared.cpp
     proof/TransitionExprResolver.cpp

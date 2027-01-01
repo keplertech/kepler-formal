@@ -228,7 +228,8 @@ class CExReportCliTest(unittest.TestCase):
                                  "--cex-report", self.report)
                     report = self.read_report()
                     self.assertEqual(report["first_bad_cycle"], 1)
-                    self.assertEqual(len(report["reset"]["inputs"]), 3)
+                    # The step before the first edge, and two for each cycle.
+                    self.assertEqual(len(report["reset"]["inputs"]), 7)
                     self.assertTrue(all(f["values"]["rst"] == "1"
                                         for f in report["reset"]["inputs"]))
                     a = report["inputs"][0]["values"]["a"]
@@ -257,9 +258,10 @@ class CExReportCliTest(unittest.TestCase):
             self.assertIn("defs.svh", dependencies)
 
     def test_no_report_on_inconclusive(self):
-        self.write_pair("module top(input clk, output y); assign y=0; endmodule\n",
-                        "module top(input clk, output y); reg [1:0] q=0; "
-                        "always @(posedge clk) q<={q[0],1'b1}; assign y=q[1]; endmodule\n")
+        self.write_pair("module top(input clk, rst, output y); assign y=0; endmodule\n",
+                        "module top(input clk, rst, output y); reg [2:0] q; "
+                        "always @(posedge clk) if(rst) q<=0; else q<=q+1; "
+                        "assign y=q==7; endmodule\n")
         self.run_cli("-sv", "-v", "sec", "-k", "1", "--sec-engine", "k_induction",
                      "--design1", self.reference, "--design2", self.candidate,
                      "--cex-report", self.report, expected=2)

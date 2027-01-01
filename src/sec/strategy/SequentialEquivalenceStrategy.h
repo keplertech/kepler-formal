@@ -53,6 +53,12 @@ struct SecResetPortSpec {
 struct SecResetSpec {
   size_t cycles = 0;
   std::vector<SecResetPortSpec> ports;
+  // The clocks that run in the reset. Without a name the clock runs if the
+  // designs have only one.
+  std::vector<std::string> clocks;
+  // The solver queries that the search for a known 0 against a known 1 after the
+  // reset may take for each output that is not proved. 0 sets no limit.
+  size_t searchQueryLimit = 20000;
 
   bool enabled() const {
     return cycles != 0 && !ports.empty();
@@ -78,8 +84,7 @@ struct SequentialEquivalenceProofProgress { // LCOV_EXCL_LINE
   std::vector<SequentialEquivalenceUnprovenOutput> unprovenOutputs;
 };
 
-// The state bits of one design that a dual-rail proof may still hold as X when
-// the outputs are first compared.
+// The registers of one design without a known value where the comparison starts.
 struct SequentialEquivalenceUnknownState {  // LCOV_EXCL_LINE
   size_t unknownBits = 0;
   size_t stateBits = 0;
@@ -87,20 +92,14 @@ struct SequentialEquivalenceUnknownState {  // LCOV_EXCL_LINE
   std::vector<std::string> examples;
 };
 
-// What a dual-rail proof starts from. The proof takes every state bit at its
-// boot value, X where the design gives none, through the reset window; a bit
-// the window cannot reach with a value stays X. Empty in the binary encoding,
-// which skips the outputs reading such state.
+// What the declared start values, or the declared reset, leave unknown
+// (StartState.h).
 struct SequentialEquivalenceResetReport {  // LCOV_EXCL_LINE
   // Zero when no reset window was given.
   size_t resetCycles = 0;
-  // The binary passes (binary_relation_round) were allowed to run. They start
-  // matched unknown registers of the two designs from one common value.
-  bool binaryPasses = false;
-  // State signal correspondence was allowed to run. It proves outputs from
-  // one start state, which it chooses among those the unknown registers
-  // allow.
-  bool stateSignalPass = false;
+  // The clocks that ran in the reset, and the clocks of the registers.
+  std::vector<std::string> runningClocks;
+  std::vector<std::string> clocks;
   std::array<SequentialEquivalenceUnknownState, 2> unknownState;
 
   bool leavesUnknownState() const {
@@ -118,22 +117,27 @@ struct SequentialEquivalenceResult {  // LCOV_EXCL_LINE
   // Inconclusive, and no difference within this many steps, when the engine
   // tells.
   std::optional<size_t> searchedSteps;
+  // On how many outputs the engine used up its solver queries. After a declared
+  // reset this is the search for a difference on the outputs that are not
+  // compared, and the limit that it had.
+  size_t outputsAtQueryLimit = 0;
+  size_t searchQueryLimit = 0;
   size_t coveredOutputs = 0;
   size_t totalOutputs = 0;
   std::optional<SequentialEquivalenceProofProgress> proofProgress;
   std::vector<std::string> skippedObservedOutputs;
-  std::vector<std::string> resetUnanchoredSkippedOutputs;
   std::vector<std::string> multiClockDomainSkippedOutputs;
   std::vector<std::string> opaqueCellSkippedOutputs;
   std::vector<ExtractedBoundaryReportEntry> extractedBoundaryReports;
   SequentialEquivalenceResetReport resetReport;
-  // Of the proved outputs of a binary run, those that read state without a
-  // known start value. They are proved on three-valued values: no input
-  // sequence gives a known 0 in one design against a known 1 in the other.
-  size_t outputsProvedOnUnknownState = 0;
-  // The outputs compared on three-valued values that a random simulation
-  // never saw with a known value in both designs.
-  std::vector<std::string> outputsNeverSeenKnown;
+  // The outputs that are not proved as they can be unknown, in either design: a
+  // register behind them has no known value where the comparison starts. A
+  // difference may hide behind the unknown values.
+  std::vector<std::string> outputsNotCompared;
+  // The outputs proved by comparing the logic between matching registers, for
+  // every state of the registers (CombinationalCheck.h). They are among the
+  // covered and the proved ones.
+  std::vector<std::string> outputsProvedCombinationally;
   std::optional<KInductionResult::CounterexampleWitness> witness;
   // With a difference, when a waveform was asked for: the counterexample
   // replayed on the two designs as a value change dump, and a SystemVerilog
@@ -151,6 +155,15 @@ struct SequentialEquivalenceResult {  // LCOV_EXCL_LINE
     return (100.0 * static_cast<double>(coveredOutputs)) /
            static_cast<double>(totalOutputs);
   }
+
+  // What the log says about the outputs above, a line each; empty when there
+  // are none.
+  std::vector<std::string> unknownOutputLines() const;
+  // The same for outputsProvedCombinationally: which they are, and what such a
+  // proof says.
+  std::vector<std::string> combinationalProofLines() const;
+  // `reason` with those lines.
+  std::string fullReason() const;
 };
 
 struct SequentialDesignModel;
@@ -183,34 +196,25 @@ class SequentialEquivalenceStrategy {
   // Gives a PDR run at most `queries` predecessor queries: a run that uses
   // them up ends inconclusive. 0 sets no limit.
   void setPdrQueryLimit(size_t queries) { pdrQueryLimit_ = queries; }
+  // Whether a PDR run that finds a difference also builds the trace to it, a
+  // search of its own without a limit.
+  void setPdrTrace(bool enabled) { pdrTrace_ = enabled; }
+  // Compares the outputs only at the rising edges of the top input `clock`, and
+  // not in every step. Empty for every step.
+  void setComparedClock(std::string clock) { comparedClock_ = std::move(clock); }
   SequentialEquivalenceResult runExtractedModels(
       const SequentialDesignModel& model0,
       const SequentialDesignModel& model1,
       size_t maxK) const;
-  // Whether an input that only opens latches of `model` is a clock of `other`:
-  // `model` is then extracted again with that input as a clock. The two
-  // designs are compared as one product machine that reads each input once
-  // (van Eijk, "Sequential Equivalence Checking Based on Structural
-  // Similarities", IEEE TCAD 2000, section III), so both see its edges.
-  static bool opensLatchesWithClockOf(const SequentialDesignModel& model,
-                                      const SequentialDesignModel& other);
-
- private:
-  // The proof on the two models as they are: one case of the start levels of
-  // the clocks.
-  SequentialEquivalenceResult runStartCase(
+  // The second stage alone: the two models compared in every step from their
+  // initial states. A property check, whose state bits all have an initial
+  // value, uses it directly.
+  SequentialEquivalenceResult compareFromInitialStates(
       const SequentialDesignModel& model0,
       const SequentialDesignModel& model1,
       size_t maxK) const;
 
-  // The outputs a binary run left out because they read state without a known
-  // start value, proved in the dual-rail encoding and added to `result`.
-  void proveUnanchoredOutputs(
-      const SequentialDesignModel& model0,
-      const SequentialDesignModel& model1,
-      size_t maxK,
-      SequentialEquivalenceResult& result) const;
-
+ private:
   naja::NL::SNLDesign* top0_;
   naja::NL::SNLDesign* top1_;
   KEPLER_FORMAL::Config::SolverType solverType_;
@@ -225,6 +229,8 @@ class SequentialEquivalenceStrategy {
   // The names of the only outputs to compare; empty for all of them.
   std::unordered_set<std::string> comparedOutputs_;
   size_t pdrQueryLimit_ = 0;
+  bool pdrTrace_ = true;
+  std::string comparedClock_;
 };
 
 namespace detail {

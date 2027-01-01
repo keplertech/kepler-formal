@@ -47,8 +47,12 @@ SAT solver finished: UNSAT in <s> s
 | `--binary-relation-round <bool>` | Switch for the binary passes of dual-rail SEC: retry unproved internal relations in binary semantics and constrain the proved pairs on the rails, and run signal correspondence on the binary functions. Defaults to `true`; SEC only. |
 | `--signal-correspondence <bool>` | Try outputs the register relations leave open by signal correspondence; state signal correspondence runs first. Defaults to `true`; SEC only. |
 | `--signal-correspondence-step <n>` | Clock cycles one induction step of the binary signal correspondence runs spans; registers are compared every `n` cycles, outputs every cycle. Defaults to `1`; SEC only. |
-| `--sec-reset-cycles <n>` | Hold user-listed reset ports active for `n` SEC cycles; SEC only. |
+| `--sec-memory-bit-limit <n>` | Largest memory with a write port, in bits, that SEC models. Defaults to `1024`; `0` sets no limit; SEC only. |
+| `--sec-compare-at-rising-edge <clock>` | Compare the outputs only at the rising edges of this clock, not in every step; SEC only. See [sec-clock-handling.md](sec-clock-handling.md#comparing-at-a-rising-edge-only). |
+| `--sec-reset-cycles <n>` | Hold user-listed reset ports active for the first `n` clock cycles; SEC only. |
 | `--sec-reset-port <name=0\|1>` | Add a top-level reset port asserted value. Repeat for multiple reset ports; SEC only. |
+| `--sec-reset-clock <name>` | Name a clock that runs during the reset, when the designs have several. Repeat for more; SEC only. |
+| `--sec-reset-search-query-limit <n>` | Solver queries that the search for a difference after the reset gets for each output that is not proved. Defaults to `20000`; `0` sets no limit; SEC only. |
 | `--cex-report <file>` | Write a [JSON counterexample report](cex-report.md) on SEC or LEC differences only. |
 | `--export-schematic-trace <bool>` | Write the [schematic trace](cex-report.md#schematic-trace) of a SEC or LEC difference: the counterexample report with the schematic items. Defaults to `false`. |
 | `--output-dir <dir>` | Folder that receives the [files of a SEC run](sec-flags-spec.md#files-of-a-run). Defaults to `kepler_formal_results`; SEC only. |
@@ -79,8 +83,8 @@ SAT solver finished: UNSAT in <s> s
 | `--python_design1_top <top>`, `--python_design2_top <top>` | Per-design top modules of Python-built designs. Only valid in `python` mode. |
 | `--compact` | Reduce peak memory. In SEC, extract and release design 1 before loading design 2. |
 | `--report-skipped-pos` | Emit skipped-PO reports in the current working directory. |
-| `--latch-abstraction <bool>` | Phase-abstract clock-driven latches. Defaults to `true`; `false` makes every latch output opaque as before, data-enabled latches included. SEC only; see [sec-latch-support.md](sec-latch-support.md). |
-| `--data-latch-model <bool>` | Model data-enabled latches (enable is data logic, not a clock phase) as step-transparent state. Defaults to `true`; `false` leaves such latches opaque. SEC only; see [sec-latch-support.md](sec-latch-support.md). |
+| `--latch-abstraction <bool>` | Model latches. Defaults to `true`; `false` makes every latch output opaque, data-enabled latches included. SEC and property checking only; see [sec-latch-support.md](sec-latch-support.md). |
+| `--data-latch-model <bool>` | Model data-enabled latches (enable is data logic, not a clock phase) as step-transparent state. Defaults to `true`; `false` leaves such latches opaque. Property checking only; see [sec-latch-support.md](sec-latch-support.md). |
 
 ## YAML config flags
 
@@ -97,6 +101,8 @@ SAT solver finished: UNSAT in <s> s
 | `binary_relation_round` | bool | Switch for the binary passes of dual-rail SEC: retry unproved internal relations in binary semantics and constrain the proved pairs on the rails, and run signal correspondence on the binary functions. Defaults to `true`. |
 | `signal_correspondence` | bool | Try outputs the register relations leave open by signal correspondence; state signal correspondence runs first. Defaults to `true`. |
 | `signal_correspondence_step` | integer | Clock cycles one induction step of the binary signal correspondence runs spans. Defaults to `1`. |
+| `sec_memory_bit_limit` | integer | Same as `--sec-memory-bit-limit`. Defaults to `1024`. |
+| `sec_compare_at_rising_edge` | string | Same as `--sec-compare-at-rising-edge`. |
 | `sec_reset` | map | Optional SEC reset bootstrap. See [sec-reset-bootstrap.md](sec-reset-bootstrap.md). |
 | `cex_report` | string | Non-empty [JSON counterexample](cex-report.md) destination; no file is written for other verdicts. |
 | `export_schematic_trace` | bool | Defaults to `false`. Same as `--export-schematic-trace`. |

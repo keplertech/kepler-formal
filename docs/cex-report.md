@@ -23,7 +23,10 @@ contains:
 - `command`, `arguments`, `working_directory`: a shell-escaped command, the exact
   argument tokens, and the original working directory relative to the report.
 - `verdict`, `engine`, `first_bad_cycle`: `different`, the selected engine, and
-  the zero-based cycle in the public trace. LEC uses cycle zero.
+  the zero-based step of the trace in which the outputs differ. A step is a
+  moment in which inputs may change, and a clock cycle is at least two of them
+  (see [sec-clock-handling.md](sec-clock-handling.md)); the field names keep
+  `cycle`. LEC uses step zero.
 - `designs`: **reference is `--design1`, candidate is `--design2`**. Each records
   its format, elaborated top, ordered input file paths, Liberty files,
   Python technology files, defines, and selected black-box boundary paths.
@@ -34,14 +37,13 @@ contains:
   File and directory paths are relative to the report folder,
   with absolute paths used when no relative path exists (for example another
   Windows drive). Source-location annotations retain frontend spelling.
-- `inputs`: every public cycle through the bad cycle, with port values as bit
+- `inputs`: every step through the bad one, with port values as bit
   strings, highest bit index first. Inputs outside the solved cone are completed
-  with zero. `reset.inputs` separately records the reset/bootstrap prefix;
-  replay that prefix before public cycle zero. `reset.cycles` and `reset.ports`
-  also record the requested reset setup. When the clocks are independent (see
-  [sec-clock-handling.md](sec-clock-handling.md)), a clock input's value in a
-  cycle says whether that clock has an edge in the cycle, not its level.
-- `mismatches`: output port, bit, cycle, and `values.reference` /
+  with zero. The value of a clock is its level in that step. `reset.inputs`
+  separately records the steps of a declared reset; replay them before step
+  zero. `reset.cycles` and `reset.ports` record the
+  requested reset setup, in clock cycles.
+- `mismatches`: output port, bit, step (`cycle`), and `values.reference` /
   `values.candidate`. Dual-rail values are decoded from each design's rails;
   only binary-defined mismatches are reported. SEC report recovery solves the
   full checked-output cone after finding a difference, so the trace and all

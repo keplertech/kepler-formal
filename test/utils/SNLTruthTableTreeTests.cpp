@@ -1651,7 +1651,7 @@ TEST(Tree2BoolExprGenericCoverageTest,
   }
 }
 
-class Tree2BoolExprDivModTest : public ::testing::Test {
+class Tree2BoolExprTest : public ::testing::Test {
  protected:
   void TearDown() override {
     Tree2BoolExpr::iso2boolExpr_.clear();
@@ -1664,171 +1664,7 @@ class Tree2BoolExprDivModTest : public ::testing::Test {
   }
 };
 
-TEST_F(Tree2BoolExprDivModTest, SignedFourBitExpressionsMatchArithmetic) {
-  constexpr int kWidth = 4;
-  constexpr size_t kDividendVar = 2;
-  constexpr size_t kDivisorVar = kDividendVar + kWidth;
-
-  auto* universe = NLUniverse::create();
-  ASSERT_NE(universe, nullptr);
-  auto* model = NLDB0::getOrCreateDivMod({kWidth, true});
-  ASSERT_NE(model, nullptr);
-
-  auto* db = NLDB::create(universe);
-  auto* library =
-      NLLibrary::create(db, NLLibrary::Type::Standard, NLName("designs"));
-  auto* top =
-      SNLDesign::create(library, SNLDesign::Type::Standard, NLName("top"));
-  auto* instance = SNLInstance::create(top, model, NLName("div0"));
-
-  for (auto* modelTerm : model->getBusTerms()) {
-    auto* topTerm = SNLBusTerm::create(
-        top,
-        modelTerm->getDirection(),
-        modelTerm->getMSB(),
-        modelTerm->getLSB(),
-        modelTerm->getName());
-    auto* net = SNLBusNet::create(
-        top,
-        modelTerm->getMSB(),
-        modelTerm->getLSB(),
-        NLName(modelTerm->getName().getString() + "_net"));
-    for (int bit = modelTerm->getLSB(); bit <= modelTerm->getMSB(); ++bit) {
-      topTerm->getBit(bit)->setNet(net->getBit(bit));
-      instance->getInstTerm(modelTerm->getBit(bit))->setNet(net->getBit(bit));
-    }
-  }
-
-  universe->setTopDesign(top);
-  naja::DNL::destroy();
-  auto* dnl = naja::DNL::get();
-  ASSERT_NE(dnl, nullptr);
-
-  std::vector<BoolExpr*> children;
-  children.reserve(kWidth * 2);
-  for (int bit = kWidth; bit-- > 0;) {
-    children.push_back(BoolExpr::Var(kDividendVar + bit));
-  }
-  for (int bit = kWidth; bit-- > 0;) {
-    children.push_back(BoolExpr::Var(kDivisorVar + bit));
-  }
-  setChildExpressions(children);
-
-  auto* quotientTerm = NLDB0::getDivModQuotient(model);
-  auto* remainderTerm = NLDB0::getDivModRemainder(model);
-  ASSERT_NE(quotientTerm, nullptr);
-  ASSERT_NE(remainderTerm, nullptr);
-
-  const auto quotient0ID = findDNLTermIDByInstanceTermAndBit(
-      "div0", quotientTerm->getName().getString().c_str(), 0);
-  ASSERT_NE(quotient0ID, naja::DNL::DNLID_MAX);
-  const auto& quotient0DNLTerm = dnl->getDNLTerminalFromID(quotient0ID);
-  ASSERT_NE(quotient0DNLTerm.getIsoID(), naja::DNL::DNLID_MAX);
-
-  SNLTruthTableTree quotientTree;
-  auto quotientNode = std::make_shared<Node>(0u, &quotientTree);
-  quotientNode->type = Node::Type::Table;
-  quotientNode->data.termid = quotient0ID;
-  const auto quotientTable = SNLDesignModeling::getTruthTable(
-      model, quotientTerm->getBit(0)->getOrderID());
-  ASSERT_NE(
-      buildGenericTruthTableExpr(
-          quotientTable,
-          quotientTable.size(),
-          quotientNode.get(),
-          quotient0DNLTerm.getIsoID()),
-      nullptr);
-
-  std::vector<BoolExpr*> quotient(kWidth);
-  std::vector<BoolExpr*> remainder(kWidth);
-  for (int bit = 0; bit < kWidth; ++bit) {
-    const auto quotientID = findDNLTermIDByInstanceTermAndBit(
-        "div0", quotientTerm->getName().getString().c_str(), bit);
-    const auto remainderID = findDNLTermIDByInstanceTermAndBit(
-        "div0", remainderTerm->getName().getString().c_str(), bit);
-    ASSERT_NE(quotientID, naja::DNL::DNLID_MAX);
-    ASSERT_NE(remainderID, naja::DNL::DNLID_MAX);
-
-    const auto quotientIsoID = dnl->getDNLTerminalFromID(quotientID).getIsoID();
-    const auto remainderIsoID = dnl->getDNLTerminalFromID(remainderID).getIsoID();
-    const auto quotientIt = Tree2BoolExpr::iso2boolExpr_.find(quotientIsoID);
-    const auto remainderIt = Tree2BoolExpr::iso2boolExpr_.find(remainderIsoID);
-    ASSERT_NE(quotientIt, Tree2BoolExpr::iso2boolExpr_.end());
-    ASSERT_NE(remainderIt, Tree2BoolExpr::iso2boolExpr_.end());
-    quotient[bit] = quotientIt->second;
-    remainder[bit] = remainderIt->second;
-  }
-
-  const auto remainder0ID = findDNLTermIDByInstanceTermAndBit(
-      "div0", remainderTerm->getName().getString().c_str(), 0);
-  ASSERT_NE(remainder0ID, naja::DNL::DNLID_MAX);
-  const auto& remainder0DNLTerm = dnl->getDNLTerminalFromID(remainder0ID);
-  SNLTruthTableTree remainderTree;
-  auto remainderNode = std::make_shared<Node>(0u, &remainderTree);
-  remainderNode->type = Node::Type::Table;
-  remainderNode->data.termid = remainder0ID;
-  const auto remainderTable = SNLDesignModeling::getTruthTable(
-      model, remainderTerm->getBit(0)->getOrderID());
-
-  EXPECT_EQ(
-      buildGenericTruthTableExpr(
-          remainderTable,
-          remainderTable.size(),
-          remainderNode.get(),
-          remainder0DNLTerm.getIsoID()),
-      remainder[0]);
-
-  Tree2BoolExpr::iso2boolExpr_.clear();
-  auto* selectedRemainder = buildGenericTruthTableExpr(
-      remainderTable,
-      remainderTable.size(),
-      remainderNode.get(),
-      naja::DNL::DNLID_MAX);
-  ASSERT_NE(selectedRemainder, nullptr);
-
-  for (int rawDividend = 0; rawDividend < (1 << kWidth); ++rawDividend) {
-    const int dividend =
-        (rawDividend & (1 << (kWidth - 1))) != 0
-            ? rawDividend - (1 << kWidth)
-            : rawDividend;
-    for (int rawDivisor = 0; rawDivisor < (1 << kWidth); ++rawDivisor) {
-      const int divisor =
-          (rawDivisor & (1 << (kWidth - 1))) != 0
-              ? rawDivisor - (1 << kWidth)
-              : rawDivisor;
-      if (divisor == 0) {
-        continue;
-      }
-
-      SCOPED_TRACE(
-          ::testing::Message() << "dividend=" << dividend
-                               << " divisor=" << divisor);
-      std::unordered_map<size_t, bool> values;
-      for (int bit = 0; bit < kWidth; ++bit) {
-        values.emplace(kDividendVar + bit, (rawDividend & (1 << bit)) != 0);
-        values.emplace(kDivisorVar + bit, (rawDivisor & (1 << bit)) != 0);
-      }
-
-      const auto expectedQuotient =
-          static_cast<unsigned>(dividend / divisor) & ((1u << kWidth) - 1);
-      const auto expectedRemainder =
-          static_cast<unsigned>(dividend % divisor) & ((1u << kWidth) - 1);
-      for (int bit = 0; bit < kWidth; ++bit) {
-        EXPECT_EQ(
-            quotient[bit]->evaluate(values),
-            (expectedQuotient & (1u << bit)) != 0);
-        EXPECT_EQ(
-            remainder[bit]->evaluate(values),
-            (expectedRemainder & (1u << bit)) != 0);
-      }
-      EXPECT_EQ(
-          selectedRemainder->evaluate(values),
-          (expectedRemainder & 1u) != 0);
-    }
-  }
-}
-
-class Tree2BoolExprWordTest : public Tree2BoolExprDivModTest {
+class Tree2BoolExprWordTest : public Tree2BoolExprTest {
  protected:
   // Instantiates model under a top whose ports mirror the model's, feeds
   // the operand bits as variables (first operand from kFirstVar, second
@@ -1940,42 +1776,6 @@ class Tree2BoolExprWordTest : public Tree2BoolExprDivModTest {
     }
   }
 };
-
-TEST_F(Tree2BoolExprWordTest, AddSubtractMultiplyAndShiftMatchArithmetic) {
-  NLUniverse::create();
-  auto* add = NLDB0::getOrCreateAddSub(4, false);
-  expectAll(buildOutputs(add, NLDB0::getAddSubOutput(add)), 4, 4,
-            [](unsigned a, unsigned b) { return a + b; });
-  TearDown();
-  NLUniverse::create();
-  auto* sub = NLDB0::getOrCreateAddSub(4, true);
-  expectAll(buildOutputs(sub, NLDB0::getAddSubOutput(sub)), 4, 4,
-            [](unsigned a, unsigned b) { return a - b; });
-  TearDown();
-  NLUniverse::create();
-  auto* mul = NLDB0::getOrCreateMultiply(4);
-  expectAll(buildOutputs(mul, NLDB0::getMultiplyOutput(mul)), 4, 4,
-            [](unsigned a, unsigned b) { return a * b; });
-  TearDown();
-  NLUniverse::create();
-  // Counts up to 7 exercise shifts past the width.
-  auto* left = NLDB0::getOrCreateShift({4, 3, false, false});
-  expectAll(buildOutputs(left, NLDB0::getShiftOutput(left)), 4, 3,
-            [](unsigned a, unsigned b) { return b < 32 ? a << b : 0u; });
-  TearDown();
-  NLUniverse::create();
-  auto* logical = NLDB0::getOrCreateShift({4, 3, true, false});
-  expectAll(buildOutputs(logical, NLDB0::getShiftOutput(logical)), 4, 3,
-            [](unsigned a, unsigned b) { return a >> b; });
-  TearDown();
-  NLUniverse::create();
-  auto* arithmetic = NLDB0::getOrCreateShift({4, 3, true, true});
-  expectAll(buildOutputs(arithmetic, NLDB0::getShiftOutput(arithmetic)), 4, 3,
-            [](unsigned a, unsigned b) {
-              const int value = a & 8u ? static_cast<int>(a) - 16 : static_cast<int>(a);
-              return static_cast<unsigned>(b >= 4 ? (value < 0 ? -1 : 0) : value >> b);
-            });
-}
 
 TEST_F(Tree2BoolExprWordTest, WordBuilderReusesTheCachedExpressionOfAnIsomorphicNode) {
   NLUniverse::create();

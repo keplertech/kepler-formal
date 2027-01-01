@@ -32,6 +32,11 @@ struct BorrowedDesignOptions {
   // Config::setSecDataLatchModel. The call restores the caller's settings.
   bool latchAbstraction = true;
   bool dataLatchModel = true;
+  // See Config::setSecMemoryBitLimit. The call restores the caller's setting.
+  size_t memoryBitLimit = Config::kDefaultSecMemoryBitLimit;
+  // SEC compares the outputs only at the rising edges of this clock; empty: in
+  // every step.
+  std::string comparedClock;
   // SEC reset bootstrap: cycles and ports are given together. A spec with
   // only one of the two is rejected instead of silently ignored.
   SEC::SecResetSpec secReset;
