@@ -165,8 +165,9 @@ std::pair<SNLDesign*, SNLInstParameter*> makeMutableLut(
   return {design, parameter};
 }
 
+// A flip-flop that loads the input, or one that only keeps its value.
 SNLDesign* makeUnresetFlop(NLLibrary* library, const std::string& name,
-                          bool addCombinationalOutput) {
+                          bool addCombinationalOutput, bool keepsItsValue = false) {
   auto* design = SNLDesign::create(library, NLName(name));
   auto* input = SNLScalarTerm::create(design, SNLTerm::Direction::Input, NLName("I"));
   auto* clock = SNLScalarTerm::create(design, SNLTerm::Direction::Input, NLName("CLK"));
@@ -178,7 +179,7 @@ SNLDesign* makeUnresetFlop(NLLibrary* library, const std::string& name,
   input->setNet(inputNet);
   clock->setNet(clockNet);
   output->setNet(outputNet);
-  instance->getInstTerm(NLDB0::getDFFData())->setNet(inputNet);
+  instance->getInstTerm(NLDB0::getDFFData())->setNet(keepsItsValue ? outputNet : inputNet);
   instance->getInstTerm(NLDB0::getDFFClock())->setNet(clockNet);
   instance->getInstTerm(NLDB0::getDFFOutput())->setNet(outputNet);
   if (addCombinationalOutput) {
@@ -209,7 +210,7 @@ void runTests() {
   auto* partialFirst = makeUnresetFlop(library0, "partial_first", true);
   auto* partialSecond = makeUnresetFlop(library1, "partial_second", true);
   auto* inconclusiveFirst = makeUnresetFlop(library0, "inconclusive_first", false);
-  auto* inconclusiveSecond = makeUnresetFlop(library1, "inconclusive_second", false);
+  auto* inconclusiveSecond = makeUnresetFlop(library1, "inconclusive_second", false, true);
   auto opaqueFirst =
       makeOpaqueBoundary(library0, primitives0, "opaque_first", "primary");
   auto opaqueSecond =
@@ -401,10 +402,11 @@ void runTests() {
   options.secEngine = SEC::SecEngine::KInduction;
   options.secEncoding = SEC::SecEncoding::Binary;
   options.maxK = 1;
-  // The register starts unknown, so only the output on the wire is proved.
+  // The register starts unknown, and its output is proved by its equal next value.
+  // Only the output without a driver is left.
   check(verifyBorrowedDesigns(partialFirst, partialSecond, options, result) == 1 &&
             result.status == RunStatus::PartiallyProved &&
-            result.provenOutputs == 1 && result.coveredOutputs == 1 &&
+            result.provenOutputs == 2 && result.coveredOutputs == 2 &&
             result.totalOutputs == 3 && !result.skippedObservedOutputs.empty(),
         "partial SEC verdict/counts changed: " + result.reason);
   checkState();
