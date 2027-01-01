@@ -5,6 +5,7 @@
 #include <array>
 #include <cstdlib>
 #include <gtest/gtest.h>
+#include <random>
 #include <sstream>
 #include <unordered_set>
 
@@ -1183,53 +1184,39 @@ TEST_F(InternalRelationsTests, BinaryRetryWithoutLazyTransitionsProvesNothing) {
                   .empty());
 }
 
-// The most significant bit of the product of two `a.size()`-bit operands,
-// as an array multiplier of AND, XOR and OR nodes.
-BoolExpr* productMsb(const std::vector<BoolExpr*>& a,
-                     const std::vector<BoolExpr*>& b) {
-  const size_t n = a.size();
-  std::vector<BoolExpr*> acc(2 * n, BoolExpr::createFalse());
-  for (size_t i = 0; i < n; ++i) {
-    BoolExpr* carry = BoolExpr::createFalse();
-    for (size_t j = 0; j < n; ++j) {
-      BoolExpr* partial = BoolExpr::And(a[j], b[i]);
-      BoolExpr* half = BoolExpr::Xor(acc[i + j], partial);
-      BoolExpr* sum = BoolExpr::Xor(half, carry);
-      carry = BoolExpr::Or(BoolExpr::And(acc[i + j], partial),
-                           BoolExpr::And(carry, half));
-      acc[i + j] = sum;
-    }
-    for (size_t k = i + n; k < 2 * n; ++k) {
-      BoolExpr* sum = BoolExpr::Xor(acc[k], carry);
-      carry = BoolExpr::And(acc[k], carry);
-      acc[k] = sum;
-    }
-  }
-  return acc[2 * n - 1];
-}
-
 TEST_F(InternalRelationsTests, UndecidedPartitionGivesUpEachPairUnderItsOwnBudget) {
-  // Two registers holding the top bit of a*b and of b*a: equal, but the
-  // commutativity of a 14-bit multiplier is far beyond the partition's
-  // conflict budget, so the pair is retried alone and then given up.
-  constexpr size_t kWidth = 14;
+  // Two registers load `in`, one of them inverted for a word that has a chosen
+  // parity over each of 128 random groups of five of its 128 bits. The budget of the
+  // partition does not find that word, so the pair is retried alone and given up.
+  constexpr size_t kBits = 128;
   KInductionProblem problem;
   problem.state0Symbols = {2};
   problem.state1Symbols = {3};
-  problem.allSymbols = {2, 3};
-  std::vector<BoolExpr*> a;
-  std::vector<BoolExpr*> b;
-  for (size_t bit = 0; bit < kWidth; ++bit) {
-    for (auto* operand : {&a, &b}) {
-      const size_t symbol = problem.allSymbols.size() + 10;
-      problem.inputSymbols.push_back(symbol);
-      problem.allSymbols.push_back(symbol);
-      operand->push_back(BoolExpr::Var(symbol));
+  problem.allSymbols = {2, 3, 4};
+  problem.inputSymbols = {4};
+  std::mt19937 random(1);
+  std::vector<BoolExpr*> bits;
+  std::vector<bool> word;
+  for (size_t bit = 0; bit < kBits; ++bit) {
+    problem.inputSymbols.push_back(10 + bit);
+    problem.allSymbols.push_back(10 + bit);
+    bits.push_back(BoolExpr::Var(10 + bit));
+    word.push_back(random() % 2 != 0);
+  }
+  BoolExpr* hit = BoolExpr::createTrue();
+  for (size_t row = 0; row < kBits; ++row) {
+    BoolExpr* parity = BoolExpr::createFalse();
+    bool value = false;
+    for (size_t i = 0; i < 5; ++i) {
+      const size_t at = random() % kBits;
+      parity = BoolExpr::Xor(parity, bits[at]);
+      value = value != word[at];
     }
+    hit = BoolExpr::And(hit, value ? parity : BoolExpr::Not(parity));
   }
   problem.initialStateAssignments = {{2, false}, {3, false}};
-  problem.transitions0 = {{2, productMsb(a, b)}};
-  problem.transitions1 = {{3, productMsb(b, a)}};
+  problem.transitions0 = {{2, BoolExpr::Var(4)}};
+  problem.transitions1 = {{3, BoolExpr::Xor(BoolExpr::Var(4), hit)}};
 
   setenv("KEPLER_SEC_DIAG", "1", 1);
   testing::internal::CaptureStdout();
@@ -1240,8 +1227,7 @@ TEST_F(InternalRelationsTests, UndecidedPartitionGivesUpEachPairUnderItsOwnBudge
 
   EXPECT_TRUE(proved.empty());
   EXPECT_NE(diag.find("status=unknown"), std::string::npos) << diag;
-  EXPECT_NE(diag.find("SEC diag: internal relation given up"), std::string::npos)
-      << diag;
+  EXPECT_NE(diag.find("SEC diag: internal relation given up (unknown)"), std::string::npos) << diag;
 }
 
 TEST_F(InternalRelationsTests, RefutedRelationsAreReportedWithDiagnostics) {

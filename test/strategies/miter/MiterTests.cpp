@@ -2475,64 +2475,59 @@ TEST_F(MiterTests, TruthTableDependenciesRejectOutputsAndOutOfRangeTerms) {
   }
 }
 
-TEST_F(MiterTests, LibertyMultiOutputReducedTruthTablesMatchIssue236Functions) {
-  const auto libertyPath = testTempPath("issue_236.lib");
+// Issue #236: a cell with several outputs, one of them between the inputs, where each
+// output reads some of the inputs only.
+TEST_F(MiterTests, LibertyMultiOutputReducedTruthTablesMatchTheirFunctions) {
+  const auto libertyPath = testTempPath("several_outputs.lib");
   {
     std::ofstream liberty(libertyPath);
     ASSERT_TRUE(liberty.good());
     liberty << R"liberty(
-library (issue_236) {
+library (several_outputs) {
   cell (gate) {
     pin (a) { direction : input; }
     pin (b) { direction : input; }
     pin (c) { direction : input; }
-    pin (c_in) { direction : input; }
-    pin (c_out) {
-      direction : output;
-      function : "((a ^ b ^ c) & d) | ((a ^ b ^ c) & c_in) | (d & c_in)";
-    }
+    pin (e) { direction : input; }
+    pin (all) { direction : output; function : "((a | b) & c) | (d & e)"; }
     pin (d) { direction : input; }
-    pin (c2) {
-      direction : output;
-      function : "(a & b) | (a & c) | (b & c)";
-    }
-    pin (so) { direction : output; function : "a ^ b ^ c ^ d ^ c_in"; }
+    pin (low) { direction : output; function : "(a & b) | c"; }
+    pin (none) { direction : output; function : "!(a | b | c | d | e)"; }
   }
 }
 )liberty";
   }
-  auto* universe = NLUniverse::create();
-  auto* db = NLDB::create(universe);
+  auto* db = NLDB::create(NLUniverse::create());
   auto* library = NLLibrary::create(
-      db, NLLibrary::Type::Primitives, NLName("issue_236"));
+      db, NLLibrary::Type::Primitives, NLName("several_outputs"));
   SNLLibertyConstructor constructor(library);
   constructor.construct(libertyPath);
   auto* model = library->getSNLDesign(NLName("gate"));
   ASSERT_NE(nullptr, model);
   ASSERT_EQ(3u, SNLDesignModeling::getTruthTableCount(model));
-  auto* c2 = model->getScalarTerm(NLName("c2"));
+  auto* low = model->getScalarTerm(NLName("low"));
   auto* d = model->getScalarTerm(NLName("d"));
-  ASSERT_NE(nullptr, c2);
+  ASSERT_NE(nullptr, low);
   ASSERT_NE(nullptr, d);
   EXPECT_EQ(5u, d->getOrderID());
-  const auto table = SNLDesignModeling::getTruthTable(model, c2->getOrderID());
+  const auto table = SNLDesignModeling::getTruthTable(model, low->getOrderID());
   ASSERT_EQ(3u, table.size());
   EXPECT_EQ(std::vector<size_t>({0, 1, 2}),
             NLBitDependencies::decodeBits(table.getDependencies()));
 
-  // Exhaust every input assignment against arithmetic specified independently
-  // of the Liberty parser and its truth-table input ordering.
+  // Every input assignment, against functions written here once more.
   expectScalarPrimitiveTruthTable(
       model, [](const std::string& output, const ScalarTruthAssignment& input) {
-        const unsigned abc = input.at("a") + input.at("b") + input.at("c");
-        if (output == "c2") {
-          return abc >= 2;
+        const bool a = input.at("a"), b = input.at("b"), c = input.at("c");
+        const bool d = input.at("d"), e = input.at("e");
+        if (output == "low") {
+          return (a && b) || c;
         }
-        if (output == "c_out") {
-          return (abc % 2 + input.at("d") + input.at("c_in")) >= 2;
+        if (output == "all") {
+          return ((a || b) && c) || (d && e);
         }
-        EXPECT_EQ("so", output);
-        return (abc + input.at("d") + input.at("c_in")) % 2 != 0;
+        EXPECT_EQ("none", output);
+        return !a && !b && !c && !d && !e;
       });
 }
 

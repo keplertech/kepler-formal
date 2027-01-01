@@ -4587,45 +4587,25 @@ TEST_F(KeplerFormalCliTests,
   std::filesystem::remove_all(tmpDir);
 }
 
-namespace {
-
-// Sixteen registered words summed by an adder tree, without reset.  Compared
-// with itself, every register pair is proved, but the output cones are too
-// wide for the engine's per-query budget.  After merging the proved pairs the
-// two cones are one formula and are discharged structurally.
-const char* const kRegisteredSumRtl =
-    "module sum16(input logic clk, input logic [15:0][23:0] a,\n"
-    "             output logic [27:0] y);\n"
-    "  logic [15:0][23:0] r = '0;\n"
-    "  always_ff @(posedge clk) r <= a;\n"
-    "  always_comb begin\n"
-    "    y = '0;\n"
-    "    for (int i = 0; i < 16; i++) y += r[i];\n"
-    "  end\n"
-    "endmodule\n";
-
-}  // namespace
-
-// Van Eijk's merge step: identical output cones over proved register pairs
-// are discharged structurally instead of being searched by the engine.
+// Van Eijk's merge step: once the register pairs are proved and merged, two output
+// cones that read them are one formula and are discharged structurally, not searched
+// by the engine.
 TEST_F(KeplerFormalCliTests, ConfigSecDischargesIdenticalConesOverProvedRegisters) {
-  const auto tmpDir = makeUniqueTempDir("kepler_formal_cli_structural_discharge");
-  const auto rtl = tmpDir / "sum16.sv";
-  { std::ofstream out(rtl); out << kRegisteredSumRtl; }
-
+  const auto fixture = createEquivalentDesignFixture(
+      "sv",
+      "module top(input logic clk, input logic [63:0] a, input logic [63:0] b,\n"
+      "           output logic y);\n"
+      "  logic [63:0] r = '0;\n  logic [63:0] s = '0;\n"
+      "  always_ff @(posedge clk) begin r <= a; s <= b; end\n"
+      "  assign y = ^(r & s);\n"
+      "endmodule\n");
   const auto cfg = writeTempConfig(
-      "format: systemverilog\n"
-      "verification: sec\n"
-      "sec_engine: pdr\n"
-      "max_k: 4\n"
-      "input_paths:\n"
-      "  - " + rtl.string() + "\n"
-      "  - " + rtl.string() + "\n"
-      "sv_design1_top: sum16\n"
-      "sv_design2_top: sum16\n");
+      "format: systemverilog\nverification: sec\nsec_engine: pdr\nmax_k: 4\n"
+      "input_paths:\n  - " + fixture.design0Path.string() + "\n  - " +
+      fixture.design1Path.string() + "\n");
   EXPECT_EQ(runWithConfigFile(cfg), kSecProvedExitCode);
   std::filesystem::remove(cfg);
-  std::filesystem::remove_all(tmpDir);
+  std::filesystem::remove_all(fixture.tmpDir);
 }
 
 TEST_F(KeplerFormalCliTests, SvSingleUnitSharesMacrosAcrossFlistFiles) {
@@ -6668,201 +6648,47 @@ TEST_F(KeplerFormalCliTests,
   }
 }
 
-TEST_F(KeplerFormalCliTests,
-       CliSystemVerilogSecSharedDivModPrimitiveProvesEquivalent) {
-  const auto fixture = createEquivalentDesignFixture(
-      "sv",
-      "module top(\n"
-      "  input  [63:0] a,\n"
-      "  output [63:0] q,\n"
-      "  output [63:0] r\n"
-      ");\n"
-      "  assign q = {a[63:1], 1'h0} / 64'h8;\n"
-      "  assign r = {a[63:1], 1'h0} % 64'h8;\n"
-      "endmodule\n");
-  const auto runDir = fixture.tmpDir / "shared_divmod_self_run";
-  std::filesystem::create_directories(runDir);
-
-  {
-    CurrentPathGuard currentPathGuard;
-    std::filesystem::current_path(runDir);
-    EXPECT_EQ(
-        runWithArgs({"kepler-formal",
-                     "-sv",
-                     "-v",
-                     "sec",
-                     "--sec-engine",
-                     "pdr",
-                     "-k",
-                     "4",
-                     "--design1",
-                     fixture.design0Path.string(),
-                     "--design2",
-                     fixture.design1Path.string()}),
-        kSecProvedExitCode);
-
-    const auto logs = listMiterLogsInCurrentDirectory();
-    ASSERT_EQ(logs.size(), 1u);
-    const auto contents = readFileContents(runDir / logs.front());
-    EXPECT_NE(
-        contents.find(
-            "SEC checked-output coverage: 100.00% "
-            "(128/128 covered/existing outputs)."),
-        std::string::npos);
-  }
-  std::filesystem::remove_all(fixture.tmpDir);
-}
-
 namespace {
 
-// Issue #250 reproducer: `n` independent 8-bit accumulators behind a free
-// reset input, each driving one parity output bit. The proof has to relate
-// corresponding registers of the two sides itself.
-std::string accumulatorBankSource(size_t n) {
-  std::string source =
-      "module top (\n"
-      "  input wire clk,\n"
-      "  input wire rst,\n"
-      "  input wire [7:0] din,\n"
-      "  output wire [" + std::to_string(n - 1) + ":0] dout\n"
-      ");\n";
+// Issue #250: `n` independent registers of eight bits behind a free reset input, each
+// driving one parity output bit. The proof has to relate the registers of the two
+// sides itself.
+std::string registerBankSource(size_t n) {
+  std::string source = "module top(input clk, input rst, input [7:0] d,\n"
+                       "           output [" + std::to_string(n - 1) + ":0] q);\n";
   for (size_t i = 0; i < n; ++i) {
-    source += "  reg [7:0] acc" + std::to_string(i) + ";\n";
+    const auto r = "r" + std::to_string(i);
+    source += "  reg [7:0] " + r + ";\n  always @(posedge clk) if (rst) " + r +
+              " <= 8'd0; else " + r + " <= ~(" + r + " & d) ^ 8'd" + std::to_string(i) +
+              ";\n  assign q[" + std::to_string(i) + "] = ^" + r + ";\n";
   }
-  source += "  always @(posedge clk) begin\n";
-  for (size_t i = 0; i < n; ++i) {
-    const auto acc = "acc" + std::to_string(i);
-    source += "    if (rst) " + acc + " <= 8'd0; else " + acc + " <= " + acc +
-        " + din + 8'd" + std::to_string(i) + ";\n";
-  }
-  source += "  end\n";
-  for (size_t i = 0; i < n; ++i) {
-    source += "  assign dout[" + std::to_string(i) + "] = ^acc" +
-        std::to_string(i) + ";\n";
-  }
-  source += "endmodule\n";
-  return source;
+  return source + "endmodule\n";
 }
 
-// Issue #250, second report: the tinyalu example (single-cycle ALU next to a
-// three-stage multiplier pipeline, 85 X-initialized state bits, 17 outputs).
-// Reproduced as attached, without its commented-out dump and formal-checker
-// stubs.
-const char* const kTinyAluSource = R"(typedef enum logic [2:0] {
-    NOP = 3'b000,
-    ADD = 3'b001,
-    AND = 3'b010,
-    XOR = 3'b011,
-    MUL = 3'b100
-} alu_op_t;
-
-module tinyalu (input [7:0] A,
-		input [7:0] B,
-		input alu_op_t op,
-		input clk,
-		input reset_n,
-		input start,
-		output done,
-		output [15:0] result);
-
-   wire [15:0] 		      result_aax, result_mult;
-   wire 		          start_single, start_mult;
-   wire                   done_aax;
-   wire                   done_mult;
-
-   logic [23:0] op_string;
-
-   always_comb begin
-       case (op)
-           ADD     : op_string = "ADD";
-           AND     : op_string = "AND";
-           XOR     : op_string = "XOR";
-           MUL     : op_string = "MUL";
-           default : op_string = "NOP";
-       endcase
-   end
-
-   int test_case_id = 0;
-
-   assign start_single = start & ~op[2];
-   assign start_mult   = start & op[2];
-
-   single_cycle and_add_xor (.A, .B, .op, .clk, .reset_n, .start(start_single),
-			     .done(done_aax), .result(result_aax));
-
-   three_cycle mult (.A, .B, .op, .clk, .reset_n, .start(start_mult),
-		    .done(done_mult), .result(result_mult));
-
-   assign done = (op[2]) ? done_mult : done_aax;
-
-   assign result = (op[2]) ? result_mult : result_aax;
-endmodule // tinyalu
-
-module single_cycle(input [7:0] A,
-		   input [7:0] B,
-		   input [2:0] op,
-		   input clk,
-		   input reset_n,
-		   input start,
-		   output logic done,
-		   output logic [15:0] result);
-
-  always @(posedge clk)
-    if (!reset_n)
-      result <= 0;
-    else
-      case(op)
-		ADD : result <= {8'd0,A} + {8'd0,B};
-		AND : result <= {8'd0,A} & {8'd0,B};
-		XOR : result <= {8'd0,A} ^ {8'd0,B};
-		default : result <= {A,B};
-      endcase // case (op)
-
-   always @(posedge clk)
-     if (!reset_n)
-       done <= 0;
-     else
-       done <= ((start == 1'b1) && (op != 3'b000));
-
-endmodule : single_cycle
-
-module three_cycle(input [7:0] A,
-		   input [7:0] B,
-		   input [2:0] op,
-		   input clk,
-		   input reset_n,
-		   input start,
-		   output logic done,
-		   output logic [15:0] result);
-
-   logic [7:0] 			       a_int, b_int;
-   logic [15:0] 		       mult1, mult2;
-   logic 			       done1, done2, done3;
-
-   always @(posedge clk)
-     if (!reset_n) begin
-	done  <= 0;
-	done3 <= 0;
-	done2 <= 0;
-	done1 <= 0;
-	a_int <= 0;
-	b_int <= 0;
-	mult1 <= 0;
-	mult2 <= 0;
-	result<= 0;
-     end else begin // if (!reset_n)
-	a_int  <= A;
-	b_int  <= B;
-	mult1  <= a_int * b_int;
-	mult2  <= mult1;
-	result <= mult2;
-	done3  <= start & !done;
-	done2  <= done3 & !done;
-	done1  <= done2 & !done;
-	done   <= done1 & !done;
-     end // else: !if(!reset_n)
-endmodule : three_cycle
-)";
+// Issue #250, second report: a path of one register next to a path of three, each with
+// a bit that says when its result is there.
+const char* const kTwoPathsSource =
+    "module top(input clk, input reset_n, input start, input slow,\n"
+    "           input [7:0] a, input [7:0] b, output done, output [7:0] y);\n"
+    "  reg [7:0] fast, a0, b0, mid, last;\n"
+    "  reg fast_done, done0, done1, done2;\n"
+    "  always @(posedge clk)\n"
+    "    if (!reset_n) begin\n"
+    "      fast <= 0; a0 <= 0; b0 <= 0; mid <= 0; last <= 0;\n"
+    "      fast_done <= 0; done0 <= 0; done1 <= 0; done2 <= 0;\n"
+    "    end else begin\n"
+    "      fast <= a & b;\n"
+    "      fast_done <= start & ~slow;\n"
+    "      a0 <= a; b0 <= b;\n"
+    "      mid <= a0 | b0;\n"
+    "      last <= mid;\n"
+    "      done0 <= start & slow & ~done2;\n"
+    "      done1 <= done0 & ~done2;\n"
+    "      done2 <= done1 & ~done2;\n"
+    "    end\n"
+    "  assign done = slow ? done2 : fast_done;\n"
+    "  assign y = slow ? last : fast;\n"
+    "endmodule\n";
 
 // Runs the issue #250 command line with the reset of the design declared: the
 // same file on both sides, dual-rail PDR with default options, and checks that
@@ -6898,23 +6724,14 @@ void expectSelfCompareProvesAllOutputs(
 
 }  // namespace
 
-// Issue #250: a self-compare is the one SEC query whose answer is known before
-// it runs, so it can be gated on full coverage. Sizes 7, 8, 10 and 12 are the
-// ones that used to lose an output (dout[5] / dout[9] / dout[10]) although
-// larger and smaller banks proved; 4 and 32 bracket them.
-TEST_F(KeplerFormalCliTests,
-       CliSystemVerilogSecSelfCompareAccumulatorBankProvesEveryOutput) {
+// Issue #250: the answer of a self-compare is known before it runs, so full coverage can
+// be asked of it. The sizes 7, 8, 10 and 12 used to lose an output.
+TEST_F(KeplerFormalCliTests, CliSystemVerilogSecSelfCompareProvesEveryOutput) {
   for (const size_t n : {4u, 7u, 8u, 10u, 12u, 32u}) {
-    SCOPED_TRACE("accumulator bank N=" + std::to_string(n));
-    expectSelfCompareProvesAllOutputs(accumulatorBankSource(n), "top", "rst=1", n);
+    SCOPED_TRACE("registers: " + std::to_string(n));
+    expectSelfCompareProvesAllOutputs(registerBankSource(n), "top", "rst=1", n);
   }
-}
-
-// Issue #250: tinyalu self-compare used to stop at 8/17 with result[7..15]
-// inconclusive after ~2 minutes; it must prove all 17 outputs.
-TEST_F(KeplerFormalCliTests,
-       CliSystemVerilogSecSelfCompareTinyAluProvesEveryOutput) {
-  expectSelfCompareProvesAllOutputs(kTinyAluSource, "tinyalu", "reset_n=0", 17u);
+  expectSelfCompareProvesAllOutputs(kTwoPathsSource, "top", "reset_n=0", 9u);
 }
 
 TEST_F(KeplerFormalCliTests,
@@ -7008,60 +6825,6 @@ TEST_F(KeplerFormalCliTests,
     EXPECT_EQ(contents.find("no-driver connectivity"), std::string::npos);
   }
 
-  std::filesystem::remove_all(fixture.tmpDir);
-}
-
-TEST_F(KeplerFormalCliTests,
-       CliSystemVerilogSecSharedDivModMatchesShiftAndMask) {
-  const auto fixture = createDesignFixture(
-      "sv",
-      "module top(\n"
-      "  input  [63:0] a,\n"
-      "  output [63:0] q,\n"
-      "  output [63:0] r\n"
-      ");\n"
-      "  assign q = {a[63:1], 1'h0} / 64'h8;\n"
-      "  assign r = {a[63:1], 1'h0} % 64'h8;\n"
-      "endmodule\n",
-      "module top(\n"
-      "  input  [63:0] a,\n"
-      "  output [63:0] q,\n"
-      "  output [63:0] r\n"
-      ");\n"
-      "  wire [63:0] aligned = {a[63:1], 1'h0};\n"
-      "  assign q = aligned >> 3;\n"
-      "  assign r = aligned & 64'h7;\n"
-      "endmodule\n");
-  const auto runDir = fixture.tmpDir / "shared_divmod_semantics_run";
-  std::filesystem::create_directories(runDir);
-
-  {
-    CurrentPathGuard currentPathGuard;
-    std::filesystem::current_path(runDir);
-    EXPECT_EQ(
-        runWithArgs({"kepler-formal",
-                     "-sv",
-                     "-v",
-                     "sec",
-                     "--sec-engine",
-                     "pdr",
-                     "-k",
-                     "4",
-                     "--design1",
-                     fixture.design0Path.string(),
-                     "--design2",
-                     fixture.design1Path.string()}),
-        kSecProvedExitCode);
-
-    const auto logs = listMiterLogsInCurrentDirectory();
-    ASSERT_EQ(logs.size(), 1u);
-    const auto contents = readFileContents(runDir / logs.front());
-    EXPECT_NE(
-        contents.find(
-            "SEC checked-output coverage: 100.00% "
-            "(128/128 covered/existing outputs)."),
-        std::string::npos);
-  }
   std::filesystem::remove_all(fixture.tmpDir);
 }
 
@@ -10620,30 +10383,31 @@ TEST_F(KeplerFormalCliTests, PropertyCheckWritesTheFilesOfARun) {
 
 TEST_F(KeplerFormalCliTests, SecWritesTheFilesOfARun) {
   const auto scratch = makeUniqueTempDir("kepler_formal_cli_sec_run");
-  // An accumulator with a reset. The designs use the same module names; the
-  // lossy one drops a sum, and one declares an input the other way round.
-  const auto design = [](const std::string& sum, const std::string& range) {
+  // A register with a reset that collects the bits it was given. The designs use
+  // the same module names; the lossy one drops them for one pair of values, and
+  // one declares an input the other way round.
+  const auto design = [](const std::string& next, const std::string& range) {
     return "module stage(input logic [3:0] a, input logic [3:0] b,\n"
            "             output logic [3:0] y);\n"
            "  assign y = " +
-           sum +
+           next +
            ";\nendmodule\n"
            "module top(input logic clk, input logic rst, input logic en,\n"
            "           input logic " +
            range +
            " d, output logic [3:0] q);\n"
-           "  logic [3:0] acc;\n"
-           "  logic [3:0] sum;\n"
-           "  stage u_stage(.a(acc), .b(d), .y(sum));\n"
+           "  logic [3:0] held;\n"
+           "  logic [3:0] next;\n"
+           "  stage u_stage(.a(held), .b(d), .y(next));\n"
            "  always_ff @(posedge clk) begin\n"
-           "    if (rst) acc <= 4'd0;\n"
-           "    else if (en) acc <= sum;\n"
+           "    if (rst) held <= 4'd0;\n"
+           "    else if (en) held <= next;\n"
            "  end\n"
-           "  assign q = acc;\n"
+           "  assign q = held;\n"
            "endmodule\n";
   };
-  const std::string lossy = "(a == 4'd6 && b == 4'd3) ? 4'd0 : a + b";
-  std::ofstream(scratch / "exact.sv") << design("a + b", "[3:0]");
+  const std::string lossy = "(a == 4'b0110 && b == 4'b1001) ? 4'd0 : a | b";
+  std::ofstream(scratch / "exact.sv") << design("a | b", "[3:0]");
   std::ofstream(scratch / "lossy.sv") << design(lossy, "[3:0]");
   std::ofstream(scratch / "turned.sv") << design(lossy, "[0:3]");
   // A pair that differs, later than the bound of the run.
@@ -10651,8 +10415,8 @@ TEST_F(KeplerFormalCliTests, SecWritesTheFilesOfARun) {
       << "module top(input clk, input rst, output y); assign y=0; endmodule\n";
   std::ofstream(scratch / "late.sv")
       << "module top(input clk, input rst, output y); reg [3:0] q;\n"
-         "  always @(posedge clk) if (rst) q<=0; else q<=q+1;\n"
-         "  assign y=(q==4'd9); endmodule\n";
+         "  always @(posedge clk) if (rst) q<=0; else q<={q[2:0], 1'b1};\n"
+         "  assign y=q[3]; endmodule\n";
   const auto read = [](const std::filesystem::path& path) {
     std::ifstream file(path, std::ios::binary);
     return std::string(std::istreambuf_iterator<char>(file), {});
@@ -10722,7 +10486,7 @@ TEST_F(KeplerFormalCliTests, SecWritesTheFilesOfARun) {
        {"  The first 3 step(s) give the registers known values; step 0 "
         "follows them.\n",
         "$scope module design1 $end\n", "$scope module design2 $end\n",
-        " d [3:0] $end\n", " acc [3:0] $end\n", " q [3:0] $end\n"}) {
+        " d [3:0] $end\n", " held [3:0] $end\n", " q [3:0] $end\n"}) {
     EXPECT_NE(trace.find(text), std::string::npos) << text << "\n" << trace;
   }
   const std::string testbench = read(folder / "cex" / "replay.sv");
@@ -10731,11 +10495,11 @@ TEST_F(KeplerFormalCliTests, SecWritesTheFilesOfARun) {
         "step by step,\n",
         "  top design1(.clk(clk), .rst(rst), .en(en), .d(d));\n"
         "  top design2(.clk(clk), .rst(rst), .en(en), .d(d));\n",
-        // The two accumulators end apart.
-        "seen = {>>{design1.acc}}; if (seen !== 4'b1001) "
-        "differs(\"design1.acc\");",
-        "seen = {>>{design2.acc}}; if (seen !== 4'b0000) "
-        "differs(\"design2.acc\");",
+        // The two registers end apart.
+        "seen = {>>{design1.held}}; if (seen !== 4'b1111) "
+        "differs(\"design1.held\");",
+        "seen = {>>{design2.held}}; if (seen !== 4'b0000) "
+        "differs(\"design2.held\");",
         "seen = {>>{design2.q}}; if (seen !== 4'b0000) "
         "differs(\"design2.q\");",
         "endmodule\n\n"

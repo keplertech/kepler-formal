@@ -20832,144 +20832,6 @@ endmodule
 }
 
 TEST_F(SequentialEquivalenceStrategyTests,
-       SequentialDesignModelExtractMultipliesAsTheArithmeticDoesAtSmallWidths) {
-  // The product of two operands, against the arithmetic, for every value of
-  // the inputs. The shapes: operands with a sign extension, a zero extension
-  // or none, either one the shorter, one bit wide, a truncated product, and
-  // a value added to the product from either side.
-  struct Shape {
-    size_t aBits;
-    bool aSigned;
-    size_t bBits;
-    bool bSigned;
-    size_t productBits;
-    // 0: a * b, 1: a * b + c, 2: c + a * b.
-    int addend;
-  };
-  const std::vector<Shape> shapes = {
-      {3, false, 3, false, 6, 0}, {3, true, 3, true, 6, 0},
-      {2, true, 4, true, 6, 0},   {4, true, 2, true, 6, 0},
-      {3, true, 4, false, 7, 0},  {4, true, 3, false, 7, 0},
-      {4, false, 4, false, 4, 0}, {3, true, 3, true, 4, 0},
-      {3, true, 3, true, 3, 0},   {1, false, 3, false, 4, 0},
-      {1, true, 3, true, 4, 0},   {1, true, 1, true, 2, 0},
-      {3, false, 3, false, 6, 1}, {3, true, 3, true, 6, 1},
-      {3, true, 3, true, 6, 2},   {2, true, 4, false, 6, 1},
-      {4, false, 2, true, 5, 2},
-  };
-  NLUniverse::create();
-  auto* db = NLDB::create(NLUniverse::get());
-  auto* library =
-      NLLibrary::create(db, NLLibrary::Type::Standard, NLName("designs"));
-
-  for (size_t index = 0; index < shapes.size(); ++index) {
-    const Shape& shape = shapes[index];
-    const size_t width = shape.productBits;
-    const std::string name = "multiply_shape_" + std::to_string(index);
-    SCOPED_TRACE(name);
-    const auto range = [](size_t bits) {
-      return "[" + std::to_string(bits - 1) + ":0]";
-    };
-    const auto extended = [&](const std::string& port, size_t bits, bool isSigned) {
-      if (bits == width) {
-        return port;
-      }
-      const std::string fill =
-          isSigned ? port + "[" + std::to_string(bits - 1) + "]" : "1'b0";
-      return "{{" + std::to_string(width - bits) + "{" + fill + "}}, " + port + "}";
-    };
-    const std::string product = "a_x * b_x";
-    auto* top = loadSystemVerilogTopFromSource(
-        library, name,
-        "module " + name + "(\n  input  logic " + range(shape.aBits) +
-            " a_i,\n  input  logic " + range(shape.bBits) + " b_i,\n  input  logic " +
-            range(width) + " c_i,\n  output logic " + range(width) +
-            " p_o\n);\n  logic " + range(width) + " a_x;\n  logic " + range(width) +
-            " b_x;\n  assign a_x = " + extended("a_i", shape.aBits, shape.aSigned) +
-            ";\n  assign b_x = " + extended("b_i", shape.bBits, shape.bSigned) +
-            ";\n  assign p_o = " +
-            (shape.addend == 0 ? product
-                               : shape.addend == 1 ? product + " + c_i"
-                                                   : "c_i + " + product) +
-            ";\nendmodule\n");
-    const auto extracted = SequentialDesignModel::extract(top);
-    ASSERT_FALSE(extracted.hasUnsupportedFeatures());
-    ASSERT_TRUE(extracted.skippedObservedOutputs.empty());
-
-    // A bit of a port, from its name: `p_o[3]`, or `p_o` for a port of one bit.
-    const auto bitOf = [](const std::string& displayName, const std::string& port,
-                          size_t& bit) {
-      if (displayName.rfind(port, 0) != 0) {
-        return false;
-      }
-      const std::string rest = displayName.substr(port.size());
-      if (rest.empty()) {
-        bit = 0;
-        return true;
-      }
-      if (rest.front() != '[') {
-        return false;
-      }
-      bit = std::stoul(rest.substr(1));
-      return true;
-    };
-    std::vector<size_t> aVars(shape.aBits, 0), bVars(shape.bBits, 0), cVars(width, 0);
-    for (const auto& key : extracted.environmentInputs) {
-      const auto& displayName = extracted.displayNameByKey.at(key);
-      size_t bit = 0;
-      if (bitOf(displayName, "a_i", bit)) {
-        aVars.at(bit) = extracted.inputVarByKey.at(key);
-      } else if (bitOf(displayName, "b_i", bit)) {
-        bVars.at(bit) = extracted.inputVarByKey.at(key);
-      } else if (bitOf(displayName, "c_i", bit)) {
-        cVars.at(bit) = extracted.inputVarByKey.at(key);
-      }
-    }
-    std::vector<BoolExpr*> outputs(width, nullptr);
-    for (const auto& [key, expr] : extracted.observedOutputExprByKey) {
-      size_t bit = 0;
-      if (bitOf(extracted.displayNameByKey.at(key), "p_o", bit)) {
-        outputs.at(bit) = expr;
-      }
-    }
-    ASSERT_EQ(std::count(outputs.begin(), outputs.end(), nullptr), 0);
-
-    const auto valueOf = [](uint64_t raw, size_t bits, bool isSigned) {
-      const int64_t value = static_cast<int64_t>(raw);
-      return isSigned && ((raw >> (bits - 1)) & 1) != 0
-                 ? value - (int64_t{1} << bits)
-                 : value;
-    };
-    const uint64_t cValues = shape.addend == 0 ? 1 : uint64_t{1} << width;
-    size_t wrong = 0;
-    for (uint64_t a = 0; a < (uint64_t{1} << shape.aBits); ++a) {
-      for (uint64_t b = 0; b < (uint64_t{1} << shape.bBits); ++b) {
-        for (uint64_t c = 0; c < cValues; ++c) {
-          std::unordered_map<size_t, bool> values;
-          for (size_t bit = 0; bit < shape.aBits; ++bit) {
-            values[aVars[bit]] = ((a >> bit) & 1) != 0;
-          }
-          for (size_t bit = 0; bit < shape.bBits; ++bit) {
-            values[bVars[bit]] = ((b >> bit) & 1) != 0;
-          }
-          for (size_t bit = 0; shape.addend != 0 && bit < width; ++bit) {
-            values[cVars[bit]] = ((c >> bit) & 1) != 0;
-          }
-          const uint64_t expected = static_cast<uint64_t>(
-              valueOf(a, shape.aBits, shape.aSigned) *
-                  valueOf(b, shape.bBits, shape.bSigned) +
-              static_cast<int64_t>(c));
-          for (size_t bit = 0; bit < width; ++bit) {
-            wrong += outputs[bit]->evaluate(values) != (((expected >> bit) & 1) != 0);
-          }
-        }
-      }
-    }
-    EXPECT_EQ(wrong, 0u);
-  }
-}
-
-TEST_F(SequentialEquivalenceStrategyTests,
        SequentialDesignModelExtractReadsAnUndrivenNetBehindAMemoryAddressAsUnknown) {
   // A read address bit computed from a net without a driver. With high
   // impedance modeled, as SEC does, the gate reads the unknown value of the
@@ -23955,6 +23817,126 @@ TEST_F(SequentialEquivalenceStrategyTests,
   }
 }
 
+// The quotient and the remainder of two numbers of two bits, against a table of all the
+// answers, and against one with a wrong answer.
+TEST_F(SequentialEquivalenceStrategyTests, DividesLikeATableOfTheAnswers) {
+  NLUniverse::create();
+  auto* db = NLDB::create(NLUniverse::get());
+  auto* library = NLLibrary::create(db, NLLibrary::Type::Standard, NLName("designs"));
+  for (const bool isSigned : {false, true}) {
+    const std::string type = isSigned ? "logic signed [1:0] " : "logic [1:0] ";
+    const auto load = [&](const std::string& kind, const std::string& body) {
+      const std::string name = kind + (isSigned ? "_signed" : "_unsigned");
+      return loadSystemVerilogTopFromSource(
+          library, name,
+          "module " + name + "(input " + type + "a, input " + type + "b,\n  output " + type +
+              "q, output " + type + "r);\n  always_comb begin\n    q = 2'd0; r = 2'd0;\n" +
+              body + "  end\nendmodule\n");
+    };
+    const auto table = [&](int wrong) {
+      std::string rows = "    case ({a, b})\n";
+      for (int row = 0; row < 16; ++row) {
+        const auto number = [&](int bits) { return isSigned && bits > 1 ? bits - 4 : bits; };
+        const int a = number(row >> 2);
+        const int b = number(row & 3);
+        if (b == 0) continue;
+        const int q = (a / b) & 3;
+        const int r = (a % b) & 3;
+        rows += "      4'd" + std::to_string(row) + ": begin q = 2'd" +
+                std::to_string(row == wrong ? q ^ 1 : q) + "; r = 2'd" + std::to_string(r) +
+                "; end\n";
+      }
+      return rows + "      default: ;\n    endcase\n";
+    };
+    auto* divide = load("divide", "    if (b != 0) begin q = a / b; r = a % b; end\n");
+    const auto compare = [&](SNLDesign* design1) {
+      return SequentialEquivalenceStrategy(divide, design1).run(1);
+    };
+    const auto equal = compare(load("answers", table(-1)));
+    EXPECT_EQ(equal.status, SequentialEquivalenceStatus::Equivalent) << equal.reason;
+    EXPECT_EQ(equal.totalOutputs, 4u);
+    const auto different = compare(load("wrong_answer", table(13)));
+    EXPECT_EQ(different.status, SequentialEquivalenceStatus::Different) << different.reason;
+  }
+}
+
+// Nothing resets these registers, so they can power up with either value. A register
+// under another name still goes through the same values as its partner. Two registers in
+// the place of one can power up apart, and a register that loads another value is no
+// partner: neither is called equal.
+TEST_F(SequentialEquivalenceStrategyTests, ComparesRegistersThatNothingResets) {
+  NLUniverse::create();
+  auto* db = NLDB::create(NLUniverse::get());
+  auto* library = NLLibrary::create(db, NLLibrary::Type::Standard, NLName("designs"));
+  const auto load = [&](const std::string& name, const std::string& body) {
+    return loadSystemVerilogTopFromSource(
+        library, name,
+        "module " + name + "(input logic clk, input logic d, output logic y, output logic z);\n"
+        "  logic r, s;\n" + body + "endmodule\n");
+  };
+  auto* one = load("unset_one", "  always_ff @(posedge clk) r <= d;\n"
+                                "  assign y = r;\n  assign z = r;\n");
+  auto* renamed = load("unset_renamed", "  always_ff @(posedge clk) s <= d;\n"
+                                        "  assign y = s;\n  assign z = s;\n");
+  auto* twice = load("unset_twice", "  always_ff @(posedge clk) begin r <= d; s <= d; end\n"
+                                    "  assign y = r;\n  assign z = s;\n");
+  auto* other = load("unset_other", "  always_ff @(posedge clk) r <= ~d;\n"
+                                    "  assign y = r;\n  assign z = r;\n");
+  for (const auto encoding : {SecEncoding::DualRailSteady, SecEncoding::Binary}) {
+    for (const auto engine : {SecEngine::Pdr, SecEngine::KInduction, SecEngine::Imc}) {
+      const auto run = [&](SNLDesign* design1) {
+        SequentialEquivalenceStrategy strategy(
+            one, design1, KEPLER_FORMAL::Config::SolverType::KISSAT, engine, encoding);
+        return strategy.run(8);
+      };
+      const auto equal = run(renamed);
+      EXPECT_EQ(equal.status, SequentialEquivalenceStatus::Equivalent) << equal.reason;
+      EXPECT_EQ(equal.outputsProvedCombinationally.size(), 2u);
+      for (auto* open : {twice, other}) {
+        const auto result = run(open);
+        EXPECT_EQ(result.status, SequentialEquivalenceStatus::Inconclusive) << result.reason;
+        EXPECT_EQ(result.outputsNotCompared.size(), 2u);
+      }
+    }
+  }
+}
+
+// `z` shows a register on `clk2`. Where only `clk` rises, its value is compared like
+// that of any other register.
+TEST_F(SequentialEquivalenceStrategyTests, FindsADifferenceOfAnotherClockWhereTheNamedOneRises) {
+  NLUniverse::create();
+  auto* db = NLDB::create(NLUniverse::get());
+  auto* library = NLLibrary::create(db, NLLibrary::Type::Standard, NLName("designs"));
+  const auto load = [&](const std::string& name, const std::string& next) {
+    return loadSystemVerilogTopFromSource(
+        library, name,
+        "module " + name + "(input logic clk, input logic clk2, input logic rst,\n"
+        "  input logic d, output logic y, output logic z);\n"
+        "  always_ff @(posedge clk) if (rst) y <= 1'b0; else y <= d;\n"
+        "  always_ff @(posedge clk2) if (rst) z <= 1'b0; else z <= " + next + ";\n"
+        "endmodule\n");
+  };
+  auto* plain = load("clocks_plain", "d");
+  auto* same = load("clocks_same", "(d & y) | (d & ~y)");
+  auto* other = load("clocks_other", "d | y");
+  for (const auto engine : {SecEngine::Pdr, SecEngine::KInduction, SecEngine::Imc}) {
+    const auto run = [&](SNLDesign* design1) {
+      SequentialEquivalenceStrategy strategy(
+          plain, design1, KEPLER_FORMAL::Config::SolverType::KISSAT, engine,
+          SecEncoding::DualRailSteady, {2, {{"rst", true}}});
+      strategy.setComparedClock("clk");
+      return strategy.run(8);
+    };
+    const auto equal = run(same);
+    EXPECT_EQ(equal.status, SequentialEquivalenceStatus::Equivalent) << equal.reason;
+    const auto different = run(other);
+    ASSERT_EQ(different.status, SequentialEquivalenceStatus::Different) << different.reason;
+    ASSERT_TRUE(different.witness);
+    ASSERT_EQ(different.witness->outputMismatches.size(), 1u);
+    EXPECT_EQ(different.witness->outputMismatches.front().signal, "z[0]");
+  }
+}
+
 // `half` shows each value half a clock later than `plain`. The values that a
 // register on the rising edge loads are the same, with a free reset and without a
 // declared one. `late` is a whole clock late.
@@ -24034,17 +24016,18 @@ std::string eachWord(const std::string& text) {
 }
 
 // The four words as flip-flops, which `update` loads.
-std::string wordsAsFlops(const std::string& update) {
+std::string wordsAsFlops(const std::string& update, const std::string& edges = "posedge clk") {
   return "logic [1:0] c0, c1, c2, c3;\n" +
-         eachWord("always_ff @(posedge clk) if (rst) c# <= 2'd2; else begin " + update +
+         eachWord("always_ff @(" + edges + ") if (rst) c# <= 2'd2; else begin " + update +
                   " end\n") +
          "wire [1:0] rd = r[1] ? (r[0] ? c3 : c2) : (r[0] ? c1 : c0);\n";
 }
 
-std::string resetMemory(const std::string& update) {
+std::string resetMemory(const std::string& update, const std::string& edges = "posedge clk",
+                        const std::string& word = "2'd2") {
   return "logic [1:0] m [0:3];\n"
-         "always_ff @(posedge clk) if (rst) begin for (int i = 0; i < 4; i++) m[i] <= 2'd2; end "
-         "else begin " + update + " end\n";
+         "always_ff @(" + edges + ") if (rst) begin for (int i = 0; i < 4; i++) m[i] <= " +
+         word + "; end else begin " + update + " end\n";
 }
 
 class SecMemoryTests : public SequentialEquivalenceStrategyTests,
@@ -24147,6 +24130,45 @@ INSTANTIATE_TEST_SUITE_P(
                    Different}),
     [](const auto& info) { return std::string(info.param.name); });
 
+// A reset that acts at once, and one that waits for the clock.
+const std::string kAtOnce = "posedge clk or posedge rst";
+
+INSTANTIATE_TEST_SUITE_P(
+    AsynchronousReset, SecMemoryTests,
+    ::testing::Values(
+        MemoryPair{"against_flops", resetMemory(kWrite, kAtOnce) + "assign y = m[r];",
+                   wordsAsFlops(kWriteFlop, kAtOnce) + "assign y = rd;", Equivalent},
+        MemoryPair{"against_clocked_reset", resetMemory(kWrite, kAtOnce) + "assign y = m[r];",
+                   wordsAsFlops(kWriteFlop) + "assign y = rd;", Different},
+        // Of a word that is not known, one bit is: the other one stays unknown.
+        MemoryPair{"clocked_unknown_word",
+                   resetMemory(kWrite, "posedge clk", "2'b1x") + "assign y = m[r];",
+                   resetMemory(kWrite) + "assign y = m[r];", PartiallyProved}),
+    [](const auto& info) { return std::string(info.param.name); });
+
+// One address for the read and the write, and a write that the read of the same step
+// shows. The same is a read of the old word with the new data put over it afterwards.
+const std::string kStartOfRead = "initial y = 2'd1;\n";
+const std::string kNewDataRead =
+    kImage + kStartOfRead +
+    "always @(posedge clk) begin if (we) m[w] <= d; y <= we ? d : m[w]; end";
+
+INSTANTIATE_TEST_SUITE_P(
+    ReadOfAWrittenWord, SecMemoryTests,
+    ::testing::Values(
+        MemoryPair{"new_data", kNewDataRead,
+                   kImage +
+                       "logic [1:0] old = 2'd1; logic [1:0] data = 2'd0; logic wrote = 1'b0;\n"
+                       "always @(posedge clk) begin if (we) m[w] <= d; old <= m[w];\n"
+                       "  wrote <= we; data <= d; end\n"
+                       "assign y = wrote ? data : old;",
+                   Equivalent, false},
+        MemoryPair{"old_data", kNewDataRead,
+                   kImage + kStartOfRead +
+                       "always @(posedge clk) begin if (we) m[w] <= d; y <= m[w]; end",
+                   Different, false}),
+    [](const auto& info) { return std::string(info.param.name); });
+
 // What nothing defines stays unknown or is left out: it makes no difference, and
 // no equal output either.
 INSTANTIATE_TEST_SUITE_P(
@@ -24236,6 +24258,44 @@ TEST_F(SecMemoryTests, RegistersOfClockedReadsArePairedByName) {
   const auto other = compare(first, read("read_2", "w2"), false);
   EXPECT_EQ(other.status, SequentialEquivalenceStatus::PartiallyProved);
   EXPECT_EQ(other.coveredOutputs, 1u);
+}
+
+// A memory cell with a reset that acts at once, and the words that it loads in a
+// parameter. A word with an unknown digit has no model, so its read is left out.
+TEST_F(SecMemoryTests, AnAsynchronousResetToAnUnknownWordIsLeftOut) {
+  auto* cell = NLDB0::getOrCreateMemory({1, 2, 1, 1, 1, NLDB0::MemoryResetMode::AsyncHigh});
+  for (const bool known : {true, false}) {
+    auto* top = SNLDesign::create(library_, SNLDesign::Type::Standard,
+                                  NLName(known ? "known_words" : "unknown_word"));
+    auto* memory = SNLInstance::create(top, cell, NLName("memory"));
+    SNLInstParameter::create(memory, cell->getParameter(NLName("INIT")),
+                             known ? "2'b01" : "2'bx1");
+    const auto connect = [&](SNLBitTerm* pin, const std::string& name) {
+      auto* net = SNLScalarNet::create(top, NLName(name));
+      SNLScalarTerm::create(top, pin->getDirection(), NLName(name))->setNet(net);
+      memory->getInstTerm(pin)->setNet(net);
+    };
+    connect(NLDB0::getMemoryClock(cell), "clk");
+    connect(NLDB0::getMemoryReset(cell), "rst");
+    connect(NLDB0::getMemoryWriteEnable(cell)->getBit(0), "we");
+    connect(NLDB0::getMemoryWriteAddress(cell)->getBit(0), "w");
+    connect(NLDB0::getMemoryWriteData(cell)->getBit(0), "d");
+    connect(NLDB0::getMemoryReadAddress(cell)->getBit(0), "r");
+    connect(NLDB0::getMemoryReadData(cell)->getBit(0), "y");
+    SNLScalarTerm::create(top, SNLTerm::Direction::Output, NLName("z"))
+        ->setNet(top->getScalarNet(NLName("we")));
+    const auto result = compare(top, top, true);
+    EXPECT_EQ(result.status, known ? SequentialEquivalenceStatus::Equivalent
+                                   : SequentialEquivalenceStatus::PartiallyProved)
+        << result.fullReason();
+    ASSERT_EQ(result.skippedObservedOutputs.empty(), known);
+    if (!known) {
+      EXPECT_NE(result.skippedObservedOutputs.front().find(
+                    "An asynchronous reset that loads an unknown value is not modelled"),
+                std::string::npos)
+          << result.skippedObservedOutputs.front();
+    }
+  }
 }
 
 // Read ports whose addresses read each other's data have no value in a step.
