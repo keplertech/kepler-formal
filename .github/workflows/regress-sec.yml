@@ -512,6 +512,9 @@ jobs:
           case_dir: kepler-formal-examples/asap7_ethmac
           config_prefix: sv2v
           expectation: positive
+          # Binary IMC and KI do not prove all compared outputs and search up to
+          # the bound, which takes hours at the default depth.
+          binary_search_max_k: 8
         # TODO: Re-enable after pending Naja SV2V frontend fixes land.
         # - name: sv2v_asap7_jpeg_lvt
         #   case_dir: kepler-formal-examples/asap7_jpeg_lvt
@@ -655,7 +658,10 @@ jobs:
         SEC_ENGINE: ${{ matrix.flow.engine }}
         SEC_ENCODING: ${{ matrix.flow.sec_encoding }}
         SEC_POSITIVE_EXPECTATION: ${{ matrix.flow.positive_expectation }}
-        SEC_MAX_K: ${{ matrix.flow.max_k }}
+        SEC_MAX_K: >-
+          ${{ matrix.flow.max_k
+          || (matrix.flow.sec_encoding == 'binary' && matrix.flow.engine != 'pdr'
+          && matrix.case.binary_search_max_k) || '' }}
       run: |
         set -euo pipefail
         export LD_LIBRARY_PATH="${{github.workspace}}/stage/lib:${LD_LIBRARY_PATH:-}"
