@@ -69,6 +69,9 @@ struct StateSignalResult {
   std::vector<bool> provedOutputs;
   size_t registers = 0;
   size_t rounds = 0;
+  // The rounds among them that asked a relation again in full, because the
+  // round before had found it with answers of an earlier one.
+  size_t fullRounds = 0;
   // Registers unknown at boot that the start state of the proof gives a
   // value: the relation holds from one such state.
   size_t chosenStartBits = 0;

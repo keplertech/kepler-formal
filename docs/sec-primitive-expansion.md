@@ -49,8 +49,8 @@ no state, so SEC keeps it out of the structured-memory model, which assumes
 clocked read outputs, and treats each read-data bit as combinational: its
 generic table is of type `ROM`, its dependencies are the address bits, most
 significant bit first, and the table's metadata column holds that bit of every
-row. Rows at or beyond the depth read 0. Memories with write ports keep the
-structured-memory model.
+row. Rows at or beyond the depth read 0. Memories with write ports
+have a [model of their own](sec-sequential-models.md#memories-with-write-ports).
 
 ## Dynamic part selects
 

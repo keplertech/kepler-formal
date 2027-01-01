@@ -3,6 +3,12 @@
 
 #pragma once
 
+#include <map>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "common/SignalKey.h"
 #include "kinduction/KInductionProblem.h"
 #include "../../config/Config.h"
 
@@ -63,6 +69,22 @@ struct InternalRelationCandidate {
   // Display names of the two related registers, for diagnostics only.
   std::string label;
 };
+
+// The names both designs can have for a register, each with whether the state
+// bit holds the complement of what the name stands for.
+std::map<std::string, bool> sharedRegisterNames(const SequentialDesignModel& model,
+                                                const SignalKey& key);
+
+// The classes of registers that random simulation does not tell apart, by
+// position. `registers` are symbols with their next-state functions, which start
+// as one class: the registers of a class hold one random value, and a class
+// splits by the next values of its registers until none splits. Symbols paired
+// in `sameValue`, the second one for the group, hold one value as well. Burch
+// and Singhal, "Robust Latch Mapping for Combinational Equivalence Checking",
+// ICCAD 1998, sections 3 and 5.
+std::vector<size_t> classesByFunction(
+    const std::vector<std::pair<size_t, BoolExpr*>>& registers,
+    const std::vector<std::pair<size_t, size_t>>& sameValue = {});
 
 // Merges every proved same-frame state equality into one representative symbol
 // and rewrites the eager transitions and output formulas under that merge, so

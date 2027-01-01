@@ -128,6 +128,7 @@ class BorrowedRunState {
         ignoreUnconnectedPorts_(Config::getIgnoreUnconnectedPorts()),
         latchAbstraction_(Config::getSecLatchAbstraction()),
         dataLatchModel_(Config::getSecDataLatchModel()),
+        memoryBitLimit_(Config::getSecMemoryBitLimit()),
         defaultLogger_(spdlog::default_logger()),
         borrowedLogger_(spdlog::get("kepler_formal_borrowed_logger")),
         miterLogger_(spdlog::get("miter_logger")),
@@ -142,6 +143,7 @@ class BorrowedRunState {
     Config::setIgnoreUnconnectedPorts(ignoreUnconnectedPorts_);
     Config::setSecLatchAbstraction(latchAbstraction_);
     Config::setSecDataLatchModel(dataLatchModel_);
+    Config::setSecMemoryBitLimit(memoryBitLimit_);
     restoreLogger("miter_logger", miterLogger_);
     restoreLogger("miter_logger_fallback", fallbackLogger_);
     // set_default_logger also registers its logger by name. Restoring only
@@ -166,6 +168,7 @@ class BorrowedRunState {
   bool ignoreUnconnectedPorts_;
   bool latchAbstraction_;
   bool dataLatchModel_;
+  size_t memoryBitLimit_;
   std::shared_ptr<spdlog::logger> defaultLogger_;
   std::shared_ptr<spdlog::logger> borrowedLogger_;
   std::shared_ptr<spdlog::logger> miterLogger_;
@@ -412,6 +415,7 @@ int verifyBorrowedDesigns(naja::NL::SNLDesign* design0,
     Config::setIgnoreUnconnectedPorts(options.ignoreUnconnectedPorts);
     Config::setSecLatchAbstraction(options.latchAbstraction);
     Config::setSecDataLatchModel(options.dataLatchModel);
+    Config::setSecMemoryBitLimit(options.memoryBitLimit);
     configureLogger(options.mode == BorrowedVerificationMode::SEC
                         ? options.logFile
                         : std::string(),
@@ -425,6 +429,7 @@ int verifyBorrowedDesigns(naja::NL::SNLDesign* design0,
           design0, design1, options.solver, options.secEngine, options.secEncoding,
           options.secReset, options.btor2Export);
       strategy.setInternalRelationOptions(options.internalRelationOptions);
+      strategy.setComparedClock(options.comparedClock);
       strategy.setWaveform(true);
       strategy.setBoundaryPairs(options.setAsBoundary);
       strategy.setCompleteCounterexample(counterexampleFiles);
@@ -474,6 +479,12 @@ int verifyBorrowedDesigns(naja::NL::SNLDesign* design0,
       }
       for (const auto& warning : secIncompleteResetWarnings(proof.resetReport)) {
         SPDLOG_WARN("{}", warning);
+      }
+      if (!options.comparedClock.empty() && result.status != RunStatus::Unsupported) {
+        SPDLOG_INFO("{}", secComparedClockLine(options.comparedClock));
+      }
+      for (const auto& line : proof.combinationalProofLines()) {
+        SPDLOG_INFO("SEC: {}", line);
       }
       for (const auto& line : proof.unknownOutputLines()) {
         SPDLOG_WARN("SEC: {}", line);

@@ -313,6 +313,26 @@ class PythonApiTest(unittest.TestCase):
             (ValueError, "duplicate reset clock", VerificationOptions(
                 mode=sec, sec_reset_cycles=2, sec_reset_ports=[("a", True)],
                 sec_reset_clocks=["b", "b"])),
+            (ValueError, "requires sec_reset_ports", VerificationOptions(
+                mode=sec, sec_reset_search_query_limit=5)),
+            (ValueError, "sec_reset_search_query_limit", VerificationOptions(
+                mode=sec, sec_reset_cycles=2, sec_reset_ports=[("a", True)],
+                sec_reset_search_query_limit=-1)),
+            (TypeError, "sec_reset_search_query_limit", VerificationOptions(
+                mode=sec, sec_reset_cycles=2, sec_reset_ports=[("a", True)],
+                sec_reset_search_query_limit=True)),
+            (ValueError, "sec_memory_bit_limit", VerificationOptions(
+                mode=sec, sec_memory_bit_limit=-1)),
+            (TypeError, "sec_memory_bit_limit", VerificationOptions(
+                mode=sec, sec_memory_bit_limit=True)),
+            (ValueError, "only supported for SEC", VerificationOptions(
+                sec_memory_bit_limit=0)),
+            (ValueError, "sec_compare_at_rising_edge", VerificationOptions(
+                mode=sec, sec_compare_at_rising_edge="")),
+            (TypeError, "sec_compare_at_rising_edge", VerificationOptions(
+                mode=sec, sec_compare_at_rising_edge=True)),
+            (ValueError, "only supported for SEC", VerificationOptions(
+                sec_compare_at_rising_edge="clk")),
             (ValueError, "btor2_export_path", VerificationOptions(
                 mode=sec, btor2_dump_only=True)),
             (ValueError, "btor2_export_path", VerificationOptions(

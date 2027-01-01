@@ -1147,10 +1147,11 @@ jobs:
   # RTL pairs that do the work of one multi-cycle operation in another order,
   # so their memories agree at the end of the operation and not in every cycle
   # (signal_correspondence_step), with the RTL trials of issue 317, whose
-  # memory clock is gated by reset. PDR with the dual-rail encoding only. SEC
-  # does not model a memory with a write port: outputs that read one are not
-  # proved, and an error behind them is not found. All outputs of the swap pair
-  # read one.
+  # memory clock is gated by reset. PDR with the dual-rail encoding only. The
+  # swap pair agrees only while the reset is held off: a free reset in the middle
+  # of an operation cancels one of its memory writes. RTL 01 drives its bus from
+  # the memory half a clock later than the other trials, so these pairs are
+  # compared at the rising edge only (sec_compare_at_rising_edge).
   run-multi-cycle-sec-regress:
     name: ${{ matrix.flow.name }} / ${{ matrix.case.name }}
     runs-on: ubuntu-22.04
@@ -1166,10 +1167,10 @@ jobs:
         case:
         - name: multi_cycle_swap_step4
           config: regress/multi_cycle_swap/swap_step4.yaml
-          expectation: expect-unsupported
+          expectation: expect-different
         - name: multi_cycle_swap_bug_step4
           config: regress/multi_cycle_swap/swap_bug_step4.yaml
-          expectation: expect-unsupported
+          expectation: expect-different
         - name: c4004_rtl_01_vs_02
           config: regress/c4004_rtl/rtl_01_vs_02.yaml
           expectation: expect-equivalent-or-partial

@@ -111,11 +111,78 @@ constant table lookup over the address bits, as described in
 
 ## Memories With Write Ports
 
-When two designs are compared, a memory with a write port is not modelled: an
-output that reads one is left out and reported. A published rule for reads and
-writes that covers every level of the clock was not found. A small memory that
-the frontend turns into registers is compared like any register. Property
-checking models memories as the next two sections describe.
+When two designs are compared, every bit of a memory is a flip-flop. A memory is
+a grid of registers (Baumgartner, Case and Mony, "Coping with Moore's Law (and
+More): Supporting Arrays in State-of-the-Art Model Checkers", FMCAD 2010,
+definition 2), and the normal model of one has a next value for each bit (Velev,
+Bryant and Jain, "Efficient Modeling of Memory Arrays in Symbolic Simulation",
+CAV 1997, section 1). Take a memory of four words of one bit:
+
+```verilog
+always_ff @(posedge clk) if (we) m[wa] <= d;
+assign y = m[ra];
+```
+
+It is compared like four flip-flops. The one for word 2 takes `d` at a rising
+edge of `clk` when `we` is 1 and `wa` is 2, and keeps its value otherwise. The
+output selects one of the four by `ra`. From there on the rules of
+[sec-clock-handling.md](sec-clock-handling.md) hold, for flip-flops, resets and
+start values, and for what they leave out.
+
+| Case | Value | Source |
+| --- | --- | --- |
+| Two writes of one always block to one word | the later one | FMCAD 2010, after definition 2: the ports have an order |
+| Two always blocks that can write one bit | left out | ours: no published rule orders them |
+| A write mask | each column of the mask is a memory of its own | our reading |
+| A read without a clock | the word that the address selects | FMCAD 2010, figure 1 |
+| A read with a clock | a flip-flop that takes the word from before the edge, else it keeps its value | CAV 1997, section 4 |
+| A clocked read that passes new data on | the written data, if the write is to the same address and its clock rises in the same step | FMCAD 2010, after definition 2 |
+| A clocked read that keeps its value during a write | a flip-flop with an enable | the flip-flop rules |
+| A read past the last word | unknown, another unknown value in each design | FMCAD 2010, after definition 2: the data is random |
+| A write past the last word | no word changes | follows from the selection by address |
+| A reset of the memory or of a read port | loads the declared word, before the enable | the flip-flop rules |
+| A pin without a driver, or tied to `x` or `z` | unknown | the flip-flop rules |
+| The words at the start | unknown, or the declared start values | the flip-flop rules |
+
+**Size.** A memory of 32 words of 32 bits makes 1024 flip-flops. A memory with
+more bits than `--sec-memory-bit-limit <n>` (`sec_memory_bit_limit`, 1024 when
+not given, 0 for no limit) is left out, and the log names its size, the limit
+and the option. Two equal memories are proved quickly above the limit as well:
+8192 bits took 4 seconds. To find a difference takes much longer with each
+doubling: 11 seconds for 512 bits and 34 seconds for 1024 bits, and at 2048 bits
+the search had not ended after 100 seconds.
+
+**Proofs.** Data read from a memory, with or without a clock, is in none of the
+groups of signals that the proof steps assume to be equal, and neither is logic
+over it or a register that loads such logic. The bits of the memory themselves
+take part like any register. Before those steps, where matching registers are
+compared, the register of a clocked read is matched by its name only.
+
+A memory that nothing resets and that has no start values is unknown until it is
+written. An output that can show such a word is proved only by matching registers;
+see [sec-reset-bootstrap.md](sec-reset-bootstrap.md#before-the-start-matching-registers).
+
+**Reads past the last word.** A memory of 13 words has a 4-bit address, and the
+addresses 13 to 15 give an unknown value that differs between the two designs:
+
+```verilog
+assign y0 = m[ra];                        // not proved
+assign y1 = ra > 12 ? 1'b0 : m[ra];       // proved
+```
+
+Before matching registers are compared, SEC checks in each design alone whether an
+output, or the next value of a register, depends on such values at all. A
+function that is the same with an input at 0 and at 1 does not depend on it
+(Bryant, "Graph-Based Algorithms for Boolean Function Manipulation", IEEE
+Transactions on Computers, 1986, section 1.1). The values are then taken out of
+this one formula, which stays equal (FMCAD 2010, definition 3). `y1` does not
+depend on them and `y0` does.
+
+The check looks at one step. A clocked read that loads the unknown value, and is
+masked one clock cycle later, is not proved.
+
+A small memory that the frontend turns into registers is compared like any
+register. Property checking models memories as the next two sections describe.
 
 ## Registered Memory Reads
 
@@ -158,7 +225,8 @@ state bit with no initial value whose next state is itself: under the
 dual-rail encoding it is X forever, so a binary value on the other side is not
 a binary-defined difference. This is the usual don't-care reading of such
 literals. Without a difference the outputs behind the bit are not proved
-either: nothing gives it a known value
+either, as nothing gives it a known value, unless the other design has the same
+logic with an `x` at the same place
 ([sec-reset-bootstrap.md](sec-reset-bootstrap.md)). This holds for both
 encodings.
 

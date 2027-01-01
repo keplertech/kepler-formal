@@ -68,6 +68,10 @@ SEC loading, including the identical-input model reuse path.
   an engine's SAT clauses. Independently certified internal relations are
   included as constraints when learning is enabled. The selected `max_k` is a KF
   search bound; it does not bound the exported transition system.
+- SEC does not prove any output by matching registers in such a run, so the file
+  holds all outputs that can be compared from the start state.
+- With `--sec-compare-at-rising-edge` the outputs in the file are 0 in every step
+  in which the clock does not rise, so the file holds the same comparison.
 - Skipped outputs remain excluded. Export coverage is reported, so a dump
   with partial coverage must not be treated as a full-design equivalence
   obligation.

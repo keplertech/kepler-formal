@@ -7,11 +7,13 @@ SPDX-License-Identifier: Apache-2.0
 
 A four-cycle step that saves a word in the upper half of a memory and reads a
 word of the lower half. `mode_swapped_order.v` trades the two accesses when the
-mode bit of the step is set, so against `fixed_order.v` the outputs are equal
-in every cycle while the memory and one register differ inside the step. The
-pair needs `signal_correspondence_step: 4`.
+mode bit of the step is set. While the reset is held off, the outputs are equal
+to those of `fixed_order.v` in every cycle, and the memory and one register
+differ inside the step.
 
-`mode_swapped_order_bug.v` saves a wrong value to word 0 and is not equivalent.
+SEC leaves the reset free, and reports the pair as different. A reset in the
+middle of a step cancels the memory write of one design, when the other one has
+already written. A later read of that word gives different outputs.
 
-SEC does not model a memory with a write port, and all outputs of these designs
-read one: SEC reports that it cannot compare either pair.
+`mode_swapped_order_bug.v` saves a wrong value to word 0. It is reported as
+different as well, so the result alone does not show this error.

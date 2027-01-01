@@ -120,6 +120,12 @@ void writeOpaqueCellSkippedOutputsReport(
   }
 }
 
+std::string secComparedClockLine(const std::string& clock) {
+  return "SEC compared the outputs only at the rising edges of `" + clock +
+         "`, with the values just before the edge. It says nothing about the time between two "
+         "edges.";
+}
+
 std::vector<std::string> secIncompleteResetWarnings(
     const KEPLER_FORMAL::SEC::SequentialEquivalenceResetReport& report) {
   if (!report.leavesUnknownState()) {

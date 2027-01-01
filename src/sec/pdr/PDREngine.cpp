@@ -7846,18 +7846,24 @@ PDREngine::PDREngine(const KInductionProblem& problem,
       maxPredecessorQueries_(maxPredecessorQueries),
       exactInitCache_(std::move(exactInitCache)) {}
 
+static PDRResult withQueryLimit(PDRResult result) {
+  result.queryLimit = result.status == PDRStatus::Inconclusive &&
+                      hasPdrPredecessorQueryCountExhaustion();
+  return result;
+}
+
 PDRResult PDREngine::run(size_t maxFrames) const {
-  return runWithQueryLimits(maxFrames, problem_.property, nullptr);
+  return run(maxFrames, problem_.property);
 }
 
 PDRResult PDREngine::run(size_t maxFrames, BoolExpr* property) const {
-  return runWithQueryLimits(maxFrames, property, nullptr);
+  return withQueryLimit(runWithQueryLimits(maxFrames, property, nullptr));
 }
 
 PDRResult PDREngine::run(size_t maxFrames,
                          BoolExpr* property,
                          const PDRQueryLimits& queryLimits) const {
-  return runWithQueryLimits(maxFrames, property, &queryLimits);
+  return withQueryLimit(runWithQueryLimits(maxFrames, property, &queryLimits));
 }
 
 PDRResult PDREngine::runWithQueryLimits(

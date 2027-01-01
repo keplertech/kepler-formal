@@ -47,6 +47,7 @@
 #include "model/ClockLevels.h"
 #include "model/SequentialDesignModel.h"
 #include "pdr/PDREngine.h"
+#include "proof/CombinationalCheck.h"
 #include "proof/DualRailEncoding.h"
 #include "proof/SignalCorrespondence.h"
 #include "proof/StartState.h"
@@ -2376,6 +2377,38 @@ void attachLazyDualRailTransitions(
   problem.lazyTransitions = std::move(store);
 }
 
+// Fills in memoryCells and memoryReadData for the design with the state symbols
+// `symbols`, which has one or two for each state bit.
+void noteMemorySymbols(const SequentialDesignModel& model, const std::vector<size_t>& symbols,
+                       KInductionProblem& problem) {
+  if (model.memoryCells.empty()) {
+    return;
+  }
+  std::unordered_set<size_t> cellVars;
+  for (const auto& key : model.stateBits) {
+    if (model.memoryCells.contains(key)) {
+      cellVars.insert(model.inputVarByKey.at(key));
+    }
+  }
+  const auto isReadData = [&](const SignalKey& key) {
+    if (model.memoryReadRegisters.contains(key) || SequentialDesignModel::isUnknownOfMemory(key)) {
+      return true;
+    }
+    const auto& support = model.nextStateExprByStateKey.at(key)->getSupportVars();
+    return std::any_of(support.begin(), support.end(),
+                       [&](size_t var) { return cellVars.contains(var); });
+  };
+  const size_t width = symbols.size() / std::max<size_t>(model.stateBits.size(), 1);
+  for (size_t i = 0; i < model.stateBits.size(); ++i) {
+    auto* noted = model.memoryCells.contains(model.stateBits[i]) ? &problem.memoryCells
+                  : isReadData(model.stateBits[i])               ? &problem.memoryReadData
+                                                                 : nullptr;
+    for (size_t rail = 0; noted != nullptr && rail < width; ++rail) {
+      noted->insert(symbols.at(width * i + rail));
+    }
+  }
+}
+
 // Turns a lazily remapped problem into one whose transitions are all
 // materialized, as an engine that reads them directly needs.
 void materializeLazyTransitions(KInductionProblem& problem) {
@@ -2990,6 +3023,7 @@ SequentialEquivalenceResult runPdrSecEngine(
   bool stopAfterInconclusiveBatch = false;
   bool reachedMaxK = false;
   std::optional<size_t> searchedSteps;
+  size_t outputsAtQueryLimit = 0;
   std::shared_ptr<PDRExactInitCache> exactInitCache;
   if (problem.usesDualRailStateEncoding) {
     exactInitCache =
@@ -3127,6 +3161,7 @@ SequentialEquivalenceResult runPdrSecEngine(
                  PdrOutputBatch{midOutput, endOutput}});
             break;
           }
+          outputsAtQueryLimit += pdrResult.queryLimit ? 1 : 0;
           markPdrOutputRangeSkipped(
               pdrCoveredOutputs,
               pdrSkippedOutputReasons,
@@ -3176,10 +3211,11 @@ SequentialEquivalenceResult runPdrSecEngine(
           extractedBoundaryReports);
       result.reachedMaxK = reachedMaxK;
       result.searchedSteps = searchedSteps;
+      result.outputsAtQueryLimit = outputsAtQueryLimit;
       return result;
     }
     if (coveredOutputCount != pdrCoveredOutputs.size()) {
-      return makeSecResult(
+      auto result = makeSecResult(
           SequentialEquivalenceStatus::PartiallyProved,
           provedBound,
           std::string("Exact ") +
@@ -3190,6 +3226,8 @@ SequentialEquivalenceResult runPdrSecEngine(
               " observed outputs; remaining outputs are inconclusive",
           finalCoverage,
           extractedBoundaryReports);
+      result.outputsAtQueryLimit = outputsAtQueryLimit;
+      return result;
     }
     return makeSecResult(
         SequentialEquivalenceStatus::Equivalent,
@@ -3667,18 +3705,31 @@ size_t provedOutputCount(const SequentialEquivalenceResult& part) {
 
 }  // namespace
 
+static std::string listed(const std::vector<std::string>& names) {
+  constexpr size_t kShownOutputs = 8;
+  std::string text;
+  for (size_t i = 0; i < names.size() && i < kShownOutputs; ++i) {
+    text += (i == 0 ? "" : ", ") + names[i];
+  }
+  if (names.size() > kShownOutputs) {
+    text += ", and " + std::to_string(names.size() - kShownOutputs) + " more";
+  }
+  return text + ".";
+}
+
+std::vector<std::string> SequentialEquivalenceResult::combinationalProofLines() const {
+  if (outputsProvedCombinationally.empty()) {
+    return {};
+  }
+  return {std::to_string(outputsProvedCombinationally.size()) + " of " +
+              std::to_string(totalOutputs) +
+              " outputs proved by comparing the logic between matching registers: " +
+              listed(outputsProvedCombinationally),
+          "Whatever one design can do after power-up, the other can do too. Two chips can "
+          "still show different values until their registers are loaded."};
+}
+
 std::vector<std::string> SequentialEquivalenceResult::unknownOutputLines() const {
-  const auto listed = [](const std::vector<std::string>& names) {
-    constexpr size_t kShownOutputs = 8;
-    std::string text;
-    for (size_t i = 0; i < names.size() && i < kShownOutputs; ++i) {
-      text += (i == 0 ? "" : ", ") + names[i];
-    }
-    if (names.size() > kShownOutputs) {
-      text += ", and " + std::to_string(names.size() - kShownOutputs) + " more";
-    }
-    return text + ".";
-  };
   std::vector<std::string> lines;
   if (!outputsNotCompared.empty()) {
     lines.push_back(std::to_string(outputsNotCompared.size()) + " of " +
@@ -3690,6 +3741,13 @@ std::vector<std::string> SequentialEquivalenceResult::unknownOutputLines() const
     lines.emplace_back(
         "Declare a reset that reaches their registers to compare them. An x "
         "literal or a net without a driver never gets a known value.");
+  }
+  if (outputsAtQueryLimit != 0) {
+    lines.push_back("The search for a difference after the reset stopped at its limit of " +
+                    std::to_string(searchQueryLimit) + " solver queries on " +
+                    std::to_string(outputsAtQueryLimit) +
+                    " of them. Raise the limit to search further "
+                    "(sec_reset.search_query_limit, --sec-reset-search-query-limit).");
   }
   return lines;
 }
@@ -3725,6 +3783,21 @@ SequentialDesignModel startedModel(
 SequentialDesignModel startedModel(const SequentialDesignModel& model, const StartState& start,
                                    size_t design) {
   SequentialDesignModel started = startedModel(model, start.state[design]);
+  startAtAnyLevel(started, start.openLevels[design]);
+  return started;
+}
+
+// `model` in the state that the declared reset ends in. A register without a
+// known value there has no start value, so it is unknown in dual rail.
+SequentialDesignModel resetModel(const SequentialDesignModel& model, const StartState& start,
+                                 size_t design) {
+  SequentialDesignModel started = model;
+  started.initialStateValueByKey.clear();
+  for (const auto& [key, value] : start.reached[design]) {
+    if (value.has_value()) {
+      started.initialStateValueByKey.emplace(key, *value);
+    }
+  }
   startAtAnyLevel(started, start.openLevels[design]);
   return started;
 }
@@ -3814,6 +3887,23 @@ KInductionResult::CounterexampleWitness designTrace(
   return witness;
 }
 
+// Compares the outputs of `model` only where the input `clock` rises. A property p on
+// a clock, p@clk, has to hold where clk ticks: Ganai and Gupta, "Efficient BMC for
+// Multi-Clock Systems with Clocked Specifications", ASP-DAC 2007, section II.A, rule
+// R1. Here p says that the two designs give the same value, and the value is the one
+// from before the step in which the clock rises, as an assertion on this clock samples
+// it (IEEE 1800-2017, 16.5.1) and a register on it loads it (ClockLevels.h). In every
+// other step the outputs are 0 in both designs.
+void compareWhereClockRises(SequentialDesignModel& model, const SignalKey& clock) {
+  const SignalKey level = SequentialDesignModel::clockLevelStateKey(clock);
+  BoolExpr* const rises =
+      BoolExpr::And(BoolExpr::Not(BoolExpr::Var(model.inputVarByKey.at(level))),
+                    BoolExpr::Var(model.inputVarByKey.at(clock)));
+  for (auto& [_, output] : model.observedOutputExprByKey) {
+    output = BoolExpr::And(rises, output);
+  }
+}
+
 // Adds the proof of the compared outputs to `result`. Every output is a circuit
 // of its own, so the proved ones count without the others (Khasidashvili and
 // Hanna, "SAT-based methods for sequential hardware equivalence verification
@@ -3830,7 +3920,9 @@ void addProof(SequentialEquivalenceResult& result, SequentialEquivalenceResult p
   append(result.skippedObservedOutputs, part.skippedObservedOutputs);
   append(result.multiClockDomainSkippedOutputs, part.multiClockDomainSkippedOutputs);
   append(result.opaqueCellSkippedOutputs, part.opaqueCellSkippedOutputs);
-  const size_t proved = provedOutputCount(part);
+  const size_t provedBefore = result.outputsProvedCombinationally.size();
+  const size_t proved = provedBefore + provedOutputCount(part);
+  part.coveredOutputs += provedBefore;
   if (proved != part.coveredOutputs) {
     auto& progress = result.proofProgress.emplace();
     progress.provenOutputs = proved;
@@ -3857,9 +3949,15 @@ void addProof(SequentialEquivalenceResult& result, SequentialEquivalenceResult p
 
 }  // namespace
 
-// The comparison starts in the state that the declared start values, or the
-// declared reset, give (StartState.h). An output with a register behind it that
-// has no known value there is not compared: nothing is claimed about it. The
+// The outputs whose logic is equal between matching registers are proved first,
+// for every state of the registers (CombinationalCheck.h), and the sequential
+// check is for the others alone, in this order as in Moon, Bjesse and Pixley, "A
+// Compositional Approach to the Combination of Combinational and Sequential
+// Equivalence Checking of Circuits Without Known Reset States", DATE 2007, section
+// 6.
+// For the others the comparison starts in the state that the declared start
+// values, or the declared reset, give (StartState.h). An output that an input
+// sequence can make unknown from there is not compared, and not proved. The
 // others are proved equal in every step from that state, with all inputs free,
 // clocks and resets as well. A difference is a difference of the designs.
 SequentialEquivalenceResult SequentialEquivalenceStrategy::runExtractedModels(
@@ -3917,13 +4015,107 @@ SequentialEquivalenceResult SequentialEquivalenceStrategy::runExtractedModels(
                                       request.resetClocks)) {
     return unsupported(*error, aligned.outputCoverage);
   }
+  const auto noClock = [&](const std::string& name) {
+    std::string found;
+    for (const size_t clock : clocksOf(request)) {
+      found += (found.empty() ? " Clocks found: " : ", ") + aligned.inputs.names[clock];
+    }
+    return name + "` is not a clock of either design." + found + (found.empty() ? "" : ".");
+  };
+  if (const auto wrong = namedNoClocks(request); !wrong.empty()) {
+    const auto position = std::find(request.resetClocks.begin(), request.resetClocks.end(),
+                                    wrong.front()) -
+                          request.resetClocks.begin();
+    return unsupported("reset clock `" + noClock(resetSpec_.clocks[position]) +
+                           " To hold an input at a fixed value during the reset, list it "
+                           "under the reset ports.",
+                       aligned.outputCoverage);
+  }
+  // The outputs in every step, for the report of a difference.
+  std::array<decltype(model0.observedOutputExprByKey), 2> shownOutputs;
+  if (!comparedClock_.empty()) {
+    size_t position = 0;
+    if (resolveResetPort(comparedClock_, aligned.inputs, position).has_value()) {
+      return unsupported("The clock to compare at, `" + comparedClock_ +
+                             "`, is not the name of one top-level input of both designs.",
+                         aligned.outputCoverage);
+    }
+    StartStateRequest named;
+    named.models = request.models;
+    named.inputs = request.inputs;
+    named.resetClocks = {position};
+    if (!namedNoClocks(named).empty() ||
+        !model0.inputVarByKey.contains(
+            SequentialDesignModel::clockLevelStateKey(aligned.inputs.keys0[position]))) {
+      return unsupported("The clock to compare at, `" + noClock(comparedClock_),
+                         aligned.outputCoverage);
+    }
+    shownOutputs = {model0.observedOutputExprByKey, model1.observedOutputExprByKey};
+    compareWhereClockRises(model0, aligned.inputs.keys0[position]);
+    compareWhereClockRises(model1, aligned.inputs.keys1[position]);
+  }
   request.resetCycles = resetSpec_.cycles;
+  // Each design with its inputs at any level at the start, for the outputs that
+  // a model checker has to clear.
+  std::array<std::optional<SequentialDesignModel>, 2> atAnyLevel;
+  // The solver queries that the check of one output may take in a design.
+  constexpr size_t kUnknownQueries = 20000;
+  request.staysKnown = [&](const StartState& reached, size_t output) {
+    for (size_t d = 0; d < 2; ++d) {
+      auto& model = atAnyLevel[d];
+      if (!model.has_value()) {
+        model = *request.models[d];
+        startAtAnyLevel(*model, reached.openLevels[d]);
+      }
+      auto start = reached.reached[d];
+      start.emplace(SequentialDesignModel::begunStateKey(), false);
+      const UnknownOutputCheck check =
+          unknownOutputCheck(*model, start, request.outputs[output][d]);
+      SequentialEquivalenceStrategy strategy(nullptr, nullptr, solverType_, SecEngine::Pdr,
+                                             SecEncoding::Binary);
+      InternalRelationOptions options;
+      options.learnInternalRelations = false;
+      options.binaryRelationRound = false;
+      strategy.setInternalRelationOptions(options);
+      strategy.setPdrQueryLimit(kUnknownQueries);
+      const auto verdict =
+          strategy.compareFromInitialStates(check.candidate, check.reference, maxK);
+      if (verdict.status != SequentialEquivalenceStatus::Equivalent) {
+        return false;
+      }
+    }
+    return true;
+  };
+  // First the outputs that are equal whatever the registers hold. An export holds
+  // the whole problem, so it leaves none out.
+  CombinationalCheck combinational;
+  if (!exportOptions_.enabled()) {
+    combinational = checkCombinationally(request, solverType_);
+    request.proved = combinational.proved;
+    if (secDiagEnabled || secSummaryStatsEnabled()) {
+      printf("SEC summary: combinational_check registers=%zu/%zu pairs=%zu proved_outputs=%zu/%zu\n",
+             combinational.registers[0], combinational.registers[1], combinational.pairs,
+             static_cast<size_t>(std::count(request.proved.begin(), request.proved.end(), true)),
+             request.proved.size());
+      fflush(stdout);
+    }
+  }
   const StartState start = findStartState(request);
 
   SequentialEquivalenceResult result = makeSecResult(
       SequentialEquivalenceStatus::Inconclusive, 0, "", aligned.outputCoverage,
       extractedBoundaryReports);
-  result.coveredOutputs = 0;
+  for (size_t output = 0; output < combinational.proved.size(); ++output) {
+    if (combinational.proved[output]) {
+      result.outputsProvedCombinationally.push_back(aligned.outputs.names[output]);
+    }
+  }
+  result.coveredOutputs = result.outputsProvedCombinationally.size();
+  if (result.coveredOutputs != 0) {
+    result.status = result.coveredOutputs == result.totalOutputs
+                        ? SequentialEquivalenceStatus::Equivalent
+                        : SequentialEquivalenceStatus::PartiallyProved;
+  }
   result.resetReport = resetReport(model0, model1, start,
                                    request.resetInputs.empty() ? 0 : request.resetCycles);
   for (const size_t clock : start.runningClocks) {
@@ -3938,20 +4130,57 @@ SequentialEquivalenceResult SequentialEquivalenceStrategy::runExtractedModels(
     result.skippedObservedOutputs.push_back(
         name + ": a register behind it has no known value where the comparison starts");
   }
-  if (start.compared.size() == 0) {
-    return result;
+  SequentialEquivalenceResult part;
+  if (!start.compared.empty()) {
+    SequentialEquivalenceStrategy stage(*this);
+    for (const size_t output : start.compared) {
+      stage.comparedOutputs_.insert(aligned.outputs.names[output]);
+    }
+    part = stage.compareFromInitialStates(
+        startedModel(model0, start, 0), startedModel(model1, start, 1), maxK);
   }
-  SequentialEquivalenceStrategy stage(*this);
-  for (const size_t output : start.compared) {
-    stage.comparedOutputs_.insert(aligned.outputs.names[output]);
+  // An output that is not compared can still show a difference: a step in which
+  // one design gives 0 and the other 1, with every register that the declared
+  // reset leaves unknown still unknown. The reset and the trace are then one
+  // input sequence from the unknown state that separates every pair of start
+  // states (Khasidashvili and Hanna, ENTCS 89(4), 2003, definition 6.1 and
+  // section 6.2). A search that finds none, or uses up its queries, says nothing
+  // about the output.
+  if (part.status != SequentialEquivalenceStatus::Different &&
+      part.status != SequentialEquivalenceStatus::Exported && !exportOptions_.dumpOnly &&
+      !request.resetInputs.empty() && !start.notCompared.empty()) {
+    SequentialEquivalenceStrategy search(*this);
+    search.secEngine_ = SecEngine::Pdr;
+    search.encoding_ = SecEncoding::DualRailSteady;
+    search.exportOptions_ = {};
+    search.setPdrQueryLimit(resetSpec_.searchQueryLimit);
+    // Registers that are equal on both rails shorten the search. The relations
+    // that hold for 0 and 1 alone are left out.
+    search.internalRelationOptions_.binaryRelationRound = false;
+    search.internalRelationOptions_.signalCorrespondence = false;
+    search.internalRelationOptions_.compatibleRegisterGuesses = false;
+    for (const size_t output : start.notCompared) {
+      search.comparedOutputs_.insert(aligned.outputs.names[output]);
+    }
+    SequentialEquivalenceResult found = search.compareFromInitialStates(
+        resetModel(model0, start, 0), resetModel(model1, start, 1), maxK);
+    if (found.status == SequentialEquivalenceStatus::Different) {
+      part = std::move(found);
+      part.coveredOutputs = start.compared.size();
+    } else {
+      result.outputsAtQueryLimit = found.outputsAtQueryLimit;
+      result.searchQueryLimit = resetSpec_.searchQueryLimit;
+    }
   }
-  SequentialEquivalenceResult part = stage.compareFromInitialStates(
-      startedModel(model0, start, 0), startedModel(model1, start, 1), maxK);
   if (part.status == SequentialEquivalenceStatus::Different) {
     if (part.witness.has_value()) {
       KInductionResult::CounterexampleWitness proofTrace = *part.witness;
       const InputSteps reset = resetSteps(start, proofTrace, model0, aligned.inputs);
       part.witness = designTrace(std::move(*part.witness), reset, model0, aligned.inputs);
+      if (!comparedClock_.empty()) {
+        model0.observedOutputExprByKey = shownOutputs[0];
+        model1.observedOutputExprByKey = shownOutputs[1];
+      }
       part.reason = formatCounterexampleWitness(
           {KInductionStatus::Different, part.bound, part.witness}, model0, model1, top0_, top1_);
       if (waveform_) {
@@ -3965,8 +4194,13 @@ SequentialEquivalenceResult SequentialEquivalenceStrategy::runExtractedModels(
       }
     }
     part.totalOutputs = result.totalOutputs;
+    part.coveredOutputs += result.coveredOutputs;
+    part.outputsProvedCombinationally = std::move(result.outputsProvedCombinationally);
     part.resetReport = result.resetReport;
     return part;
+  }
+  if (start.compared.empty()) {
+    return result;
   }
   if (part.status == SequentialEquivalenceStatus::Exported) {
     result.reason = part.reason;
@@ -4077,6 +4311,8 @@ SequentialEquivalenceResult SequentialEquivalenceStrategy::compareFromInitialSta
         secDiagEnabled);
     proofProblem = symbolSpace.problem;
   }
+  noteMemorySymbols(model0, proofProblem.state0Symbols, proofProblem);
+  noteMemorySymbols(model1, proofProblem.state1Symbols, proofProblem);
   InternalRelationOptions relationOptions = internalRelationOptions_;
   relationOptions.signalCorrespondenceStep *= stepsPerCycle;
   learnInternalStateRelations(model0, model1, proofProblem,

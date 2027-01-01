@@ -42,6 +42,7 @@ cc_test(
     name = "SequentialEquivalenceStrategyTests",
     srcs = [
         "SequentialEquivalenceStrategyTests.cpp",
+        "CombinationalCheckTests.cpp",
         "InternalRelationsTests.cpp",
         "SignalCorrespondenceTests.cpp",
         "StartStateTests.cpp",

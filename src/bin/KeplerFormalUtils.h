@@ -39,3 +39,7 @@ void writeOpaqueCellSkippedOutputsReport(
 // not run in it. Empty when it does.
 std::vector<std::string> secIncompleteResetWarnings(
     const KEPLER_FORMAL::SEC::SequentialEquivalenceResetReport& report);
+
+// What the log says about a SEC run that compared the outputs only at the rising
+// edges of `clock`.
+std::string secComparedClockLine(const std::string& clock);

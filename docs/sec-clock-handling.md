@@ -32,7 +32,8 @@ same inputs. What follows from this:
 - **Both edges count.** A register on the falling edge differs from one on the
   rising edge as soon as `d` changes between the two.
 - **Outputs are compared in every step**, not only at a rising edge. Two
-  designs whose outputs differ only while the clock is high are different.
+  designs whose outputs differ only while the clock is high are different. An
+  option compares them [at a rising edge only](#comparing-at-a-rising-edge-only).
 - **Resets are free as well.** A reset input may rise again at any time, also
   between two clock edges.
 
@@ -46,6 +47,7 @@ same inputs. What follows from this:
 | Asynchronous preset | 1 while the preset is active | [S06], section 3 |
 | Latch | its data while it is open, else its old value | [KH03], example 2.1; [KGHK06], section II |
 | Gate on a clock | a gate like any other | |
+| Memory | each bit is a flip-flop, see [Memories](sec-sequential-models.md#memories-with-write-ports) | [BCM10], definition 2; [VBJ97], section 1 |
 | Parts wired together | all of the above hold together | [M90], section 3.2.1 |
 
 A clock gate has no rule of its own. The clock pin behind `clk & en` rises
@@ -78,7 +80,9 @@ lists it, and the result is at best `partially proved`:
 
 | Left out | Why |
 | --- | --- |
-| Every memory with a write port | no published rule for reads and writes with every clock level was found |
+| A memory with more bits than `--sec-memory-bit-limit` | a limit on the work, see [Memories](sec-sequential-models.md#memories-with-write-ports) |
+| A memory bit that two always blocks can write | no published rule orders the two writes |
+| A memory of a library cell | the cell does not show the clock of its reads |
 | A preset, unless the design has one asynchronous set or reset signal in all | the condition of [S06], section 3 |
 | A register with a clear and a preset | the same |
 | A latch with a clear or preset pin, also one that is tied off | no published rule was found |
@@ -106,8 +110,8 @@ all, so a clock gate with a latch is not affected.
 The comparison starts at the declared start values of the registers or at the
 end of a declared reset, during which the one clock or the named clocks run; see
 [sec-reset-bootstrap.md](sec-reset-bootstrap.md). From there the outputs are
-proved equal in every step, for all inputs. An output with a register behind it
-that has no known value at the start is not proved.
+proved equal in every step, for all inputs. An output that can be unknown there is
+proved only when its logic is equal between matching registers.
 
 Bounds that the user gives, `max_k` and the reset cycles, count clock cycles.
 Everything that a run reports counts steps: the bound of a proof, the step of
@@ -115,6 +119,41 @@ a counterexample, the frames of its trace.
 
 In a counterexample the value of a clock input is its level in that step. The
 waveform and the testbench move the clocks where the trace moves them.
+
+## Comparing At A Rising Edge Only
+
+`--sec-compare-at-rising-edge <clock>` (`sec_compare_at_rising_edge`) compares the
+outputs only where the named clock rises. Off when not given. Example:
+
+```verilog
+always_ff @(posedge clk) p <= d;
+assign y = p;                         // design0
+
+always_ff @(posedge clk) p <= d;
+always_ff @(negedge clk) q <= p;
+assign y = q;                         // design1: half a clock later
+```
+
+The two are different in every step, because `y` of design1 still shows the old
+value while the clock is high. At the next rising edge both show the new one, so
+with `--sec-compare-at-rising-edge clk` they are equal.
+
+This is a property on a clock: `p@clk` has to hold where `clk` ticks ([GG07],
+section II.A, rule R1). Here `p` says that the two outputs are equal. The values
+are the ones just before the edge, as an assertion on this clock samples them (IEEE
+1800-2017, 16.5.1), and as a register on this edge loads them.
+
+- **All the rest stays as it is.** Inputs and resets are free in every step, and
+  the registers take both edges. Only the place where the outputs are compared
+  changes, in every proof step and for the
+  [outputs that can be unknown](sec-reset-bootstrap.md) as well.
+- **Such a proof says less.** A register on the falling edge, a latch, or a pad
+  outside the design can see a difference that it does not cover. The log
+  repeats the clock next to the result.
+- **The clock has to be named**, also when there is only one. SEC stops with exit
+  code 5 when the name is no clock of the designs.
+- **A reported difference** is in the last step before the edge, so the clock is
+  low in it.
 
 ## Clock Crossings
 
@@ -266,9 +305,13 @@ left out, with the cell and the reason; see
 
 - [B86] R. E. Bryant, "Graph-based algorithms for Boolean function
   manipulation", IEEE Transactions on Computers 35(8), 1986.
+- [BCM10] J. Baumgartner, M. Case, H. Mony, "Coping with Moore's Law (and More):
+  Supporting Arrays in State-of-the-Art Model Checkers", FMCAD 2010.
 - [C96] K.-T. Cheng, "Gate-level test generation for sequential circuits", ACM
   Transactions on Design Automation of Electronic Systems 1(4), 1996.
 - [E03] S. A. Edwards, "Making Cyclic Circuits Acyclic", DAC 2003.
+- [GG07] M. K. Ganai, A. Gupta, "Efficient BMC for Multi-Clock Systems with
+  Clocked Specifications", ASP-DAC 2007.
 - [KGHK06] D. Kaiss, S. Goldenberg, Z. Hanna, Z. Khasidashvili, "Seqver: A
   Sequential Equivalence Verifier for Hardware Designs", ICCD 2006.
 - [KH03] Z. Khasidashvili, Z. Hanna, "SAT-based methods for sequential
@@ -282,3 +325,5 @@ left out, with the cell and the reason; see
   Integrated Circuits and Systems 27(10), 2008.
 - [S06] A. Smrcka, V. Rehak, T. Vojnar, D. Safranek, P. Matousek, Z. Rehak,
   "Verifying VHDL Designs with Multiple Clocks in SMV", FMICS 2006.
+- [VBJ97] M. N. Velev, R. E. Bryant, A. Jain, "Efficient Modeling of Memory
+  Arrays in Symbolic Simulation", CAV 1997.

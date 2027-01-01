@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # Issue 317: RTL 02 keeps the program counter in registers beside the stack
-# memory. Equivalent, proved by signal correspondence at one cycle per step.
+# memory. Equal at the rising edges of the clock, see README.md.
 format: systemverilog
 input_paths:
   - ./regress/c4004_rtl/rtl_01.v
@@ -12,4 +12,5 @@ sec_reset:
   ports:
     - name: rst
       active_value: 1
+sec_compare_at_rising_edge: clk
 log_level: info

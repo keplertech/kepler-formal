@@ -74,7 +74,7 @@ static void print_usage(const char* prog) {
   SPDLOG_INFO(
   // LCOV_EXCL_STOP
       "Usage: {} --version | [--config <file>] | [-naja_if/-verilog/-systemverilog/-sv/-sv2v/-vhdl/-python] "
-      "[-v <lec|sec>] [-k <max-k>] [--sec-engine <k_induction|imc|pdr>] [--sec-encoding <binary|dual_rail_steady>] [--learn-internal-relations <true|false>] [--allow-x-equality-in-internal-relations <true|false>] [--binary-relation-round <true|false>] [--signal-correspondence <true|false>] [--signal-correspondence-step <n>] [--sec-reset-cycles <n>] [--sec-reset-port <name=0|1>...] [--sec-reset-clock <name>...] "
+      "[-v <lec|sec>] [-k <max-k>] [--sec-engine <k_induction|imc|pdr>] [--sec-encoding <binary|dual_rail_steady>] [--learn-internal-relations <true|false>] [--allow-x-equality-in-internal-relations <true|false>] [--binary-relation-round <true|false>] [--signal-correspondence <true|false>] [--signal-correspondence-step <n>] [--sec-reset-cycles <n>] [--sec-reset-port <name=0|1>...] [--sec-reset-clock <name>...] [--sec-reset-search-query-limit <n>] [--sec-memory-bit-limit <n>] [--sec-compare-at-rising-edge <clock>] "
       "[--verilog_design1_top <name>] [--verilog_design2_top <name>] "
       "[--vhdl_design1_top <name>] [--vhdl_design2_top <name>] "
       "[--python_design1_top <name>] [--python_design2_top <name>] "
@@ -85,12 +85,12 @@ static void print_usage(const char* prog) {
       "[--design2_format <verilog|systemverilog|vhdl|python|naja_if>] "
       "(without a format flag; default verilog) "
       "--design1 <file...> --design2 "
-      "<file...> [--verilog_design1_top <name>] [--verilog_design2_top <name>] [--vhdl_design1_top <name>] [--vhdl_design2_top <name>] [--python_design1_top <name>] [--python_design2_top <name>] [--liberty <library-file>...] [-v <lec|sec>] [-k <max-k>] [--sec-engine <k_induction|imc|pdr>] [--sec-encoding <binary|dual_rail_steady>] [--learn-internal-relations <true|false>] [--allow-x-equality-in-internal-relations <true|false>] [--binary-relation-round <true|false>] [--signal-correspondence <true|false>] [--signal-correspondence-step <n>] [--sec-reset-cycles <n>] [--sec-reset-port <name=0|1>...] [--sec-reset-clock <name>...] "
+      "<file...> [--verilog_design1_top <name>] [--verilog_design2_top <name>] [--vhdl_design1_top <name>] [--vhdl_design2_top <name>] [--python_design1_top <name>] [--python_design2_top <name>] [--liberty <library-file>...] [-v <lec|sec>] [-k <max-k>] [--sec-engine <k_induction|imc|pdr>] [--sec-encoding <binary|dual_rail_steady>] [--learn-internal-relations <true|false>] [--allow-x-equality-in-internal-relations <true|false>] [--binary-relation-round <true|false>] [--signal-correspondence <true|false>] [--signal-correspondence-step <n>] [--sec-reset-cycles <n>] [--sec-reset-port <name=0|1>...] [--sec-reset-clock <name>...] [--sec-reset-search-query-limit <n>] [--sec-memory-bit-limit <n>] [--sec-compare-at-rising-edge <clock>] "
       "[--allow-boundary-mismatch] [--ignore-unconnected-ports <true|false>] [--compact] "
       "[--set-as-boundary <design1-path> <design2-path>]... "
       "[--report-skipped-pos] [--latch-abstraction <true|false>] [--data-latch-model <true|false>] | "
       "-systemverilog/-sv [--sv_design1_flist <file>] [--sv_design1_top <name>] "
-      "[--sv_design2_flist <file>] [--sv_design2_top <name>] [--sv_single_unit] [-v <lec|sec>] [-k <max-k>] [--sec-engine <k_induction|imc|pdr>] [--sec-encoding <binary|dual_rail_steady>] [--learn-internal-relations <true|false>] [--allow-x-equality-in-internal-relations <true|false>] [--binary-relation-round <true|false>] [--signal-correspondence <true|false>] [--signal-correspondence-step <n>] [--sec-reset-cycles <n>] [--sec-reset-port <name=0|1>...] [--sec-reset-clock <name>...] "
+      "[--sv_design2_flist <file>] [--sv_design2_top <name>] [--sv_single_unit] [-v <lec|sec>] [-k <max-k>] [--sec-engine <k_induction|imc|pdr>] [--sec-encoding <binary|dual_rail_steady>] [--learn-internal-relations <true|false>] [--allow-x-equality-in-internal-relations <true|false>] [--binary-relation-round <true|false>] [--signal-correspondence <true|false>] [--signal-correspondence-step <n>] [--sec-reset-cycles <n>] [--sec-reset-port <name=0|1>...] [--sec-reset-clock <name>...] [--sec-reset-search-query-limit <n>] [--sec-memory-bit-limit <n>] [--sec-compare-at-rising-edge <clock>] "
       "[--design1 <file...>] [--design2 <file...>] "
       "[--allow-boundary-mismatch] [--ignore-unconnected-ports <true|false>] [--compact] "
       "[--set-as-boundary <design1-path> <design2-path>]... "
@@ -510,6 +510,18 @@ static bool parseSecResetConfigNode(
     }
   }
 
+  if (const YAML::Node limit = node["search_query_limit"]) {
+    if (!limit.IsScalar()) {
+      error = "sec_reset.search_query_limit must be a scalar";
+      return false;
+    }
+    if (!parseNonNegativeSizeToken(limit.as<std::string>(),
+                                   "sec_reset.search_query_limit",
+                                   parsed.searchQueryLimit, error)) {
+      return false;
+    }
+  }
+
   if (!validateSecResetSpec(parsed, error)) {
     return false;
   }
@@ -535,6 +547,8 @@ static bool validateConfigKeys(const YAML::Node& cfg) {
       "binary_relation_round",
       "signal_correspondence",
       "signal_correspondence_step",
+      "sec_memory_bit_limit",
+      "sec_compare_at_rising_edge",
       "sec_reset",
       "cex_report",
       "export_schematic_trace",
@@ -1450,6 +1464,11 @@ static int KeplerFormalMainImpl(
   bool reportSkippedPOs = false;
   bool latchAbstraction = true;
   bool dataLatchModel = true;
+  size_t memoryBitLimit = KEPLER_FORMAL::Config::kDefaultSecMemoryBitLimit;
+  bool memoryBitLimitExplicit = false;
+  // The clock whose rising edges are the only moments where SEC compares the
+  // outputs; empty for every step.
+  std::string comparedClock;
   bool verilogPreprocessing = false;
   bool svSingleUnit = false;
   std::string dumpCnfPath;
@@ -1652,6 +1671,27 @@ static int KeplerFormalMainImpl(
             return EXIT_FAILURE;
           }
           internalRelationOptionsExplicit = true;
+        }
+
+        if (cfg["sec_memory_bit_limit"]) {
+          std::string error = "expected a scalar";
+          if (!cfg["sec_memory_bit_limit"].IsScalar() ||
+              !parseNonNegativeSizeToken(
+                  cfg["sec_memory_bit_limit"].as<std::string>(),
+                  "sec_memory_bit_limit", memoryBitLimit, error)) {
+            SPDLOG_CRITICAL("Invalid sec_memory_bit_limit: {}", error);
+            return EXIT_FAILURE;
+          }
+          memoryBitLimitExplicit = true;
+        }
+
+        if (cfg["sec_compare_at_rising_edge"]) {
+          if (!cfg["sec_compare_at_rising_edge"].IsScalar() ||
+              cfg["sec_compare_at_rising_edge"].as<std::string>().empty()) {
+            SPDLOG_CRITICAL("Invalid sec_compare_at_rising_edge: expected the name of a clock");
+            return EXIT_FAILURE;
+          }
+          comparedClock = cfg["sec_compare_at_rising_edge"].as<std::string>();
         }
 
         if (cfg["sec_reset"]) {
@@ -2065,6 +2105,30 @@ static int KeplerFormalMainImpl(
         parseStart += 2;
         continue;
       }
+      if (arg == "--sec-memory-bit-limit") {
+        if (parseStart + 1 >= argc) {
+          SPDLOG_CRITICAL("Missing bit count after {}", arg);
+          return EXIT_FAILURE;
+        }
+        std::string error;
+        if (!parseNonNegativeSizeToken(
+                argv[parseStart + 1], "--sec-memory-bit-limit", memoryBitLimit, error)) {
+          SPDLOG_CRITICAL("{}", error);
+          return EXIT_FAILURE;
+        }
+        memoryBitLimitExplicit = true;
+        parseStart += 2;
+        continue;
+      }
+      if (arg == "--sec-compare-at-rising-edge") {
+        if (parseStart + 1 >= argc || argv[parseStart + 1][0] == '\0') {
+          SPDLOG_CRITICAL("Missing clock name after {}", arg);
+          return EXIT_FAILURE;
+        }
+        comparedClock = argv[parseStart + 1];
+        parseStart += 2;
+        continue;
+      }
       if (arg == "--latch-abstraction" || arg == "--data-latch-model" ||
           arg == "--ignore-unconnected-ports" ||
           arg == "--export-schematic-trace") {
@@ -2126,6 +2190,22 @@ static int KeplerFormalMainImpl(
         std::string secResetError;
         if (!appendSecResetClock(secResetSpec, argv[parseStart + 1], secResetError)) {
           SPDLOG_CRITICAL("Invalid SEC reset clock: {}", secResetError);
+          return EXIT_FAILURE;
+        }
+        secResetExplicit = true;
+        parseStart += 2;
+        continue;
+      }
+      if (arg == "--sec-reset-search-query-limit") {
+        if (parseStart + 1 >= argc) {
+          SPDLOG_CRITICAL("Missing query count after {}", arg);
+          return EXIT_FAILURE;
+        }
+        std::string secResetError;
+        if (!parseNonNegativeSizeToken(
+                argv[parseStart + 1], "--sec-reset-search-query-limit",
+                secResetSpec.searchQueryLimit, secResetError)) {
+          SPDLOG_CRITICAL("{}", secResetError);
           return EXIT_FAILURE;
         }
         secResetExplicit = true;
@@ -2347,6 +2427,28 @@ static int KeplerFormalMainImpl(
         ++i;
         continue;
       }
+      if (arg == "--sec-memory-bit-limit") {
+        if (i + 1 >= argc) {
+          SPDLOG_CRITICAL("Missing bit count after {}", arg);
+          return EXIT_FAILURE;
+        }
+        std::string error;
+        if (!parseNonNegativeSizeToken(
+                argv[++i], "--sec-memory-bit-limit", memoryBitLimit, error)) {
+          SPDLOG_CRITICAL("{}", error);
+          return EXIT_FAILURE;
+        }
+        memoryBitLimitExplicit = true;
+        continue;
+      }
+      if (arg == "--sec-compare-at-rising-edge") {
+        if (i + 1 >= argc || argv[i + 1][0] == '\0') {
+          SPDLOG_CRITICAL("Missing clock name after {}", arg);
+          return EXIT_FAILURE;
+        }
+        comparedClock = argv[++i];
+        continue;
+      }
       if (arg == "--latch-abstraction" || arg == "--data-latch-model" ||
           arg == "--ignore-unconnected-ports" ||
           arg == "--export-schematic-trace") {
@@ -2405,6 +2507,21 @@ static int KeplerFormalMainImpl(
         std::string secResetError;
         if (!appendSecResetClock(secResetSpec, argv[++i], secResetError)) {
           SPDLOG_CRITICAL("Invalid SEC reset clock: {}", secResetError);
+          return EXIT_FAILURE;
+        }
+        secResetExplicit = true;
+        continue;
+      }
+      if (arg == "--sec-reset-search-query-limit") {
+        if (i + 1 >= argc) {
+          SPDLOG_CRITICAL("Missing query count after {}", arg);
+          return EXIT_FAILURE;
+        }
+        std::string secResetError;
+        if (!parseNonNegativeSizeToken(
+                argv[++i], "--sec-reset-search-query-limit",
+                secResetSpec.searchQueryLimit, secResetError)) {
+          SPDLOG_CRITICAL("{}", secResetError);
           return EXIT_FAILURE;
         }
         secResetExplicit = true;
@@ -2797,6 +2914,17 @@ static int KeplerFormalMainImpl(
     SPDLOG_CRITICAL("Internal relation options are only supported with SEC verification");
     return EXIT_FAILURE;
   }
+  if (verificationMode == VerificationMode::LEC && memoryBitLimitExplicit) {
+    SPDLOG_CRITICAL(
+        "sec_memory_bit_limit/--sec-memory-bit-limit is only supported with SEC verification");
+    return EXIT_FAILURE;
+  }
+  if (verificationMode == VerificationMode::LEC && !comparedClock.empty()) {
+    SPDLOG_CRITICAL(
+        "sec_compare_at_rising_edge/--sec-compare-at-rising-edge is only supported with SEC "
+        "verification");
+    return EXIT_FAILURE;
+  }
   if (verificationMode == VerificationMode::LEC && secResetExplicit) {
     SPDLOG_CRITICAL("sec_reset/--sec-reset-* is only supported with SEC verification");
     return EXIT_FAILURE;
@@ -2943,6 +3071,7 @@ static int KeplerFormalMainImpl(
   KEPLER_FORMAL::Config::setReportSkippedPOs(reportSkippedPOs);
   KEPLER_FORMAL::Config::setSecLatchAbstraction(latchAbstraction);
   KEPLER_FORMAL::Config::setSecDataLatchModel(dataLatchModel);
+  KEPLER_FORMAL::Config::setSecMemoryBitLimit(memoryBitLimit);
   KEPLER_FORMAL::Config::setIgnoreUnconnectedPorts(ignoreUnconnectedPorts);
   const char* solverName =
       solverType == KEPLER_FORMAL::Config::SolverType::KISSAT
@@ -3108,6 +3237,10 @@ static int KeplerFormalMainImpl(
         for (const auto& warning : secIncompleteResetWarnings(result.resetReport)) {
           SPDLOG_WARN("{}", warning);
         }
+        if (!comparedClock.empty() &&
+            result.status != KEPLER_FORMAL::SEC::SequentialEquivalenceStatus::Unsupported) {
+          SPDLOG_INFO("{}", secComparedClockLine(comparedClock));
+        }
         if (result.resetReport.resetCycles != 0) {
           SPDLOG_INFO(
               "SEC compares the outputs from the end of the declared reset of "
@@ -3116,6 +3249,9 @@ static int KeplerFormalMainImpl(
           for (const auto& clock : result.resetReport.runningClocks) {
             SPDLOG_INFO("SEC clock of the declared reset: {}", clock);
           }
+        }
+        for (const auto& line : result.combinationalProofLines()) {
+          SPDLOG_INFO("SEC: {}", line);
         }
         for (const auto& line : result.unknownOutputLines()) {
           SPDLOG_WARN("SEC: {}", line);
@@ -3732,6 +3868,7 @@ static int KeplerFormalMainImpl(
               secResetSpec,
               btor2ExportConfig.options());
           strategy.setInternalRelationOptions(internalRelationOptions);
+          strategy.setComparedClock(comparedClock);
           strategy.setWaveform(true);
           return emitSecResult(
               strategy.runExtractedModels(model0, model0, secMaxK));
@@ -3762,6 +3899,7 @@ static int KeplerFormalMainImpl(
             secResetSpec,
             btor2ExportConfig.options());
         strategy.setInternalRelationOptions(internalRelationOptions);
+        strategy.setComparedClock(comparedClock);
         strategy.setWaveform(true);
         return emitSecResult(
             strategy.runExtractedModels(model0, model1, secMaxK));
@@ -4088,6 +4226,7 @@ static int KeplerFormalMainImpl(
           secResetSpec,
           btor2ExportConfig.options());
       strategy.setInternalRelationOptions(internalRelationOptions);
+      strategy.setComparedClock(comparedClock);
       strategy.setWaveform(true);
       strategy.setBoundaryPairs(boundaryPairs);
       strategy.setCompleteCounterexample(counterexampleFiles);
@@ -4701,6 +4840,7 @@ int runKeplerFormal(int argc, char** argv, RunResult& result,
   const bool previousReportSkippedPOs = Config::getReportSkippedPOs();
   const bool previousLatchAbstraction = Config::getSecLatchAbstraction();
   const bool previousDataLatchModel = Config::getSecDataLatchModel();
+  const size_t previousMemoryBitLimit = Config::getSecMemoryBitLimit();
   const bool previousIgnoreUnconnectedPorts =
       Config::getIgnoreUnconnectedPorts();
   const auto previousDefaultLogger = spdlog::default_logger();
@@ -4713,6 +4853,7 @@ int runKeplerFormal(int argc, char** argv, RunResult& result,
     bool reportSkippedPOs;
     bool latchAbstraction;
     bool dataLatchModel;
+    size_t memoryBitLimit;
     bool ignoreUnconnectedPorts;
     std::shared_ptr<spdlog::logger> defaultLogger;
     std::shared_ptr<spdlog::logger> namedLogger;
@@ -4724,6 +4865,7 @@ int runKeplerFormal(int argc, char** argv, RunResult& result,
       Config::setReportSkippedPOs(reportSkippedPOs);
       Config::setSecLatchAbstraction(latchAbstraction);
       Config::setSecDataLatchModel(dataLatchModel);
+      Config::setSecMemoryBitLimit(memoryBitLimit);
       Config::setIgnoreUnconnectedPorts(ignoreUnconnectedPorts);
       const auto restoreNamedLogger = [](
                                           const char* name,
@@ -4746,6 +4888,7 @@ int runKeplerFormal(int argc, char** argv, RunResult& result,
       previousReportSkippedPOs,
       previousLatchAbstraction,
       previousDataLatchModel,
+      previousMemoryBitLimit,
       previousIgnoreUnconnectedPorts,
       previousDefaultLogger,
       previousNamedLogger,
@@ -4756,6 +4899,7 @@ int runKeplerFormal(int argc, char** argv, RunResult& result,
   Config::setReportSkippedPOs(false);
   Config::setSecLatchAbstraction(true);
   Config::setSecDataLatchModel(true);
+  Config::setSecMemoryBitLimit(Config::kDefaultSecMemoryBitLimit);
   Config::setIgnoreUnconnectedPorts(false);
   const int rc = runKeplerFormalWorkflow(argc, argv, result, primitiveLoader);
   result.exitCode = rc;

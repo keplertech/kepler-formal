@@ -101,7 +101,8 @@ reason, extraction/proof counters, and output-name tuples. Its ``input_format``
 is ``naja_design``. The result is frozen and remains valid after the caller
 later destroys the designs.
 
-``signal_correspondence_step``, ``ignore_unconnected_ports``, the CNF exports
+``signal_correspondence_step``, ``sec_memory_bit_limit``,
+``sec_compare_at_rising_edge``, ``ignore_unconnected_ports``, the CNF exports
 of LEC (``cnf_export_path``, ``po_cnf_export_path``) and the files of a run
 (``cex_report``, ``export_schematic_trace``, the SEC run folder ``output_dir``)
 are options too. A SEC difference is returned as data: ``mismatches``,

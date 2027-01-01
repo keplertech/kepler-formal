@@ -152,6 +152,10 @@ struct PendingMemoryInstance {
   naja::NL::SNLDesignModeling::MemoryResetMode resetMode =
       naja::NL::SNLDesignModeling::MemoryResetMode::None;
   std::optional<naja::DNL::DNLID> resetTermID;
+  // With a reset the word that it loads, one digit per bit, word 0 first.
+  std::string resetDigits;
+  // Whether the write ports stand for always blocks of their own.
+  bool separateWritePorts = false;
   std::vector<PendingMemoryReadPort> readPorts;
   std::vector<PendingMemoryWritePort> writePorts;
   std::vector<PendingMemoryCellState> cellStates;
@@ -3442,6 +3446,34 @@ std::string readMemoryReadPortDigits(
   return digits;
 }
 
+// The binary digits that a parameter of a memory has from bit `first` on, lowest
+// first: 0 above its last digit, `absent` if the instance does not set it, and x
+// for a digit or a value that is not one.
+std::string memoryParameterDigits(const naja::NL::SNLInstance* instance,
+                                  const char* parameterName, size_t first, size_t width,
+                                  char absent) {
+  const auto* parameter = instance->getInstParameter(naja::NL::NLName(parameterName));
+  if (parameter == nullptr) {
+    return std::string(width, absent);
+  }
+  const std::string value = parameter->getValue();
+  const auto base = value.find("'b");
+  std::string digits(width, 'x');
+  if (base == std::string::npos || base + 2 == value.size()) {
+    return digits;
+  }
+  const size_t count = value.size() - base - 2;
+  const auto digitAt = [&](size_t index) {
+    const char digit = value[value.size() - 1 - index];
+    return digit == '0' || digit == '1' ? digit : 'x';
+  };
+  const char above = digitAt(count - 1) == 'x' ? 'x' : '0';
+  for (size_t bit = 0; bit < width; ++bit) {
+    digits[bit] = first + bit < count ? digitAt(first + bit) : above;
+  }
+  return digits;
+}
+
 void appendPendingMemoryInstance(
     ExtractContext& ctx,
     SequentialDesignModel& model,
@@ -3471,11 +3503,14 @@ void appendPendingMemoryInstance(
   // a start value.
   const auto* startImage = instance.getSNLInstance()->getInstParameter(
       naja::NL::NLName("INIT_ENABLE"));
+  const size_t memoryBits = interface.depth * interface.width;
+  const std::string imageDigits =
+      ctx.clockLevels
+          ? memoryParameterDigits(instance.getSNLInstance(), "INIT", 0, memoryBits, '0')
+          : readMemoryReadPortDigits(instance.getSNLInstance(), "INIT", 0, memoryBits, 'x');
   if (startImage != nullptr && startImage->getValue() == "1") {
     for (const auto& cell : pending.cellStates) {
-      const char digit = readMemoryReadPortDigits(
-          instance.getSNLInstance(), "INIT", cell.cellIndex, interface.width,
-          'x')[cell.bitIndex];
+      const char digit = imageDigits[cell.cellIndex * interface.width + cell.bitIndex];
       if (digit == '0' || digit == '1') {
         model.initialStateValueByKey.emplace(cell.key, digit == '1');
       }
@@ -3504,7 +3539,9 @@ void appendPendingMemoryInstance(
         instancePath,
         "reset");
         // LCOV_EXCL_STOP
+    pending.resetDigits = imageDigits;
   }
+  pending.separateWritePorts = interface.clock == nullptr;
   pending.readPorts.reserve(interface.readPorts.size());
   for (size_t portIndex = 0; portIndex < interface.readPorts.size(); ++portIndex) {
     const auto& readPort = interface.readPorts[portIndex];
@@ -3556,6 +3593,11 @@ void appendPendingMemoryInstance(
       pendingReadPort.initialValues = readMemoryReadPortDigits(
           instance.getSNLInstance(), "RD_INIT", portIndex, interface.width,
           'x');
+      if (ctx.clockLevels) {
+        pendingReadPort.resetValues = memoryParameterDigits(
+            instance.getSNLInstance(), "RD_RESET_VALUE", portIndex * interface.width,
+            interface.width, '0');
+      }
     }
     pending.readPorts.push_back(std::move(pendingReadPort));
   }
@@ -3572,7 +3614,8 @@ void appendPendingMemoryInstance(
               instancePath,
               "write-enable"));
     }
-    if (std::any_of(
+    if (!ctx.clockLevels &&
+        std::any_of(
             enableTermIDs.begin(),
             enableTermIDs.end(),
             isDisabledMemoryWriteEnable)) {
@@ -3861,6 +3904,23 @@ void harvestInitialStateValues(ExtractContext& ctx, SequentialDesignModel& model
   }
 }
 
+// Why SEC does not model a memory with a write port, or nothing if it does. The
+// memory of a library cell does not say when its read data changes.
+std::string memoryLeftOutReason(
+    const naja::DNL::DNLInstanceFull& instance,
+    const naja::NL::SNLDesignModeling::MemoryInterface& interface) {
+  if (!NLDB0::isMemory(instance.getSNLInstance()->getModel())) {
+    return "A memory of a library cell is not modelled: the cell shows no read clock";
+  }
+  const size_t limit = KEPLER_FORMAL::Config::getSecMemoryBitLimit();
+  const size_t bits = interface.depth * interface.width;
+  return limit == 0 || bits <= limit
+             ? std::string()
+             : "A memory of " + std::to_string(bits) + " bits is over the limit of " +
+                   std::to_string(limit) +
+                   " bits (sec_memory_bit_limit, --sec-memory-bit-limit)";
+}
+
 void collectSequentialTransitions(ExtractContext& ctx, SequentialDesignModel& model) {
   // Record enough pin information to reconstruct Q' after the combinational
   // Boolean expressions have been built.
@@ -3869,18 +3929,27 @@ void collectSequentialTransitions(ExtractContext& ctx, SequentialDesignModel& mo
       continue;
     }
     const auto& instance = ctx.dnl->getDNLInstanceFromID(leafID);
+    std::string leftOutMemory;
     if (naja::NL::SNLDesignModeling::hasMemoryInterface(
-            instance.getSNLInstance()->getModel()) &&
-        !ctx.clockLevels &&
-        supportsStructuredMemoryModel(
-            naja::NL::SNLDesignModeling::getMemoryInterface(
-                instance.getSNLInstance()))) {
-      appendPendingMemoryInstance(ctx, model, instance);
-      continue;
+            instance.getSNLInstance()->getModel())) {
+      const auto interface = naja::NL::SNLDesignModeling::getMemoryInterface(
+          instance.getSNLInstance());
+      if (supportsStructuredMemoryModel(interface)) {
+        if (ctx.clockLevels) {
+          leftOutMemory = memoryLeftOutReason(instance, interface);
+        }
+        if (leftOutMemory.empty()) {
+          appendPendingMemoryInstance(ctx, model, instance);
+          continue;
+        }
+      }
     }
-    const auto scan = scanSequentialInstance(instance);
+    auto scan = scanSequentialInstance(instance);
     if (!scan.has_value()) {
       continue;
+    }
+    for (auto& output : scan->opaqueStateOutputs) {
+      output.reason = leftOutMemory.empty() ? output.reason : leftOutMemory;
     }
     appendPendingTransitionsForInstance(ctx, model, *scan);
   }
@@ -4063,6 +4132,9 @@ constexpr uint64_t kXConstantStateTag = uint64_t{1} << 61;
 SignalKey xConstantStateKey(naja::DNL::DNLID isoID) {
   return {{kXConstantStateTag, static_cast<uint64_t>(isoID)}, {0}};
 }
+
+// The place of a state bit for what a memory gives outside its rows.
+constexpr naja::NL::NLID::DesignObjectID kOutsideRows = 1;
 
 bool isXConstantStateKey(const SignalKey& key) {
   return key.first.size() == 2 && key.first.front() == kXConstantStateTag;
@@ -4311,6 +4383,327 @@ bool isDisabledMemoryWriteEnable(
         skippedOutputsByTerm) {
   return isDisabledMemoryWriteEnable(termID) ||
          isNoDriverSkippedStructuredMemoryTerm(termID, skippedOutputsByTerm);
+}
+
+// The word of `address` in a memory of `depth` words, `word(row)`, or `outside`
+// for an address past the last one.
+BoolExpr* selectWord(const std::vector<BoolExpr*>& address, size_t depth,
+                     const std::function<BoolExpr*(size_t)>& word, BoolExpr* outside,
+                     size_t bits, size_t row = 0) {
+  if (row >= depth) {
+    return outside;
+  }
+  if (bits == 0) {
+    return word(row);
+  }
+  BoolExpr* low = selectWord(address, depth, word, outside, bits - 1, row);
+  BoolExpr* high =
+      selectWord(address, depth, word, outside, bits - 1, row + (size_t{1} << (bits - 1)));
+  return low == high ? low : makeIte(address[bits - 1], high, low);
+}
+
+// The memories with a write port as registers.
+//
+// A memory is a grid of registers, and the normal model of one has a next-state
+// function for each of its bits: Baumgartner, Case and Mony, "Coping with Moore's
+// Law (and More): Supporting Arrays in State-of-the-Art Model Checkers", FMCAD
+// 2010, definition 2; Velev, Bryant and Jain, "Efficient Modeling of Memory Arrays
+// in Symbolic Simulation", CAV 1997, section 1. So every bit gets the pins of a
+// flip-flop here, and from there on the rules and the left-out cases of flip-flops
+// hold for it (ClockLevels.cpp):
+// - Its clock is the clock of the write port. Its data is the written bit if the
+//   port is enabled, the mask is on and the address selects its row, and else the
+//   bit itself (FMCAD 2010, figure 1, for the edge and the enable). An address
+//   outside the rows selects none.
+// - Of several ports of one always block the last one wins (FMCAD 2010, the text
+//   after definition 2: write ports have a specified precedence). A mask makes one
+//   memory for each column of it, which is our reading.
+// - No article orders the ports of separate blocks. A bit that more than one of
+//   them can write is left out, which is ours.
+// - A read without a clock gives the word of the address (FMCAD 2010, figure 1). A
+//   clocked one is a flip-flop that takes this word from before the step and else
+//   keeps its value (CAV 1997, section 4). One that passes new data on takes the
+//   data of a port that writes the same address in the step (FMCAD 2010,
+//   write-before-read); one that keeps its data on a write is not enabled then.
+//   Both need the write clock to rise in the same step. That holds because a read
+//   that depends on a write on another clock is left out below.
+// - Outside the rows a read gives an unknown value (FMCAD 2010, the same text: the
+//   read data is random), one for each design, port and bit.
+// - A reset loads the declared word of the memory, or of the read port, and comes
+//   before the enable, like that of a flip-flop.
+//
+// A pin without a driver, or tied to x or z, is unknown, as on a flip-flop: nothing
+// here takes it for 0.
+void buildMemoryRegisters(
+    ExtractContext& ctx,
+    SequentialDesignModel& model,
+    const std::vector<naja::DNL::DNLID>& builderInputs,
+    const std::vector<naja::DNL::DNLID>& builderOutputs,
+    const std::vector<size_t>& termDNLID2varID,
+    std::unordered_map<naja::DNL::DNLID, BoolExpr*>& outputExprByTerm,
+    const std::unordered_map<naja::DNL::DNLID, BuilderSkippedOutputInfo>&
+        skippedOutputsByTerm) {
+  using ResetMode = naja::NL::SNLDesignModeling::MemoryResetMode;
+  using ReadMode = naja::NL::SNLDesignModeling::MemoryReadPort::Mode;
+  size_t nextVar = getNextSyntheticVarID(model);
+  const auto unknownValue = [&](naja::DNL::DNLID termID, std::vector<size_t> place,
+                                std::string name) {
+    SignalKey key{{kXConstantStateTag, static_cast<uint64_t>(termID)}, {}};
+    for (const size_t part : place) {
+      key.second.push_back(static_cast<naja::NL::NLID::DesignObjectID>(part));
+    }
+    BoolExpr* value = BoolExpr::Var(nextVar++);
+    model.stateBits.push_back(key);
+    model.inputVarByKey.emplace(key, value->getId());
+    model.nextStateExprByStateKey.emplace(key, value);
+    model.displayNameByKey.emplace(key, std::move(name));
+    return value;
+  };
+  const auto leaveOut = [&](const SignalKey& key, const std::string& reason) {
+    model.connectivitySkipInfoByKey.emplace(
+        key, ConnectivitySkipInfo{ConnectivitySkipOrigin::OpaqueInternal, reason});
+  };
+  const auto isLow = [](ResetMode mode) {
+    return mode == ResetMode::AsyncLow || mode == ResetMode::SyncLow;
+  };
+  const auto isAsync = [](ResetMode mode) {
+    return mode == ResetMode::AsyncLow || mode == ResetMode::AsyncHigh;
+  };
+
+  for (const auto& memory : ctx.pendingMemoryInstances) {
+    // What a pin reads, or null and the reason in `skip`.
+    const auto pin = [&](naja::DNL::DNLID termID,
+                         std::optional<ConnectivitySkipInfo>& skip) -> BoolExpr* {
+      const auto built = materializeStructuredMemoryTermExpr(
+          termID, outputExprByTerm, skippedOutputsByTerm, builderInputs, builderOutputs,
+          termDNLID2varID);
+      if (built.expr == nullptr && !skip.has_value()) {
+        skip = built.connectivitySkip.has_value()
+                   ? *built.connectivitySkip
+                   : ConnectivitySkipInfo{ConnectivitySkipOrigin::OpaqueInternal,
+                                          built.unsupportedReason};  // LCOV_EXCL_LINE
+      }
+      return built.expr;
+    };
+    const auto pinsOf = [&](const std::vector<naja::DNL::DNLID>& termIDs,
+                            std::optional<ConnectivitySkipInfo>& skip) {
+      std::vector<BoolExpr*> exprs;
+      for (const auto termID : termIDs) {
+        exprs.push_back(pin(termID, skip));
+      }
+      return exprs;
+    };
+    // The pins of a register with the reset `active` that loads `digit`.
+    const auto addReset = [&](StatePins& pins, BoolExpr* active, ResetMode mode, char digit,
+                              const std::function<BoolExpr*()>& unknownDigit) {
+      if (active == nullptr) {
+        return true;
+      }
+      const bool known = digit == '0' || digit == '1';
+      if (isAsync(mode)) {
+        (digit == '1' ? pins.preset : pins.clear) = active;
+        return known;
+      }
+      BoolExpr* loaded = !known         ? unknownDigit()
+                         : digit == '1' ? BoolExpr::createTrue()
+                                        : BoolExpr::createFalse();
+      pins.data = makeIte(active, loaded, pins.data);
+      return true;
+    };
+    const auto addRegister = [&](const SignalKey& key, const StatePins& pins) {
+      model.pinsByStateKey.emplace(key, pins);
+      model.nextStateExprByStateKey.emplace(key, pins.data);
+    };
+    constexpr const char* kUnknownAsyncReset =
+        "An asynchronous reset that loads an unknown value is not modelled";
+    const naja::DNL::DNLID anyRead = memory.readPorts.front().dataTermIDs.front();
+
+    struct WritePort {
+      BoolExpr* clock = nullptr;
+      std::vector<BoolExpr*> address;
+      std::vector<BoolExpr*> data;
+      std::vector<BoolExpr*> mask;
+      BoolExpr* enable = nullptr;
+      // Whether the mask of the column `bit` is not tied to 0.
+      bool canWrite(size_t bit) const {
+        return mask.empty() || mask[bit] != BoolExpr::createFalse();
+      }
+      BoolExpr* when(BoolExpr* condition, size_t bit) const {
+        return mask.empty() ? condition : BoolExpr::And(condition, mask[bit]);
+      }
+    };
+    std::optional<ConnectivitySkipInfo> writeSkip;
+    std::vector<WritePort> writePorts;
+    for (const auto& port : memory.writePorts) {
+      auto& built = writePorts.emplace_back();
+      built.clock = pin(*port.clockTermID, writeSkip);
+      built.address = pinsOf(port.addressTermIDs, writeSkip);
+      built.data = pinsOf(port.dataTermIDs, writeSkip);
+      built.mask = pinsOf(port.maskTermIDs, writeSkip);
+      const auto enables = pinsOf(port.enableTermIDs, writeSkip);
+      if (!writeSkip.has_value()) {
+        built.enable = makeAndChain(enables);
+      }
+    }
+    BoolExpr* reset = nullptr;
+    if (memory.resetTermID.has_value()) {
+      reset = pin(*memory.resetTermID, writeSkip);
+      reset = reset != nullptr && isLow(memory.resetMode) ? BoolExpr::Not(reset) : reset;
+    }
+
+    // Per write port, whether it writes the row.
+    std::vector<std::vector<BoolExpr*>> writesRow(writePorts.size());
+    for (size_t p = 0; p < writePorts.size() && !writeSkip.has_value(); ++p) {
+      for (size_t row = 0; row < memory.depth; ++row) {
+        writesRow[p].push_back(BoolExpr::And(
+            writePorts[p].enable, buildAddressEqualsExpr(writePorts[p].address, row)));
+      }
+    }
+    std::vector<std::vector<BoolExpr*>> cells(memory.width);
+    for (const auto& cell : memory.cellStates) {
+      const size_t bit = cell.bitIndex;
+      BoolExpr* own = BoolExpr::Var(model.inputVarByKey.at(cell.key));
+      cells[bit].push_back(own);
+      model.memoryCells.insert(cell.key);
+      if (writeSkip.has_value()) {
+        model.connectivitySkipInfoByKey.emplace(cell.key, *writeSkip);
+        continue;
+      }
+      StatePins pins;
+      pins.clock = writePorts.front().clock;
+      pins.data = own;
+      size_t writers = 0;
+      for (size_t p = 0; p < writePorts.size(); ++p) {
+        const auto& port = writePorts[p];
+        if (!port.canWrite(bit)) {
+          continue;
+        }
+        ++writers;
+        pins.clock = port.clock;
+        pins.data = makeIte(port.when(writesRow[p][cell.cellIndex], bit), port.data[bit], pins.data);
+      }
+      if (memory.separateWritePorts && writers > 1) {
+        leaveOut(cell.key, "A memory bit that write ports of separate blocks can write is not "
+                           "modelled: nothing gives their order");
+        continue;
+      }
+      const size_t digitAt = cell.cellIndex * memory.width + bit;
+      if (!addReset(pins, reset, memory.resetMode, reset == nullptr ? 'x' : memory.resetDigits[digitAt],
+                    [&] {
+                      return unknownValue(anyRead, {2, cell.cellIndex, bit},
+                                          cell.displayName + "#reset");
+                    })) {
+        leaveOut(cell.key, kUnknownAsyncReset);
+        continue;
+      }
+      addRegister(cell.key, pins);
+    }
+
+    struct ReadPort {
+      std::optional<ConnectivitySkipInfo> skip;
+      std::vector<BoolExpr*> address;
+      BoolExpr* clock = nullptr;
+      BoolExpr* enable = nullptr;
+      BoolExpr* reset = nullptr;
+      // Per write port, whether it writes the word that is read.
+      std::vector<BoolExpr*> written;
+    };
+    std::vector<ReadPort> readPorts;
+    for (const auto& port : memory.readPorts) {
+      auto& built = readPorts.emplace_back();
+      built.address = pinsOf(port.addressTermIDs, built.skip);
+      if (!port.clockTermID.has_value()) {
+        continue;
+      }
+      built.clock = pin(*port.clockTermID, built.skip);
+      auto enables = pinsOf(port.enableTermIDs, built.skip);
+      if (port.resetTermID.has_value()) {
+        built.reset = pin(*port.resetTermID, built.skip);
+        built.reset = built.reset != nullptr && isLow(port.resetMode) ? BoolExpr::Not(built.reset)
+                                                                      : built.reset;
+      }
+      if (!built.skip.has_value() && port.mode != ReadMode::ReadFirst) {
+        // The write has to be one of this very step, which the rule for the
+        // flip-flop of the read sees only if both have one clock.
+        if (std::any_of(writePorts.begin(), writePorts.end(),
+                        [&](const auto& write) { return write.clock != built.clock; })) {
+          built.skip = writeSkip.value_or(ConnectivitySkipInfo{
+              ConnectivitySkipOrigin::OpaqueInternal,
+              "A read that depends on a write on another clock is not modelled"});
+        }
+        for (const auto& write : writePorts) {
+          if (built.skip.has_value()) {
+            break;
+          }
+          BoolExpr* same = write.enable;
+          for (size_t i = 0; i < built.address.size(); ++i) {
+            same = BoolExpr::And(
+                same, BoolExpr::Not(BoolExpr::Xor(write.address[i], built.address[i])));
+          }
+          built.written.push_back(same);
+        }
+      }
+      if (!built.skip.has_value()) {
+        for (BoolExpr*& enable : enables) {
+          enable = port.enableActiveLow ? BoolExpr::Not(enable) : enable;
+        }
+        built.enable = makeAndChain(enables);
+      }
+    }
+    for (const auto& output : memory.readOutputs) {
+      const auto& declared = memory.readPorts[output.portIndex];
+      const auto& port = readPorts[output.portIndex];
+      const size_t bit = output.bitIndex;
+      if (declared.clockTermID.has_value()) {
+        model.memoryReadRegisters.insert(output.key);
+      }
+      if (port.skip.has_value()) {
+        model.connectivitySkipInfoByKey.emplace(output.key, *port.skip);
+        continue;
+      }
+      const naja::DNL::DNLID termID = declared.dataTermIDs[bit];
+      const std::string& name = model.displayNameByKey.at(output.key);
+      const size_t abits = port.address.size();
+      const bool leavesRows =
+          abits < std::numeric_limits<size_t>::digits && memory.depth >> abits != 0
+              ? false
+              : true;
+      BoolExpr* word = selectWord(
+          port.address, memory.depth, [&](size_t row) { return cells[bit][row]; },
+          leavesRows ? unknownValue(termID, {kOutsideRows}, name + "#outside") : nullptr,
+          abits);
+      if (!declared.clockTermID.has_value()) {
+        // This formula takes the place of the variable once the cones are built.
+        model.nextStateExprByStateKey.emplace(output.key, word);
+        model.memoryReadExprByKey.emplace(output.key, word);
+        continue;
+      }
+      BoolExpr* enable = port.enable;
+      for (size_t p = 0; p < port.written.size(); ++p) {
+        BoolExpr* written = writePorts[p].when(port.written[p], bit);
+        if (declared.mode == ReadMode::NoChange) {
+          enable = BoolExpr::And(enable, BoolExpr::Not(written));
+          continue;
+        }
+        BoolExpr* inside = selectWord(
+            port.address, memory.depth, [](size_t) { return BoolExpr::createTrue(); },
+            BoolExpr::createFalse(), abits);
+        word = makeIte(BoolExpr::And(written, inside), writePorts[p].data[bit], word);
+      }
+      StatePins pins;
+      pins.clock = port.clock;
+      pins.data = makeIte(enable, word, BoolExpr::Var(model.inputVarByKey.at(output.key)));
+      if (!addReset(pins, port.reset, declared.resetMode, declared.resetValues[bit],
+                    [&] { return unknownValue(termID, {3}, name + "#reset"); })) {
+        leaveOut(output.key, kUnknownAsyncReset);
+        continue;
+      }
+      if (const char digit = declared.initialValues[bit]; digit == '0' || digit == '1') {
+        model.initialStateValueByKey.emplace(output.key, digit == '1');
+      }
+      addRegister(output.key, pins);
+    }
+  }
 }
 
 void buildStructuredMemoryTransitions(
@@ -5192,7 +5585,8 @@ void substituteTransparentLatches(
 // read ports has no order and is reported as unsupported.
 void substituteMemoryReads(
     SequentialDesignModel& model,
-    std::unordered_map<SignalKey, BoolExpr*, SignalKeyHash>& holds) {
+    std::unordered_map<SignalKey, BoolExpr*, SignalKeyHash>& holds,
+    bool clockLevels) {
   // Read data outside the observed cones has no variable left after filtering.
   std::unordered_map<size_t, BoolExpr*> formulas;
   for (const auto& [key, expr] : model.memoryReadExprByKey) {
@@ -5204,6 +5598,7 @@ void substituteMemoryReads(
   std::unordered_set<size_t> resolving;
   std::unordered_set<size_t> resolved;
   const std::function<bool(size_t)> resolve = [&](size_t varID) {
+    // What was met before is done, or reads itself.
     if (resolved.count(varID) != 0) {
       return true;
     }
@@ -5227,12 +5622,20 @@ void substituteMemoryReads(
     resolved.insert(varID);
     return true;
   };
+  std::vector<size_t> loops;
   for (const auto& [varID, _] : formulas) {
     if (!resolve(varID)) {
-      model.unsupportedReasons.push_back(
-          "Combinational loop through a memory read port");
-      return;
+      if (!clockLevels) {
+        model.unsupportedReasons.push_back(
+            "Combinational loop through a memory read port");
+        return;
+      }
+      loops.push_back(varID);
     }
+  }
+  // Read data that reads itself keeps its variable, which marks what reads it.
+  for (const size_t varID : loops) {
+    formulas.erase(varID);
   }
   std::unordered_map<BoolExpr*, BoolExpr*> memo;
   for (auto& [key, expr] : model.nextStateExprByStateKey) {
@@ -5278,7 +5681,22 @@ void substituteMemoryReads(
       }
     }
   }
+  for (auto& [key, pins] : model.pinsByStateKey) {
+    for (BoolExpr** expr : {&pins.clock, &pins.data, &pins.clear, &pins.preset}) {
+      if (*expr != nullptr) {
+        *expr = substituteBoolExprVariableExpressions(*expr, formulas, memo);
+      }
+    }
+  }
   for (const auto& [key, _] : model.memoryReadExprByKey) {
+    if (const auto varIt = model.inputVarByKey.find(key);
+        varIt != model.inputVarByKey.end() &&
+        std::find(loops.begin(), loops.end(), varIt->second) != loops.end()) {
+      model.connectivitySkipInfoByKey.emplace(
+          key, ConnectivitySkipInfo{ConnectivitySkipOrigin::LogicalLoop,
+                                    "Its value in a step depends on itself"});
+      continue;
+    }
     std::erase(model.stateBits, key);
     model.inputVarByKey.erase(key);
     model.nextStateExprByStateKey.erase(key);
@@ -5697,6 +6115,12 @@ RebuiltTransitionArtifacts rebuildRequiredStateTransitions(
         continue; // LCOV_EXCL_LINE
       }
       enqueueStateDependenciesFromExpr(nextStateIt->second);
+      if (const auto pins = model.pinsByStateKey.find(key);
+          pins != model.pinsByStateKey.end()) {
+        for (BoolExpr* expr : {pins->second.clock, pins->second.clear, pins->second.preset}) {
+          enqueueStateDependenciesFromExpr(expr);
+        }
+      }
       if (const auto memory = memoryOfCell.find(key);
           memory != memoryOfCell.end()) {
         for (const auto termID : memory->second->writeClockTermIDs) {
@@ -6005,7 +6429,7 @@ RebuiltTransitionArtifacts rebuildRequiredStateTransitions(
       ctx, outputExprByTerm, pureClockCarrierTermIDs,
       clockEventByCarrierVarID, clockValues, model,
       model.memoryClockEventByKey);
-  if (!stepIsClockCycle) {
+  if (!stepIsClockCycle && !ctx.clockLevels) {
     clockMemoryCellsBySignal(ctx, outputExprByTerm, pureClockCarrierTermIDs,
                              clockEventByCarrierVarID, clockValues, model);
   }
@@ -7422,6 +7846,9 @@ SequentialDesignModel SequentialDesignModel::extract(
     appendUniqueTermIDs(builderOutputs, dependencyOutputs.outputs);
     mergeBuilderTermVarIDs(termDNLID2varID, dependencyOutputs.termDNLID2varID);
     recordBoundaryInputVars(ctx, builderInputs, termDNLID2varID, model);
+    if (clockLevels) {
+      assignUnknownReadStateVars(dependencyOutputs.unknownReadVars, model);
+    }
     for (const auto& [termID, expr] : dependencyOutputs.outputExprByTerm) {
       outputExprByTerm.insert_or_assign(termID, expr);
     }
@@ -7449,7 +7876,10 @@ SequentialDesignModel SequentialDesignModel::extract(
     fflush(stderr);
   }
 
-  if (!ctx.pendingMemoryInstances.empty()) {
+  if (clockLevels) {
+    buildMemoryRegisters(ctx, model, builderInputs, builderOutputs, termDNLID2varID,
+                         outputExprByTerm, skippedOutputsByTerm);
+  } else if (!ctx.pendingMemoryInstances.empty()) {
     buildStructuredMemoryTransitions(
         ctx,
         model,
@@ -7478,7 +7908,7 @@ SequentialDesignModel SequentialDesignModel::extract(
   pruneUnusedXConstantStates(model);
   filterUnsupportedAndUnmappedBoundary(ctx, model);
   substituteTransparentLatches(rebuiltArtifacts, model);
-  substituteMemoryReads(model, rebuiltArtifacts.holdExprByKey);
+  substituteMemoryReads(model, rebuiltArtifacts.holdExprByKey, clockLevels);
   publishMemoryClocks(ctx, rebuiltArtifacts, stepIsClockCycle, model);
   if (clockLevels) {
     applyClockLevels(model);
@@ -7525,6 +7955,18 @@ SignalKey SequentialDesignModel::clockLevelStateKey(const SignalKey& clock) {
   SignalKey key{{uint64_t{1} << 57}, clock.second};
   key.first.insert(key.first.end(), clock.first.begin(), clock.first.end());
   return key;
+}
+
+bool SequentialDesignModel::isUnknownOfMemory(const SignalKey& key) {
+  return isXConstantStateKey(key) && !key.second.empty() && key.second.front() != 0;
+}
+
+bool SequentialDesignModel::isUnknownOutsideRows(const SignalKey& key) {
+  return isXConstantStateKey(key) && !key.second.empty() && key.second.front() == kOutsideRows;
+}
+
+bool SequentialDesignModel::isUnknownConstant(const SignalKey& key) {
+  return isXConstantStateKey(key);
 }
 
 SignalKey SequentialDesignModel::begunStateKey() { return {{uint64_t{1} << 57}, {}}; }

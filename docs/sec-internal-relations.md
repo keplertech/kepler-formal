@@ -16,6 +16,9 @@ the passes of this document work on what it leaves open. Two designs whose
 registers all pair by name have those pairs tried even before that step. See
 [sec-state-signal-correspondence.md](sec-state-signal-correspondence.md).
 
+Data read from a memory is in no pair and in no class of these passes; see
+[Memories](sec-sequential-models.md#memories-with-write-ports).
+
 ## 1. Guessing candidate pairs
 
 `learnInternalStateRelations` pairs two state bits when either holds:

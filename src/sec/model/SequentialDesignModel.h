@@ -129,6 +129,10 @@ struct SequentialDesignModel {  // LCOV_EXCL_LINE
   // step. The formula replaces the read-data variable everywhere and the
   // variable leaves the state.
   std::unordered_map<SignalKey, BoolExpr*, SignalKeyHash> memoryReadExprByKey;
+  // With `clockLevels`, the state bits that are bits of a memory with a write
+  // port, and those that hold the data of a clocked read of one.
+  std::unordered_set<SignalKey, SignalKeyHash> memoryCells;
+  std::unordered_set<SignalKey, SignalKeyHash> memoryReadRegisters;
   std::unordered_map<SignalKey, bool, SignalKeyHash> initialStateValueByKey;
   // Variables proven during extraction to be pure routed clock carriers.
   // Downstream SEC matching can classify them with the top clock without
@@ -252,6 +256,14 @@ struct SequentialDesignModel {  // LCOV_EXCL_LINE
   // First variable ID that no formula of this model uses.
   size_t nextSyntheticVarID() const;
   static SignalKey clockLevelStateKey(const SignalKey& clock);
+  // Whether the state bit stands for an `x` literal, a net without a driver or a
+  // read outside its vector: it has no register, and its name is a number.
+  static bool isUnknownConstant(const SignalKey& key);
+  // Whether it stands for what a memory gives outside its rows, or for an x in
+  // the word that its reset loads: each design has its own.
+  static bool isUnknownOfMemory(const SignalKey& key);
+  // Whether it stands for what a memory gives outside its rows.
+  static bool isUnknownOutsideRows(const SignalKey& key);
   // The state bit of startAtAnyLevel() (ClockLevels.h): 0 in the first step.
   static SignalKey begunStateKey();
 };

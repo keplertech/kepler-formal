@@ -15,6 +15,7 @@ add_library(kepler_sec STATIC
     model/SequentialDesignModel.cpp
     model/StatefulCellDecomposition.cpp
     pdr/PDREngine.cpp
+    proof/CombinationalCheck.cpp
     proof/DualRailEncoding.cpp
     proof/InternalRelations.cpp
     proof/SignalCorrespondence.cpp

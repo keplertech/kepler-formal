@@ -56,12 +56,19 @@ class VerificationOptions:
     ``sec_reset_ports`` pairs top-level reset input names with their asserted
     value and ``sec_reset_cycles`` holds them for that many SEC cycles; both
     are given together. ``sec_reset_clocks`` names the clocks that run in the
-    reset, when the designs have more than one. ``btor2_export_path`` writes
+    reset, when the designs have more than one. ``sec_reset_search_query_limit``
+    is the count of solver queries that the search for a difference after the
+    reset gets for each output that is not proved: 20000 when not given, and 0
+    sets no limit. ``btor2_export_path`` writes
     the prepared SEC obligation before solving, and ``btor2_dump_only`` stops
     after the export with ``VerificationStatus.EXPORTED``.
 
     ``signal_correspondence_step`` is the number of clock cycles one step of
     the SEC signal correspondence spans (1 when not given).
+    ``sec_memory_bit_limit`` is the largest memory with a write port, in bits,
+    that SEC models: the native default when not given, and 0 sets no limit.
+    ``sec_compare_at_rising_edge`` names a clock: SEC then compares the outputs
+    only at its rising edges, and not in every step.
     ``ignore_unconnected_ports`` leaves top-level ports with nothing connected
     out of the comparison. ``cnf_export_path`` writes the CNF of a LEC
     comparison and ``po_cnf_export_path`` names the folder of one CNF per
@@ -112,6 +119,9 @@ class VerificationOptions:
     design1_sources: list[PathLike] | tuple[PathLike, ...] = ()
     design2_sources: list[PathLike] | tuple[PathLike, ...] = ()
     sec_reset_clocks: list[str] | tuple[str, ...] = ()
+    sec_reset_search_query_limit: int | None = None
+    sec_memory_bit_limit: int | None = None
+    sec_compare_at_rising_edge: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -607,6 +617,21 @@ def _build_native_design_options(
         )
     if sec_reset_clocks and not sec_reset_ports:
         raise ValueError("sec_reset_clocks requires sec_reset_ports")
+    search_limit = _optional_non_negative_int(
+        settings.sec_reset_search_query_limit, "sec_reset_search_query_limit"
+    )
+    if search_limit is not None and not sec_reset_ports:
+        raise ValueError("sec_reset_search_query_limit requires sec_reset_ports")
+    memory_limit = _optional_non_negative_int(
+        settings.sec_memory_bit_limit, "sec_memory_bit_limit"
+    )
+    if mode == VerificationMode.LEC.value and memory_limit is not None:
+        raise ValueError("sec_memory_bit_limit is only supported for SEC")
+    compared_clock = _optional_text(
+        settings.sec_compare_at_rising_edge, "sec_compare_at_rising_edge"
+    )
+    if mode == VerificationMode.LEC.value and compared_clock is not None:
+        raise ValueError("sec_compare_at_rising_edge is only supported for SEC")
     if btor2_dump_only and btor2_export_path is None:
         raise ValueError("btor2_dump_only requires btor2_export_path")
     if mode == VerificationMode.SEC.value and allow_boundary_mismatch:
@@ -670,6 +695,9 @@ def _build_native_design_options(
         "sec_reset_cycles": sec_reset_cycles,
         "sec_reset_ports": sec_reset_ports,
         "sec_reset_clocks": sec_reset_clocks,
+        "sec_reset_search_query_limit": search_limit,
+        "sec_memory_bit_limit": memory_limit,
+        "sec_compare_at_rising_edge": compared_clock,
         "btor2_export_path": btor2_export_path,
         "btor2_dump_only": btor2_dump_only,
         "signal_correspondence_step": (
@@ -784,6 +812,16 @@ def _optional_positive_int(value: int | None, label: str) -> int | None:
         raise TypeError(f"{label} must be an integer")
     if value <= 0:
         raise ValueError(f"{label} must be positive")
+    return value
+
+
+def _optional_non_negative_int(value: int | None, label: str) -> int | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError(f"{label} must be an integer")
+    if value < 0:
+        raise ValueError(f"{label} must be non-negative")
     return value
 
 

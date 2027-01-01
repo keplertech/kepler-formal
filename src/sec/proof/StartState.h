@@ -5,6 +5,8 @@
 
 #include <array>
 #include <cstddef>
+#include <functional>
+#include <optional>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -43,18 +45,21 @@ namespace KEPLER_FORMAL::SEC {
 // section 4). Nothing is claimed after a sequence that does not.
 //
 // No register is taken to power up alike in the two designs. An output is
-// compared if no register without a known value is behind it at the start, in
-// either design; nothing is claimed about the others. No input sequence can then
-// make the output unknown, which is what the start has to guarantee
-// (Khasidashvili, Kaiss and Bustan, "A Compositional Theory for Post-Reboot
-// Observational Equivalence Checking of Hardware", FMCAD 2009, definition 4.2,
-// lemma 4.3 and section V.C). The article asks a model checker whether an output
-// can become unknown. Here such a register alone leaves the output out, also
-// where a model checker would clear it. Unknown values follow the rules for "and", "or",
+// compared if no input sequence can make it unknown from the start, in either
+// design; nothing is claimed about the others (Khasidashvili, Kaiss and Bustan,
+// "A Compositional Theory for Post-Reboot Observational Equivalence Checking of
+// Hardware", FMCAD 2009, definition 4.2 and section V.C). That is so if every
+// register behind it has a known value (section IV). A model checker is asked
+// about the others, see unknownOutputCheck(). Whatever the registers without a
+// known value hold, such an output then does the same (lemma 4.3), so the
+// comparison can start with any values in them; it starts with 0.
+// Unknown values follow the rules for "and", "or",
 // "not" and the step in time of Khasidashvili and Hanna, "SAT-based methods for
 // sequential hardware equivalence verification without synchronization", ENTCS
 // 89(4), 2003, section 4. Every output is a circuit of its own (the same
 // article, section 2).
+struct StartState;
+
 struct StartStateRequest {
   std::array<const SequentialDesignModel*, 2> models{};
   // The shared inputs and the outputs, by their key in each design.
@@ -67,13 +72,23 @@ struct StartStateRequest {
   // Positions in `inputs` of the clocks that the declaration names. Without a
   // name the clock runs if the designs have only one.
   std::vector<size_t> resetClocks;
+  // Whether no input sequence makes the output, a position in `outputs`,
+  // unknown. Asked about the outputs with an unknown register behind them,
+  // once the end of the reset is known.
+  std::function<bool(const StartState&, size_t)> staysKnown;
+  // By position in `outputs`: those that are proved equal for every state of the
+  // registers (CombinationalCheck.h). They need no start, and are in neither list
+  // of the result. Empty if there are none.
+  std::vector<bool> proved;
 };
 
 struct StartState {
   // Positions in StartStateRequest::outputs.
   std::vector<size_t> compared;
   std::vector<size_t> notCompared;
-  // The value of every state bit behind the compared outputs.
+  // The value of every state bit, none if it is unknown.
+  std::array<std::unordered_map<SignalKey, std::optional<bool>, SignalKeyHash>, 2> reached;
+  // The value that every state bit behind the compared outputs starts with.
   std::array<std::unordered_map<SignalKey, bool, SignalKeyHash>, 2> state;
   // The registers of each design without a known value.
   std::array<std::vector<SignalKey>, 2> unknownState;
@@ -90,5 +105,30 @@ struct StartState {
 };
 
 StartState findStartState(const StartStateRequest& request);
+
+// The inputs that are the clock of a register in one of the designs, itself or
+// inverted, with the declared values put in.
+std::vector<size_t> clocksOf(const StartStateRequest& request);
+
+// The named clocks that a register or latch reads, but no clock pin does, in
+// either design. Toggled in the reset, such an input can clear registers that
+// the real reset leaves alone. A clock behind a clock gate is read by the pin. An
+// input that nothing reads does no harm, and can be the clock of a memory that
+// the models leave out.
+std::vector<size_t> namedNoClocks(const StartStateRequest& request);
+
+// Whether an input sequence can make `output` unknown, as an equivalence check:
+// step 2 of section V.C of the FMCAD 2009 article named above. `candidate` is
+// the circuit behind the output over 0, 1 and unknown, two bits for each state
+// bit (dual rail), from the state `reached`, and its output is 1 while the
+// output of `model` has a known value. `reference` is 1. The inputs are 0 or 1.
+struct UnknownOutputCheck {
+  SequentialDesignModel candidate;
+  SequentialDesignModel reference;
+};
+UnknownOutputCheck unknownOutputCheck(
+    const SequentialDesignModel& model,
+    const std::unordered_map<SignalKey, std::optional<bool>, SignalKeyHash>& reached,
+    const SignalKey& output);
 
 }  // namespace KEPLER_FORMAL::SEC

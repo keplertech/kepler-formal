@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # A memory write and a memory read of one four-cycle step trade places when
-# the mode bit of the step is set. Equivalent; the memories agree every fourth
-# cycle only.
+# the mode bit of the step is set. Different: a reset in the middle of a step
+# cancels one of the two writes.
 format: systemverilog
 input_paths:
   - ./regress/multi_cycle_swap/fixed_order.v

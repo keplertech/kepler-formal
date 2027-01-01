@@ -117,9 +117,12 @@ liberty_files:
 | `--binary-relation-round <bool>` | `binary_relation_round: <bool>` | `true` | `true`, `false`, `1`, `0` | Retry unproved internal relations on the binary next-state functions, constrain the proved pairs on the rails and discharge outputs equal in binary semantics, and let signal correspondence run on the binary functions; see [sec-dual-rail-binary-passes.md](sec-dual-rail-binary-passes.md). Has no effect when learning is disabled or the encoding is binary. |
 | `--signal-correspondence <bool>` | `signal_correspondence: <bool>` | `true` | `true`, `false`, `1`, `0` | Try the outputs the register relations leave open by signal correspondence, which relates signals and not only registers and starts from the state the reset bootstrap leaves, first on the binary functions (with `binary_relation_round`) and then on the rail values; see [sec-internal-relations.md](sec-internal-relations.md). Has no effect when learning is disabled, X equality in internal relations is disallowed or the encoding is binary. With it on, state signal correspondence runs first: it proves outputs by a relation between the registers and signals of the two designs, from one start state it chooses among those the unknown registers allow; see [sec-state-signal-correspondence.md](sec-state-signal-correspondence.md). |
 | `--signal-correspondence-step <n>` | `signal_correspondence_step: <n>` | `1` | Positive integer | Clock cycles one induction step of the runs of signal correspondence on the binary functions spans. Above 1 the registers are compared every `n` cycles and the outputs at every cycle, for two designs that order the work of one multi-cycle operation differently, such as one instruction of a processor; `n` is then the length of that operation. Any `n` is sound; a wrong one only proves less. The rail runs keep one cycle per step. See [sec-internal-relations.md](sec-internal-relations.md). |
+| `--sec-memory-bit-limit <n>` | `sec_memory_bit_limit: <n>` | `1024` | Non-negative integer | The largest memory with a write port, in bits, that SEC models; each bit becomes a flip-flop. Outputs behind a larger memory are left out and the log names it. `0` sets no limit. See [Memories](sec-sequential-models.md#memories-with-write-ports). |
+| `--sec-compare-at-rising-edge <clock>` | `sec_compare_at_rising_edge: <clock>` | Not set: outputs are compared in every step | A top-level clock input | Compares the outputs only where this clock rises, with the values just before the edge. The proof then says nothing about the time between two edges. See [Comparing at a rising edge only](sec-clock-handling.md#comparing-at-a-rising-edge-only). |
 | `--sec-reset-cycles <n>` | `sec_reset.cycles: <n>` | omitted | Positive integer | Holds user-listed reset ports active for `n` clock cycles. The comparison starts where they end; see [sec-reset-bootstrap.md](sec-reset-bootstrap.md). |
 | `--sec-reset-port <name=0\|1>` | `sec_reset.ports` | omitted | Repeatable reset port assignment | Adds a top-level reset input and asserted value. Repeat for multiple reset ports. |
 | `--sec-reset-clock <name>` | `sec_reset.clocks: [<name>, ...]` | the clock, if there is only one | Repeatable top-level input name | Names a clock that runs during the reset. Needed with several clocks; see [sec-reset-bootstrap.md](sec-reset-bootstrap.md#semantics). |
+| `--sec-reset-search-query-limit <n>` | `sec_reset.search_query_limit: <n>` | `20000` | Non-negative integer | The count of solver queries that the search for a difference after the reset gets for each output that is not proved. `0` sets no limit. Needs a declared reset; see [sec-reset-bootstrap.md](sec-reset-bootstrap.md#where-the-comparison-starts). |
 | `--dump-btor2 <file>` | `btor2_export: true`, `btor2_export_path: <file>` | disabled; YAML path `miter.btor2` when enabled | Non-empty file path | Writes the prepared bit-level equivalence obligation before solving. Includes both designs, startup/reset semantics, and the mismatch property for covered outputs. |
 | `--dump-only` | `dump_only: true` | `false` | boolean | Stops after BTOR2 export. Requires export to be enabled. Success is an export result, not a proof verdict. |
 | `--output-dir <dir>` | `output_dir: <dir>` | `kepler_formal_results` | Non-empty directory path | Folder that receives the files of the run. See [Files Of A Run](#files-of-a-run). |
@@ -347,7 +350,7 @@ SEC result handling is currently:
 | --- | --- | --- |
 | Proved | `0` | All checked outputs were proved equivalent. |
 | Partially proved | `1` | Some outputs were proved; all remaining outputs are inconclusive. |
-| Inconclusive | `2` | SEC produced neither a proof nor a counterexample. An output with a register behind it that has no known value where the comparison starts counts as inconclusive; see [sec-reset-bootstrap.md](sec-reset-bootstrap.md). |
+| Inconclusive | `2` | SEC produced neither a proof nor a counterexample. An output that can be unknown counts as inconclusive when the matching registers do not prove it; see [sec-reset-bootstrap.md](sec-reset-bootstrap.md). |
 | Counterexample found | `3` | SEC found a definitive mismatch. |
 | Error | `4` | The run stopped before a result, for example on a wrong option. |
 | Unsupported | `5` | The extracted model was incomplete or unsupported for SEC. |
@@ -385,7 +388,7 @@ write the following files in the current working directory:
 
 Skipped outputs are also summarized in the main run log, including no-driver,
 multi-driver, logical-loop and opaque internal skips, and outputs
-whose registers have no known value where the comparison starts.
+that are not proved because they can be unknown.
 
 A sequential cell pin that has no net at all is recorded as a connectivity
 skip with the reason `its pin is not connected`. The state behind it and the

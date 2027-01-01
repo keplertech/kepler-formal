@@ -17,6 +17,9 @@ boot state, and an output is closed when it becomes one formula over them
 two netlists that differ in the buffers a resizing tool added: every register
 has its partner, every output is one formula, and the step has nothing to do.
 
+Data read from a memory takes no part in the relation; see
+[Memories](sec-sequential-models.md#memories-with-write-ports).
+
 This document says what a proof of this step means, how the step works on a
 small example, and which published article each part comes from. References
 are listed in full at the end and cited by a short name.
@@ -54,8 +57,8 @@ sequence included, so the reset window needs no handling of its own.
 What a proof does not say: that an output ever becomes known. An output that
 stays unknown in one design is equal to anything under the rule above. This
 is the same limit as in the three-valued verdict itself ([KH03], section
-6.2). SEC therefore compares only outputs whose registers have a known value where
-the comparison starts, in both designs; see
+6.2). SEC therefore compares only outputs that no input can make unknown from
+the start on, in either design; see
 [sec-reset-bootstrap.md](sec-reset-bootstrap.md). In such a run no register is
 left for the step to choose a value for.
 
@@ -299,7 +302,11 @@ cycle ([vE00], equation 5):
   That groups can be judged one by one is our reading: two groups share no
   register.
 
-The rounds end when one of them changes nothing.
+The rounds end when one of them changes nothing and has asked every question
+itself. A round that changed nothing but kept answers of the round before is
+followed by one that keeps none: the relation is a fixed point when the whole
+step, applied to it once more, gives it back ([vE00], theorem 2). The kept
+answers only save time on the way, and no proof rests on them.
 
 **The start state.** The relation must hold in one state the boot state
 allows. The registers known at boot keep their values, a solver gives the
@@ -323,12 +330,12 @@ search, and it is not started for a group of outputs that are all closed.
 
 The step runs when signal correspondence is switched on, which is the
 default; see [sec-flags-spec.md](sec-flags-spec.md). The summary line of a
-run gives the registers of the model, the rounds, whether a relation was
-found, the registers given a start value, the registers that keep a 1 and
-the outputs closed:
+run gives the registers of the model, the rounds, those of them that asked a
+relation again in full, whether a relation was found, the registers given a
+start value, the registers that keep a 1 and the outputs closed:
 
 ```text
-SEC summary: state_signal_correspondence registers=... rounds=... relation_found=... chosen_start_values=... registers_keeping_one=... discharged_outputs=.../...
+SEC summary: state_signal_correspondence registers=... rounds=... full_rounds=... relation_found=... chosen_start_values=... registers_keeping_one=... discharged_outputs=.../...
 ```
 
 ## 5. Limits

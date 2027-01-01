@@ -1121,13 +1121,39 @@ bool refineOverSteps(const Machine& machine, const KInductionProblem& problem, s
                        [&](const std::vector<uint32_t>& members) { assume(proved, members); });
 }
 
-std::vector<uint32_t> selectSignals(const Machine& machine, SignalCorrespondenceScope scope) {
+// Takes the data read from a memory out of `signals`, see
+// KInductionProblem::memoryReadData.
+void leaveOutReadData(const Machine& machine, const KInductionProblem& problem,
+                      std::vector<uint32_t>& signals) {
+  if (problem.memoryCells.empty() && problem.memoryReadData.empty()) {
+    return;
+  }
+  const Circuit& circuit = machine.circuit;
+  std::vector<uint8_t> readsMemory(circuit.size(), 0);
+  std::vector<uint8_t> readData(circuit.size(), 0);
+  for (uint32_t i = 0; i < circuit.size(); ++i) {
+    const auto& node = circuit.node(i);
+    if (node.gate == Gate::Leaf) {
+      readsMemory[i] = problem.memoryCells.contains(circuit.symbols()[node.left]);
+      readData[i] = problem.memoryReadData.contains(circuit.symbols()[node.left]);
+    } else if (node.gate != Gate::False && node.gate != Gate::True) {
+      readsMemory[i] = readsMemory[node.left] |
+                       (node.gate == Gate::Not ? uint8_t{0} : readsMemory[node.right]);
+      readData[i] = readsMemory[i];
+    }
+  }
+  std::erase_if(signals, [&](uint32_t node) { return readData[node] != 0; });
+}
+
+std::vector<uint32_t> selectSignals(const Machine& machine, const KInductionProblem& problem,
+                                    SignalCorrespondenceScope scope) {
   std::vector<uint32_t> signals;
   if (scope == SignalCorrespondenceScope::AllSignals) {
     signals.resize(machine.circuit.size());
     for (uint32_t i = 0; i < signals.size(); ++i) {
       signals[i] = i;
     }
+    leaveOutReadData(machine, problem, signals);
     return signals;
   }
   signals.push_back(machine.constantTrue);
@@ -1143,6 +1169,7 @@ std::vector<uint32_t> selectSignals(const Machine& machine, SignalCorrespondence
   }
   std::sort(signals.begin(), signals.end());
   signals.erase(std::unique(signals.begin(), signals.end()), signals.end());
+  leaveOutReadData(machine, problem, signals);
   return signals;
 }
 
@@ -1246,7 +1273,7 @@ SignalCorrespondenceResult proveSignalCorrespondence(
     result.stoppedBy = SignalCorrespondenceStop::Model;
     return result;
   }
-  const std::vector<uint32_t> signals = selectSignals(machine, scope);
+  const std::vector<uint32_t> signals = selectSignals(machine, problem, scope);
   result.signals = signals.size();
   const StartStates states = machine.binary ? StartStates{machine.boot, {}}
                                             : propagateResetWindow(machine, problem);
@@ -1440,7 +1467,8 @@ std::vector<CompatibleRegisterPair> guessCompatibleRegisters(
     const auto zero = machine.registerBySymbol.find(rails.mayBeZero);
     const bool inSecond = second.contains(rails.mayBeOne);
     if (one != machine.registerBySymbol.end() && zero != machine.registerBySymbol.end() &&
-        (inSecond || first.contains(rails.mayBeOne))) {
+        (inSecond || first.contains(rails.mayBeOne)) &&
+        !problem.memoryReadData.contains(rails.mayBeOne)) {
       Observed added;
       added.rails = rails;
       added.one = machine.registers[one->second].node;
@@ -1449,7 +1477,7 @@ std::vector<CompatibleRegisterPair> guessCompatibleRegisters(
       registers.push_back(added);
     }
   }
-  simulate(machine, problem, selectSignals(machine, SignalCorrespondenceScope::RegistersAndOutputs),
+  simulate(machine, problem, selectSignals(machine, problem, SignalCorrespondenceScope::RegistersAndOutputs),
            propagateResetWindow(machine, problem).start,
            [&](size_t frame, const std::vector<uint64_t>& values) {
              for (auto& entry : registers) {

@@ -127,6 +127,23 @@ TEST_F(SignalCorrespondenceTests, ProvesRegistersAndOutputsThatOnlyHoldTogether)
   }
 }
 
+TEST_F(SignalCorrespondenceTests, TakesNoDataReadFromAMemory) {
+  // `m` as a register that holds data read from a memory, and then as a bit of a
+  // memory, which the multiplexer before the output of design 2 reads.
+  auto read = shadowBit(/*staleCopy=*/false, /*resetPort=*/false);
+  read.memoryReadData = {2, 3};
+  auto cells = shadowBit(/*staleCopy=*/false, /*resetPort=*/false);
+  cells.memoryCells = {2, 3};
+  for (const auto& problem : {read, cells}) {
+    for (const auto scope : {kRegisters, kAllSignals}) {
+      const auto result = proveSignalCorrespondence(problem, scope, Config::SolverType::KISSAT);
+      ASSERT_TRUE(result.completed);
+      EXPECT_THAT(result.provedOutputs, testing::ElementsAre(false));
+      EXPECT_THAT(result.stateEqualities, IsEmpty());
+    }
+  }
+}
+
 TEST_F(SignalCorrespondenceTests, KeepsDifferentDesignsUnproved) {
   const auto problem = shadowBit(/*staleCopy=*/true, /*resetPort=*/false);
   for (const auto scope : {kRegisters, kAllSignals}) {
@@ -310,6 +327,11 @@ TEST_F(SignalCorrespondenceTests, GuessesRegistersThatNeverShowOppositeKnownValu
   EXPECT_THAT(guessCompatibleRegisters(problem, small), IsEmpty());
   EXPECT_THAT(withoutRefutedRegisterPairs(problem, pairs, 2, Config::SolverType::KISSAT, small),
               IsEmpty());
+
+  // Data read from a memory is not guessed to be equal to anything.
+  problem.memoryReadData = {6, 7};
+  EXPECT_THAT(guessCompatibleRegisters(problem), UnorderedElementsAre(wrong));
+  problem.memoryReadData.clear();
 
   // A pair that is already certified equal is not guessed again.
   problem.sameFrameStateEqualityPairs0 = {{2, 7}, {3, 6}};

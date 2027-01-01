@@ -12,6 +12,7 @@
 #include "BoolExprCache.h"
 #include "model/ClockLevels.h"
 #include "proof/StartState.h"
+#include "strategy/SequentialEquivalenceStrategy.h"
 
 namespace KEPLER_FORMAL::SEC {
 namespace {
@@ -70,6 +71,30 @@ class StartStateTests : public ::testing::Test {
   StartState find() {
     request_.models = {&models_[0], &models_[1]};
     return findStartState(request_);
+  }
+
+  // Asks the model checker about the outputs that can be unknown.
+  void askTheModelChecker() {
+    request_.staysKnown = [&](const StartState& reached, size_t output) {
+      for (size_t design = 0; design < 2; ++design) {
+        SequentialDesignModel model = models_[design];
+        for (const auto& [name, id] : ids_) {
+          model.displayNameByKey.try_emplace(key(name), name);
+        }
+        startAtAnyLevel(model, reached.openLevels[design]);
+        auto start = reached.reached[design];
+        start.emplace(SequentialDesignModel::begunStateKey(), false);
+        const auto check = unknownOutputCheck(model, start, request_.outputs[output][design]);
+        SequentialEquivalenceStrategy strategy(nullptr, nullptr,
+                                               KEPLER_FORMAL::Config::SolverType::KISSAT,
+                                               SecEngine::Pdr, SecEncoding::Binary);
+        if (strategy.compareFromInitialStates(check.candidate, check.reference, 16).status !=
+            SequentialEquivalenceStatus::Equivalent) {
+          return false;
+        }
+      }
+      return true;
+    };
   }
 
   std::array<SequentialDesignModel, 2> models_;
@@ -369,6 +394,26 @@ TEST_F(StartStateTests, OnlyTheNamedOnesOfSeveralClocksRun) {
   EXPECT_THAT(find().resetTrace, ElementsAre(rests, Step{true, true, false, true}, rests));
 }
 
+// A named input is no clock when a register reads it and no clock pin does. The
+// clock of one design, the gate of a clock and an input that nothing reads pass.
+TEST_F(StartStateTests, ANamedInputThatIsOnlyDataIsNoClock) {
+  const auto clock = input("clock");
+  const auto gate = input("en");
+  const auto data = input("d");
+  input("unread");
+  for (size_t design = 0; design < 2; ++design) {
+    addRegister(design, "r", [&](BoolExpr* old) {
+      return mux(BoolExpr::And(clock[design], gate[design]), data[design], old);
+    });
+  }
+  models_[1].pinsByStateKey[key("r")].clock = BoolExpr::And(clock[1], gate[1]);
+  request_.models = {&models_[0], &models_[1]};
+  request_.resetClocks = {0, 1, 2, 3};
+  EXPECT_THAT(namedNoClocks(request_), ElementsAre(2u));
+  request_.resetClocks = {0, 1, 3};
+  EXPECT_THAT(namedNoClocks(request_), IsEmpty());
+}
+
 // `latch` is open while `clock` is low and follows `en`, which the reset leaves
 // unknown. It is open at the end of the reset, so it shows `en` and nothing
 // that it held before. `closed` is open while `clock` is high and holds an
@@ -404,10 +449,58 @@ TEST_F(StartStateTests, AnOpenLatchShowsItsData) {
   // No register has `clock` as its clock, so the reset has to name it.
   EXPECT_THAT(find().notCompared, ElementsAre(0u, 1u));
   request_.resetClocks = {0};
+  askTheModelChecker();
   const auto start = find();
   EXPECT_THAT(start.compared, ElementsAre(0u));
   EXPECT_THAT(start.notCompared, ElementsAre(1u));
   EXPECT_THAT(start.unknownState[0], ElementsAre(key("closed")));
+}
+
+// `data` has no reset and is loaded before `valid` shows it on `y`, so no input
+// makes `y` unknown. `z` shows it from the start.
+TEST_F(StartStateTests, AnOutputThatNeverShowsTheUnknownValueIsCompared) {
+  const auto reset = input("rst");
+  const auto load = input("load");
+  const auto data = input("d");
+  std::array<BoolExpr*, 2> valid{};
+  std::array<BoolExpr*, 2> held{};
+  for (size_t design = 0; design < 2; ++design) {
+    valid[design] = addRegister(design, "valid", [&](BoolExpr* old) {
+      return BoolExpr::And(BoolExpr::Not(reset[design]), BoolExpr::Or(old, load[design]));
+    });
+    held[design] = addRegister(design, "data", [&](BoolExpr* old) {
+      return mux(load[design], data[design], old);
+    });
+  }
+  addOutput("y", BoolExpr::And(valid[0], held[0]), BoolExpr::And(valid[1], held[1]));
+  addOutput("z", held[0], held[1]);
+  request_.resetInputs = {{0, true}};
+  request_.resetCycles = 2;
+  EXPECT_THAT(find().notCompared, ElementsAre(0u, 1u));
+  askTheModelChecker();
+  const auto start = find();
+  EXPECT_THAT(start.compared, ElementsAre(0u));
+  EXPECT_THAT(start.notCompared, ElementsAre(1u));
+  EXPECT_FALSE(start.reached[0].at(key("data")).has_value());
+}
+
+// Both outputs of one register without a known value start as opposites. A
+// register cannot hold equal values in them: every proof from there is empty.
+TEST_F(StartStateTests, BothOutputsOfARegisterStartAsOpposites) {
+  const auto data = input("d");
+  std::array<BoolExpr*, 2> shown{};
+  for (size_t design = 0; design < 2; ++design) {
+    BoolExpr* q = addRegister(design, "q", [&](BoolExpr*) { return data[design]; });
+    BoolExpr* qn = addRegister(design, "qn", [&](BoolExpr*) { return BoolExpr::Not(data[design]); });
+    models_[design].complementedStateRelations.push_back({key("q"), key("qn")});
+    shown[design] = BoolExpr::Or(q, qn);
+  }
+  addOutput("y", shown[0], shown[1]);
+  request_.staysKnown = [](const StartState&, size_t) { return true; };
+  const auto start = find();
+  for (size_t design = 0; design < 2; ++design) {
+    EXPECT_NE(start.state[design].at(key("q")), start.state[design].at(key("qn")));
+  }
 }
 
 }  // namespace

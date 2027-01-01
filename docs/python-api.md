@@ -240,6 +240,9 @@ Enum fields accept either the exported enum member or its exact string value.
 | `sec_reset_cycles` | `None` | Hold the listed reset ports asserted for this many clock cycles at the start |
 | `sec_reset_ports` | `()` | `(name, active_value)` pairs naming top-level reset inputs and their asserted value: `("rst_n", False)` for an active-low reset, `("rst", True)` for an active-high one |
 | `sec_reset_clocks` | `()` | Names of the clocks that run during the reset, when the designs have more than one |
+| `sec_reset_search_query_limit` | native default (20000) | Count of solver queries that the search for a difference after the reset gets for each output that is not proved; 0 sets no limit |
+| `sec_memory_bit_limit` | native default (1024) | Largest memory with a write port, in bits, that SEC models; 0 sets no limit |
+| `sec_compare_at_rising_edge` | `None` | Name of a clock: outputs are compared only at its rising edges, not in every step |
 | `btor2_export_path` | `None` | Write the prepared SEC obligation as BTOR2 to this path before solving |
 | `btor2_dump_only` | `False` | Stop after the BTOR2 export; the result status is `EXPORTED` |
 | `allow_boundary_mismatch` | `False` | Permit supported extracted-boundary mismatches |
@@ -260,8 +263,8 @@ Enum fields accept either the exported enum member or its exact string value.
 `mode` is LEC. Internal relation and latch model options may be changed only
 in SEC mode, and reset bootstrap and BTOR2 export are rejected for LEC.
 `allow_boundary_mismatch` is supported only for LEC.
-`signal_correspondence_step` and `output_dir` are SEC-only, and the two CNF
-exports are LEC-only. In SEC `export_schematic_trace` needs `output_dir`.
+`signal_correspondence_step`, `sec_memory_bit_limit`, `sec_compare_at_rising_edge`
+and `output_dir` are SEC-only, and the two CNF exports are LEC-only. In SEC `export_schematic_trace` needs `output_dir`.
 `log_file`, `btor2_export_path` and the other paths are expanded and resolved
 relative to the current working directory.
 
@@ -307,7 +310,8 @@ if result.status is VerificationStatus.DIFFERENT:
 CLI's `--sec-reset-cycles` and `--sec-reset-port`; see
 [SEC reset bootstrap](sec-reset-bootstrap.md). The cycle count must be
 positive, and port names must be non-empty and unique. `sec_reset_clocks`
-matches `--sec-reset-clock`.
+matches `--sec-reset-clock`, and `sec_reset_search_query_limit` matches
+`--sec-reset-search-query-limit`.
 
 `btor2_export_path` matches `--dump-btor2`. With `btor2_dump_only=True` the
 call returns `VerificationStatus.EXPORTED` with `exit_code` 6 and no proof
@@ -414,7 +418,7 @@ mode: 0 equivalent, 1 partially proved, 2 inconclusive, 3 different, 4 error,
 | `covered_outputs` | Outputs included in the comparison |
 | `total_outputs` | Existing outputs, compared or not |
 | `proven_outputs` | Outputs reported proved by the SEC engine; for LEC without a difference, the outputs compared |
-| `unproven_outputs` | Names of not-yet-proved outputs when the engine reports per-output proof progress, and of the SEC outputs with a register behind them that has no known value where the comparison starts |
+| `unproven_outputs` | Names of not-yet-proved outputs when the engine reports per-output proof progress, and of the SEC outputs that are not proved because they can be unknown |
 | `skipped_observed_outputs` | Observed-output names excluded because of extraction or coverage limitations |
 | `mismatches` | `OutputMismatch(output, design1, design2)` for every output that differs in the counterexample; LEC fills it only when a counterexample file is asked for |
 | `waveform` | The trace of a SEC difference as VCD text, or `None` |

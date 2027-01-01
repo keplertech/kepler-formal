@@ -93,6 +93,17 @@ public:
     return secDataLatchModel_;
   }
 
+  // The largest memory with a write port, in bits, that SEC models: each bit
+  // becomes a register. 0 is no limit.
+  static constexpr size_t kDefaultSecMemoryBitLimit = 1024;
+  static void setSecMemoryBitLimit(size_t bits) {
+    secMemoryBitLimit_ = bits;
+  }
+
+  static size_t getSecMemoryBitLimit() {
+    return secMemoryBitLimit_;
+  }
+
   // Leave top-level input and inout ports whose net reaches no cell pin and
   // no other port out of the compared interface (LEC and SEC), for example
   // the supply ports of a power-aware netlist. Off by default.
@@ -112,6 +123,7 @@ private:
   inline static bool reportSkippedPOs_ = false;
   inline static bool secLatchAbstraction_ = true;
   inline static bool secDataLatchModel_ = true;
+  inline static size_t secMemoryBitLimit_ = kDefaultSecMemoryBitLimit;
   inline static bool ignoreUnconnectedPorts_ = false;
   inline static std::atomic<uint64_t> nextVerificationGeneration_{1};
   inline static std::atomic<uint64_t> verificationGeneration_{0};

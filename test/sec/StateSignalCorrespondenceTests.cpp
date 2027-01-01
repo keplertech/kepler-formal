@@ -109,6 +109,17 @@ TEST_F(StateSignalCorrespondenceTests, ProvesTwoShapesOfOneMachineWithNoBootValu
   }
 }
 
+TEST_F(StateSignalCorrespondenceTests, TakesNoDataReadFromAMemory) {
+  // The low bits hold data read from a memory: the relation has neither them nor
+  // what follows from them. As bits of the memory they take part like any register.
+  Pair read = counters(/*step2=*/false);
+  read.problem.memoryReadData = {10, 11, 20, 21};
+  EXPECT_THAT(read.prove().provedOutputs, ElementsAre(false, false));
+  Pair cells = counters(/*step2=*/false);
+  cells.problem.memoryCells = {10, 11, 20, 21};
+  EXPECT_THAT(cells.prove().provedOutputs, ElementsAre(true, true));
+}
+
 TEST_F(StateSignalCorrespondenceTests, LeavesOutputsOfDifferentMachinesOpen) {
   Pair pair = counters(/*step2=*/true);
   const auto result = pair.prove();
@@ -531,6 +542,30 @@ TEST_F(StateSignalCorrespondenceTests, AsksAgainAfterARegisterOfTheLogicLeftItsC
   pair.addOutput(var(12), var(22));
   const auto result = pair.prove();
   EXPECT_THAT(result.provedOutputs, ElementsAre(false));
+}
+
+TEST_F(StateSignalCorrespondenceTests, EndsWithARoundThatKeepsNoAnswer) {
+  // The registers `a` of the two designs leave their class as in the test
+  // above, which takes a second round. Two more registers load one function of
+  // the inputs in two shapes: that question is the same in every round, so the
+  // second one keeps its answer, and one more round asks it again.
+  //   10, 20: a   24: q   12, 22: the other two   30, 32: data
+  //   40..78, 80..118, 120..158: rare inputs
+  Pair pair;
+  pair.problem.usesDualRailStateEncoding = true;
+  pair.addRegister(10, false, var(30));
+  pair.addRegister(12, false, BoolExpr::And(var(32), rareInputs(80, false)));
+  pair.addRegister(20, true, BoolExpr::Xor(var(30), BoolExpr::And(rareInputs(40, false), var(24))));
+  pair.addRegister(22, true, BoolExpr::And(var(32), BoolExpr::Or(rareInputs(80, true), inv(var(32)))));
+  pair.addRegister(24, true, BoolExpr::Or(var(24), rareInputs(120, false)));
+  pair.bootsAt(24, false);
+  pair.addOutput(var(10), var(20));
+  pair.addOutput(var(12), var(22));
+  const auto result = pair.prove();
+  EXPECT_TRUE(result.completed);
+  EXPECT_THAT(result.provedOutputs, ElementsAre(false, true));
+  EXPECT_EQ(result.fullRounds, 1u);
+  EXPECT_GE(result.rounds, 3u);
 }
 
 TEST_F(StateSignalCorrespondenceTests, AsksAgainAfterLogicLeftTheClassOfARegister) {

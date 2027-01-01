@@ -155,6 +155,9 @@ struct Machine {
   // for the first, 2 for the second, 3 for both.
   std::vector<uint8_t> stateOnly;
   std::vector<uint8_t> designs;
+  // Per node, whether it is data read from a memory, which no class takes
+  // (KInductionProblem::memoryReadData).
+  std::vector<uint8_t> readData;
 
   uint32_t firstInput() const { return static_cast<uint32_t>(1 + registers.size()); }
   bool isRegister(uint32_t node) const { return node != 0 && node < firstInput(); }
@@ -470,15 +473,21 @@ bool buildMachine(const KInductionProblem& problem, const StateSignalInput& inpu
   const size_t nodes = machine.logic.size();
   machine.stateOnly.assign(nodes, 1);
   machine.designs.assign(nodes, 0);
+  machine.readData.assign(nodes, 0);
+  std::vector<uint8_t> readsMemory(nodes, 0);
   for (uint32_t node = 1; node < nodes; ++node) {
     if (machine.isRegister(node)) {
       machine.designs[node] = machine.registers[node - 1].second ? 2 : 1;
+      readsMemory[node] = problem.memoryCells.contains(machine.registers[node - 1].symbol);
+      machine.readData[node] = problem.memoryReadData.contains(machine.registers[node - 1].symbol);
     } else if (node < machine.firstGate) {
       machine.stateOnly[node] = 0;
     } else {
       const uint32_t a = nodeOf(machine.logic.left(node)), b = nodeOf(machine.logic.right(node));
       machine.stateOnly[node] = machine.stateOnly[a] & machine.stateOnly[b];
       machine.designs[node] = machine.designs[a] | machine.designs[b];
+      readsMemory[node] = readsMemory[a] | readsMemory[b];
+      machine.readData[node] = readsMemory[node];
     }
   }
   return true;
@@ -1067,11 +1076,12 @@ class Prover {
     // vertex may be merged with one of another time frame).
     std::vector<uint32_t> items;
     for (uint32_t node = 0; node < nodes_; ++node) {
+      if (machine.readData[node] != 0) continue;
       if (node < machine.firstInput() || node >= machine.firstGate) items.push_back(node);
     }
     for (uint32_t i = 0; i < laterNode_.size(); ++i) {
       laterItem_[laterNode_[i]] = nodes_ + i;
-      items.push_back(nodes_ + i);
+      if (machine.readData[laterNode_[i]] == 0) items.push_back(nodes_ + i);
     }
     partition_ = std::make_unique<Partition>(items, nodes_ + laterNode_.size());
     state_.assign(machine.registers.size(), 0);
@@ -1089,6 +1099,7 @@ class Prover {
   bool prove();
   size_t chosenStartBits() const { return chosenStartBits_; }
   size_t rounds() const { return rounds_; }
+  size_t fullRounds() const { return fullRounds_; }
   bool provesOutput(size_t output);
 
  private:
@@ -1116,7 +1127,7 @@ class Prover {
   // The relation.
   std::vector<RelationClass> selectRelation() const;
   void findBase();
-  bool round();
+  bool round(bool reuse);
   enum class Start { Holds, Changed, Open };
   Start startHolds();
 
@@ -1201,6 +1212,10 @@ class Prover {
   std::vector<uint8_t> previousTied_;
   std::vector<uint32_t> provedEqualTo_, provedBefore_;
   std::vector<uint8_t> unchanged_;
+  // Whether this round took an answer of the round before, and the rounds run
+  // because the one before them had.
+  bool tookAnswer_ = false;
+  size_t fullRounds_ = 0;
   // Per leaf of the merged graph, the machine node it stands for, the class it
   // leads, and edges that have its value by the relation.
   std::vector<uint32_t> leafNode_;
@@ -1653,7 +1668,9 @@ void Prover::buildLeaves() {
 // register with another first signal. A tie that is new can only take states
 // away. The values the registers of the logic can take together are then
 // among those of the round before (our reading: two groups share no
-// variable), and two signals that were equal on all of them still are.
+// variable), and two signals that were equal on all of them still are. This
+// saves time in the rounds on the way only: prove() ends with a round that
+// asks everything, so no proof rests on it.
 void Prover::markUnchanged() {
   const uint32_t registers = machine_.firstInput();
   const bool first = previousLeader_.size() != registers;
@@ -1793,6 +1810,7 @@ Edge Prover::place(uint32_t item, Edge edge) {
       partition_->leaderOf(before) == partition_->leaderOf(item)) {
     const Edge result = invertIf(image_[before], phase(before) != phase(item));
     provedEqualTo_[item] = before;
+    tookAnswer_ = true;
     if (result != edge) target_[nodeOf(edge)] = invertIf(result, isInverted(edge));
     return result;
   }
@@ -2307,13 +2325,16 @@ bool Prover::learn(const std::vector<std::pair<uint32_t, bool>>& model) {
 // One round: the relation is assumed for the current cycle and asked for the
 // next one (van Eijk, TCAD 2000, equation 5). All formulas are built anew, and
 // a register keeps its own leaf: what the relation says about its class is
-// added as constraints. True when every class holds, a fixed point.
-bool Prover::round() {
+// added as constraints. Answers of the round before stand with `reuse` only.
+// True when every class holds.
+bool Prover::round(bool reuse) {
   relation_ = selectRelation();
   ++rounds_;
   const size_t changesBefore = partition_->changes();
   buildLeaves();
   markUnchanged();
+  if (!reuse) provedBefore_.assign(nodes_, kNone);
+  tookAnswer_ = false;
   findBase();
   open_.clear();
   std::vector<uint32_t> classOfGate(nodes_, kNone);
@@ -2480,10 +2501,21 @@ Prover::Start Prover::startHolds() {
   return Start::Holds;
 }
 
+// The relation is a fixed point when the whole of equation 5 of van Eijk (TCAD
+// 2000), applied to it once more, gives it back (his theorem 2). A round that
+// took answers of the round before does not show that, so the same relation is
+// asked again in full.
 bool Prover::prove() {
   chooseStart();
+  bool reuse = true;
   for (size_t round = 0; round < limits_.rounds; ++round) {
-    if (!this->round()) continue;
+    const bool holds = this->round(reuse);
+    reuse = !holds || !tookAnswer_;
+    if (!holds) continue;
+    if (!reuse) {
+      ++fullRounds_;
+      continue;
+    }
     const Start start = startHolds();
     if (start == Start::Holds) return true;
     if (start == Start::Open) return false;
@@ -2517,6 +2549,7 @@ StateSignalResult proveStateSignalCorrespondence(
   Prover prover(machine, solverType, limits);
   result.completed = prover.prove();
   result.rounds = prover.rounds();
+  result.fullRounds = prover.fullRounds();
   if (!result.completed) return result;
   result.chosenStartBits = prover.chosenStartBits();
   for (size_t i = 0; i < machine.outputs.size(); ++i) {

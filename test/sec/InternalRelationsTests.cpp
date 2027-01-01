@@ -322,6 +322,19 @@ TEST_F(InternalRelationsTests, PropagationReachesRegistersBehindProvedOnes) {
             (std::vector<std::pair<size_t, size_t>>{{2, 4}, {3, 5}}));
 }
 
+TEST_F(InternalRelationsTests, DataReadFromAMemoryIsInNoProposedPair) {
+  // Stage 1 of design0 holds data read from a memory: neither its name nor its
+  // transition makes a pair with stage 1 of design1.
+  for (const bool sameNetNames : {false, true}) {
+    auto t = twoStagePipelines(sameNetNames);
+    t.problem.memoryReadData = {3};
+    learnInternalStateRelations(t.model0, t.model1, t.problem, {}, Config::SolverType::KISSAT,
+                                false);
+    EXPECT_EQ(t.problem.sameFrameStateEqualityPairs0,
+              (std::vector<std::pair<size_t, size_t>>{{2, 4}}));
+  }
+}
+
 TEST_F(InternalRelationsTests, OutputNetNamesProposeWhatRehashingCannotSee) {
   // Stage 1 of design 1 computes the same function with a different shape, so
   // it never hashes equal to its counterpart. The shared output net name
@@ -857,11 +870,12 @@ TEST_F(InternalRelationsTests, InverseStoringFlopPairsByNameAndItsNeighbourByFun
   }
 }
 
-TEST_F(InternalRelationsTests, OutputReadingAnUnknownValueIsProvedOverKnownPairs) {
+TEST_F(InternalRelationsTests, OutputReadingAnUnknownValueIsLeftToTheEngine) {
   // design0 drives y from q when c is set and from an unknown value
   // otherwise; design1 has a 0 for the unknown value. The two are not one
   // function in 0/1, and never differ where both are known. q of design1 is
-  // a mux by a register that is never defined, so the pair holds in 0/1 only.
+  // a mux by a register that is never defined, so the pair holds in 0/1 only,
+  // and that closes no output that is not one function in 0/1.
   const SignalKey q{{1}, {1}};
   const SignalKey y{{2}, {2}};
   const SignalKey other{{3}, {3}};
@@ -903,11 +917,10 @@ TEST_F(InternalRelationsTests, OutputReadingAnUnknownValueIsProvedOverKnownPairs
         BoolExpr::Or(clear, BoolExpr::Var(inverted ? 14 : 15)));
     learnInternalStateRelations(model0, model1, problem, {true, true, true},
                                 Config::SolverType::KISSAT, false);
-    // The pair is equal in 0/1 only, and the output is closed unless design1
-    // shows the complement of q.
+    // The pair is equal in 0/1 only, and the output stays open.
     const auto& pairs = problem.sameFrameStateEqualityPairs0;
     EXPECT_TRUE(std::find(pairs.begin(), pairs.end(), std::make_pair(10ul, 14ul)) == pairs.end());
-    EXPECT_EQ(problem.property == BoolExpr::createTrue(), !inverted) << "inverted=" << inverted;
+    EXPECT_NE(problem.property, BoolExpr::createTrue()) << "inverted=" << inverted;
   }
 }
 
@@ -967,6 +980,40 @@ TEST_F(InternalRelationsTests, TheTwoOutputsOfAFlopAreNamedForStateSignalCorresp
   const std::string summary = testing::internal::GetCapturedStdout();
   EXPECT_NE(summary.find("registers_keeping_one=2 discharged_outputs=1/1"), std::string::npos) << summary;
   EXPECT_EQ(problem.property, BoolExpr::createTrue());
+}
+
+TEST_F(InternalRelationsTests, DataReadFromAMemoryIsNotPairedByName) {
+  // q loads the input and r loads q; the output is r. All names are alike. As
+  // data read from a memory, r is in no pass that assumes signals to be equal,
+  // and the output is left to the engine.
+  const SignalKey q{{1}, {1}};
+  const SignalKey r{{2}, {2}};
+  const SignalKey y{{3}, {3}};
+  const SignalKey in{{4}, {4}};
+  SequentialDesignModel model;
+  model.stateBits = {q, r};
+  model.inputVarByKey = {{q, 2}, {r, 3}, {in, 4}};
+  model.environmentInputs = {in};
+  model.displayNameByKey = {{q, "q"}, {r, "r"}, {in, "in"}, {y, "y"}};
+  model.nextStateExprByStateKey = {{q, BoolExpr::Var(4)}, {r, BoolExpr::Var(2)}};
+  model.allObservedOutputs = model.observedOutputs = {y};
+  model.observedOutputExprByKey[y] = BoolExpr::Var(3);
+  for (const bool readsMemory : {false, true}) {
+    // Rails 10..13 for q and r of design0, 14..17 for those of design1.
+    auto problem = lazyDualRailProblem({&model, &model}, {4});
+    setGuardedOutput(problem, BoolExpr::Var(12), BoolExpr::Var(13), BoolExpr::Var(16),
+                     BoolExpr::Var(17));
+    problem.dualRailObservedOutputs0 = {{BoolExpr::Var(12), BoolExpr::Var(13)}};
+    problem.dualRailObservedOutputs1 = {{BoolExpr::Var(16), BoolExpr::Var(17)}};
+    if (readsMemory) {
+      problem.memoryReadData = {12, 13, 16, 17};
+    }
+    learnInternalStateRelations(model, model, problem, {}, Config::SolverType::KISSAT, false);
+    EXPECT_EQ(problem.property == BoolExpr::createTrue(), !readsMemory);
+    for (const auto& [lhs, rhs] : problem.sameFrameStateEqualityPairs0) {
+      EXPECT_FALSE(problem.memoryReadData.contains(lhs) || problem.memoryReadData.contains(rhs));
+    }
+  }
 }
 
 TEST_F(InternalRelationsTests, RegistersPairedByNameComeBeforeStateSignalCorrespondence) {

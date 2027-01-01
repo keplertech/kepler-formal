@@ -12,4 +12,5 @@ sec_reset:
     - name: rst
       active_value: 1
 signal_correspondence_step: 8
+sec_compare_at_rising_edge: clk
 log_level: info

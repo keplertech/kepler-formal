@@ -9,6 +9,7 @@
 
 #include "BoolExpr.h"
 #include "clocks/SecClockModel.h"
+#include "proof/DualRailEncoding.h"
 
 namespace KEPLER_FORMAL::SEC {
 namespace {
@@ -74,6 +75,9 @@ class Circuit {
     }
     return gateOf_.at(root);
   }
+
+  // Whether one of the formulas added so far reads the variable.
+  bool reads(size_t var) const { return leafOf_.contains(var); }
 
   std::vector<Rails>& state() { return values_; }
   void set(uint32_t leaf, Rails value) { signals_[leaf] = value; }
@@ -179,8 +183,8 @@ class Circuit {
   std::vector<Rails> values_;
 };
 
-// The inputs that are the clock of a register in one of the designs, itself or
-// inverted, with the declared values put in.
+}  // namespace
+
 std::vector<size_t> clocksOf(const StartStateRequest& request) {
   std::vector<size_t> result;
   std::array<std::unordered_set<size_t>, 2> clocks;
@@ -217,7 +221,32 @@ std::vector<size_t> clocksOf(const StartStateRequest& request) {
   return result;
 }
 
-}  // namespace
+std::vector<size_t> namedNoClocks(const StartStateRequest& request) {
+  std::vector<size_t> result = request.resetClocks;
+  for (size_t d = 0; d < 2 && !result.empty(); ++d) {
+    const auto& model = *request.models[d];
+    std::unordered_set<const BoolExpr*> pinsRead;
+    std::unordered_set<size_t> read;
+    for (const auto& [_, pins] : model.pinsByStateKey) {
+      if (pins.clock != nullptr && pinsRead.insert(pins.clock).second) {
+        const auto vars = pins.clock->getSupportVars();
+        read.insert(vars.begin(), vars.end());
+      }
+    }
+    std::erase_if(result, [&](size_t input) {
+      return read.contains(model.inputVarByKey.at(request.inputs[input][d]));
+    });
+  }
+  if (result.empty()) {
+    return result;
+  }
+  const std::array<Circuit, 2> circuits{Circuit(*request.models[0]), Circuit(*request.models[1])};
+  std::erase_if(result, [&](size_t input) {
+    return !circuits[0].reads(request.models[0]->inputVarByKey.at(request.inputs[input][0])) &&
+           !circuits[1].reads(request.models[1]->inputVarByKey.at(request.inputs[input][1]));
+  });
+  return result;
+}
 
 StartState findStartState(const StartStateRequest& request) {
   StartState result;
@@ -299,6 +328,7 @@ StartState findStartState(const StartStateRequest& request) {
                  ->getSupportVars()
                  .contains(model.inputVarByKey.at(key));
     };
+    // Every state bit without a known value but the levels of inputs.
     std::vector<bool> unknown;
     for (size_t i = 0; i < model.stateBits.size(); ++i) {
       const SignalKey& key = model.stateBits[i];
@@ -308,8 +338,9 @@ StartState findStartState(const StartStateRequest& request) {
       if (level != inputOfLevel.end() && isOpen) {
         result.openLevels[d].push_back(level->second);
       }
-      unknown.push_back(level == inputOfLevel.end() && !value.isKnown() && isRead(key));
-      if (unknown.back()) {
+      result.reached[d].emplace(key, value.isKnown() ? std::optional(value.one) : std::nullopt);
+      unknown.push_back(level == inputOfLevel.end() && !value.isKnown());
+      if (unknown.back() && isRead(key)) {
         result.unknownState[d].push_back(key);
       }
     }
@@ -319,6 +350,10 @@ StartState findStartState(const StartStateRequest& request) {
     }
   }
   for (size_t i = 0; i < isUnknown.size(); ++i) {
+    if (i < request.proved.size() && request.proved[i]) {
+      continue;
+    }
+    isUnknown[i] = isUnknown[i] && !(request.staysKnown && request.staysKnown(result, i));
     (isUnknown[i] ? result.notCompared : result.compared).push_back(i);
   }
   for (size_t d = 0; d < 2; ++d) {
@@ -334,8 +369,115 @@ StartState findStartState(const StartStateRequest& request) {
         result.state[d].emplace(request.models[d]->stateBits[i], value.isKnown() && value.one);
       }
     }
+    // Both outputs of one register are state bits. Equal values in them would be
+    // a state that the register cannot be in, and a proof from it would be empty.
+    for (const auto& relation : request.models[d]->complementedStateRelations) {
+      const auto value = result.state[d].find(relation.primaryKey);
+      const auto inverse = result.state[d].find(relation.complementedKey);
+      if (value != result.state[d].end() && inverse != result.state[d].end()) {
+        if (result.reached[d].at(inverse->first).has_value()) {
+          value->second = !inverse->second;
+        } else {
+          inverse->second = !value->second;
+        }
+      }
+    }
   }
   return result;
+}
+
+namespace {
+
+// The rails of a state bit, an input as 0 or 1, and anything else unknown.
+class RailsOfState : public DualRailVariableMapper {
+ public:
+  DualRailBoolExpr mapVariable(size_t symbol) override {
+    const auto it = rails.find(symbol);
+    return it == rails.end() ? DualRailBoolExpr{BoolExpr::createTrue(), BoolExpr::createTrue()}
+                             : it->second;
+  }
+
+  std::unordered_map<size_t, DualRailBoolExpr> rails;
+};
+
+}  // namespace
+
+UnknownOutputCheck unknownOutputCheck(
+    const SequentialDesignModel& model,
+    const std::unordered_map<SignalKey, std::optional<bool>, SignalKeyHash>& reached,
+    const SignalKey& output) {
+  UnknownOutputCheck check;
+  RailsOfState mapper;
+  for (SequentialDesignModel* side : {&check.candidate, &check.reference}) {
+    side->environmentInputs = model.environmentInputs;
+    side->topInputKeys = model.environmentInputs;
+    side->syntheticVarFloor = model.syntheticVarFloor;
+    side->clockLevelInputs = model.clockLevelInputs;
+    for (const auto& key : model.environmentInputs) {
+      side->inputVarByKey.emplace(key, model.inputVarByKey.at(key));
+      side->displayNameByKey.emplace(key, model.displayNameByKey.at(key));
+    }
+    side->observedOutputs = side->allObservedOutputs = side->topOutputKeys = {output};
+    side->displayNameByKey.emplace(output, model.displayNameByKey.at(output));
+  }
+  for (const auto& key : model.environmentInputs) {
+    BoolExpr* input = BoolExpr::Var(model.inputVarByKey.at(key));
+    mapper.rails.emplace(input->getId(), DualRailBoolExpr{input, BoolExpr::Not(input)});
+  }
+
+  std::unordered_map<size_t, const SignalKey*> stateOf;
+  for (const auto& key : model.stateBits) {
+    stateOf.emplace(model.inputVarByKey.at(key), &key);
+  }
+  std::vector<const SignalKey*> behind;
+  const auto read = [&](const BoolExpr* expr) {
+    for (const size_t var : expr->getSupportVars()) {
+      if (const auto it = stateOf.find(var); it != stateOf.end()) {
+        behind.push_back(it->second);
+        stateOf.erase(it);
+      }
+    }
+  };
+  BoolExpr* const shown = model.observedOutputExprByKey.at(output);
+  read(shown);
+  for (size_t i = 0; i < behind.size(); ++i) {
+    read(model.nextStateExprByStateKey.at(*behind[i]));
+  }
+
+  auto& candidate = check.candidate;
+  size_t nextVar = model.nextSyntheticVarID();
+  const auto zeroRail = [](const SignalKey& key) {
+    SignalKey rail{{uint64_t{1} << 56}, key.second};
+    rail.first.insert(rail.first.end(), key.first.begin(), key.first.end());
+    return rail;
+  };
+  for (const SignalKey* key : behind) {
+    const std::optional<bool> value = reached.at(*key);
+    const std::string& name = model.displayNameByKey.at(*key);
+    DualRailBoolExpr rails;
+    for (const bool one : {true, false}) {
+      const SignalKey rail = one ? *key : zeroRail(*key);
+      const size_t var = one ? model.inputVarByKey.at(*key) : nextVar++;
+      candidate.stateBits.push_back(rail);
+      candidate.inputVarByKey.emplace(rail, var);
+      candidate.displayNameByKey.emplace(rail, name + (one ? "#1" : "#0"));
+      candidate.initialStateValueByKey.emplace(rail, !value.has_value() || *value == one);
+      (one ? rails.mayBeOne : rails.mayBeZero) = BoolExpr::Var(var);
+    }
+    mapper.rails.emplace(model.inputVarByKey.at(*key), rails);
+  }
+  std::unordered_map<BoolExpr*, DualRailBoolExpr> memo;
+  for (const SignalKey* key : behind) {
+    const DualRailBoolExpr next =
+        buildDualRailBoolExpr(model.nextStateExprByStateKey.at(*key), mapper, memo);
+    candidate.nextStateExprByStateKey.emplace(*key, next.mayBeOne);
+    candidate.nextStateExprByStateKey.emplace(zeroRail(*key), next.mayBeZero);
+  }
+  const DualRailBoolExpr value = buildDualRailBoolExpr(shown, mapper, memo);
+  candidate.observedOutputExprByKey.emplace(
+      output, BoolExpr::Not(BoolExpr::And(value.mayBeOne, value.mayBeZero)));
+  check.reference.observedOutputExprByKey.emplace(output, BoolExpr::createTrue());
+  return check;
 }
 
 }  // namespace KEPLER_FORMAL::SEC

@@ -1368,6 +1368,7 @@ TEST_F(KeplerFormalCliTests, SvMemoryReadPortIsCombinational) {
     f << "module t(input clk, input we, input [1:0] waddr, input [1:0] raddr,\n"
          "         input [1:0] wdata, output [1:0] rdata);\n"
          "  reg [1:0] mem [3:0];\n"
+         "  initial for (int i = 0; i < 4; i++) mem[i] = 0;\n"
          "  always @(posedge clk) if (we) mem[waddr] <= wdata;\n"
          "  assign rdata = mem[raddr];\n"
          "endmodule\n";
@@ -1377,7 +1378,7 @@ TEST_F(KeplerFormalCliTests, SvMemoryReadPortIsCombinational) {
     std::ofstream f(path);
     f << "module t(input clk, input we, input [1:0] waddr, input [1:0] raddr,\n"
          "         input [1:0] wdata, output [1:0] rdata);\n"
-         "  reg [1:0] m0, m1, m2, m3;\n"
+         "  reg [1:0] m0 = 0, m1 = 0, m2 = 0, m3 = 0;\n"
          "  always @(posedge clk) begin\n"
          "    if (we && waddr == 2'd0) m0 <= wdata;\n"
          "    if (we && waddr == 2'd1) m1 <= wdata;\n"
@@ -1402,9 +1403,8 @@ TEST_F(KeplerFormalCliTests, SvMemoryReadPortIsCombinational) {
     }
     return KeplerFormalMain(static_cast<int>(argv.size()), argv.data());
   };
-  // SEC compares nothing that reads a memory.
-  EXPECT_EQ(run(registers), kUnsupportedExitCode);
-  EXPECT_EQ(run(registersMutant), kUnsupportedExitCode);
+  EXPECT_EQ(run(registers), kSecProvedExitCode);
+  EXPECT_EQ(run(registersMutant), kSecCounterexampleExitCode);
   std::filesystem::remove_all(tmpDir);
 }
 
@@ -1426,6 +1426,7 @@ TEST_F(KeplerFormalCliTests, SvMemoryWritePortsKeepTheirEnables) {
          "         input [1:0] raddr, input [1:0] a, input [1:0] b,\n"
          "         output [1:0] rdata);\n"
          "  reg [1:0] mem [3:0];\n"
+         "  initial for (int i = 0; i < 4; i++) mem[i] = 0;\n"
          "  always @(posedge clk)\n"
          "    if (we) begin\n"
          "      if (sel) mem[waddr] <= a;\n"
@@ -1440,7 +1441,7 @@ TEST_F(KeplerFormalCliTests, SvMemoryWritePortsKeepTheirEnables) {
     f << "module t(input clk, input we, input sel, input [1:0] waddr,\n"
          "         input [1:0] raddr, input [1:0] a, input [1:0] b,\n"
          "         output [1:0] rdata);\n"
-         "  reg [1:0] m0, m1, m2, m3;\n"
+         "  reg [1:0] m0 = 0, m1 = 0, m2 = 0, m3 = 0;\n"
          "  wire [1:0] d = " << data << ";\n"
          "  always @(posedge clk) begin\n"
          "    if (we && waddr == 2'd0) m0 <= d;\n"
@@ -1466,9 +1467,8 @@ TEST_F(KeplerFormalCliTests, SvMemoryWritePortsKeepTheirEnables) {
     }
     return KeplerFormalMain(static_cast<int>(argv.size()), argv.data());
   };
-  // SEC compares nothing that reads a memory.
-  EXPECT_EQ(run(registers), kUnsupportedExitCode);
-  EXPECT_EQ(run(registersSwapped), kUnsupportedExitCode);
+  EXPECT_EQ(run(registers), kSecProvedExitCode);
+  EXPECT_EQ(run(registersSwapped), kSecCounterexampleExitCode);
   std::filesystem::remove_all(tmpDir);
 }
 
@@ -1569,8 +1569,8 @@ TEST_F(KeplerFormalCliTests, SvBlockOnAClockingBlockMatchesOneRegister) {
     }
     return KeplerFormalMain(static_cast<int>(argv.size()), argv.data());
   };
-  // The value sampled for `p` has no start value: `p` is not compared.
-  EXPECT_EQ(run(once), kSecPartiallyProvedExitCode);
+  // The value sampled for `p` has no start value, in both designs.
+  EXPECT_EQ(run(once), kSecProvedExitCode);
   EXPECT_EQ(run(twice), kSecCounterexampleExitCode);
   std::filesystem::remove_all(tmpDir);
 }
@@ -2612,22 +2612,25 @@ TEST_F(KeplerFormalCliTests, ConfigSecMemoryReadOnTheOtherClockEdge) {
   const auto tmpDir = makeUniqueTempDir("kepler_formal_cli_memory_edges");
   const auto write = [&](const char* name, const std::string& body) {
     const auto path = tmpDir / name;
-    std::ofstream(path) << "module top(input logic clk, a, d, output logic q);\n" << body
+    std::ofstream(path) << "module top(input logic clk, a, d, output logic q);\n"
+                           "  logic r = 0;\n  assign q = r;\n"
+                        << body
                         << "endmodule\n";
     return path;
   };
   const auto memory = write("memory.sv",
                             "  logic m [2];\n"
+                            "  initial for (int i = 0; i < 2; i++) m[i] = 0;\n"
                             "  always_ff @(posedge clk) m[a] <= d;\n"
-                            "  always_ff @(negedge clk) q <= m[a];\n");
-  const std::string words = "  logic [1:0] m;\n"
+                            "  always_ff @(negedge clk) r <= m[a];\n");
+  const std::string words = "  logic [1:0] m = 0;\n"
                             "  always_ff @(posedge clk) if (a) m[1] <= d; else m[0] <= d;\n";
   const auto registers =
-      write("registers.sv", words + "  always_ff @(negedge clk) q <= a ? m[1] : m[0];\n");
+      write("registers.sv", words + "  always_ff @(negedge clk) r <= a ? m[1] : m[0];\n");
   const auto oldWord = write("old_word.sv", words +
-                                                "  logic old;\n"
+                                                "  logic old = 0;\n"
                                                 "  always_ff @(posedge clk) old <= a ? m[1] : m[0];\n"
-                                                "  always_ff @(negedge clk) q <= old;\n");
+                                                "  always_ff @(negedge clk) r <= old;\n");
   const auto runSec = [&](const std::filesystem::path& design0,
                           const std::filesystem::path& design1) {
     const auto cfgPath = writeTempConfig(
@@ -2642,14 +2645,13 @@ TEST_F(KeplerFormalCliTests, ConfigSecMemoryReadOnTheOtherClockEdge) {
     std::filesystem::remove(cfgPath);
     return rc;
   };
-  // SEC compares nothing that reads a memory.
-  EXPECT_EQ(runSec(memory, registers), kUnsupportedExitCode);
-  EXPECT_EQ(runSec(memory, oldWord), kUnsupportedExitCode);
+  EXPECT_EQ(runSec(memory, registers), kSecProvedExitCode);
+  EXPECT_EQ(runSec(memory, oldWord), kSecCounterexampleExitCode);
   std::filesystem::remove_all(tmpDir);
 }
 
-// Two write ports are compared when they are on one edge of one clock. With one of
-// them behind a gate, or on the other edge, the memory is left out.
+// Nothing orders the writes of two blocks: a memory whose bits two blocks can write
+// is left out, whatever the clocks of the two are.
 TEST_F(KeplerFormalCliTests, ConfigSecMemoryWithTwoWritePorts) {
   const auto tmpDir = makeUniqueTempDir("kepler_formal_cli_memory_ports");
   const auto write = [&](const char* name, const std::string& body) {
@@ -2702,7 +2704,6 @@ TEST_F(KeplerFormalCliTests, ConfigSecMemoryWithTwoWritePorts) {
     std::filesystem::remove(cfgPath);
     return rc;
   };
-  // SEC compares nothing that reads a memory.
   EXPECT_EQ(runSec(oneEdge, registers), kUnsupportedExitCode);
   EXPECT_EQ(runSec(oneEdge, gated), kUnsupportedExitCode);
   EXPECT_EQ(runSec(oneEdge, bothEdges), kUnsupportedExitCode);
@@ -2717,36 +2718,38 @@ TEST_F(KeplerFormalCliTests, ConfigSecMemoryNextToALatchOpenWhileTheClockIsHigh)
   const auto tmpDir = makeUniqueTempDir("kepler_formal_cli_memory_latch");
   const auto write = [&](const char* name, const std::string& body) {
     const auto path = tmpDir / name;
-    std::ofstream(path) << "module top(input logic clk, w, a, b, d, output logic q);\n" << body
+    std::ofstream(path) << "module top(input logic clk, w, a, b, d, output logic q);\n"
+                           "  logic r = 0;\n" << body
                         << "endmodule\n";
     return path;
   };
   const std::string words =
-      "  logic [1:0] m;\n"
+      "  logic [1:0] m = 0;\n"
       "  always_ff @(posedge clk) if (w) begin if (a) m[1] <= d; else m[0] <= d; end\n";
   const auto read = write("read.sv", "  logic m [2], ah;\n"
+                                     "  initial for (int i = 0; i < 2; i++) m[i] = 0;\n"
                                      "  always_latch if (clk) ah = b;\n"
                                      "  always_ff @(posedge clk) if (w) m[a] <= d;\n"
-                                     "  always_ff @(negedge clk) q <= m[ah];\n");
+                                     "  always_ff @(negedge clk) r <= m[ah];\n  assign q = r;\n");
   const auto readSame =
-      write("read_same.sv", words + "  always_ff @(negedge clk) q <= b ? m[1] : m[0];\n");
+      write("read_same.sv", words + "  always_ff @(negedge clk) r <= b ? m[1] : m[0];\n  assign q = r;\n");
   const auto readLate = write("read_late.sv",
-                              words + "  logic ah;\n"
+                              words + "  logic ah = 0;\n"
                                       "  always_ff @(negedge clk) ah <= b;\n"
-                                      "  always_ff @(negedge clk) q <= ah ? m[1] : m[0];\n");
+                                      "  always_ff @(negedge clk) r <= ah ? m[1] : m[0];\n  assign q = r;\n");
   const std::string memory = "  logic m [2];\n"
+                             "  initial for (int i = 0; i < 2; i++) m[i] = 0;\n"
                              "  wire n = ~clk;\n"
                              "  assign q = m[b];\n";
-  const auto written = write("write.sv", memory + "  logic r, l;\n"
+  const auto written = write("write.sv", memory + "  logic l;\n"
                                                   "  always_ff @(posedge clk) r <= d;\n"
                                                   "  always_latch if (clk) l = r;\n"
                                                   "  always_ff @(posedge n) if (w) m[a] <= l;\n");
   const auto writtenSame =
-      write("write_same.sv", memory + "  logic r;\n"
-                                      "  always_ff @(posedge clk) r <= d;\n"
+      write("write_same.sv", memory + "  always_ff @(posedge clk) r <= d;\n"
                                       "  always_ff @(posedge n) if (w) m[a] <= r;\n");
   const auto writtenLate = write(
-      "write_late.sv", memory + "  logic r, older;\n"
+      "write_late.sv", memory + "  logic older = 0;\n"
                                 "  always_ff @(posedge clk) begin r <= d; older <= r; end\n"
                                 "  always_ff @(posedge n) if (w) m[a] <= older;\n");
   const auto runSec = [&](const std::filesystem::path& design0,
@@ -2763,11 +2766,10 @@ TEST_F(KeplerFormalCliTests, ConfigSecMemoryNextToALatchOpenWhileTheClockIsHigh)
     std::filesystem::remove(cfgPath);
     return rc;
   };
-  // SEC compares nothing that reads a memory.
-  EXPECT_EQ(runSec(read, readSame), kUnsupportedExitCode);
-  EXPECT_EQ(runSec(read, readLate), kUnsupportedExitCode);
-  EXPECT_EQ(runSec(written, writtenSame), kUnsupportedExitCode);
-  EXPECT_EQ(runSec(written, writtenLate), kUnsupportedExitCode);
+  EXPECT_EQ(runSec(read, readSame), kSecProvedExitCode);
+  EXPECT_EQ(runSec(read, readLate), kSecCounterexampleExitCode);
+  EXPECT_EQ(runSec(written, writtenSame), kSecProvedExitCode);
+  EXPECT_EQ(runSec(written, writtenLate), kSecCounterexampleExitCode);
   std::filesystem::remove_all(tmpDir);
 }
 
@@ -3190,20 +3192,24 @@ TEST_F(KeplerFormalCliTests,
   const auto tmpDir = std::filesystem::temp_directory_path() /
                       "kepler_formal_cli_binary_bootstrap_free_state";
   std::filesystem::create_directories(tmpDir);
-  const auto write = [&](const std::string& name, const std::string& qUpdate) {
-    const auto path = tmpDir / (name + ".sv");
+  // design1 reads a copy of `sel_q` as well, which can power up with another value.
+  // Comparing the logic between matching registers then proves no output.
+  const auto write = [&](const std::string& name, const std::string& qUpdate, bool isCopied) {
+    const auto path = tmpDir / (name + (isCopied ? "1.sv" : "0.sv"));
     std::ofstream f(path);
     f << "module t(input logic clk_i, input logic rst_ni, input logic en_i,\n"
          "         input logic go_i, input logic [1:0] a_i,\n"
          "         input logic [3:0] d_i, output logic [3:0] q_o);\n"
          "  logic [3:0] q;\n"
-         "  logic sel_q;\n"
+         "  logic sel_q, sel_copy;\n"
          "  logic c;\n"
          "  always_ff @(posedge clk_i) c <= 1'b1;\n"
       << qUpdate
       << "  always_ff @(posedge clk_i or negedge rst_ni)\n"
          "    if (!rst_ni) sel_q <= 1'b0; else if (go_i) sel_q <= 1'b1;\n"
-         "  assign q_o = sel_q ? q : {4{c}};\n"
+         "  always_ff @(posedge clk_i or negedge rst_ni)\n"
+         "    if (!rst_ni) sel_copy <= 1'b0; else if (go_i) sel_copy <= 1'b1;\n"
+         "  assign q_o = " << (isCopied ? "sel_q & sel_copy" : "sel_q") << " ? q : {4{c}};\n"
          "endmodule\n";
     return path;
   };
@@ -3213,9 +3219,10 @@ TEST_F(KeplerFormalCliTests,
        "  logic [3:0] mem [4];\n"
        "  always_ff @(posedge clk_i) if (en_i) mem[a_i] <= d_i;\n"
        "  assign q = mem[a_i];\n"},
-      {"overwritten", "  always_ff @(posedge clk_i) q <= d_i;\n"},
   };
   const std::vector<std::pair<std::string, std::string>> sharedDesigns = {
+      // The clock edge that lets the output show `q` also loads it.
+      {"overwritten", "  always_ff @(posedge clk_i) q <= d_i;\n"},
       {"reset",
        "  always_ff @(posedge clk_i or negedge rst_ni)\n"
        "    if (!rst_ni) q <= 4'h0; else if (en_i) q <= d_i;\n"},
@@ -3229,29 +3236,24 @@ TEST_F(KeplerFormalCliTests,
        "  always_ff @(posedge clk_i or negedge rst_ni)\n"
        "    if (!rst_ni) q <= 4'h0; else q <= q ^ k;\n"},
   };
-  const auto run = [&](const std::filesystem::path& design) {
+  const auto run = [&](const std::string& name, const std::string& qUpdate) {
     return runStructuredWithArgs(
         {"kepler-formal", "-sv", "-v", "sec", "--sec-encoding", "binary",
          "--sec-reset-cycles", "2", "--sec-reset-port", "rst_ni=0",
-         "--design1", design.string(), "--design2", design.string()});
+         "--design1", write(name, qUpdate, false).string(),
+         "--design2", write(name, qUpdate, true).string()});
   };
   for (const auto& [name, qUpdate] : freeDesigns) {
     SCOPED_TRACE(name);
-    const auto freeRun = run(write(name, qUpdate));
+    const auto freeRun = run(name, qUpdate);
     EXPECT_EQ(freeRun.result.totalOutputs, 4u);
-    if (name == "memory") {
-      // SEC compares nothing that reads a memory.
-      EXPECT_EQ(freeRun.result.status, KEPLER_FORMAL::RunStatus::Unsupported);
-      EXPECT_EQ(freeRun.result.skippedObservedOutputs.size(), 4u);
-      continue;
-    }
     EXPECT_EQ(freeRun.result.status, KEPLER_FORMAL::RunStatus::Inconclusive);
     EXPECT_EQ(freeRun.result.provenOutputs, 0u);
     EXPECT_EQ(freeRun.result.skippedObservedOutputs.size(), 4u);
   }
   for (const auto& [name, qUpdate] : sharedDesigns) {
     SCOPED_TRACE(name);
-    const auto sharedRun = run(write(name, qUpdate));
+    const auto sharedRun = run(name, qUpdate);
     EXPECT_EQ(sharedRun.result.status, KEPLER_FORMAL::RunStatus::Equivalent);
     EXPECT_EQ(sharedRun.result.totalOutputs, 4u);
     EXPECT_EQ(sharedRun.result.coveredOutputs, 4u);
@@ -5910,7 +5912,19 @@ TEST_F(KeplerFormalCliTests, ConfigSecResetBootstrapRejectsMalformedYaml) {
       "  ports:\n"
       "    - name: reset\n"
       "      active_value: 1\n"
-      "  clocks: [clk, clk]\n"};
+      "  clocks: [clk, clk]\n",
+      "sec_reset:\n"
+      "  cycles: 1\n"
+      "  ports:\n"
+      "    - name: reset\n"
+      "      active_value: 1\n"
+      "  search_query_limit: many\n",
+      "sec_reset:\n"
+      "  cycles: 1\n"
+      "  ports:\n"
+      "    - name: reset\n"
+      "      active_value: 1\n"
+      "  search_query_limit: [1]\n"};
 
   for (const auto& resetBlock : invalidResetBlocks) {
     const auto cfgPath = writeTempConfig(
@@ -5936,15 +5950,20 @@ TEST_F(KeplerFormalCliTests, CliSecResetBootstrapRejectsMalformedPortTokens) {
 }
 
 // Two clocks: none runs in the declared reset without a name, and the run says
-// so. A register whose clock runs is cleared, the other one is not.
+// so. A register whose clock runs is cleared, the other one is not. design1 reads
+// two copies of each register, which can power up with different values.
 TEST_F(KeplerFormalCliTests, SecResetRunsTheNamedClocks) {
-  const auto fixture = createEquivalentDesignFixture(
-      "sv",
-      "module top(input logic clk_a, input logic clk_b, input logic rst,\n"
-      "    input logic d, output logic y, output logic z);\n"
-      "  always_ff @(posedge clk_a) y <= rst ? 1'b0 : d;\n"
-      "  always_ff @(posedge clk_b) z <= rst ? 1'b0 : d;\n"
-      "endmodule\n");
+  const auto design = [](const std::string& outputs) {
+    return "module top(input logic clk_a, input logic clk_b, input logic rst,\n"
+           "    input logic d, output logic y, output logic z);\n"
+           "  logic a, a_copy, b, b_copy;\n"
+           "  always_ff @(posedge clk_a) {a, a_copy} <= rst ? 2'b0 : {2{d}};\n"
+           "  always_ff @(posedge clk_b) {b, b_copy} <= rst ? 2'b0 : {2{d}};\n"
+           "  assign " + outputs + ";\n"
+           "endmodule\n";
+  };
+  const auto fixture = createDesignFixture("sv", design("y = a, z = b"),
+                                           design("y = a & a_copy, z = b & b_copy"));
   const auto runWithClocks = [&](const std::vector<std::string>& clocks, bool config,
                                  int expected) {
     const auto logPath = fixture.tmpDir / "clocks.log";
@@ -5997,6 +6016,72 @@ TEST_F(KeplerFormalCliTests, SecResetRunsTheNamedClocks) {
             std::string::npos)
       << twice;
   std::filesystem::remove_all(fixture.tmpDir);
+}
+
+// `test` is read as data, so toggling it as a clock clears a register that the
+// real reset leaves alone: the run stops, with a configuration file and with the
+// switch. It does not for a clock behind a clock gate with a latch, for the clock
+// of one design only, and for the clock of a memory, which is not modelled.
+TEST_F(KeplerFormalCliTests, SecRejectsANamedResetClockThatIsNoClock) {
+  const std::string ports = "module top(input logic clk, input logic test, input logic rst,\n"
+                            "    input logic d, output logic [1:0] y);\n";
+  // What the run says after "SEC cannot run on this design pair: ", if it stops.
+  const auto reason = [&](const std::string& body0, const std::string& body1, bool config) {
+    const auto fixture = createEquivalentDesignFixture("sv", ports + body0 + "endmodule\n");
+    std::ofstream(fixture.design1Path) << ports + body1 + "endmodule\n";
+    const auto logPath = fixture.tmpDir / "named.log";
+    const auto cfgPath = writeTempConfig(
+        "format: systemverilog\nverification: sec\nmax_k: 2\n"
+        "sec_reset:\n  cycles: 1\n  ports:\n    - name: rst\n      active_value: 1\n"
+        "  clocks: [clk, test]\n"
+        "input_paths:\n  - " + fixture.design0Path.string() + "\n  - " +
+        fixture.design1Path.string() + "\nlog_file: " + logPath.string() + "\n");
+    testing::internal::CaptureStdout();
+    const int exitCode =
+        config ? runWithConfigFile(cfgPath)
+               : runWithArgs({"kepler-formal", "-v", "sec", "-k", "2", "--sec-reset-cycles", "1",
+                              "--sec-reset-port", "rst=1", "--sec-reset-clock", "clk",
+                              "--sec-reset-clock", "test", "-sv", "--design1",
+                              fixture.design0Path.string(), "--design2",
+                              fixture.design1Path.string()});
+    const std::string log = testing::internal::GetCapturedStdout();
+    std::filesystem::remove(cfgPath);
+    std::filesystem::remove_all(fixture.tmpDir);
+    EXPECT_NE(exitCode, kErrorExitCode) << log;
+    const std::string stop = "SEC cannot run on this design pair: ";
+    const auto at = log.find(stop);
+    EXPECT_EQ(exitCode == kUnsupportedExitCode, at != std::string::npos) << exitCode << log;
+    return at == std::string::npos
+               ? std::string()
+               : log.substr(at + stop.size(), log.find('\n', at) - at - stop.size());
+  };
+  const std::string notAClock = "reset clock `test` is not a clock of either design.";
+  const std::string hint =
+      " To hold an input at a fixed value during the reset, list it under the reset ports.";
+  const std::string data = "  logic r;\n  always_ff @(posedge clk) if (test & rst) r <= 1'b0;\n"
+                           "  assign y = r;\n";
+  for (const bool config : {true, false}) {
+    EXPECT_EQ(reason(data, "  assign y = 1'b0;\n", config),
+              notAClock + " Clocks found: clk[0]." + hint);
+  }
+  // No input is itself a clock here, so there is none to list.
+  const std::string behindAGate = "  logic q, r;\n  always_latch if (~clk) q = d | rst;\n"
+                                  "  wire g = clk & q;\n"
+                                  "  always_ff @(posedge g) if (test & rst) r <= 1'b0;\n"
+                                  "  assign y = r;\n";
+  EXPECT_EQ(reason(behindAGate, behindAGate, true), notAClock + hint);
+  const std::string gated = "  logic q;\n  always_latch if (~test) q = d | rst;\n"
+                            "  wire g = test & q;\n"
+                            "  always_ff @(posedge g) y <= ~rst & d;\n";
+  EXPECT_EQ(reason(gated, gated, true), "");
+  EXPECT_EQ(reason("  always_ff @(posedge clk) y <= ~rst & d;\n",
+                   "  always_ff @(posedge test) y <= ~rst & d;\n", true),
+            "");
+  const std::string memory = "  logic [3:0] m [0:3];\n  logic [1:0] a;\n"
+                             "  always_ff @(posedge clk) a <= rst ? 2'b0 : a + 2'd1;\n"
+                             "  always_ff @(posedge test) m[a] <= {4{d}};\n"
+                             "  assign y = {m[a][0], a[0]};\n";
+  EXPECT_EQ(reason(memory, memory, true), "");
 }
 
 // A clock that `test` gates: the register is cleared only in a reset with `test`
@@ -6493,35 +6578,44 @@ TEST_F(KeplerFormalCliTests,
     const char* assignment;
     const char* diagnostic;
     bool undriven = false;
+    // The assignment in design1, the same one without it.
+    const char* other = nullptr;
   };
   // SEC models X literals, and Z literals that logic reads, as permanently-X
   // state (see docs/sec-sequential-models.md). No input sequence gives that
-  // state a known value, so an output behind it is compared but not proved. An
-  // output that is a Z literal itself is not compared.
+  // state a known value, so an output behind it is not proved against one that
+  // synthesis gave a value. With the literal at the same place in both designs the
+  // output is one function of it. An output that is a Z literal itself is not
+  // compared.
   const char* notCompared =
       "a register behind it has no known value where the comparison starts";
   const Case cases[] = {
-      {"x_ternary", "assign y = sel ? d : 1'bx;", notCompared},
-      {"z_bitwise", "assign y = d & 1'bz;", notCompared},
-      {"x_direct", "assign y = 1'bx;", notCompared},
+      {"x_ternary", "assign y = sel ? d : 1'bx;", notCompared, false,
+       "assign y = sel & d;"},
+      {"x_ternary_in_both", "assign y = sel ? d : 1'bx;", nullptr},
+      {"z_bitwise", "assign y = d & 1'bz;", notCompared, false, "assign y = 1'b0;"},
+      {"x_direct", "assign y = 1'bx;", notCompared, false, "assign y = 1'b0;"},
       {"z_direct", "assign y = 1'bz;", "unsupported Z constant (1'bz)"},
       {"x_next_state", "always_ff @(posedge clk) y <= sel ? d : 1'bx;",
-       notCompared},
+       notCompared, false, "always_ff @(posedge clk) y <= sel & d;"},
       {"known_zero", "assign y = sel ? d : 1'b0;", nullptr},
       {"undriven", "assign y = undriven;", nullptr, true},
   };
   for (const auto& test : cases) {
     SCOPED_TRACE(test.name);
-    const std::string source =
-        "module literal_source(input logic clk, sel, d, output logic y);\n"
-        "  wire undriven;\n"
-        "  " + std::string(test.assignment) + "\n"
-        "endmodule\n"
-        "module top(input logic clk, sel, d, output logic bad, good);\n"
-        "  literal_source u_literals(.clk(clk), .sel(sel), .d(d), .y(bad));\n"
-        "  assign good = d;\n"
-        "endmodule\n";
-    const auto fixture = createEquivalentDesignFixture("sv", source);
+    const auto source = [](const std::string& assignment) {
+      return "module literal_source(input logic clk, sel, d, output logic y);\n"
+             "  wire undriven;\n"
+             "  " + assignment + "\n"
+             "endmodule\n"
+             "module top(input logic clk, sel, d, output logic bad, good);\n"
+             "  literal_source u_literals(.clk(clk), .sel(sel), .d(d), .y(bad));\n"
+             "  assign good = d;\n"
+             "endmodule\n";
+    };
+    const auto fixture = createDesignFixture(
+        "sv", source(test.assignment),
+        source(test.other != nullptr ? test.other : test.assignment));
     const auto logPath = fixture.tmpDir / "unknown_constants.log";
     const auto cfgPath = writeTempConfig(
         "format: systemverilog\n"
@@ -7220,28 +7314,32 @@ TEST_F(KeplerFormalCliTests, ConfigSecVerificationWritesDefaultLog) {
 }
 
 // A register that reads a net without a driver and has no start value: the
-// output that reads it is not proved, and the log names it.
+// output that reads it is not proved, and the log names it. design1 reads two such
+// registers, which can hold different values.
 TEST_F(KeplerFormalCliTests, ConfigSecBinaryLeavesOutAnOutputThatIsAlwaysXAndNamesIt) {
-  const auto fixture = createEquivalentDesignFixture(
-      "sv",
-      "module top(\n"
-      "    input logic clk,\n"
-      "    input logic in,\n"
-      "    output logic good,\n"
-      "    output logic bad\n"
-      ");\n"
-      "  logic d;\n"
-      "  logic q;\n"
-      "  assign good = in;\n"
-      "  always_ff @(posedge clk) begin\n"
-      "    if (1'b0) begin\n"
-      "      q <= 1'b0;\n"
-      "    end else begin\n"
-      "      q <= d;\n"
-      "    end\n"
-      "  end\n"
-      "  assign bad = q;\n"
-      "endmodule\n");
+  const auto design = [](const std::string& shown) {
+    return "module top(\n"
+           "    input logic clk,\n"
+           "    input logic in,\n"
+           "    output logic good,\n"
+           "    output logic bad\n"
+           ");\n"
+           "  logic d;\n"
+           "  logic q, copy;\n"
+           "  assign good = in;\n"
+           "  always_ff @(posedge clk) begin\n"
+           "    if (1'b0) begin\n"
+           "      q <= 1'b0;\n"
+           "      copy <= 1'b0;\n"
+           "    end else begin\n"
+           "      q <= d;\n"
+           "      copy <= d;\n"
+           "    end\n"
+           "  end\n"
+           "  assign bad = " + shown + ";\n"
+           "endmodule\n";
+  };
+  const auto fixture = createDesignFixture("sv", design("q"), design("q & copy"));
   const auto logPath = fixture.tmpDir / "sec_unknown_state.log";
   const auto cfgPath = writeTempConfig(
       "format: systemverilog\n"
@@ -7570,6 +7668,183 @@ TEST_F(KeplerFormalCliTests, ConfigSecReadsNoPadWhereTheDataMayBeReleasedOrTheCe
   EXPECT_TRUE(leavesOutOnlyThePort(unknownCell));
 }
 
+// Nothing resets `data`, so `q` is not proved. The designs differ fifteen cycles
+// after the reset, and one solver query is not enough to find that.
+TEST_F(KeplerFormalCliTests, SecResetSearchTakesAQueryLimit) {
+  const auto design = [](const std::string& shown) {
+    return "module top(input logic clk, input logic rst, input logic d,\n"
+           "    output logic q, output logic busy);\n"
+           "  logic data;\n"
+           "  logic [3:0] count;\n"
+           "  always_ff @(posedge clk) begin\n"
+           "    data <= d;\n"
+           "    count <= rst ? 4'd0 : count + 4'd1;\n"
+           "  end\n"
+           "  assign busy = count[0];\n"
+           "  assign q = " + shown + ";\n"
+           "endmodule\n";
+  };
+  const auto fixture = createDesignFixture("sv", design("data"), design("data ^ (&count)"));
+  const std::string path0 = fixture.design0Path.string();
+  const std::string path1 = fixture.design1Path.string();
+  const auto run = [&](const std::vector<std::string>& limit) {
+    std::vector<std::string> args = {"kepler-formal", "-v", "sec", "-k", "64"};
+    args.insert(args.end(), limit.begin(), limit.end());
+    args.insert(args.end(), {"--sec-reset-cycles", "1", "--sec-reset-port", "rst=1", "-sv",
+                             "--design1", path0, "--design2", path1});
+    return runWithArgs(args);
+  };
+  const auto runInOrder = [&](const std::vector<std::string>& limit) {
+    std::vector<std::string> args = {"kepler-formal", "-sv", path0, path1, "-v", "sec", "-k",
+                                     "64", "--sec-reset-cycles", "1", "--sec-reset-port",
+                                     "rst=1"};
+    args.insert(args.end(), limit.begin(), limit.end());
+    return runWithArgs(args);
+  };
+  const std::string option = "--sec-reset-search-query-limit";
+  EXPECT_EQ(run({}), kSecCounterexampleExitCode);
+  EXPECT_EQ(run({option, "0"}), kSecCounterexampleExitCode);
+  EXPECT_EQ(run({option, "1"}), kSecPartiallyProvedExitCode);
+  EXPECT_EQ(run({option, "many"}), kErrorExitCode);
+  EXPECT_EQ(runInOrder({option, "1"}), kSecPartiallyProvedExitCode);
+  EXPECT_EQ(runInOrder({option, "many"}), kErrorExitCode);
+  EXPECT_EQ(runInOrder({option}), kErrorExitCode);
+  // Without a declared reset nothing is searched.
+  EXPECT_EQ(runWithArgs({"kepler-formal", "-v", "sec", option, "5", "-sv", "--design1", path0,
+                         "--design2", path1}),
+            kErrorExitCode);
+  const auto cfgPath = writeTempConfig(
+      "format: systemverilog\nverification: sec\nmax_k: 64\n"
+      "sec_reset:\n  cycles: 1\n  ports:\n    - name: rst\n      active_value: 1\n"
+      "  search_query_limit: 1\n"
+      "input_paths:\n  - " + path0 + "\n  - " + path1 + "\n"
+      "log_file: " + (fixture.tmpDir / "limit.log").string() + "\n");
+  EXPECT_EQ(runWithConfigFile(cfgPath), kSecPartiallyProvedExitCode);
+  const auto log = readFileContents(fixture.tmpDir / "limit.log");
+  EXPECT_NE(log.find("SEC: The search for a difference after the reset stopped at its limit "
+                     "of 1 solver queries on 1 of them."),
+            std::string::npos)
+      << log;
+  std::filesystem::remove(cfgPath);
+  std::filesystem::remove_all(fixture.tmpDir);
+}
+
+// A memory above the limit is left out, and the log names it, the limit and the
+// option that raises the limit.
+TEST_F(KeplerFormalCliTests, SecCompareAtRisingEdgeIsAnOption) {
+  const auto source = [](const std::string& edge) {
+    return "module top(input logic clk, input logic d, output logic y);\n"
+           "  logic p = 1'b0;\n  logic q = 1'b0;\n"
+           "  always_ff @(posedge clk) p <= d;\n"
+           "  always_ff @(" + edge + " clk) q <= p;\n"
+           "  assign y = " + (edge == "negedge" ? "q" : "p") + ";\nendmodule\n";
+  };
+  const auto fixture = createEquivalentDesignFixture("sv", source("negedge"));
+  const auto half = fixture.design0Path.string();
+  const auto plain = (fixture.tmpDir / "plain.sv").string();
+  std::ofstream(plain) << source("posedge");
+  const std::string option = "--sec-compare-at-rising-edge";
+  for (const bool inOrder : {false, true}) {
+    const auto run = [&](const std::vector<std::string>& clock) {
+      std::vector<std::string> args = {"kepler-formal"};
+      const std::vector<std::string> inputs =
+          inOrder ? std::vector<std::string>{"-sv", half, plain, "-v", "sec"}
+                  : std::vector<std::string>{"-sv", "--design1", half, "--design2", plain};
+      const std::vector<std::string> sec =
+          inOrder ? std::vector<std::string>{} : std::vector<std::string>{"-v", "sec"};
+      for (const auto* part : {inOrder ? &inputs : &sec, &clock, inOrder ? &sec : &inputs}) {
+        args.insert(args.end(), part->begin(), part->end());
+      }
+      return runWithArgs(args);
+    };
+    EXPECT_EQ(run({}), kSecCounterexampleExitCode);
+    EXPECT_EQ(run({option, "clk"}), 0);
+    EXPECT_EQ(run({option, "d"}), kUnsupportedExitCode);
+    EXPECT_EQ(run({option, ""}), kErrorExitCode);
+  }
+  EXPECT_EQ(runWithArgs({"kepler-formal", "-sv", half, plain, "-v", "sec", option}),
+            kErrorExitCode);
+  // LEC has no clocks.
+  EXPECT_EQ(runWithArgs({"kepler-formal", option, "clk", "-verilog", half, plain}),
+            kErrorExitCode);
+
+  const auto runConfig = [&](const std::string& clock) {
+    const auto cfgPath = writeTempConfig(
+        "format: systemverilog\nverification: sec\nsec_compare_at_rising_edge: " + clock +
+        "\ninput_paths:\n  - " + half + "\n  - " + plain +
+        "\nlog_file: " + (fixture.tmpDir / "edge.log").string() + "\n");
+    const int exitCode = runWithConfigFile(cfgPath);
+    std::filesystem::remove(cfgPath);
+    return exitCode;
+  };
+  EXPECT_EQ(runConfig("[clk]"), kErrorExitCode);
+  EXPECT_EQ(runConfig("\"\""), kErrorExitCode);
+  EXPECT_EQ(runConfig("clk"), 0);
+  const auto log = readFileContents(fixture.tmpDir / "edge.log");
+  EXPECT_NE(log.find("SEC compared the outputs only at the rising edges of `clk`"),
+            std::string::npos)
+      << log;
+  std::filesystem::remove_all(fixture.tmpDir);
+}
+
+TEST_F(KeplerFormalCliTests, SecMemoryBitLimitIsAnOption) {
+  const auto fixture = createEquivalentDesignFixture(
+      "sv",
+      "module top(input logic clk, input logic rst, input logic we, input logic [1:0] a,\n"
+      "           input logic [1:0] d, output logic [1:0] q, output logic z);\n"
+      "  logic [1:0] m [0:3];\n"
+      "  always_ff @(posedge clk)\n"
+      "    if (rst) for (int i = 0; i < 4; i++) m[i] <= 2'd0;\n"
+      "    else if (we) m[a] <= d;\n"
+      "  assign q = m[a];\n  assign z = we;\nendmodule\n");
+  const auto path = fixture.design0Path.string();
+  const std::string option = "--sec-memory-bit-limit";
+  const auto run = [&](const std::vector<std::string>& limit, bool inOrder) {
+    std::vector<std::string> args = {"kepler-formal"};
+    const std::vector<std::string> inputs =
+        inOrder ? std::vector<std::string>{"-sv", path, path}
+                : std::vector<std::string>{"-sv", "--design1", path, "--design2", path};
+    const std::vector<std::string> sec = {"-v", "sec", "--sec-reset-cycles", "1",
+                                          "--sec-reset-port", "rst=1"};
+    for (const auto* part : {inOrder ? &inputs : &sec, inOrder ? &sec : &limit,
+                             inOrder ? &limit : &inputs}) {
+      args.insert(args.end(), part->begin(), part->end());
+    }
+    return runWithArgs(args);
+  };
+  for (const bool inOrder : {false, true}) {
+    EXPECT_EQ(run({}, inOrder), 0);
+    EXPECT_EQ(run({option, "0"}, inOrder), 0);
+    EXPECT_EQ(run({option, "8"}, inOrder), 0);
+    EXPECT_EQ(run({option, "7"}, inOrder), kSecPartiallyProvedExitCode);
+    EXPECT_EQ(run({option, "many"}, inOrder), kErrorExitCode);
+  }
+  EXPECT_EQ(run({option}, true), kErrorExitCode);
+  // LEC has no such limit.
+  EXPECT_EQ(runWithArgs({"kepler-formal", option, "8", "-verilog", path, path}), kErrorExitCode);
+
+  const auto runConfig = [&](const std::string& limit) {
+    const auto cfgPath = writeTempConfig(
+        "format: systemverilog\nverification: sec\n"
+        "sec_reset:\n  cycles: 1\n  ports:\n    - name: rst\n      active_value: 1\n"
+        "sec_memory_bit_limit: " + limit + "\ninput_paths:\n  - " + path + "\n  - " + path +
+        "\nlog_file: " + (fixture.tmpDir / "limit.log").string() + "\n");
+    const int exitCode = runWithConfigFile(cfgPath);
+    std::filesystem::remove(cfgPath);
+    return exitCode;
+  };
+  EXPECT_EQ(runConfig("many"), kErrorExitCode);
+  EXPECT_EQ(runConfig("[8]"), kErrorExitCode);
+  EXPECT_EQ(runConfig("8"), 0);
+  EXPECT_EQ(runConfig("7"), kSecPartiallyProvedExitCode);
+  const auto log = readFileContents(fixture.tmpDir / "limit.log");
+  EXPECT_NE(log.find("A memory of 8 bits is over the limit of 7 bits (sec_memory_bit_limit, "
+                     "--sec-memory-bit-limit)"),
+            std::string::npos)
+      << log;
+  std::filesystem::remove_all(fixture.tmpDir);
+}
+
 // A register with a declared start value starts at it, and the outputs are
 // compared from there, with the clock at either level.
 TEST_F(KeplerFormalCliTests, SecStartsARegisterAtItsDeclaredValue) {
@@ -7581,6 +7856,8 @@ TEST_F(KeplerFormalCliTests, SecStartsARegisterAtItsDeclaredValue) {
   };
   const std::string load = " always @(posedge clk) if (en) r <= d; assign y = r;";
   const std::string plain = " logic s; always @(posedge clk) s <= d; assign z = s;";
+  const std::string copied =
+      " logic s, t; always @(posedge clk) begin s <= d; t <= d; end assign z = s & t;";
   const std::string counter =
       " always @(posedge clk) c <= c + 3'd1; assign y = c[2]; assign z = d;";
   const std::string later = "logic r = 0, q = 0; always @(posedge clk) r <= 1; assign y = q;"
@@ -7590,8 +7867,9 @@ TEST_F(KeplerFormalCliTests, SecStartsARegisterAtItsDeclaredValue) {
        "logic r = 1; assign z = d;" + load, kSecCounterexampleExitCode},
       {"next to a register without one", "logic r = 0;" + load + plain,
        "logic r = 1;" + load + plain, kSecCounterexampleExitCode},
-      {"equal start values", "logic r = 1;" + load + plain, "logic r = 1;" + load + plain,
-       kSecPartiallyProvedExitCode},
+      {"equal start values", "logic r = 1;" + load + plain, "logic r = 1;" + load + plain, 0},
+      {"equal start values next to copies without one", "logic r = 1;" + load + plain,
+       "logic r = 1;" + load + copied, kSecPartiallyProvedExitCode},
       {"counters", "logic [2:0] c = 0;" + counter, "logic [2:0] c = 0;" + counter, 0},
       {"counters from other values", "logic [2:0] c = 0;" + counter,
        "logic [2:0] c = 2;" + counter, kSecCounterexampleExitCode},
@@ -7720,26 +7998,29 @@ TEST_F(KeplerFormalCliTests, SecDoesNotProveAnOutputBehindARegisterWithoutAStart
 // More such outputs than the warning shows by name: it names the first eight
 // and counts the rest.
 TEST_F(KeplerFormalCliTests, ConfigSecBinaryCountsOutputsWithoutStartUpPastEight) {
-  const auto fixture = createEquivalentDesignFixture(
-      "sv",
-      "module top(\n"
-      "    input logic clk,\n"
-      "    input logic in,\n"
-      "    output logic good,\n"
-      "    output logic [8:0] bad\n"
-      ");\n"
-      "  logic [8:0] d;\n"
-      "  logic [8:0] q;\n"
-      "  assign good = in;\n"
-      "  always_ff @(posedge clk) begin\n"
-      "    if (1'b0) begin\n"
-      "      q <= 9'b0;\n"
-      "    end else begin\n"
-      "      q <= d;\n"
-      "    end\n"
-      "  end\n"
-      "  assign bad = q;\n"
-      "endmodule\n");
+  const auto design = [](const std::string& shown) {
+    return "module top(\n"
+           "    input logic clk,\n"
+           "    input logic in,\n"
+           "    output logic good,\n"
+           "    output logic [8:0] bad\n"
+           ");\n"
+           "  logic [8:0] d;\n"
+           "  logic [8:0] q, copy;\n"
+           "  assign good = in;\n"
+           "  always_ff @(posedge clk) begin\n"
+           "    if (1'b0) begin\n"
+           "      q <= 9'b0;\n"
+           "      copy <= 9'b0;\n"
+           "    end else begin\n"
+           "      q <= d;\n"
+           "      copy <= d;\n"
+           "    end\n"
+           "  end\n"
+           "  assign bad = " + shown + ";\n"
+           "endmodule\n";
+  };
+  const auto fixture = createDesignFixture("sv", design("q"), design("q & copy"));
   const auto logPath = fixture.tmpDir / "sec_unknown_state_many.log";
   const auto cfgPath = writeTempConfig(
       "format: systemverilog\n"
@@ -8023,16 +8304,22 @@ TEST_F(KeplerFormalCliTests, SecIncompleteResetWarningsNameTheUnknownState) {
 }
 
 TEST_F(KeplerFormalCliTests, CliSecWarnsWhenTheResetLeavesUnknownState) {
-  const auto fixture = createEquivalentDesignFixture(
-      "sv",
-      "module top(input logic clk, input logic reset, input logic a, output logic y,\n"
-      "    output logic z);\n"
-      "  always_ff @(posedge clk) begin\n"
-      "    if (reset) y <= 1'b0;\n"
-      "    else y <= a;\n"
-      "    z <= z ^ a;\n"
-      "  end\n"
-      "endmodule\n");
+  // `z` is one of two copies in design0 and needs both in design1. The copies can
+  // power up with different values.
+  const auto design = [](const std::string& shown) {
+    return "module top(input logic clk, input logic reset, input logic a, output logic y,\n"
+           "    output logic z);\n"
+           "  logic r, copy;\n"
+           "  always_ff @(posedge clk) begin\n"
+           "    if (reset) y <= 1'b0;\n"
+           "    else y <= a;\n"
+           "    r <= r ^ a;\n"
+           "    copy <= copy ^ a;\n"
+           "  end\n"
+           "  assign z = " + shown + ";\n"
+           "endmodule\n";
+  };
+  const auto fixture = createDesignFixture("sv", design("r"), design("r & copy"));
   const auto run = [&](const std::string& logName) {
     const auto logPath = fixture.tmpDir / logName;
     const auto cfgPath = writeTempConfig(
@@ -8061,7 +8348,7 @@ TEST_F(KeplerFormalCliTests, CliSecWarnsWhenTheResetLeavesUnknownState) {
             std::string::npos)
       << log;
   EXPECT_NE(log.find("SEC reset is incomplete: after the reset window of 1 cycle(s), "
-                            "1 of 2 state bits of design 1 and 1 of 2 state bits of design 2"),
+                            "2 of 3 state bits of design 1 and 2 of 3 state bits of design 2"),
             std::string::npos)
       << log;
   std::filesystem::remove_all(fixture.tmpDir);
